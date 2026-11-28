@@ -1,6 +1,6 @@
 # Deposit kind, Librarian leave-out rule, Librarian guidance (Lane 2)
 
-**Status:** Draft
+**Status:** Reviewed (rev 2 — owner-approved 2026-11-28 with explicit rulings on Q1–Q8 incl. a Q5 addendum; rulings recorded verbatim in PR #406 comment)
 **Date:** 2026-11-28
 **Issue:** CT #343 (engine twin: expo-llm-wiki #375, PR #379, spec `specs/librarian-guidance/spec.md`).
 **Base:** origin/main c0959527 (3.21.0).
