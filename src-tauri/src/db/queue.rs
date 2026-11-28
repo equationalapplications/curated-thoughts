@@ -315,12 +315,12 @@ fn queue_rows_inner(conn: &Connection) -> anyhow::Result<Vec<QueueRow>> {
          AND e.lifecycle_status = 'stable' \
          AND (e.source_type IS NULL OR e.source_type NOT IN ('user_stated','user_confirmed'))",
     );
-    if t.has_superseded_by {
-        where_sql.push_str(" AND (e.superseded_by IS NULL OR e.superseded_at > :now)");
-    }
-    if t.has_valid_to {
-        where_sql.push_str(" AND (e.valid_to IS NULL OR e.valid_to > :now)");
-    }
+    // The forgotten arm (via `temporal_arms_sql`) has its own scope fact:
+    // the arm's live-event subquery binds `le`, and this queue's SELECT
+    // aliases `librarian_evidence` as `le` too. SQLite resolves the inner
+    // subquery scope first, so the arm still sees the events table and the
+    // result is correct.
+    where_sql.push_str(&crate::wisdom_match::temporal_arms_sql(&t));
 
     // Evidence quote via the `deposit_status_row` join chain (the trace entry →
     // librarian_evidence → proposal → curated_proposal_sources → documents
@@ -1917,6 +1917,78 @@ mod confirmation_queue_tests {
         assert!(
             pos("q-older") < pos("q-inferred"),
             "ORDER BY age DESC puts the oldest fact first"
+        );
+    }
+
+    /// S5 (read-surface eligibility, spec §5.5): the confirmation queue drops
+    /// forgotten facts via the shared temporal arms. A fact with a forgotten
+    /// backing event and no live one is out; superseded/expired rows stay out
+    /// (pre-existing behavior, pinned here); a live row stays in. Degraded
+    /// shape (events table lacks `forgotten_at`) still returns rows — the
+    /// queue is infallible and shape-conditional per arm.
+    #[test]
+    fn queue_drops_forgotten_facts_and_pins_temporal_hiding() {
+        let conn = conn();
+        let now = crate::wisdom_deposit::now_ms();
+
+        // Live fact: no events at all — must stay visible.
+        insert_entry(&conn, "q-live", "librarian_inferred", "Live fact", now);
+        // Forgotten fact: a backing event carries forgotten_at, no live one.
+        insert_entry(
+            &conn,
+            "q-forgotten",
+            "librarian_inferred",
+            "Forgotten fact",
+            now,
+        );
+        conn.execute(
+            "INSERT INTO llm_wiki_events (id, entity_id, event_type, summary, related_entry_id, created_at, forgotten_at)
+             VALUES ('ev-q-fg', 'ent_queue', 'forgotten', 'forgotten fact', 'q-forgotten', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        // Superseded + expired: hidden BEFORE this change — pin it.
+        insert_entry(&conn, "q-sup", "librarian_inferred", "Superseded fact", now);
+        conn.execute(
+            "UPDATE llm_wiki_entries SET superseded_by = 'q-live', superseded_at = ?1
+             WHERE id = 'q-sup'",
+            params![now],
+        )
+        .unwrap();
+        insert_entry(&conn, "q-exp", "librarian_inferred", "Expired fact", now);
+        conn.execute(
+            "UPDATE llm_wiki_entries SET valid_to = ?1 WHERE id = 'q-exp'",
+            params![now - 1],
+        )
+        .unwrap();
+
+        let ids = ids_of(queue_rows(&conn));
+        assert!(ids.contains("q-live"), "live fact stays visible: {ids:?}");
+        assert!(
+            !ids.contains("q-forgotten"),
+            "forgotten fact dropped from the queue: {ids:?}"
+        );
+        assert!(!ids.contains("q-sup"), "superseded fact hidden: {ids:?}");
+        assert!(!ids.contains("q-exp"), "expired fact hidden: {ids:?}");
+    }
+
+    #[test]
+    fn queue_returns_rows_on_degraded_shape_without_forgotten_column() {
+        let conn = conn();
+        let now = crate::wisdom_deposit::now_ms();
+        insert_entry(
+            &conn,
+            "q-degraded",
+            "librarian_inferred",
+            "Degraded fact",
+            now,
+        );
+        crate::db::test_support::drop_forgotten_column(&conn);
+
+        let ids = ids_of(queue_rows(&conn));
+        assert!(
+            ids.contains("q-degraded"),
+            "degraded shape (no forgotten_at column) still returns rows: {ids:?}"
         );
     }
 
