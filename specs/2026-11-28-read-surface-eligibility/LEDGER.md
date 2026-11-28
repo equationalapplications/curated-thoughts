@@ -4,4 +4,4 @@ Row per task: status, head SHA, adjudication summary. Companion crash-resume sur
 
 | Task | Status | Head | Summary |
 |---|---|---|---|
-| (baseline) | PENDING | `82252b2f` | Gate baseline in flight at plan commit — counts recorded in the SDD ledger when green. |
+| (baseline) | GREEN | `82252b2f` | lib 1895/0 (after `pnpm install --frozen-lockfile`: the ddl_compat test needs node_modules — environmental, not code), tools lib 72/0, tools suites green, clippy workspace green; fmt --check known-RED (rustfmt drift, per plan). Full log: SDD `baseline-gates.log`. |
