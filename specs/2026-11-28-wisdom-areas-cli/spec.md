@@ -1,7 +1,7 @@
 # `ct wisdom areas set` + `check`: CLI for areas files (Lane 4, CTI #97)
 
 **Date:** 2026-11-28
-**Status:** Draft (review fold, 2026-11-28)
+**Status:** Reviewed (rev 2 — owner-approved 2026-11-28 with explicit rulings on decisions 1–5 incl. the Decision-5 areas_paths registration; rulings recorded verbatim in PR #409 comment)
 **Issue:** CTI #97 (the consumer); owner ruling 2026-11-28 split this lane out of CTI #97.
 
 ## 1. Problem
