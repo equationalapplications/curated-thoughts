@@ -301,13 +301,15 @@ pub fn queue_rows(conn: &Connection) -> Vec<QueueRow> {
 }
 
 fn queue_rows_inner(conn: &Connection) -> anyhow::Result<Vec<QueueRow>> {
-    // Supersede/expiry: reuse the EXISTING temporal filters. `temporal_columns`
-    // is wisdom_match's ONE column probe; the two fragments below are the exact
-    // eligibility predicate `entry_eligibility_where` applies (future-stamped
-    // supersessions stay eligible). The embedding/scheme legs of that fragment
+    // Supersede/expiry/forgotten: reuse the EXISTING temporal filters via
+    // `temporal_arms_sql` (superseded / valid_to / forgotten), wisdom_match's
+    // ONE column probe — the emitted fragments are the exact eligibility
+    // predicate `entry_eligibility_where` applies (future-stamped supersessions
+    // stay eligible). Membership is live + non-human-tier + not denied +
+    // not forgotten, nothing else. The embedding/scheme legs of that fragment
     // are DELIVERY gates, not membership gates — the queue must surface a fact
     // whose embedding failed, so they are deliberately not carried over (spec
-    // §3.2: membership is live + non-human-tier + not denied, nothing else).
+    // §3.2).
     let t = crate::wisdom_match::temporal_columns(conn, None)?;
     let now = crate::wisdom_deposit::now_ms();
     let mut where_sql = String::from(
@@ -370,7 +372,17 @@ fn queue_rows_inner(conn: &Connection) -> anyhow::Result<Vec<QueueRow>> {
     }
 
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::named_params! {":now": now}, |r| {
+    // Binding principle (same as the lane's recall copies): only an arm's
+    // presence decides the bind — `:now` appears in the SQL only when the
+    // superseded or valid_to arm was emitted, and rusqlite rejects an unused
+    // named parameter (which the infallible wrapper would swallow into an
+    // empty queue on shapes with neither column). The forgotten arm has no
+    // `:now`.
+    type QueueFields = (
+        String, String, String, Option<String>, String, i64,
+        Option<String>, Option<String>, Option<String>, Option<String>,
+    );
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<QueueFields> {
         let fact_id: String = r.get(0)?;
         let title: String = r.get(1)?;
         let body: String = r.get(2)?;
@@ -407,7 +419,12 @@ fn queue_rows_inner(conn: &Connection) -> anyhow::Result<Vec<QueueRow>> {
             chunk_hash,
             speaker,
         ))
-    })?;
+    };
+    let rows = if where_sql.contains(":now") {
+        stmt.query_map(rusqlite::named_params! {":now": now}, map_row)?
+    } else {
+        stmt.query_map([], map_row)?
+    };
 
     let mut out: Vec<QueueRow> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1970,6 +1987,80 @@ mod confirmation_queue_tests {
         );
         assert!(!ids.contains("q-sup"), "superseded fact hidden: {ids:?}");
         assert!(!ids.contains("q-exp"), "expired fact hidden: {ids:?}");
+    }
+
+    /// Review fold (task 3 review MINOR 2), RED-first: on a schema with
+    /// neither `superseded_by` nor `valid_to`, the assembled SQL contains no
+    /// `:now` placeholder — binding `:now` anyway made rusqlite reject the
+    /// statement as an unused named parameter, and the infallible wrapper
+    /// (`queue_rows`) swallowed that failure into an EMPTY queue. This test
+    /// documents a PRE-EXISTING bug that this fold fixes (the lane touched
+    /// the exact statement): the queue must return rows on this shape.
+    #[test]
+    fn queue_returns_rows_on_shape_without_temporal_now_columns() {
+        let conn = conn();
+        let now = crate::wisdom_deposit::now_ms();
+        insert_entry(
+            &conn,
+            "q-now-free",
+            "librarian_inferred",
+            "Fact on a pre-temporal shape",
+            now,
+        );
+        // Rewind to a shape with no `:now`-referencing arm: drop the two
+        // temporal indexes first (SQLite refuses to drop an indexed column),
+        // then all three columns the superseded/valid_to arms need.
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS llm_wiki_entries_superseded_idx;
+             DROP INDEX IF EXISTS llm_wiki_entries_temporal_idx;
+             ALTER TABLE llm_wiki_entries DROP COLUMN superseded_at;
+             ALTER TABLE llm_wiki_entries DROP COLUMN superseded_by;
+             ALTER TABLE llm_wiki_entries DROP COLUMN valid_to;",
+        )
+        .unwrap();
+
+        let ids = ids_of(queue_rows(&conn));
+        assert!(
+            ids.contains("q-now-free"),
+            "queue returns rows when no arm references :now: {ids:?}"
+        );
+    }
+
+    /// Review fold (task 3 review MINOR 3): a RE-LEARNED fact — one forgotten
+    /// event AND one live event on the same entry — stays visible in the
+    /// queue. The forgotten arm's live-event escape hatch (`le` inside the
+    /// arm's `EXISTS` subquery; the exact branch the alias-shadowing comment
+    /// in `queue_rows_inner` describes) must keep the row, so a future arm
+    /// copy that drops the hatch fails here.
+    #[test]
+    fn queue_keeps_relearned_fact_with_forgotten_and_live_event() {
+        let conn = conn();
+        let now = crate::wisdom_deposit::now_ms();
+        insert_entry(
+            &conn,
+            "q-relearned",
+            "librarian_inferred",
+            "Re-learned fact",
+            now,
+        );
+        conn.execute(
+            "INSERT INTO llm_wiki_events (id, entity_id, event_type, summary, related_entry_id, created_at, forgotten_at)
+             VALUES ('ev-q-rl-fg', 'ent_queue', 'forgotten', 'older forgotten event', 'q-relearned', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO llm_wiki_events (id, entity_id, event_type, summary, related_entry_id, created_at)
+             VALUES ('ev-q-rl-live', 'ent_queue', 'learned', 'live re-learn event', 'q-relearned', ?1)",
+            params![now],
+        )
+        .unwrap();
+
+        let ids = ids_of(queue_rows(&conn));
+        assert!(
+            ids.contains("q-relearned"),
+            "re-learned fact (forgotten + live event) stays visible: {ids:?}"
+        );
     }
 
     #[test]
