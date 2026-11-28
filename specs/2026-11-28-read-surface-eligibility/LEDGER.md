@@ -5,3 +5,4 @@ Row per task: status, head SHA, adjudication summary. Companion crash-resume sur
 | Task | Status | Head | Summary |
 |---|---|---|---|
 | (baseline) | GREEN | `82252b2f` | lib 1895/0 (after `pnpm install --frozen-lockfile`: the ddl_compat test needs node_modules — environmental, not code), tools lib 72/0, tools suites green, clippy workspace green; fmt --check known-RED (rustfmt drift, per plan). Full log: SDD `baseline-gates.log`. |
+| Task 1 alias variant | DONE (review closed) | `c7170145` | `temporal_arms_sql_for_alias` + shape guard + tests; implementer `6972a45e` (lib 1898/0), Opus review REQUEST CHANGES (1 MAJOR adjudicated NO-CHANGE per spec §5.1/B-m4; MINOR+2 NIT accepted) -> fold `c7170145` (lib 1900/0, clippy clean, byte-identity 30/0, controller-verified). Findings + disposition: SDD `task-1-review.md`, `task-1-fold-report.md`. | 
