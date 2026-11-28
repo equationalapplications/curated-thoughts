@@ -1935,7 +1935,7 @@ fn find_corrections(
             out[i].supersedes.push(old.clone());
             continue;
         }
-        let Some(mut item) = load_item(conn, &head, temporal.has_okf_type)? else {
+        let Some(mut item) = load_item(conn, &head, temporal)? else {
             continue;
         };
         item.supersedes.push(old.clone());
@@ -1954,6 +1954,7 @@ fn resolve_head(
     now_ms: i64,
     temporal: &Temporal,
 ) -> Result<Option<String>> {
+    let forgotten_arm = forgotten_entry_arm(temporal);
     let first: Option<Option<String>> = conn
         .query_row(
             "SELECT superseded_by FROM llm_wiki_entries WHERE id = ?1",
@@ -1969,9 +1970,12 @@ fn resolve_head(
     } else {
         "NULL"
     };
+    // Every hop is gated by the forgotten arm (spec 2026-11-28 §5.6): a
+    // forgotten hop returns no row, the `None` branch below ends the chain —
+    // same handling as deleted hops. No new branch.
     let sql = format!(
-        "SELECT superseded_by, deleted_at IS NOT NULL, {valid_to_col}
-         FROM llm_wiki_entries WHERE id = ?1"
+        "SELECT e.superseded_by, e.deleted_at IS NOT NULL, {valid_to_col}
+         FROM llm_wiki_entries AS e WHERE e.id = ?1{forgotten_arm}"
     );
     let mut visited: HashSet<String> = HashSet::from([start.to_string()]);
     for _ in 0..MAX_CHAIN_DEPTH {
@@ -2003,13 +2007,20 @@ fn resolve_head(
 /// `(title, body, source_type, okf_type)` as `load_item` reads them.
 type LoadedItemRow = (Option<String>, Option<String>, Option<String>, Option<String>);
 
-fn load_item(conn: &Connection, id: &str, has_okf_type: bool) -> Result<Option<WisdomItem>> {
+fn load_item(conn: &Connection, id: &str, temporal: &Temporal) -> Result<Option<WisdomItem>> {
     // `okf_type` is selected only when the shape has it (probed once by the
     // caller's `Temporal`; no per-correction PRAGMA).
-    let kind_col = if has_okf_type { "okf_type" } else { "NULL" };
+    let kind_col = if temporal.has_okf_type {
+        "okf_type"
+    } else {
+        "NULL"
+    };
+    // The forgotten arm gates the loaded head (spec 2026-11-28 §5.6): a
+    // fully-forgotten head returns no row, so it never becomes a correction.
+    let forgotten_arm = forgotten_entry_arm(temporal);
     let sql = format!(
-        "SELECT title, body, source_type, {kind_col} FROM llm_wiki_entries
-         WHERE id = ?1 AND deleted_at IS NULL"
+        "SELECT e.title, e.body, e.source_type, {kind_col} FROM llm_wiki_entries AS e
+         WHERE e.id = ?1 AND e.deleted_at IS NULL{forgotten_arm}"
     );
     let row: Option<LoadedItemRow> = conn
         .query_row(&sql, params![id], |r| {
@@ -2864,6 +2875,89 @@ mod tests {
         );
         assert_eq!(ids(&m.corrections), vec!["a3"]);
         assert_eq!(m.corrections[0].supersedes, vec!["a1"]);
+    }
+
+    /// `forgotten_at` backing event on `id` (issue #378 shape): the entry
+    /// becomes fully forgotten (no live event), so the survival-guard arm
+    /// hides it. Tests using this assert through the REAL migration-path
+    /// schema (`open_in_memory`), never a hand-built one.
+    fn forget(conn: &Connection, id: &str) {
+        conn.execute(
+            "INSERT INTO llm_wiki_events
+                (id, entity_id, event_type, summary, related_entry_id, created_at, forgotten_at)
+             VALUES (?1, ?2, 'forgotten', 'f', ?1, 0, 5)",
+            params![id, format!("ent-{id}")],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn forgotten_head_yields_no_correction() {
+        let conn = open_in_memory().unwrap();
+        seed(&conn, "old", "ent", &at(0.1));
+        seed(&conn, "head", "ent", &at(0.1));
+        supersede(&conn, "old", "head");
+        forget(&conn, "head");
+        assert!(
+            run(&conn, None, 0, &["old"]).corrections.is_empty(),
+            "a forgotten head must not appear as a correction"
+        );
+    }
+
+    #[test]
+    fn superseded_fact_stays_hidden_when_head_forgotten() {
+        let conn = open_in_memory().unwrap();
+        seed(&conn, "old", "ent", &at(0.1));
+        seed(&conn, "head", "ent", &at(0.1));
+        supersede(&conn, "old", "head");
+        forget(&conn, "head");
+        let m = run(&conn, None, 10, &["old"]);
+        assert!(m.corrections.is_empty(), "no correction for the old fact");
+        assert!(
+            m.entries.iter().all(|e| e.id != "head"),
+            "the forgotten head stays hidden on the entries surface"
+        );
+    }
+
+    #[test]
+    fn forgotten_mid_chain_hop_ends_chain_no_correction() {
+        // A -> B (forgotten) -> C (live): every-hop gating ends the chain at
+        // B, so A gets NO correction (spec §5.6 named choice).
+        let conn = open_in_memory().unwrap();
+        for id in ["a1", "a2", "a3"] {
+            seed(&conn, id, "ent", &at(0.1));
+        }
+        supersede(&conn, "a1", "a2");
+        supersede(&conn, "a2", "a3");
+        forget(&conn, "a2");
+        let m = run(&conn, None, 0, &["a1"]);
+        assert!(
+            m.corrections.is_empty(),
+            "a forgotten mid-chain hop must end the chain (no correction), got {:?}",
+            ids(&m.corrections)
+        );
+    }
+
+    #[test]
+    fn live_correction_still_resolves_beside_forgotten_chain() {
+        // Same shape as the mid-chain fixture but WITHOUT the forgotten
+        // event: the live correction still resolves, and a forgotten chain
+        // in the same brain does not leak into it.
+        let conn = open_in_memory().unwrap();
+        for id in ["a1", "a2", "a3", "b1", "b2", "b3"] {
+            seed(&conn, id, "ent", &at(0.1));
+        }
+        supersede(&conn, "a1", "a2");
+        supersede(&conn, "a2", "a3");
+        forget(&conn, "a2"); // forgotten chain: a1 resolves to nothing
+        supersede(&conn, "b1", "b2");
+        supersede(&conn, "b2", "b3"); // live chain: b1 -> b3
+        let m = run(&conn, None, 0, &["a1", "b1"]);
+        assert_eq!(
+            ids(&m.corrections),
+            vec!["b3"],
+            "live correction resolves; forgotten chain contributes nothing"
+        );
     }
 
     #[test]

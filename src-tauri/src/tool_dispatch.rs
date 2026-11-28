@@ -2451,6 +2451,71 @@ mod curated_memory_tests {
         );
     }
 
+    /// Changed-output proof beside `message_mode_output_byte_identical`
+    /// (spec 2026-11-28-read-surface-eligibility §6.2, owner-ruled Q-D6
+    /// fixture proof for S7): on a brain WITH a forgotten correction head,
+    /// `ct wisdom match` output changes — the head no longer appears as a
+    /// correction. The blanket byte-identical claim is false here, which is
+    /// why the pin was split.
+    #[test]
+    fn message_mode_forgotten_head_drops_correction() {
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        let mut v = [0f32; 8];
+        v[0] = 1.0;
+        let blob: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (
+                id, entity_id, title, body, tags, confidence, source_type,
+                created_at, updated_at, embedding_blob, superseded_by,
+                superseded_at, valid_to
+             ) VALUES ('mm_old', 'ent_t', 'Old fact',
+                   'Old body.', '[]', 'inferred', 'librarian_inferred',
+                   100, 100, ?1, 'mm_head', 50, 50)",
+            rusqlite::params![blob],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (
+                id, entity_id, title, body, tags, confidence, source_type,
+                created_at, updated_at, embedding_blob
+             ) VALUES ('mm_head', 'ent_t2', 'Head fact',
+                   'Head body.', '[]', 'inferred', 'librarian_inferred',
+                   100, 100, ?1)",
+            rusqlite::params![blob],
+        )
+        .unwrap();
+        // Fully forget the head: a forgotten backing event, no live one.
+        conn.execute(
+            "INSERT INTO llm_wiki_events
+                (id, entity_id, event_type, summary, related_entry_id,
+                 created_at, forgotten_at)
+             VALUES ('mm_ev', 'ent_t2', 'forgotten', 'f', 'mm_head', 0, 5)",
+            [],
+        )
+        .unwrap();
+
+        let out = crate::wisdom_match::wisdom_match_with_floor(
+            &conn,
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "message-mode-pin",
+            crate::embed_scheme::Scheme::Raw,
+            Some(0.5),
+            5,
+            &["mm_old".to_string()],
+            1_761_050_400_000,
+        )
+        .unwrap();
+        assert!(
+            out.corrections.is_empty(),
+            "a forgotten head must not appear as a correction, got {:?}",
+            out.corrections.iter().map(|c| &c.id).collect::<Vec<_>>()
+        );
+        assert!(
+            out.entries.iter().all(|e| e.id != "mm_head"),
+            "the forgotten head stays off the entries surface"
+        );
+    }
+
     /// Second byte pin (spec 3.3): same fixture as
     /// `message_mode_output_byte_identical` but with `okf_type = 'rule'`. The
     /// ONLY difference is the additive `"kind":"rule"` key, which follows
