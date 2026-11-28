@@ -1,7 +1,7 @@
 # `read-surface-eligibility`: every read surface applies the shared eligibility arms (lane 1; CT #403 + #326)
 
 **Date:** 2026-11-28
-**Status:** Draft (rev 2 — folded review A and review B)
+**Status:** Reviewed (rev 2 — owner-approved 2026-11-28 with explicit rulings on Q-D1..Q-D7 + Q-G1/G2; rulings recorded verbatim in PR #407 comment)
 **Base:** origin/main 3.21.0 (`c0959527`). The author read every cite below on disk at that commit.
 **Builds on:** `specs/2026-11-27-recall-eligibility-provenance/spec.md` (Implemented). That spec shipped `entry_recall_arms`, `temporal_arms_sql` and `confidence_ordinal`.
 **Review gate:** this spec stops at the `Owner decisions` section (section 4). No plan and no code exist until the owner answers.
