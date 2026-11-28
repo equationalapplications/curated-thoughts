@@ -920,9 +920,21 @@ pub(crate) fn temporal_arms_sql_for_alias(t: &Temporal, alias: &str) -> Result<S
     );
     // Entries-table refs are `(e.` or ` e.`; subquery aliases (`fe.`, `le.`)
     // are preceded by a letter and so never match.
-    Ok(arms
+    let rewritten = arms
         .replace("(e.", &format!("({alias}."))
-        .replace(" e.", &format!(" {alias}.")))
+        .replace(" e.", &format!(" {alias}."));
+    // Drift tripwire: an `e.` preceded by a non-identifier char (`,e.`, `=e.`,
+    // a newline, start of string) would have slipped past both replaces and
+    // still bind to `e`. Reject loudly rather than emit broken SQL.
+    for (i, _) in rewritten.match_indices("e.") {
+        let prev = rewritten[..i].chars().next_back();
+        anyhow::ensure!(
+            matches!(prev, Some(c) if c.is_ascii_alphanumeric() || c == '_'),
+            "temporal_arms_sql_for_alias: rewrite left an unrewritten `e.` reference; \
+             arm text shape changed, update this function"
+        );
+    }
+    Ok(rewritten)
 }
 
 /// The shared predicate as a standalone query (spec §3.2): Rust-side consumers
@@ -4417,6 +4429,51 @@ mod tests {
                 "shape {name}: alias e is identity"
             );
         }
+    }
+
+    /// Review NIT: one literal expected string for a real shape, so the test
+    /// is not tautological with the implementation's own replace chain.
+    /// Pin shape: `no_forgotten` = Temporal { has_superseded_by: true,
+    /// has_valid_to: true, has_area: false, has_okf_type: false,
+    /// has_forgotten_at: false, scheme: None }.
+    #[test]
+    fn temporal_arms_sql_for_alias_matches_literal_pin() {
+        let t = pin_shapes()
+            .into_iter()
+            .find(|(n, _)| *n == "no_forgotten")
+            .unwrap()
+            .1;
+        assert_eq!(
+            temporal_arms_sql_for_alias(&t, "x").unwrap(),
+            " AND (x.superseded_by IS NULL OR x.superseded_at > :now) \
+             AND (x.valid_to IS NULL OR x.valid_to > :now)"
+        );
+    }
+
+    /// Review MINOR drift tripwire + NIT alias edges: the tripwire inside
+    /// `temporal_arms_sql_for_alias` cannot be made to fire honestly through
+    /// `Temporal` fields (the base fn only emits `(e.` / ` e.` forms), so it
+    /// is an always-on assertion; these tests pin the alias-acceptance edges
+    /// instead: empty and non-ASCII aliases rejected, a table-name alias is a
+    /// harmless pass-through rewrite.
+    #[test]
+    fn temporal_arms_sql_for_alias_alias_edges() {
+        let t = pin_shapes()
+            .into_iter()
+            .find(|(n, _)| *n == "no_forgotten")
+            .unwrap()
+            .1;
+        for alias in ["", "entrée", "таблица", "x.y"] {
+            let err = temporal_arms_sql_for_alias(&t, alias).unwrap_err();
+            assert!(
+                err.to_string().contains("plain SQL identifier"),
+                "alias {alias:?}: got: {err}"
+            );
+        }
+        // A table-name alias is accepted; every `e.` ref is rewritten.
+        let got = temporal_arms_sql_for_alias(&t, "llm_wiki_entries").unwrap();
+        assert!(got.contains("llm_wiki_entries.superseded_by"));
+        assert!(!got.contains("e."), "no surviving `e.` token");
     }
 
     /// `fe`/`le` re-bind the arm's subquery aliases; reject them exactly like
