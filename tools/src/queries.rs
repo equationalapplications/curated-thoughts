@@ -1261,7 +1261,7 @@ pub fn wisdom_brief_cmd(json_mode: bool, repo_path: &str, max_chars: usize) -> R
     let cfg = match tauri_app_lib::config::BrainConfig::load_lenient(&brain.paths) {
         Ok(report) => {
             for d in &report.diagnostics {
-                print_brief_diagnostic(d);
+                print_brief_diagnostic(&tauri_app_lib::config::redact_wisdom_dup_drop_dir(d));
             }
             report.config.wisdom
         }
@@ -1271,15 +1271,20 @@ pub fn wisdom_brief_cmd(json_mode: bool, repo_path: &str, max_chars: usize) -> R
         }
     };
     let abs = tauri_app_lib::config::canonicalize_lenient(repo_path);
-    let scope = tauri_app_lib::config::hub_resolver::resolve_brief_scope(&conn, cfg.as_ref(), &abs);
-    for d in &scope.diagnostics {
-        print_brief_diagnostic(d);
-    }
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    let brief = wb::build_brief_at(&conn, &scope, &wb::BriefOpts { max_chars }, now_ms)?;
+    let (scope, brief) = wb::resolve_and_build_brief(
+        &conn,
+        cfg.as_ref(),
+        &abs,
+        &wb::BriefOpts { max_chars },
+        now_ms,
+    )?;
+    for d in &scope.diagnostics {
+        print_brief_diagnostic(d);
+    }
     if json_mode {
         print_json(&brief);
     } else {
@@ -1312,8 +1317,10 @@ pub fn wisdom_brief_cmd(json_mode: bool, repo_path: &str, max_chars: usize) -> R
 
 /// `wisdom_brief_diagnostic\t<text>` on stderr (the `wisdom_scoped_diagnostic`
 /// house form). Callers pass entity ids and reasons, never the repo path.
+/// A failed stderr write is ignored (`eprintln!` would panic).
 fn print_brief_diagnostic(text: &str) {
-    eprintln!("wisdom_brief_diagnostic\t{text}");
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "wisdom_brief_diagnostic\t{text}");
 }
 
 fn print_brief_human(b: &tauri_app_lib::wisdom_brief::Brief) {

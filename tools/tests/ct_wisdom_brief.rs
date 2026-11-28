@@ -227,6 +227,31 @@ fn load_lenient_diagnostics_never_contain_repo_path() {
     });
 }
 
+#[test]
+fn dup_drop_diagnostic_has_ids_but_no_directory() {
+    // Two hubs whose areas files share one directory: load_lenient drops the
+    // wisdom block and names that directory. The brief forwards ids only.
+    with_scoped_brain(Some("org-1"), |c| {
+        let dir = std::env::var("CURATED_BRAIN_DIR").unwrap();
+        let config = serde_json::json!({ "wisdom": { "areas_paths": {
+            "hub-1": c.join(".ct-areas.yaml").display().to_string(),
+            "other-1": c.join("other.yaml").display().to_string(),
+        }}});
+        std::fs::write(std::path::Path::new(&dir).join("config.json"), config.to_string())
+            .unwrap();
+        let out = brief(c);
+        assert_eq!(out.status.code(), Some(0));
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            stderr.contains(
+                "wisdom_brief_diagnostic\twisdom block dropped: duplicate areas-file directory (ids: hub-1, other-1)\n"
+            ),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(c.to_str().unwrap()), "{stderr}");
+    });
+}
+
 // ---- delivery log (Task 8) ------------------------------------------------
 
 fn log_rows() -> Vec<(String, String, Option<String>, String)> {
@@ -302,5 +327,25 @@ fn brief_fail_open_when_log_table_dropped() {
         let brain_dir = std::env::var("CURATED_BRAIN_DIR").unwrap();
         assert!(!err.contains(&brain_dir), "stderr leaks the brain dir: {err}");
         assert!(!err.contains("brain.db"), "stderr leaks the db name: {err}");
+    });
+}
+
+#[test]
+fn brief_fail_open_when_stderr_is_closed() {
+    // A closed stderr pipe makes every write fail (EPIPE; Rust ignores
+    // SIGPIPE). `eprintln!` would panic (exit 101) after stdout was printed.
+    with_scoped_brain(Some("org-1"), |c| {
+        let expected = brief(c).stdout;
+        brain_db().execute_batch("DROP TABLE curated_agent_log").unwrap();
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ct"))
+            .args(["wisdom", "brief", "--json", "--repo-path", c.to_str().unwrap()])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take());
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(out.stdout, expected);
     });
 }

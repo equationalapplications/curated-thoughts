@@ -1156,6 +1156,23 @@ impl serde::Serialize for WisdomConfig {
 /// diagnostics line naming both ids.
 const WISDOM_DUP_DROP_PREFIX: &str = "wisdom block dropped: duplicate areas-file directory";
 
+/// The duplicate-areas-directory diagnostic with its directory removed
+/// (`<prefix> (ids: a, b)`), for surfaces that never print a path
+/// (`ct wisdom brief`, spec 2026-11-28-wisdom-brief 3.2). Any other
+/// diagnostic is returned unchanged.
+pub fn redact_wisdom_dup_drop_dir(diagnostic: &str) -> std::borrow::Cow<'_, str> {
+    let Some(rest) = diagnostic.strip_prefix(WISDOM_DUP_DROP_PREFIX) else {
+        return diagnostic.into();
+    };
+    // `rfind`: the directory may itself contain " (ids: "; entity ids never do.
+    let ids = rest
+        .rfind(" (ids: ")
+        .map(|i| &rest[i..])
+        .and_then(|t| t.find(')').map(|j| &t[..=j]))
+        .unwrap_or("");
+    format!("{WISDOM_DUP_DROP_PREFIX}{ids}").into()
+}
+
 /// Marker prefix on the relative-areas-path error (controller ruling, fix
 /// round 1): a RELATIVE path would resolve against the loading process's
 /// cwd — binding a hub in `ct` but not the sidecar — so it refuses the WHOLE

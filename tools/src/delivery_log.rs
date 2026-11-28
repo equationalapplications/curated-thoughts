@@ -80,7 +80,10 @@ fn classify_message(m: &str) -> &'static str {
 
 fn skipped(class: &str) {
     let class = if ERROR_CLASSES.contains(&class) { class } else { "other" };
-    eprintln!("wisdom_delivery_log_skipped\t{class}");
+    // Fail-open even when stderr is unwritable: `eprintln!` would panic
+    // after stdout was already printed.
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "wisdom_delivery_log_skipped\t{class}");
 }
 
 fn enabled() -> bool {

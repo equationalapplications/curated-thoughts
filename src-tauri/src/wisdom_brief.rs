@@ -387,6 +387,24 @@ pub fn build_brief_at(
     brief
 }
 
+/// Resolve the scope and build the brief on ONE read snapshot, so a hub
+/// membership change cannot commit between scope resolution and the
+/// statement scan. Like [`build_brief_at`], the transaction ends before this
+/// returns, so the caller can drop its connection before the delivery log.
+pub fn resolve_and_build_brief(
+    conn: &Connection,
+    cfg: Option<&crate::config::WisdomConfig>,
+    path: &str,
+    opts: &BriefOpts,
+    now_ms: i64,
+) -> anyhow::Result<(BriefScope, Brief)> {
+    let tx = conn.unchecked_transaction()?;
+    let scope = crate::config::hub_resolver::resolve_brief_scope(&tx, cfg, path);
+    let brief = build_brief_in(&tx, &scope, opts, now_ms);
+    drop(tx);
+    Ok((scope, brief?))
+}
+
 /// A TEXT cell, or `None` for NULL, BLOB, integer or real (like
 /// `okf_type_text`): a wrongly typed cell never fails the brief.
 fn text_cell(v: Option<SqlValue>) -> Option<String> {
