@@ -891,6 +891,40 @@ pub(crate) fn entry_not_forgotten_arm_for_temporal(
         .replace(" e.", &format!(" {alias}.")))
 }
 
+/// Alias-parameterized temporal arms derived from an ALREADY-RESOLVED
+/// `Temporal`, for joins that alias `llm_wiki_entries` as something other
+/// than `e`. Derived mechanically from [`temporal_arms_sql`] — never a copy —
+/// so an arm-text edit propagates for free. Only the `e.` references to the
+/// entries table are rewritten; the subquery aliases `fe`/`le` stay.
+/// Call site lands in Task 2; until then only tests use it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn temporal_arms_sql_for_alias(t: &Temporal, alias: &str) -> Result<String> {
+    let arms = temporal_arms_sql(t);
+    // The alias is interpolated into SQL: it must be a plain identifier and
+    // must not re-bind the arms' own subquery aliases.
+    // SQL identifiers are case-insensitive, so `FE`/`Le` re-bind too.
+    anyhow::ensure!(
+        !alias.is_empty() && alias.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+        "temporal_arms_sql_for_alias: alias must be a plain SQL identifier"
+    );
+    anyhow::ensure!(
+        !alias.eq_ignore_ascii_case("fe") && !alias.eq_ignore_ascii_case("le"),
+        "temporal_arms_sql_for_alias: alias must not collide with subquery aliases fe/le"
+    );
+    if arms.is_empty() || alias == "e" {
+        return Ok(arms);
+    }
+    anyhow::ensure!(
+        arms.starts_with(" AND (e.superseded_by") || arms.starts_with(" AND (e.valid_to"),
+        "temporal arm shape changed; update temporal_arms_sql_for_alias"
+    );
+    // Entries-table refs are `(e.` or ` e.`; subquery aliases (`fe.`, `le.`)
+    // are preceded by a letter and so never match.
+    Ok(arms
+        .replace("(e.", &format!("({alias}."))
+        .replace(" e.", &format!(" {alias}.")))
+}
+
 /// The shared predicate as a standalone query (spec §3.2): Rust-side consumers
 /// (Task 3's stage-1 complement) get the eligible id set from the SAME
 /// fragment `gated_entries` interpolates.
@@ -4348,6 +4382,78 @@ mod tests {
                 "shape {name}"
             );
         }
+    }
+
+    /// Task 1 (lane1 read-surface): `temporal_arms_sql_for_alias` must derive
+    /// its text from `temporal_arms_sql` by rewriting only the `e.` prefix.
+    #[test]
+    fn temporal_arms_sql_for_alias_rewrites_e_prefix() {
+        for (name, t) in pin_shapes() {
+            let base = temporal_arms_sql(&t);
+            // Bare shape: empty arms, nothing to guard or rewrite.
+            if base.is_empty() {
+                assert_eq!(
+                    temporal_arms_sql_for_alias(&t, "x").unwrap(),
+                    "",
+                    "shape {name}"
+                );
+                continue;
+            }
+            // Shapes without a temporal arm (forgotten-only) are rejected by
+            // the shape guard, not rewritten.
+            if !base.starts_with(" AND (e.superseded_by") && !base.starts_with(" AND (e.valid_to") {
+                assert!(
+                    temporal_arms_sql_for_alias(&t, "x").is_err(),
+                    "shape {name}"
+                );
+                continue;
+            }
+            let got = temporal_arms_sql_for_alias(&t, "x").unwrap();
+            let want = base.replace("(e.", "(x.").replace(" e.", " x.");
+            assert_eq!(got, want, "shape {name}");
+            assert_eq!(
+                temporal_arms_sql_for_alias(&t, "e").unwrap(),
+                base,
+                "shape {name}: alias e is identity"
+            );
+        }
+    }
+
+    /// `fe`/`le` re-bind the arm's subquery aliases; reject them exactly like
+    /// the forgotten variant does.
+    #[test]
+    fn temporal_arms_sql_for_alias_rejects_fe_le() {
+        let t = pin_shapes().remove(0).1;
+        for alias in ["fe", "le", "FE", "Le"] {
+            assert!(
+                temporal_arms_sql_for_alias(&t, alias).is_err(),
+                "alias {alias} must be rejected"
+            );
+        }
+    }
+
+    /// Shape guard: arm text that starts with neither temporal prefix must
+    /// fail loudly. A shape with only `has_forgotten_at` makes
+    /// `temporal_arms_sql` emit the forgotten arm — not a temporal arm.
+    #[test]
+    fn temporal_arms_sql_for_alias_shape_guard_fires_on_non_arm_text() {
+        let t = Temporal {
+            has_superseded_by: false,
+            has_valid_to: false,
+            has_area: false,
+            has_okf_type: false,
+            has_forgotten_at: false,
+            scheme: None,
+        };
+        // Bare shape yields empty arms: nothing to guard, still fine.
+        assert_eq!(temporal_arms_sql_for_alias(&t, "x").unwrap(), "");
+        // Forgotten-only shape: the emitted text is the forgotten arm, which
+        // starts with ` AND (e.source_type = ` — the guard must reject it.
+        let mut bad = t;
+        bad.has_forgotten_at = true;
+        assert!(!temporal_arms_sql(&bad).is_empty());
+        let err = temporal_arms_sql_for_alias(&bad, "x").unwrap_err();
+        assert!(err.to_string().contains("temporal"), "got: {err}");
     }
 
     #[test]
