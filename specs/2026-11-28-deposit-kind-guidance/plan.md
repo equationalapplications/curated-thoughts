@@ -81,7 +81,7 @@
 
 - Harness: 80 fixture deposits in `src-tauri/tests/fixtures/leave_out/` (40 keep + 40 leave-out, each leave-out citing its record in-text) + sidecar key-phrase JSONs. In-crate `#[cfg(test)]` test, `#[ignore]` + `CT_LIVE_LLM=1` gate (skips, never fails, without it); three arms (a frozen pre-rule golden / b new prompts / c new prompts + one fixed committed guidance string), each arm three runs, sidecar-phrase matching only, case/whitespace normalized.
 - Pass numbers: arm (b) keep-recall median ≥ 38/40; arm (b) loses ≤ 1 fixture vs arm (a); arm (b) leave-out restatements ≤ 50% of arm (a) (ratio counts only if arm (a) ≥ 20/40); two full ingests create no duplicates via the watermark skip (not via ID reuse).
-- Pinned gate model before the run: id, provider, temperature, seed, date, rough token cost → spec Errata. Live runs go through the pinned EXTERNAL generation profile on a scratch brain (never Ollama, never the live brain). Controller announces the spend budget before the run; a failed floor = STOP and post both full sweep tables to the owner before committing anything (Q6).
+- Pinned gate model (owner-approved 2026-11-28, msg `1576316866601681107`): **`zai-org/GLM-5.3-Flash`** via the external ZAI generation profile (temperature/seed recorded at run time in the Errata). Live runs go through the pinned EXTERNAL generation profile on a scratch brain (never Ollama, never the live brain). Controller announces the spend budget before the run; a failed floor = STOP and post both full sweep tables to the owner before committing anything (Q6).
 - Gates: the gate run itself + lib (harness file only otherwise).
 
 ## Task 9 — Docs, errata, closeout
