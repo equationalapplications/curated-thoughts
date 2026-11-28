@@ -1,3 +1,24 @@
+## [3.21.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.20.0...v3.21.0) (2026-11-28)
+
+### Features
+
+* **app:** keep delivery audit rows off the activity timeline ([9ee2250](https://github.com/equationalapplications/curated-thoughts/commit/9ee2250cdecf72cd659661127eb5351155823df4))
+* **brief:** build_brief_at over the shared recall arms ([0c7b474](https://github.com/equationalapplications/curated-thoughts/commit/0c7b474f543e5041788f11e962e71969e258c425))
+* **brief:** covered-topics index with shed ladder ([71f0abd](https://github.com/equationalapplications/curated-thoughts/commit/71f0abdcf233523881d4750a5b991916fac2171d))
+* **brief:** pure ordering and fitting ([592f631](https://github.com/equationalapplications/curated-thoughts/commit/592f6315ff6ddc533314a622490563c9df0503d4))
+* **config:** resolve_brief_scope with shared repo and org helpers ([474cad8](https://github.com/equationalapplications/curated-thoughts/commit/474cad82efe1ff1d9e702e8c2fe7e4be50ce8902))
+* **ct:** ct wisdom brief command ([03d7922](https://github.com/equationalapplications/curated-thoughts/commit/03d792259ac4e23ecbdeb8e1e4cfc3225738ab4d))
+* **ct:** fail-open delivery log module ([69b6a32](https://github.com/equationalapplications/curated-thoughts/commit/69b6a327f791aec5c2858ec5b4613b2284f9bce0))
+* **ct:** log brief deliveries ([dc25256](https://github.com/equationalapplications/curated-thoughts/commit/dc25256f9b983f53480440de9422ba15055792cb))
+* **ct:** log ct wisdom match deliveries ([a69b4cf](https://github.com/equationalapplications/curated-thoughts/commit/a69b4cfc5f2d542d99763ccec4c871c9b587df47))
+* **recall:** RecallArms.has_area ([6ce3fe6](https://github.com/equationalapplications/curated-thoughts/commit/6ce3fe695030c96b88924d8bcd7ae779fd03f12a))
+
+### Bug Fixes
+
+* **brief:** address CodeRabbit review on [#405](https://github.com/equationalapplications/curated-thoughts/issues/405) ([10a3708](https://github.com/equationalapplications/curated-thoughts/commit/10a3708b6c47e80a92c7fb01f1d20fc59eda5b02))
+* **brief:** no_prefix wins over unresolved in scope_reason ([9c3037f](https://github.com/equationalapplications/curated-thoughts/commit/9c3037f06fa636844ad4721bfb5ac45c314f0ca8))
+* **brief:** tolerate malformed rows, one read snapshot, consistent area counts ([8e8d367](https://github.com/equationalapplications/curated-thoughts/commit/8e8d367437c5cdcf85262bc39269824eed8fc8cb))
+
 ## [3.20.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.19.0...v3.20.0) (2026-11-28)
 
 ### Features
