@@ -972,15 +972,24 @@ fn collect_sources(
 /// deposit declared a `kind` AND its synthesis yielded a `fact_update` (the
 /// declared kind cannot reach that row; Q8 settles that updates keep the
 /// existing okf_type). Pure so the once-only rule is testable; the caller
-/// prints the message at most once per synthesis run.
+/// prints the message at most once per synthesis run. The message names the
+/// deposit source path and the targeted entry ids so a batch-ingest operator
+/// can act on it (fold m-1).
 pub(crate) fn lost_kind_diagnostic(
     deposit_kind: Option<&str>,
     yielded_update: bool,
+    source_path: &str,
+    updated_ids: &[&str],
 ) -> Option<String> {
     let kind = deposit_kind?;
     if yielded_update {
         Some(format!(
-            "deposit kind '{kind}' is not applied to fact updates (updates keep the row's existing type)"
+            "deposit kind '{kind}' is not applied to fact updates (updates keep the row's existing type) for {source_path} (updated entries: {})",
+            if updated_ids.is_empty() {
+                "none".to_string()
+            } else {
+                updated_ids.join(", ")
+            }
         ))
     } else {
         None
@@ -1759,8 +1768,16 @@ pub(crate) fn run_synthesis_areas_with_completer(
     }
     // Spec §A.7: a declared kind on a deposit whose synthesis yields an
     // UPDATE is lost (Q8 — updates keep the row's existing okf_type). Report
-    // it ONCE; never change the row.
-    if let Some(msg) = lost_kind_diagnostic(deposit_kind, yield_update) {
+    // it ONCE; never change the row. The message names the deposit and the
+    // targeted entry ids (already carried by the validated items) so a batch
+    // operator can act on it (fold m-1).
+    let updated_ids: Vec<&str> = validated
+        .iter()
+        .flat_map(|p| p.items.iter())
+        .filter(|i| i.item_type == "fact_update")
+        .filter_map(|i| i.target_id.as_deref())
+        .collect();
+    if let Some(msg) = lost_kind_diagnostic(deposit_kind, yield_update, source_path, &updated_ids) {
         eprintln!("[librarian] {msg}");
     }
 
@@ -4508,7 +4525,12 @@ mod tests {
     /// only when the deposit declared a kind AND synthesis yielded an update.
     #[test]
     fn lost_kind_diagnostic_fires_once_for_declared_kind_on_update() {
-        let msg = super::lost_kind_diagnostic(Some("rule"), true);
+        let msg = super::lost_kind_diagnostic(
+            Some("rule"),
+            true,
+            "deposits/west.md",
+            &["e-1", "e-2"],
+        );
         assert!(
             msg.is_some(),
             "declared kind + update ⇒ exactly one diagnostic"
@@ -4518,13 +4540,31 @@ mod tests {
             msg.contains("rule"),
             "the diagnostic names the lost kind: {msg}"
         );
+        assert!(
+            msg.contains("deposits/west.md"),
+            "the diagnostic names the deposit source path: {msg}"
+        );
+        assert!(
+            msg.contains("e-1") && msg.contains("e-2"),
+            "the diagnostic names the updated entry ids: {msg}"
+        );
+        assert!(
+            msg.lines().count() == 1,
+            "the diagnostic stays ONE line: {msg}"
+        );
+        assert!(
+            super::lost_kind_diagnostic(Some("rule"), true, "deposits/west.md", &[])
+                .unwrap()
+                .contains("(updated entries: none)"),
+            "no known ids still names the entry slot: {msg}"
+        );
         assert_eq!(
-            super::lost_kind_diagnostic(Some("rule"), false),
+            super::lost_kind_diagnostic(Some("rule"), false, "deposits/west.md", &["e-1"]),
             None,
             "no update ⇒ no diagnostic"
         );
         assert_eq!(
-            super::lost_kind_diagnostic(None, true),
+            super::lost_kind_diagnostic(None, true, "deposits/west.md", &["e-1"]),
             None,
             "untyped deposit ⇒ no diagnostic"
         );
