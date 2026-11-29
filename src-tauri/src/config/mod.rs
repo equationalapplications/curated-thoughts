@@ -454,6 +454,27 @@ fn scan_ingest_ties(ingest: &IngestConfig) -> (bool, Vec<String>) {
             "ingest.librarian_guidance tie on prefix {k:?}: conflicting texts; affected paths get no guidance until the config is fixed"
         ));
     }
+    // Q4 over-cap values (task 5 fold n-1): an over-cap default or folder
+    // value refuses all guidance at every resolution, so it must surface
+    // ONCE here at load — BTreeSet-deduped like the tie handling, naming
+    // the offending key, code `guidance_too_long`, never the text.
+    if let Some(g) = ingest.librarian_guidance.as_ref() {
+        let mut over: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let d = g.default.as_deref().map(str::trim).unwrap_or("");
+        if utf16_units(d) > LIBRARIAN_GUIDANCE_MAX_UTF16_UNITS {
+            over.insert("default");
+        }
+        for (k, v) in &g.folders {
+            if utf16_units(v.trim()) > LIBRARIAN_GUIDANCE_MAX_UTF16_UNITS {
+                over.insert(k.as_str());
+            }
+        }
+        if !over.is_empty() {
+            msgs.push(format!(
+                "ingest.librarian_guidance over-cap value(s) {over:?} exceed the {LIBRARIAN_GUIDANCE_MAX_UTF16_UNITS}-unit cap (code {GUIDANCE_TOO_LONG_CODE}); all guidance refused until the config is fixed"
+            ));
+        }
+    }
     (degraded, msgs)
 }
 
@@ -5318,6 +5339,43 @@ mod tests {
         assert!(!hits[0].contains("one") && !hits[0].contains("two"));
     }
 
+    /// Task 5 fold n-1: an over-cap folder value fires ONE deduped load
+    /// diagnostic, while each document's resolution still refuses with the
+    /// `guidance_too_long` code. The diagnostic names the key, not the text.
+    #[test]
+    fn over_cap_value_load_diagnostic_fires_once_refusals_still_carry_code() {
+        let long_text = "u".repeat(LIBRARIAN_GUIDANCE_MAX_UTF16_UNITS + 1);
+        let json = format!(
+            r#"{{"librarian_guidance":{{"folders":{{"a/":"x","b/":"y","over/":{}}}}}}}"#,
+            serde_json::to_string(&long_text).unwrap()
+        );
+        let text = brain_config_json(&json);
+        let report = BrainConfig::load_lenient_from_str(&text).unwrap();
+        let hits: Vec<_> = report
+            .diagnostics
+            .iter()
+            .filter(|m| m.contains("over-cap"))
+            .collect();
+        assert_eq!(
+            hits.len(),
+            1,
+            "expected exactly ONE loud over-cap load diagnostic; got {:?}",
+            report.diagnostics
+        );
+        assert!(hits[0].contains(GUIDANCE_TOO_LONG_CODE));
+        assert!(hits[0].contains("\"over/\""));
+        // No text leak.
+        assert!(!hits[0].contains(&long_text));
+        // Two documents under (and away from) the offending value: both
+        // refusals carry the code.
+        for path in ["over/doc.md", "a/doc.md"] {
+            let r = report.config.ingest.guidance_for_path(path, None);
+            assert!(r.guidance.is_none(), "{path} must get no guidance");
+            assert_eq!(r.diagnostics.len(), 1, "{path}");
+            assert_eq!(r.diagnostics[0].code, GUIDANCE_TOO_LONG_CODE);
+        }
+    }
+
     /// Test plan 10 (watermark exclusion): a guidance edit alone leaves
     /// the ontology watermark hash AND the `is_doc_clean` state unchanged —
     /// and therefore triggers no reprocessing side effect.
@@ -5338,14 +5396,41 @@ mod tests {
             hash(&with_guidance),
             "guidance must NOT enter ontology_config_watermark_hash"
         );
-        // is_doc_clean keys on (synth_hash, synth_model, doc_hash, model)
-        // only: the same call args give the same verdict under either
-        // config, so a guidance edit alone cannot dirty a clean document.
-        let clean = (
-            crate::librarian::is_doc_clean(Some("h"), Some("m"), "h", "m"),
-            crate::librarian::is_doc_clean(Some("h"), Some("m"), "h", "m"),
+        // Real values through the REAL functions: the synthesis watermark
+        // hash is the content hash (`hasher::hash_bytes`), so a
+        // guidance-only edit — which changes no content bytes — yields the
+        // SAME hash. Feed those real values through `is_doc_clean` in its
+        // actual parameter order (synth_hash, synth_model, doc_hash,
+        // active_model): the document stays clean across the edit.
+        let content = "document body";
+        let model = "current-model";
+        // WITHOUT guidance: synthesis runs and the watermark is stored.
+        let stored_hash = crate::hasher::hash_bytes(content.as_bytes());
+        // WITH guidance (guidance-only edit; content unchanged): the gate
+        // recomputes the content hash.
+        let current_hash = crate::hasher::hash_bytes(content.as_bytes());
+        assert_eq!(
+            stored_hash, current_hash,
+            "a guidance-only edit must not change the content hash"
         );
-        assert_eq!(clean, (true, true));
+        assert!(
+            crate::librarian::is_doc_clean(
+                Some(stored_hash.as_str()),
+                Some(model),
+                current_hash.as_str(),
+                model
+            ),
+            "a guidance-only edit must leave a clean document clean (real hash values through real is_doc_clean)"
+        );
+        // And a genuinely different content hash WOULD dirty it — the
+        // assertion above is not vacuous.
+        let other = crate::hasher::hash_bytes(b"changed content");
+        assert!(!crate::librarian::is_doc_clean(
+            Some(stored_hash.as_str()),
+            Some(model),
+            other.as_str(),
+            model
+        ));
         // The cached-policy route still resolves guidance (it changed), so
         // the test is honest: policy output differs while watermarks don't.
         let policy = crate::config::IngestPolicy {
