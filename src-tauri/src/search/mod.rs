@@ -171,12 +171,102 @@ pub(crate) const DEPOSIT_LANE_GATE: &str = "
 
 #[cfg(test)]
 mod deposit_gate_tests {
+    use crate::vault::safe_path::{is_deposit_path, AGENTS_DEPOSIT_PREFIX};
+    use rusqlite::Connection;
+
+    /// The gate text must literally contain the prefix it claims to derive
+    /// from (review fold m1): byte-stable SQL is kept, but the derivation
+    /// pin is behavioral, not just a constant-equality check.
     #[test]
     fn deposit_gate_matches_safe_path() {
-        assert_eq!(
-            crate::vault::safe_path::AGENTS_DEPOSIT_PREFIX,
-            "immutable-source-files/agents/"
+        assert_eq!(AGENTS_DEPOSIT_PREFIX, "immutable-source-files/agents/");
+        assert!(
+            super::DEPOSIT_LANE_GATE.contains(AGENTS_DEPOSIT_PREFIX),
+            "DEPOSIT_LANE_GATE must embed the safe_path deposit prefix"
         );
+    }
+
+    /// Review fold m1: behavioral parity between the gate SQL predicate and
+    /// `safe_path::is_deposit_path`. Each test path (deposit prefixes,
+    /// non-deposit paths, prefix-adjacent traps, nested and backslash
+    /// variants) runs through BOTH the gate SQL (with `:doc_id` bound the
+    /// way the real callers bind it) and the Rust predicate — identical
+    /// accept/reject for every path. The evidence join is exercised with
+    /// both empty and populated evidence tables.
+    #[test]
+    fn deposit_gate_sql_parity_with_safe_path() {
+        let paths = [
+            "immutable-source-files/agents/x.md",
+            "immutable-source-files/agents/",
+            "notes/immutable-source-files/agents/nested.md",
+            "deep/er/immutable-source-files/agents/deep.md",
+            "immutable-source-files\\agents\\win.md",
+            "notes\\immutable-source-files\\agents\\win.md",
+            // Prefix-adjacent traps: similar but NOT deposit paths.
+            "immutable-source-files/agents-evil/x.md",
+            "immutable-source-files/agents.md",
+            "immutable-source-files/agents",
+            "immutable-source-files/other/x.md",
+            "docs/plain.md",
+            "immutable-source-files/agents-backup/deep/x.md",
+        ];
+
+        let build_db = |with_evidence: bool| -> Connection {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE documents (id TEXT PRIMARY KEY, path TEXT NOT NULL);
+                 CREATE TABLE librarian_evidence (proposal_id TEXT, entry_id TEXT);
+                 CREATE TABLE curated_proposal_sources (proposal_id TEXT, doc_id TEXT);
+                 CREATE TABLE llm_wiki_entries (id TEXT PRIMARY KEY, deleted_at INTEGER);",
+            )
+            .unwrap();
+            for (i, p) in paths.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO documents (id, path) VALUES (?1, ?2)",
+                    rusqlite::params![format!("d{i}"), p],
+                )
+                .unwrap();
+            }
+            if with_evidence {
+                // Live librarian evidence attached to d0 only (the fixture's
+                // first path): the evidence join must rescue it even though
+                // it is a deposit path.
+                conn.execute_batch(
+                    "INSERT INTO llm_wiki_entries (id, deleted_at) VALUES ('e1', NULL);
+                     INSERT INTO librarian_evidence VALUES ('p1', 'e1');
+                     INSERT INTO curated_proposal_sources VALUES ('p1', 'd0');",
+                )
+                .unwrap();
+            }
+            conn
+        };
+
+        let sql = format!(
+            "SELECT COUNT(*) FROM documents d WHERE d.id = :doc_id {}",
+            super::DEPOSIT_LANE_GATE
+        );
+
+        for with_evidence in [false, true] {
+            let conn = build_db(with_evidence);
+            for (i, p) in paths.iter().enumerate() {
+                // Expected: the gate keeps every non-deposit path, and keeps
+                // a deposit path only when live librarian evidence exists
+                // (evidence is attached to d0 in this fixture).
+                let expected = !is_deposit_path(p) || (with_evidence && p == &paths[0]);
+                let got: i64 = conn
+                    .query_row(
+                        &sql,
+                        rusqlite::named_params! {":doc_id": format!("d{i}")},
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    got,
+                    i64::from(expected),
+                    "gate/is_deposit_path disagree on {p:?} (with_evidence={with_evidence})"
+                );
+            }
+        }
     }
 }
 

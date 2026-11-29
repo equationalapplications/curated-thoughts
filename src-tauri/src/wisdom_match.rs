@@ -349,8 +349,7 @@ pub fn recall_item(input: RecallItemInput) -> serde_json::Value {
     if let Some(label) = provenance_for(input.source_type) {
         v["source_type"] = serde_json::json!(label);
     }
-    if let Some(verified) =
-        crate::wiki_graph::verified_label(input.confidence, input.okf_verified)
+    if let Some(verified) = crate::wiki_graph::verified_label(input.confidence, input.okf_verified)
     {
         if let Ok(verified) = serde_json::to_value(verified) {
             v["verified"] = verified;
@@ -374,11 +373,11 @@ pub fn truncate_text(text: &str) -> &str {
 /// Task 3's `two_stage` consumers can hold the same value the gate resolved —
 /// the shared predicate and its consumers all take `&Temporal`).
 pub(crate) struct Temporal {
-// `pub(crate)` for the confirmation queue (user-confirmation-queue plan
-// Task 4): db::queue reuses the SAME probe + predicate fragments instead
-// of re-probing. `scheme` stays private — delivery-only concern.
-pub(crate) has_superseded_by: bool,
-pub(crate) has_valid_to: bool,
+    // `pub(crate)` for the confirmation queue (user-confirmation-queue plan
+    // Task 4): db::queue reuses the SAME probe + predicate fragments instead
+    // of re-probing. `scheme` stays private — delivery-only concern.
+    pub(crate) has_superseded_by: bool,
+    pub(crate) has_valid_to: bool,
     /// V30 area column present (PR #352 Task 1). The gated SELECT reads
     /// `e.area` ONLY when this holds — pre-V30 degraded shapes keep today's
     /// column list exactly.
@@ -536,7 +535,9 @@ pub fn wisdom_match(
     now_ms: i64,
 ) -> Result<WisdomMatch> {
     let temporal = temporal_columns(conn, None)?;
-    match_with_resolved_floor(conn, query_vec, gate_key, max, exclude, now_ms, temporal, None)
+    match_with_resolved_floor(
+        conn, query_vec, gate_key, max, exclude, now_ms, temporal, None,
+    )
 }
 
 /// [`wisdom_match`] under a scheme the CALLER resolved — the one it derived
@@ -698,7 +699,10 @@ pub struct BandBindings<'a> {
 /// caller to bind in BOTH execute branches of [`gated_entries`].
 /// Post-merge errata candidate: spec §9.2 pins a bare `String` return; the
 /// named-bind return pair is the plan-rev-8 governing form.
-pub fn band_predicate_where(bindings: &BandBindings, has_area: bool) -> (String, Vec<(String, rusqlite::types::Value)>) {
+pub fn band_predicate_where(
+    bindings: &BandBindings,
+    has_area: bool,
+) -> (String, Vec<(String, rusqlite::types::Value)>) {
     debug_assert!(
         !bindings.repo_group.is_empty(),
         "repo_group is never empty — the resolver's survivor+cluster expansion guarantees at least one id"
@@ -829,8 +833,7 @@ pub(crate) fn forgotten_entry_arm(t: &Temporal) -> String {
 /// edit to the arm text that loses the planner's index fails the test
 /// instead of silently regressing to a SCAN. Keep the `e.` alias — every
 /// bypass site interpolates this verbatim.
-pub(crate) const FORGOTTEN_ENTRY_ARM_SQL: &str =
-    " AND (e.source_type = 'user_stated' \
+pub(crate) const FORGOTTEN_ENTRY_ARM_SQL: &str = " AND (e.source_type = 'user_stated' \
        OR e.id = e.entity_id \
        OR e.id GLOB 'tier_*' \
        OR e.entity_id GLOB 'tier_*' \
@@ -861,10 +864,7 @@ pub fn entry_not_forgotten_arm_for(conn: &Connection, alias: &str) -> Result<Str
 /// Alias-parameterized arm derived from an ALREADY-RESOLVED Temporal.
 /// `entry_not_forgotten_arm_for` = shape probe + this. Traversal (issue
 /// #400) resolves the shape once per walk and calls this per alias.
-pub(crate) fn entry_not_forgotten_arm_for_temporal(
-    t: &Temporal,
-    alias: &str,
-) -> Result<String> {
+pub(crate) fn entry_not_forgotten_arm_for_temporal(t: &Temporal, alias: &str) -> Result<String> {
     let arm = forgotten_entry_arm(t);
     // The alias is interpolated into SQL: it must be a plain identifier and
     // must not re-bind the arm's own subquery aliases.
@@ -1033,9 +1033,15 @@ fn gated_entries(
     // so the index math below (`6 + has_area`) stays valid and degraded shapes
     // keep today's SQL.
     let sql = if temporal.has_okf_type {
-        let projected =
-            sql.replacen(" FROM llm_wiki_entries e", ", e.okf_type FROM llm_wiki_entries e", 1);
-        debug_assert!(projected.contains("e.okf_type"), "okf_type projection not applied");
+        let projected = sql.replacen(
+            " FROM llm_wiki_entries e",
+            ", e.okf_type FROM llm_wiki_entries e",
+            1,
+        );
+        debug_assert!(
+            projected.contains("e.okf_type"),
+            "okf_type projection not applied"
+        );
         projected
     } else {
         sql
@@ -1068,15 +1074,11 @@ fn gated_entries(
     };
     let mut stmt = conn.prepare(&sql)?;
     let mapper = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CandidateRow> {
-        let area = if temporal.has_area {
-            r.get(6)?
-        } else {
-            None
-        };
+        let area = if temporal.has_area { r.get(6)? } else { None };
         let okf_type = if temporal.has_okf_type {
-            okf_type_text(r.get::<_, Option<rusqlite::types::Value>>(
-                6 + temporal.has_area as usize,
-            )?)
+            okf_type_text(
+                r.get::<_, Option<rusqlite::types::Value>>(6 + temporal.has_area as usize)?,
+            )
         } else {
             None
         };
@@ -1114,14 +1116,10 @@ fn gated_entries(
     // Band-membership sets, built once per call (§17 gate-5 m3: the band is
     // the bound group the row's entity_id falls in). Corrections are NOT
     // banded — they never pass through this loop.
-    let band_lookup: Option<(
-        HashSet<&str>,
-        Option<HashSet<&str>>,
-    )> = bindings.map(|b| {
+    let band_lookup: Option<(HashSet<&str>, Option<HashSet<&str>>)> = bindings.map(|b| {
         (
             b.repo_group.iter().map(String::as_str).collect(),
-            b.org_group
-                .map(|g| g.iter().map(String::as_str).collect()),
+            b.org_group.map(|g| g.iter().map(String::as_str).collect()),
         )
     });
     for row in rows {
@@ -1169,8 +1167,8 @@ fn gated_entries(
         // is admitted on the activity path. The filter application below survives
         // for the parameter's remaining callers; both arms now pass `None`.
         if let Some(want) = provenance_filter {
-            let admitted = provenance_for(source_type.as_deref())
-                .is_some_and(|p| want.contains(&p.as_str()));
+            let admitted =
+                provenance_for(source_type.as_deref()).is_some_and(|p| want.contains(&p.as_str()));
             if !admitted {
                 continue;
             }
@@ -2034,7 +2032,12 @@ fn resolve_head(
 }
 
 /// `(title, body, source_type, okf_type)` as `load_item` reads them.
-type LoadedItemRow = (Option<String>, Option<String>, Option<String>, Option<String>);
+type LoadedItemRow = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 fn load_item(conn: &Connection, id: &str, temporal: &Temporal) -> Result<Option<WisdomItem>> {
     // `okf_type` is selected only when the shape has it (probed once by the
@@ -2257,12 +2260,16 @@ mod tests {
     fn temporal_probe_has_forgotten_at_follows_events_shape() {
         let conn = open_in_memory().unwrap();
         assert!(
-            temporal_columns(&conn, Some(Scheme::Raw)).unwrap().has_forgotten_at,
+            temporal_columns(&conn, Some(Scheme::Raw))
+                .unwrap()
+                .has_forgotten_at,
             "v19 shape probes true"
         );
         crate::db::test_support::drop_forgotten_column(&conn);
         assert!(
-            !temporal_columns(&conn, Some(Scheme::Raw)).unwrap().has_forgotten_at,
+            !temporal_columns(&conn, Some(Scheme::Raw))
+                .unwrap()
+                .has_forgotten_at,
             "pre-v19 shape probes false"
         );
     }
@@ -2279,12 +2286,18 @@ mod tests {
         )
         .unwrap();
         let t = temporal_columns(&conn, Some(Scheme::Raw)).unwrap();
-        assert!(!t.has_forgotten_at, "forgotten_at without related_entry_id probes false");
+        assert!(
+            !t.has_forgotten_at,
+            "forgotten_at without related_entry_id probes false"
+        );
         assert!(forgotten_entry_arm(&t).is_empty());
         assert!(entry_not_forgotten_arm_for(&conn, "s").unwrap().is_empty());
         seed(&conn, "a", "ent-a", &at(0.9));
         assert!(
-            run(&conn, Some(0.5), 50, &[]).entries.iter().any(|e| e.id == "a"),
+            run(&conn, Some(0.5), 50, &[])
+                .entries
+                .iter()
+                .any(|e| e.id == "a"),
             "gated read works on the degraded shape"
         );
     }
@@ -2352,7 +2365,10 @@ mod tests {
         forget_event(&conn, "ev2", Some(6));
         assert!(!visible_everywhere(&conn, "a"), "both forgotten -> hidden");
         seed_event(&conn, "ev3", "a", None);
-        assert!(visible_everywhere(&conn, "a"), "re-added live event resurfaces");
+        assert!(
+            visible_everywhere(&conn, "a"),
+            "re-added live event resurfaces"
+        );
     }
 
     /// Issue #378 D3 / test plan 6: a fully-forgotten entry scoring highest must
@@ -2371,9 +2387,15 @@ mod tests {
             .map(|e| e.id.clone())
             .collect();
         assert_eq!(ids.len(), 5, "no hole in top-5: {ids:?}");
-        assert!(!ids.contains(&"gone".to_string()), "forgotten hidden: {ids:?}");
+        assert!(
+            !ids.contains(&"gone".to_string()),
+            "forgotten hidden: {ids:?}"
+        );
         for i in 0..5 {
-            assert!(ids.contains(&format!("live{i}")), "live{i} present: {ids:?}");
+            assert!(
+                ids.contains(&format!("live{i}")),
+                "live{i} present: {ids:?}"
+            );
         }
     }
 
@@ -2404,15 +2426,23 @@ mod tests {
         };
         assert_eq!(engine_forget("ev1"), 1);
         assert_eq!(engine_forget("tl1"), 1);
-        assert_eq!(engine_forget("ev1"), 0, "engine guard: second forget is a no-op");
+        assert_eq!(
+            engine_forget("ev1"),
+            0,
+            "engine guard: second forget is a no-op"
+        );
 
-        assert!(!visible_everywhere(&conn, "a"), "gate drops the forgotten entry");
-        let tl = crate::db::events::list_events(
-            &conn,
-            &crate::db::events::TimelineFilter::default(),
-        )
-        .unwrap();
-        assert!(tl.iter().all(|e| e.id != "tl1"), "event reader hides forgotten event");
+        assert!(
+            !visible_everywhere(&conn, "a"),
+            "gate drops the forgotten entry"
+        );
+        let tl =
+            crate::db::events::list_events(&conn, &crate::db::events::TimelineFilter::default())
+                .unwrap();
+        assert!(
+            tl.iter().all(|e| e.id != "tl1"),
+            "event reader hides forgotten event"
+        );
     }
 
     #[test]
@@ -2433,7 +2463,10 @@ mod tests {
         }
         assert!(!visible_everywhere(&conn, "plain"), "control hidden");
         for id in ["self-ref", "tier_x", "leaf-t", "stated"] {
-            assert!(visible_everywhere(&conn, id), "carve-out {id} stays visible");
+            assert!(
+                visible_everywhere(&conn, id),
+                "carve-out {id} stays visible"
+            );
         }
     }
 
@@ -2514,7 +2547,9 @@ mod tests {
         let (sql, params) = band_predicate_where(&b, true);
         // Same omission rule (§9.4) for the org arm.
         assert!(!sql.contains(":band_org"));
-        assert!(!param_names(&params).iter().any(|n| n.starts_with(":band_org")));
+        assert!(!param_names(&params)
+            .iter()
+            .any(|n| n.starts_with(":band_org")));
         assert_eq!(sql.matches("e.area IS NULL").count(), 1);
     }
 
@@ -2526,10 +2561,14 @@ mod tests {
         // The id_filter inline-literal precedent does NOT transfer: an
         // inlined `o'reilly` is a SQL syntax error. The name travels as a
         // named binding.
-        assert!(!sql.contains("o'reilly"), "name must never be inlined: {sql}");
+        assert!(
+            !sql.contains("o'reilly"),
+            "name must never be inlined: {sql}"
+        );
         assert!(sql.contains("= :band_area"));
-        assert!(params.iter().any(|(n, v)| n == ":band_area"
-            && *v == rusqlite::types::Value::Text("o'reilly".into())));
+        assert!(params.iter().any(
+            |(n, v)| n == ":band_area" && *v == rusqlite::types::Value::Text("o'reilly".into())
+        ));
         // Behavioral: the quote-bearing name matches through a real query.
         let conn = open_in_memory().unwrap();
         seed_area(&conn, "q1", "r1", Some("o'reilly"), &Q);
@@ -2547,7 +2586,10 @@ mod tests {
             Some(&b),
         )
         .unwrap();
-        assert_eq!(gated.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["q1"]);
+        assert_eq!(
+            gated.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            vec!["q1"]
+        );
     }
 
     #[test]
@@ -2664,7 +2706,10 @@ mod tests {
             Some(&b),
         )
         .unwrap();
-        assert_eq!(gated.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["mine"]);
+        assert_eq!(
+            gated.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            vec!["mine"]
+        );
     }
 
     #[test]
@@ -2722,13 +2767,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            m.corrections.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            m.corrections
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["live"]
         );
         for c in &m.corrections {
-            assert!(c.band.is_none() && c.area.is_none(), "§10.3: corrections carry neither");
+            assert!(
+                c.band.is_none() && c.area.is_none(),
+                "§10.3: corrections carry neither"
+            );
             let bytes = serde_json::to_string(c).unwrap();
-            assert!(!bytes.contains("\"band\"") && !bytes.contains("\"area\""), "{bytes}");
+            assert!(
+                !bytes.contains("\"band\"") && !bytes.contains("\"area\""),
+                "{bytes}"
+            );
         }
         // The entries side still respects the band predicate AND "one id,
         // one list": the correction head `live` is skipped from entries —
@@ -2754,17 +2808,8 @@ mod tests {
             .unwrap();
             let repo = strings(&["ent-repo"]);
             let b = repo_bindings(&repo, None, Some("auth"));
-            let m = wisdom_match_in_scheme(
-                &conn,
-                &Q,
-                KEY,
-                Scheme::Raw,
-                10,
-                &[],
-                NOW,
-                Some(&b),
-            )
-            .unwrap();
+            let m = wisdom_match_in_scheme(&conn, &Q, KEY, Scheme::Raw, 10, &[], NOW, Some(&b))
+                .unwrap();
             serde_json::to_string(&m).unwrap()
         };
         let a = scoped("librarian_inferred");
@@ -3261,8 +3306,7 @@ mod tests {
         .unwrap();
         // The caller resolved raw; the meta has since flipped to instr1.
         set_active_scheme(&conn, "instr1");
-        let m =
-            wisdom_match_in_scheme(&conn, &Q, KEY_EXT, Scheme::Raw, 5, &[], NOW, None).unwrap();
+        let m = wisdom_match_in_scheme(&conn, &Q, KEY_EXT, Scheme::Raw, 5, &[], NOW, None).unwrap();
         assert_eq!(ids(&m.entries), vec!["raw_row"]);
         assert_eq!(m.gate, format!("semantic-v1:{KEY_EXT}"));
         let m =
@@ -3405,9 +3449,19 @@ mod tests {
             .collect();
         assert_eq!(after_skip, vec!["b".to_string()]);
         // v1 path with the same oversize skip set:
-        let gated =
-            gated_entries(&conn, &Q, Some(0.0), 10, &skip, NOW, &temporal, None, None, None)
-            .unwrap();
+        let gated = gated_entries(
+            &conn,
+            &Q,
+            Some(0.0),
+            10,
+            &skip,
+            NOW,
+            &temporal,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             gated.iter().map(|e| e.id.clone()).collect::<Vec<_>>(),
             vec!["b".to_string()]
@@ -4394,8 +4448,13 @@ mod tests {
         .unwrap()
         .result;
         let entries_count = |id: &str| m.entries.iter().filter(|e| e.id == id).count();
-        let total_count =
-            |id: &str| m.entries.iter().chain(m.corrections.iter()).filter(|e| e.id == id).count();
+        let total_count = |id: &str| {
+            m.entries
+                .iter()
+                .chain(m.corrections.iter())
+                .filter(|e| e.id == id)
+                .count()
+        };
         // Entries-level assertions (unchanged shape for the unrelated rows).
         // The head itself is carried by the CORRECTIONS channel: it joins
         // the selection skip set, so it never also appears as an entry.
@@ -4409,7 +4468,11 @@ mod tests {
             1,
             "the ordinary agent-tier fact appears EXACTLY once"
         );
-        assert_eq!(entries_count("f-old"), 0, "the superseded id never delivers");
+        assert_eq!(
+            entries_count("f-old"),
+            0,
+            "the superseded id never delivers"
+        );
         // Across BOTH lists: the head is delivered exactly once TOTAL.
         assert_eq!(
             total_count("f-corr"),
@@ -4717,12 +4780,78 @@ mod tests {
         assert!(entry_recall_arms(&conn).is_err());
     }
 
+    /// Review fold m2 (option A — migration-path proof): the
+    /// `temporal_arms_sql_for_alias` shape guard errors on a
+    /// forgotten-only shape (`forgotten_at` present, no `superseded_by` /
+    /// `valid_to`), which would make `wiki_traverse_graph` / `wiki_context`
+    /// fail hard. This test pins that such a shape CANNOT arise from the
+    /// real migration path: a fresh brain opened through CT's actual open
+    /// path (`AppDb::open_with_config`, migrate + every-open guard — the
+    /// same pattern as `db::schema_guard`'s fresh-install test) always has
+    /// all three columns together, so the guard's error branch is
+    /// unreachable in production.
+    #[test]
+    fn migrated_brain_always_has_all_three_temporal_columns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let config = tmp.path().join("config.json");
+        std::fs::write(
+            &config,
+            serde_json::json!({ "vault_path": vault.to_str().unwrap() }).to_string(),
+        )
+        .unwrap();
+        let db =
+            crate::db::connection::AppDb::open_with_config(&tmp.path().join("brain.db"), &config)
+                .expect("fresh rooted brain opens through the real migration path");
+        let conn = &db.0;
+
+        let columns = |table: &str| -> Vec<String> {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1)).unwrap();
+            rows.collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        let entry_cols = columns("llm_wiki_entries");
+        let event_cols = columns("llm_wiki_events");
+        assert!(
+            entry_cols.iter().any(|c| c == "superseded_by")
+                && entry_cols.iter().any(|c| c == "valid_to"),
+            "migrated llm_wiki_entries must carry superseded_by AND valid_to: {entry_cols:?}"
+        );
+        assert!(
+            event_cols.iter().any(|c| c == "forgotten_at")
+                && event_cols.iter().any(|c| c == "related_entry_id"),
+            "migrated llm_wiki_events must carry forgotten_at AND related_entry_id: {event_cols:?}"
+        );
+
+        // On the migrated shape the forgotten arm rides along with the
+        // temporal arms: the alias variant resolves (no error) and its text
+        // starts with a temporal arm — the guard's error shape never fires.
+        let t = temporal_columns_shape_only(conn).unwrap();
+        assert!(t.has_superseded_by && t.has_valid_to && t.has_forgotten_at);
+        let arms = temporal_arms_sql_for_alias(&t, "t").unwrap();
+        assert!(
+            arms.starts_with(" AND (t.superseded_by") || arms.starts_with(" AND (t.valid_to"),
+            "alias arms must start with a temporal arm on the migrated shape: {arms}"
+        );
+    }
+
     #[test]
     fn kind_for_normalizes() {
         for k in ["rule", "decision", "lesson", "trap"] {
             assert_eq!(kind_for(Some(k)).as_deref(), Some(k));
         }
-        for bad in [None, Some("fact"), Some("handoff"), Some("session_recap"), Some("Rule"), Some(""), Some("zebra")] {
+        for bad in [
+            None,
+            Some("fact"),
+            Some("handoff"),
+            Some("session_recap"),
+            Some("Rule"),
+            Some(""),
+            Some("zebra"),
+        ] {
             assert_eq!(kind_for(bad), None, "{bad:?}");
         }
     }
@@ -4774,14 +4903,27 @@ mod tests {
         sorted.sort_unstable();
         assert_eq!(
             sorted,
-            ["confidence", "entity_id", "id", "source_ref", "text", "title"]
+            [
+                "confidence",
+                "entity_id",
+                "id",
+                "source_ref",
+                "text",
+                "title"
+            ]
         );
         assert!(v["source_ref"].is_null());
 
         // Provenance in vocabulary is emitted; out-of-vocabulary omitted.
-        let v = recall_item(RecallItemInput { source_type: Some("user_stated"), ..base_input() });
+        let v = recall_item(RecallItemInput {
+            source_type: Some("user_stated"),
+            ..base_input()
+        });
         assert_eq!(v["source_type"], "user_stated");
-        let v = recall_item(RecallItemInput { source_type: Some("bogus"), ..base_input() });
+        let v = recall_item(RecallItemInput {
+            source_type: Some("bogus"),
+            ..base_input()
+        });
         assert!(v.get("source_type").is_none());
 
         // verified: confirmed facts only.
@@ -4793,14 +4935,26 @@ mod tests {
         });
         assert_eq!(v["verified"]["by"], "human:t");
         assert_eq!(v["verified"]["at"], "2026-11-27T00:00:00Z");
-        let v = recall_item(RecallItemInput { okf_verified: Some(list), ..base_input() });
-        assert!(v.get("verified").is_none(), "inferred never carries verified");
+        let v = recall_item(RecallItemInput {
+            okf_verified: Some(list),
+            ..base_input()
+        });
+        assert!(
+            v.get("verified").is_none(),
+            "inferred never carries verified"
+        );
 
         // kind: vocabulary only.
-        let v = recall_item(RecallItemInput { okf_type: Some("rule"), ..base_input() });
+        let v = recall_item(RecallItemInput {
+            okf_type: Some("rule"),
+            ..base_input()
+        });
         assert_eq!(v["kind"], "rule");
         for bad in ["fact", "Rule", "zebra"] {
-            let v = recall_item(RecallItemInput { okf_type: Some(bad), ..base_input() });
+            let v = recall_item(RecallItemInput {
+                okf_type: Some(bad),
+                ..base_input()
+            });
             assert!(v.get("kind").is_none(), "{bad}");
         }
     }
@@ -4848,8 +5002,11 @@ mod tests {
     fn blob_okf_type_row_still_matches_without_kind() {
         let conn = open_in_memory().unwrap();
         seed(&conn, "b", "ent", &Q);
-        conn.execute("UPDATE llm_wiki_entries SET okf_type = x'0102' WHERE id = 'b'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET okf_type = x'0102' WHERE id = 'b'",
+            [],
+        )
+        .unwrap();
         let m = run(&conn, Some(0.5), 5, &[]);
         assert_eq!(ids(&m.entries), vec!["b"]);
         assert_eq!(m.entries[0].kind, None);
@@ -4861,8 +5018,11 @@ mod tests {
         seed(&conn, "old", "ent", &Q);
         seed(&conn, "new", "ent", &Q);
         supersede(&conn, "old", "new");
-        conn.execute("UPDATE llm_wiki_entries SET okf_type = x'0102' WHERE id = 'new'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET okf_type = x'0102' WHERE id = 'new'",
+            [],
+        )
+        .unwrap();
         let m = run(&conn, Some(0.5), 5, &["old"]);
         assert_eq!(ids(&m.corrections), vec!["new"]);
         assert_eq!(m.corrections[0].kind, None);

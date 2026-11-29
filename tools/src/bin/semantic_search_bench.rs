@@ -26,9 +26,10 @@
 //!
 //! ```text
 //! CT_BUILD_SHA=$(git rev-parse --short HEAD) \
+//!   CARGO_TARGET_DIR="$PWD/.cargo-shared-target" \
 //!   cargo build --manifest-path tools/Cargo.toml --release --bin semantic_search_bench
-//! ./target/release/semantic_search_bench --build /tmp/bench/bench.db
-//! ./target/release/semantic_search_bench --measure /tmp/bench/bench.db --rounds 40
+//! ./.cargo-shared-target/release/semantic_search_bench --build /tmp/bench/bench.db
+//! ./.cargo-shared-target/release/semantic_search_bench --measure /tmp/bench/bench.db --rounds 40
 //! ```
 
 use std::path::PathBuf;

@@ -9,7 +9,7 @@ mod common;
 
 use common::{brain_db, seed_fact, with_seeded_brain};
 use curated_thoughts_tools::queries::{
-    WikiRowsMode, wiki_entry_rows_at, wiki_entry_sql_at, wiki_rows,
+    wiki_entry_rows_at, wiki_entry_sql_at, wiki_rows, WikiRowsMode,
 };
 
 const NOW: i64 = 1_000;
@@ -149,7 +149,7 @@ fn degraded_fully_pre_migration_shape_still_returns_rows() {
          VALUES ('d1', 'ent', 'Title d1', 'Body d1', '[]', 'inferred', '', 100, NULL);",
     )
     .unwrap();
-    let (sql, needs_now) = wiki_entry_sql_at(&conn, false, NOW).unwrap();
+    let (sql, needs_now) = wiki_entry_sql_at(&conn, false).unwrap();
     assert!(!needs_now, "no temporal column: :now must not be bound");
     let rows = wiki_entry_rows_at(&conn, false, "Body", NOW).unwrap();
     assert_eq!(bodies(&rows), vec!["Body d1".to_string()]);
@@ -173,7 +173,7 @@ fn degraded_half_migrated_shape_binds_now_and_returns_rows() {
          VALUES ('d1', 'ent', 'Title d1', 'Body d1', '[]', 'inferred', '', 100, NULL);",
     )
     .unwrap();
-    let (sql, needs_now) = wiki_entry_sql_at(&conn, false, NOW).unwrap();
+    let (sql, needs_now) = wiki_entry_sql_at(&conn, false).unwrap();
     assert!(needs_now, "superseded arm present: :now is parameter 2");
     assert!(
         sql.contains(":now"),

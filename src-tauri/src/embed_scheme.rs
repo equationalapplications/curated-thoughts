@@ -15,8 +15,8 @@
 //! query embedded under another (Task 2/3 wire the filters; this module owns
 //! the vocabulary and the byte-exact instruction).
 
-use anyhow::{Result, anyhow};
-use rusqlite::{Connection, OptionalExtension, params};
+use anyhow::{anyhow, Result};
+use rusqlite::{params, Connection, OptionalExtension};
 
 /// The E5/MTEB query instruction, byte-exact as the spec pins it. `\n` is a
 /// real newline, there is NO space after `Query:`, and application is direct
@@ -1253,7 +1253,11 @@ mod tests {
             .into_iter()
             .rev()
             .collect();
-        if name.is_empty() { None } else { Some(name) }
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
     }
 
     /// The builder ident of the statement whose anchor literal starts on
@@ -1276,7 +1280,11 @@ mod tests {
                         .chars()
                         .take_while(|c| c.is_alphanumeric() || *c == '_')
                         .collect();
-                    if name.is_empty() { None } else { Some(name) }
+                    if name.is_empty() {
+                        None
+                    } else {
+                        Some(name)
+                    }
                 })
             })
     }

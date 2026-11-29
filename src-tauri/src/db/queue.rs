@@ -278,7 +278,10 @@ pub struct QueueRow {
 /// anti-match and the ledger agree.
 pub fn fact_text_hash(title: &str, body: &str) -> String {
     fn normalize(s: &str) -> String {
-        s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
     }
     let mut bytes = normalize(title).into_bytes();
     bytes.push(b'\n');
@@ -359,11 +362,14 @@ fn queue_rows_inner(conn: &Connection) -> anyhow::Result<Vec<QueueRow>> {
     let mut denied: std::collections::HashSet<(String, String, String)> =
         std::collections::HashSet::new();
     {
-        let mut stmt = conn.prepare(
-            "SELECT document_path, chunk_hash, fact_text_hash FROM queue_denials",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT document_path, chunk_hash, fact_text_hash FROM queue_denials")?;
         let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         })?;
         for row in rows {
             let (p, c, f) = row?;
@@ -372,15 +378,24 @@ fn queue_rows_inner(conn: &Connection) -> anyhow::Result<Vec<QueueRow>> {
     }
 
     let mut stmt = conn.prepare(&sql)?;
-    // Binding principle (same as the lane's recall copies): only an arm's
-    // presence decides the bind — `:now` appears in the SQL only when the
-    // superseded or valid_to arm was emitted, and rusqlite rejects an unused
-    // named parameter (which the infallible wrapper would swallow into an
-    // empty queue on shapes with neither column). The forgotten arm has no
-    // `:now`.
+    // Binding principle (same as the lane's recall copies): only the arms'
+    // `needs_now` flag decides the bind — `:now` appears in the SQL only when
+    // the superseded or valid_to arm was emitted (`temporal_arms_sql`), and
+    // rusqlite rejects an unused named parameter (which the infallible
+    // wrapper would swallow into an empty queue on shapes with neither
+    // column). The forgotten arm has no `:now`.
+    let needs_now = t.needs_now();
     type QueueFields = (
-        String, String, String, Option<String>, String, i64,
-        Option<String>, Option<String>, Option<String>, Option<String>,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
     );
     let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<QueueFields> {
         let fact_id: String = r.get(0)?;
@@ -402,7 +417,9 @@ fn queue_rows_inner(conn: &Connection) -> anyhow::Result<Vec<QueueRow>> {
             .map(|v| {
                 (
                     v["evidence"][0]["quote"].as_str().map(str::to_string),
-                    v["evidence"][0]["content_hash"].as_str().map(str::to_string),
+                    v["evidence"][0]["content_hash"]
+                        .as_str()
+                        .map(str::to_string),
                 )
             })
             .unwrap_or((None, None));
@@ -420,7 +437,7 @@ fn queue_rows_inner(conn: &Connection) -> anyhow::Result<Vec<QueueRow>> {
             speaker,
         ))
     };
-    let rows = if where_sql.contains(":now") {
+    let rows = if needs_now {
         stmt.query_map(rusqlite::named_params! {":now": now}, map_row)?
     } else {
         stmt.query_map([], map_row)?
@@ -519,7 +536,13 @@ pub fn confirm_fact(conn: &Connection, fact_id: &str) -> Result<()> {
 /// (idempotent re-confirm), so this path treats `user_confirmed` as
 /// terminal and never demotes it. No reset logic lives here.
 pub fn confirm_fact_at(conn: &Connection, vault_root: &Path, fact_id: &str) -> Result<()> {
-    let (entity_id, title, body, source_type, confidence): (String, String, String, Option<String>, Option<String>) = conn
+    let (entity_id, title, body, source_type, confidence): (
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+    ) = conn
         .query_row(
             "SELECT entity_id, title, body, source_type, confidence
                FROM llm_wiki_entries WHERE id = ?1 AND deleted_at IS NULL",
@@ -545,18 +568,15 @@ pub fn confirm_fact_at(conn: &Connection, vault_root: &Path, fact_id: &str) -> R
     //    — append the content-hash-keyed line AND its own `source_type`
     //    upsert. If the stamp below fails after this, the rebuild still
     //    re-derives the confirmation from the ledger.
-    let content_hash =
-        crate::db::stated_ledger::confirmation_content_hash(&title, &body);
+    let content_hash = crate::db::stated_ledger::confirmation_content_hash(&title, &body);
     // Tier-1.5 medium MINOR-1 closeout: mirror of the deny-side ledger-
     // duplicate guard (Task-5 Low-2 / Task-11 A2). A retry whose earlier
     // brain transaction failed must not append a duplicate
     // `.confirmations.jsonl` line. The rebuild is hash-idempotent, so the
     // duplicate was harmless — this is ledger hygiene, not lost-state repair;
     // the full stamp below (tx) re-applies everything on the retry.
-    let already_in_ledger = crate::db::stated_ledger::confirmation_ledger_has_key(
-        vault_root,
-        &content_hash,
-    )?;
+    let already_in_ledger =
+        crate::db::stated_ledger::confirmation_ledger_has_key(vault_root, &content_hash)?;
     if !already_in_ledger {
         crate::db::stated_ledger::record_confirmation_at(
             conn,
@@ -733,8 +753,9 @@ pub fn deny_fact_at(conn: &Connection, vault_root: &Path, fact_id: &str) -> Resu
     // failed (queue_denials row absent) would otherwise append a duplicate
     // `.denials.jsonl` line. The brain-table check below stays (it also
     // no-ops a re-deny whose ledger line was already removed by un-deny).
-    let ledger_has_key =
-        crate::db::stated_ledger::read_denial_lines(vault_root)?.iter().any(|l| {
+    let ledger_has_key = crate::db::stated_ledger::read_denial_lines(vault_root)?
+        .iter()
+        .any(|l| {
             l.document_path == document_path
                 && l.chunk_hash == chunk_hash
                 && l.fact_text_hash == fact_hash
@@ -788,7 +809,13 @@ pub fn deny_fact_at(conn: &Connection, vault_root: &Path, fact_id: &str) -> Resu
         "INSERT OR REPLACE INTO queue_denials
             (document_path, chunk_hash, fact_text_hash, denied_by, denied_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![document_path, chunk_hash, fact_hash, HUMAN_CONFIRMER, at_iso],
+        params![
+            document_path,
+            chunk_hash,
+            fact_hash,
+            HUMAN_CONFIRMER,
+            at_iso
+        ],
     )?;
     tx.commit()?;
     Ok(())
@@ -869,7 +896,6 @@ fn confirm_iso_utc(now_ms: i64) -> Result<String> {
         .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
         .ok_or_else(|| anyhow::anyhow!("timestamp out of range: {now_ms}"))
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1803,7 +1829,13 @@ mod confirmation_queue_tests {
         open_in_memory().expect("open migrated in-memory brain db")
     }
 
-    fn insert_entry(conn: &rusqlite::Connection, id: &str, source_type: &str, title: &str, created_at: i64) {
+    fn insert_entry(
+        conn: &rusqlite::Connection,
+        id: &str,
+        source_type: &str,
+        title: &str,
+        created_at: i64,
+    ) {
         conn.execute(
             "INSERT INTO llm_wiki_entries (id, entity_id, title, body, source_type, created_at, updated_at)
              VALUES (?1, 'ent_queue', ?2, ?3, ?4, ?5, ?5)",
@@ -1871,32 +1903,74 @@ mod confirmation_queue_tests {
         let now = crate::wisdom_deposit::now_ms();
 
         // In: agent-tier provenance.
-        insert_entry(&conn, "q-inferred", "librarian_inferred", "Inferred fact", now);
-        insert_entry(&conn, "q-immutable", "immutable_document", "Document fact", now);
+        insert_entry(
+            &conn,
+            "q-inferred",
+            "librarian_inferred",
+            "Inferred fact",
+            now,
+        );
+        insert_entry(
+            &conn,
+            "q-immutable",
+            "immutable_document",
+            "Document fact",
+            now,
+        );
         // In: out-of-vocabulary provenance counts as unverified (spec §3.2).
         // (The NULL case is admitted by the same SQL clause but is not
         // insertable on the current schema: source_type is NOT NULL there.)
-        insert_entry(&conn, "q-future-tier", "some_future_tier", "Future tier fact", now);
+        insert_entry(
+            &conn,
+            "q-future-tier",
+            "some_future_tier",
+            "Future tier fact",
+            now,
+        );
 
         // Out: human tier.
         insert_entry(&conn, "q-stated", "user_stated", "Stated fact", now);
-        insert_entry(&conn, "q-confirmed", "user_confirmed", "Confirmed fact", now);
+        insert_entry(
+            &conn,
+            "q-confirmed",
+            "user_confirmed",
+            "Confirmed fact",
+            now,
+        );
 
         // Out: not live.
-        insert_entry(&conn, "q-superseded", "librarian_inferred", "Superseded fact", now);
+        insert_entry(
+            &conn,
+            "q-superseded",
+            "librarian_inferred",
+            "Superseded fact",
+            now,
+        );
         conn.execute(
             "UPDATE llm_wiki_entries SET superseded_by = 'q-inferred', superseded_at = ?1
              WHERE id = 'q-superseded'",
             params![now],
         )
         .unwrap();
-        insert_entry(&conn, "q-expired", "librarian_inferred", "Expired fact", now);
+        insert_entry(
+            &conn,
+            "q-expired",
+            "librarian_inferred",
+            "Expired fact",
+            now,
+        );
         conn.execute(
             "UPDATE llm_wiki_entries SET valid_to = ?1 WHERE id = 'q-expired'",
             params![now - 1],
         )
         .unwrap();
-        insert_entry(&conn, "q-deleted", "librarian_inferred", "Deleted fact", now);
+        insert_entry(
+            &conn,
+            "q-deleted",
+            "librarian_inferred",
+            "Deleted fact",
+            now,
+        );
         conn.execute(
             "UPDATE llm_wiki_entries SET deleted_at = ?1 WHERE id = 'q-deleted'",
             params![now],
@@ -1911,7 +1985,10 @@ mod confirmation_queue_tests {
 
         let ids = ids_of(queue_rows(&conn));
         assert!(ids.contains("q-inferred"), "librarian_inferred in: {ids:?}");
-        assert!(ids.contains("q-immutable"), "immutable_document in: {ids:?}");
+        assert!(
+            ids.contains("q-immutable"),
+            "immutable_document in: {ids:?}"
+        );
         assert!(
             ids.contains("q-future-tier"),
             "out-of-vocab provenance in: {ids:?}"
@@ -1921,10 +1998,19 @@ mod confirmation_queue_tests {
         assert!(!ids.contains("q-superseded"), "superseded out: {ids:?}");
         assert!(!ids.contains("q-expired"), "expired out: {ids:?}");
         assert!(!ids.contains("q-deleted"), "deleted out: {ids:?}");
-        assert!(!ids.contains("q-draft"), "non-stable lifecycle out: {ids:?}");
+        assert!(
+            !ids.contains("q-draft"),
+            "non-stable lifecycle out: {ids:?}"
+        );
 
         // ORDER BY age DESC: the older fact comes FIRST.
-        insert_entry(&conn, "q-older", "librarian_inferred", "Older fact", now - 30 * DAY_MS);
+        insert_entry(
+            &conn,
+            "q-older",
+            "librarian_inferred",
+            "Older fact",
+            now - 30 * DAY_MS,
+        );
         let rows = queue_rows(&conn);
         let pos = |id: &str| {
             rows.iter()
@@ -2090,8 +2176,20 @@ mod confirmation_queue_tests {
 
         // Two facts extracted from the SAME document chunk: same doc path +
         // same chunk hash, different fact text.
-        insert_entry(&conn, "q-sib-a", "librarian_inferred", "Denied fact title", now);
-        insert_entry(&conn, "q-sib-b", "librarian_inferred", "Sibling fact title", now);
+        insert_entry(
+            &conn,
+            "q-sib-a",
+            "librarian_inferred",
+            "Denied fact title",
+            now,
+        );
+        insert_entry(
+            &conn,
+            "q-sib-b",
+            "librarian_inferred",
+            "Sibling fact title",
+            now,
+        );
         seed_proposal_doc(&conn, "p-sib", "documents/note.md");
         seed_evidence_row(&conn, "q-sib-a", "p-sib", "chunkhash-sib", "shared quote");
         seed_evidence_row(&conn, "q-sib-b", "p-sib", "chunkhash-sib", "shared quote");
@@ -2131,7 +2229,13 @@ mod confirmation_queue_tests {
             now - 2 * DAY_MS,
         );
         seed_proposal_doc(&conn, "p-attr", "documents/talk.md");
-        seed_evidence_row(&conn, "q-attr", "p-attr", "chunkhash-attr", "the quoted sentence");
+        seed_evidence_row(
+            &conn,
+            "q-attr",
+            "p-attr",
+            "chunkhash-attr",
+            "the quoted sentence",
+        );
         conn.execute(
             "INSERT INTO deposit_attribution (document_path, speaker, kind, source, deposited_at)
              VALUES ('documents/talk.md', 'kurt', 'verbatim', 'discord:123', ?1)",
@@ -2168,7 +2272,9 @@ mod confirmation_queue_tests {
 // Task 5 (user-confirmation-queue plan): confirm/deny/undeny action tests.
 #[cfg(test)]
 mod confirmation_action_tests {
-    use super::{confirm_fact_at, deny_fact_at, fact_text_hash, queue_rows, undeny_fact_at, DenialKey};
+    use super::{
+        confirm_fact_at, deny_fact_at, fact_text_hash, queue_rows, undeny_fact_at, DenialKey,
+    };
     use crate::db::connection::open_in_memory;
     use rusqlite::params;
     use std::collections::HashSet;
@@ -2273,7 +2379,15 @@ mod confirmation_action_tests {
 
         // The brain row: provenance + confidence + verified append + mirror;
         // lifecycle_status and updated_at UNTOUCHED (spec §3.3).
-        let (source_type, confidence, okf_verified, last_verified_by, last_verified_at, lifecycle_status, updated_at): (
+        let (
+            source_type,
+            confidence,
+            okf_verified,
+            last_verified_by,
+            last_verified_at,
+            lifecycle_status,
+            updated_at,
+        ): (
             String,
             String,
             String,
@@ -2301,10 +2415,16 @@ mod confirmation_action_tests {
             )
             .unwrap();
         assert_eq!(source_type, "user_confirmed");
-        assert_eq!(confidence, "confirmed", "D7: the app's own direct-write convention");
+        assert_eq!(
+            confidence, "confirmed",
+            "D7: the app's own direct-write convention"
+        );
         let verified: serde_json::Value = serde_json::from_str(&okf_verified).unwrap();
         assert_eq!(verified.as_array().unwrap().len(), 1);
-        assert_eq!(verified[0]["by"], "human:kurt", "spec §3 pins the confirmer");
+        assert_eq!(
+            verified[0]["by"], "human:kurt",
+            "spec §3 pins the confirmer"
+        );
         assert!(
             verified[0]["at"]
                 .as_str()
@@ -2318,8 +2438,14 @@ mod confirmation_action_tests {
             last_verified_at.is_some_and(|at| at >= now),
             "last_verified_at mirrors in ms: {last_verified_at:?}"
         );
-        assert_eq!(lifecycle_status, "stable", "lifecycle_status is NOT touched");
-        assert_eq!(updated_at, now, "updated_at is not bumped (drafts.rs shape)");
+        assert_eq!(
+            lifecycle_status, "stable",
+            "lifecycle_status is NOT touched"
+        );
+        assert_eq!(
+            updated_at, now,
+            "updated_at is not bumped (drafts.rs shape)"
+        );
 
         // Outbox Update row carrying the stamped state (Rule 5 sync).
         let (table, operation, payload): (String, String, String) = conn
@@ -2418,13 +2544,28 @@ mod confirmation_action_tests {
         insert_entry(&conn, "q-denied", "Denied fact title", now);
         insert_entry(&conn, "q-sibling", "Sibling fact title", now);
         seed_proposal_doc(&conn, "p-deny", "documents/note.md");
-        seed_evidence_row(&conn, "q-denied", "p-deny", "chunkhash-deny", "shared quote");
-        seed_evidence_row(&conn, "q-sibling", "p-deny", "chunkhash-deny", "shared quote");
+        seed_evidence_row(
+            &conn,
+            "q-denied",
+            "p-deny",
+            "chunkhash-deny",
+            "shared quote",
+        );
+        seed_evidence_row(
+            &conn,
+            "q-sibling",
+            "p-deny",
+            "chunkhash-deny",
+            "shared quote",
+        );
 
         deny_fact_at(&conn, &vault, "q-denied").unwrap();
 
         let ids = ids_of(queue_rows(&conn));
-        assert!(!ids.contains("q-denied"), "denied fact is out of the queue: {ids:?}");
+        assert!(
+            !ids.contains("q-denied"),
+            "denied fact is out of the queue: {ids:?}"
+        );
         assert!(ids.contains("q-sibling"), "sibling stays in: {ids:?}");
 
         // Archived (spec §3.3 deny = archive + suppress) + suppression row.
@@ -2631,7 +2772,13 @@ mod confirmation_action_tests {
         seed_entity(&conn2);
         insert_entry(&conn2, "q-crash", "Crash retry title", now);
         seed_proposal_doc(&conn2, "p-crash", "documents/crash.md");
-        seed_evidence_row(&conn2, "q-crash", "p-crash", "chunkhash-crash", "crash quote");
+        seed_evidence_row(
+            &conn2,
+            "q-crash",
+            "p-crash",
+            "chunkhash-crash",
+            "crash quote",
+        );
         crate::db::stated_ledger::append_denial(
             &vault2,
             &crate::db::stated_ledger::DenialLine {
@@ -2662,10 +2809,7 @@ mod confirmation_action_tests {
         let suppressed: i64 = conn2
             .query_row("SELECT COUNT(*) FROM queue_denials", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(
-            suppressed, 1,
-            "crash-retry must land the suppression row"
-        );
+        assert_eq!(suppressed, 1, "crash-retry must land the suppression row");
         let archived: i64 = conn2
             .query_row(
                 "SELECT COUNT(*) FROM llm_wiki_entries
@@ -2724,10 +2868,7 @@ mod confirmation_action_tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(
-            source_type, "user_confirmed",
-            "retry completes the stamp"
-        );
+        assert_eq!(source_type, "user_confirmed", "retry completes the stamp");
         assert_eq!(
             confidence, "confirmed",
             "retry heals the half-applied row (the MAJOR-2 refute: nothing is stuck)"

@@ -75,7 +75,7 @@ use tauri_app_lib::two_stage::{
 use tauri_app_lib::wiki_graph::tier_weight;
 use tauri_app_lib::wisdom_match::{
     entry_recall_arms, find_corrections_public, gate_floor, gate_model_key, provenance_for,
-    truncate_text, two_stage_entries, wisdom_match_in_scheme, TwoStageRule, WisdomItem,
+    truncate_text, two_stage_entries, wisdom_match_in_scheme, RecallArms, TwoStageRule, WisdomItem,
 };
 
 /// `hit@2`: both arms run with `max = 2` — a relevant probe hits iff any of
@@ -1173,12 +1173,19 @@ pub fn temporal_shape(conn: &Connection) -> Result<TemporalShape> {
 /// tests in `wisdom_match.rs` are the authority.
 pub fn eligibility_where(conn: &Connection, scheme: Scheme) -> Result<String> {
     let arms = entry_recall_arms(conn)?;
+    Ok(eligibility_where_from_arms(&arms, scheme))
+}
+
+/// Arms-taking core of [`eligibility_where`] (review fold n2): lets
+/// `score_entries` probe `entry_recall_arms` ONCE and reuse it for both the
+/// WHERE fragment and the `:now` bind decision.
+fn eligibility_where_from_arms(arms: &RecallArms, scheme: Scheme) -> String {
     let scheme_filter = tauri_app_lib::embed_scheme::scheme_filter_sql(Some(scheme));
-    Ok(format!(
+    format!(
         "e.deleted_at IS NULL \
          AND e.title IS NOT NULL AND e.body IS NOT NULL \
          AND e.embedding_blob IS NOT NULL{scheme_filter}"
-    ) + &arms.sql)
+    ) + &arms.sql
 }
 
 /// Score a filtered entry-id set exactly like the core's `gated_entries`:
@@ -1216,15 +1223,15 @@ pub fn score_entries(
         .map(|i| format!("'{i}'"))
         .collect::<Vec<_>>()
         .join(",");
+    let arms = entry_recall_arms(conn)?;
     let sql = format!(
         "SELECT e.id, e.entity_id, e.title, e.body, e.source_type, e.embedding_blob \
          FROM llm_wiki_entries e WHERE {} AND e.id IN ({list})",
-        eligibility_where(conn, scheme)?,
+        eligibility_where_from_arms(&arms, scheme),
     );
     let mut stmt = conn.prepare(&sql)?;
     // Flags never decide the `:now` bind — only `RecallArms::needs_now` may
     // (rusqlite rejects an unused named parameter on a half-migrated shape).
-    let arms = entry_recall_arms(conn)?;
     let bind_now = arms.needs_now;
     let map = |r: &rusqlite::Row<'_>| {
         Ok((
@@ -1578,8 +1585,9 @@ fn main() -> Result<()> {
                 let source: Option<String> = stmt
                     .query_row([id], |r| r.get(0))
                     .with_context(|| format!("positive fact {id} not found in llm_wiki_entries"))?;
-                *mix.entry(provenance_for(source.as_deref())
-                    .unwrap_or_else(|| "null".to_string()))
+                *mix.entry(
+                    provenance_for(source.as_deref()).unwrap_or_else(|| "null".to_string()),
+                )
                 .or_insert(0) += 1;
             }
         }

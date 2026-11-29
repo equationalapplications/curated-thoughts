@@ -183,7 +183,9 @@ pub fn rank_wiki_entries_at(
     limit_wiki: usize,
     now_ms: i64,
 ) -> Result<Vec<serde_json::Value>> {
-    use tauri_app_lib::wisdom_match::{confidence_ordinal, okf_type_text, recall_item, RecallItemInput};
+    use tauri_app_lib::wisdom_match::{
+        confidence_ordinal, okf_type_text, recall_item, RecallItemInput,
+    };
 
     // Keep terms of any length >= 2; short technical terms ("sql", "rag")
     // are often the most meaningful.
@@ -250,7 +252,18 @@ pub fn rank_wiki_entries_at(
         for row in rows {
             // A single malformed row must never abort the whole tool call:
             // log it and skip.
-            let (id, entity_id, title, text, source_ref, confidence, updated_at_raw, source_type, okf_verified, okf_type) = match row {
+            let (
+                id,
+                entity_id,
+                title,
+                text,
+                source_ref,
+                confidence,
+                updated_at_raw,
+                source_type,
+                okf_verified,
+                okf_type,
+            ) = match row {
                 Ok(row) => row,
                 Err(e) => {
                     eprintln!("curated-thoughts-mcp: skipping unreadable wiki row: {e}");
@@ -657,29 +670,16 @@ fn entity_lookup(conn: &Connection, chunk_id: i64) -> String {
 // ---------------------------------------------------------------------------
 
 /// SQL for the MCP sidecar's `curated_get_wiki_entry`: lookup by entity id
-/// (`by_entity = true`) or by topic LIKE. Single `?1` parameter (plus `:now`
-/// when the shared temporal arms need it — see [`wiki_entry_sql_at`]).
-pub fn wiki_entry_sql(conn: &Connection, by_entity: bool) -> Result<String> {
-    wiki_entry_sql_at(conn, by_entity, crate::cmds::now_ms()).map(|(sql, _)| sql)
-}
-
-/// Clock-injectable core of [`wiki_entry_sql`] (model:
-/// `rank_wiki_entries_at`). The `now_ms` argument shapes the RETURN VALUE
-/// (the `needs_now` flag is computed for THIS clock), not the SQL text:
-/// the SQL is clock-free — the caller binds the actual `now` value as
-/// parameter 2 in `wiki_entry_rows_at` when `needs_now` is true. Returns
-/// the SQL plus whether the shared temporal arms reference `:now`.
+/// (`by_entity = true`) or by topic LIKE. The SQL text is clock-free — the
+/// caller binds the actual `now` value as parameter 2 when the returned
+/// `needs_now` flag is true (see [`wiki_entry_rows_at`]).
 ///
 /// Binding rule (spec §5.2): the shared temporal arms (superseded, valid_to,
 /// forgotten — via `entry_recall_arms`) interpolate `:now`, and `:now`
 /// follows `?1`, so it is parameter 2 — positional binding `[topic, now]`;
 /// bind `:now` by index ONLY when `needs_now` (rusqlite rejects an unused
 /// named parameter).
-pub fn wiki_entry_sql_at(
-    conn: &Connection,
-    by_entity: bool,
-    _now_ms: i64,
-) -> Result<(String, bool)> {
+pub fn wiki_entry_sql_at(conn: &Connection, by_entity: bool) -> Result<(String, bool)> {
     // Lane 1 Task 5: interpolate the shared temporal arms so superseded and
     // expired facts hide (the forgotten arm already hid). The SQL body stays
     // SEPARATE from the app copy and keeps its existing difference: this
@@ -737,7 +737,7 @@ pub fn wiki_entry_rows_at(
     arg: &str,
     now_ms: i64,
 ) -> Result<Vec<WikiEntryRow>> {
-    let (sql, needs_now) = wiki_entry_sql_at(conn, by_entity, now_ms)?;
+    let (sql, needs_now) = wiki_entry_sql_at(conn, by_entity)?;
     let mut stmt = conn.prepare(&sql)?;
     let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<WikiEntryRow> {
         Ok(WikiEntryRow {
@@ -1133,10 +1133,11 @@ pub fn wisdom_match_cmd(
     // Active Verification Prompting root (issue #344 OQ1): the same vault the
     // app's drain reads — VaultConfig over this brain's config.json. `None`
     // (no vault configured) degrades to no prompts, never an error.
-    let vault_root = tauri_app_lib::vault::config::VaultConfig::new(brain.paths.config_path.clone())
-        .vault_root()
-        .ok()
-        .flatten();
+    let vault_root =
+        tauri_app_lib::vault::config::VaultConfig::new(brain.paths.config_path.clone())
+            .vault_root()
+            .ok()
+            .flatten();
     let profile = retrieval::load_embed_profile(&brain.paths.config_path)
         .context("loading embed profile from vault config.json")?;
     let stub = std::env::var("CURATED_EMBED_STUB").ok();
@@ -1554,7 +1555,7 @@ fn emit_wisdom_unverified(
     query: &str,
     result: &wm::WisdomMatch,
 ) {
-    use tauri_app_lib::prompt_drop::{ResolvedHit, emit_unverified_matches};
+    use tauri_app_lib::prompt_drop::{emit_unverified_matches, ResolvedHit};
     let Some(root) = vault_root else {
         return;
     };
