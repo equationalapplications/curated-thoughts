@@ -561,13 +561,31 @@ fn load_candidate_entities(
     }
     ranked.truncate(MAX_CANDIDATES);
 
-    // Issue #378 (T3 re-review r3 M1, owner ruling 2026-11-27): the synthesis
-    // prompt is a READ path — a fully-forgotten fact fed in as a candidate
-    // fact can be paraphrased back into a new live row the gate cannot hide.
-    // The candidate-fact query below interpolates the SAME shared arm, never a
-    // copy; shape-probe errors propagate (fail-closed). Computed once for the
-    // whole candidate loop.
-    let forgotten_arm = crate::wisdom_match::entry_not_forgotten_arm(conn)?;
+    // Issue #378 (T3 re-review r3 M1, owner ruling 2026-11-27) + lane-1 Task
+    // 10 (spec §2 "Inspected and excluded", §6.1): the synthesis prompt is a
+    // READ path with TWO eligibility gates on candidate FACTS. (1) A
+    // fully-forgotten fact fed in as a candidate can be paraphrased back into
+    // a new live row the gate cannot hide. (2) A SUPERSEDED or EXPIRED fact
+    // can do the same — superseded ≠ forgotten (spec §7 Rule 4), so BOTH
+    // gates apply together. The candidate-fact query below interpolates the
+    // SAME shared fragment `temporal_arms_sql` (which carries the forgotten
+    // arm, the superseded arm and the valid_to arm), never a copy (#378
+    // class); shape-probe errors propagate (fail-closed). Computed once for
+    // the whole candidate loop.
+    //
+    // Binding (B-M3/B-m5): the fact read binds its `IN (...)` ids positionally
+    // (`?N` via params_from_iter), so a named `:now` here would hit the
+    // named-param index trap (Task 5 lesson). The sanctioned literal-now form
+    // `arms_with_now_literal` folds the clock once instead — the same uniform
+    // treatment as TraversalGate and the recall query — leaving the
+    // positional binds unchanged. Clock source: `wisdom_deposit::now_ms()`.
+    let now_ms = crate::wisdom_deposit::now_ms();
+    let temporal_arms = crate::wisdom_match::arms_with_now_literal(
+        &crate::wisdom_match::temporal_arms_sql(&crate::wisdom_match::temporal_columns_shape_only(
+            conn,
+        )?),
+        now_ms,
+    );
     let mut out = Vec::new();
     for (entity_id, _) in ranked {
         let row = conn.query_row(
@@ -591,7 +609,7 @@ fn load_candidate_entities(
             let placeholders = crate::db::entities::in_placeholders(&cluster);
             let mut fact_stmt = conn.prepare(&format!(
                 "SELECT e.id, e.body FROM llm_wiki_entries e
-                 WHERE e.entity_id IN ({placeholders}) AND e.deleted_at IS NULL{forgotten_arm}
+                 WHERE e.entity_id IN ({placeholders}) AND e.deleted_at IS NULL{temporal_arms}
                  ORDER BY e.updated_at DESC LIMIT {MAX_FACTS_PER_CANDIDATE}"
             ))?;
             let facts = fact_stmt
@@ -2162,6 +2180,127 @@ mod tests {
         assert!(
             alpha.facts.iter().any(|f| f.id == "f_live"),
             "event-less fact must stay a candidate fact"
+        );
+    }
+
+    /// Spec §6.1 (lane 1, Task 10): a SUPERSEDED fact does not feed the
+    /// candidate-fact read — the temporal arms gate it before the synthesis
+    /// prompt can paraphrase it back into a new live row. A live fact on the
+    /// same entity still does.
+    #[test]
+    fn candidate_facts_exclude_superseded_fact() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "INSERT INTO curated_entities (id, name, entity_type, summary, created_at, updated_at)
+             VALUES ('ent-a', 'Alpha', 'concept', 'Summary text', 100, 100)",
+            [],
+        )
+        .unwrap();
+        let now = crate::wisdom_deposit::now_ms();
+        for (fact_id, body) in [
+            ("f_sup", "Superseded fact body"),
+            ("f_live", "Live fact body"),
+        ] {
+            conn.execute(
+                "INSERT INTO llm_wiki_entries (id, entity_id, title, body, tags, confidence, source_type, created_at, updated_at)
+                 VALUES (?1, 'ent-a', 'Fact', ?2, '[]', 'inferred', 'librarian_inferred', 100, 100)",
+                params![fact_id, body],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "UPDATE llm_wiki_entries SET superseded_by = 'f_live', superseded_at = ?1
+             WHERE id = 'f_sup'",
+            [now - 1_000],
+        )
+        .unwrap();
+
+        let ranked = load_candidate_entities(
+            &conn,
+            "/vault/immutable-source-files/repo.md",
+            &[ChunkRow {
+                id: 1,
+                entity_id: "tier_working::abc".into(),
+                text: "Alpha ".into(),
+                symbol_name: None,
+                start_line: 1,
+                end_line: 1,
+                tier: "user_doc".into(),
+                path: "/vault/immutable-source-files/repo.md".into(),
+            }],
+            None,
+            None,
+        )
+        .unwrap();
+        let alpha = ranked
+            .iter()
+            .find(|c| c.id == "ent-a")
+            .expect("Alpha must rank as a candidate");
+        assert!(
+            alpha.facts.iter().all(|f| f.id != "f_sup"),
+            "superseded fact reached the synthesis prompt"
+        );
+        assert!(
+            alpha.facts.iter().any(|f| f.id == "f_live"),
+            "live fact must stay a candidate fact"
+        );
+    }
+
+    /// Spec §6.1 (lane 1, Task 10): an EXPIRED fact (`valid_to` in the past)
+    /// does not feed the candidate-fact read either. A live fact on the same
+    /// entity still does.
+    #[test]
+    fn candidate_facts_exclude_expired_fact() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "INSERT INTO curated_entities (id, name, entity_type, summary, created_at, updated_at)
+             VALUES ('ent-a', 'Alpha', 'concept', 'Summary text', 100, 100)",
+            [],
+        )
+        .unwrap();
+        let now = crate::wisdom_deposit::now_ms();
+        for (fact_id, body) in [("f_exp", "Expired fact body"), ("f_live", "Live fact body")] {
+            conn.execute(
+                "INSERT INTO llm_wiki_entries (id, entity_id, title, body, tags, confidence, source_type, created_at, updated_at)
+                 VALUES (?1, 'ent-a', 'Fact', ?2, '[]', 'inferred', 'librarian_inferred', 100, 100)",
+                params![fact_id, body],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "UPDATE llm_wiki_entries SET valid_to = ?1 WHERE id = 'f_exp'",
+            [now - 1_000],
+        )
+        .unwrap();
+
+        let ranked = load_candidate_entities(
+            &conn,
+            "/vault/immutable-source-files/repo.md",
+            &[ChunkRow {
+                id: 1,
+                entity_id: "tier_working::abc".into(),
+                text: "Alpha ".into(),
+                symbol_name: None,
+                start_line: 1,
+                end_line: 1,
+                tier: "user_doc".into(),
+                path: "/vault/immutable-source-files/repo.md".into(),
+            }],
+            None,
+            None,
+        )
+        .unwrap();
+        let alpha = ranked
+            .iter()
+            .find(|c| c.id == "ent-a")
+            .expect("Alpha must rank as a candidate");
+        assert!(
+            alpha.facts.iter().all(|f| f.id != "f_exp"),
+            "expired fact reached the synthesis prompt"
+        );
+        assert!(
+            alpha.facts.iter().any(|f| f.id == "f_live"),
+            "live fact must stay a candidate fact"
         );
     }
 
