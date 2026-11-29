@@ -327,6 +327,7 @@ mod tests {
     /// One Rust string literal: the 1-based line it opens on and its text,
     /// whitespace-collapsed (so layout and rustfmt never change what a check
     /// sees).
+    #[derive(Clone)]
     struct Literal {
         line: usize,
         text: String,
@@ -1099,6 +1100,10 @@ mod tests {
 
     /// `(fn name, start line, end line inclusive)` for every `fn` item, a
     /// statement's whole window (push_str-built statements join here).
+    /// NOTE: a `const`, `static` or `impl` header sitting between two `fn`
+    /// items is absorbed into the PREVIOUS fn's window (the end is the next
+    /// `fn` with equal or lower indent). Harmless today — those items carry
+    /// no pinned statements — but worth knowing before trusting window ends.
     fn fn_windows(src: &str) -> Vec<(String, usize, usize)> {
         let lines: Vec<&str> = src.lines().collect();
         let mut starts: Vec<(String, usize, usize)> = Vec::new(); // name, line, indent
@@ -1162,6 +1167,9 @@ mod tests {
 
     /// Run the allowlist guard over `(rel path, source)` pairs. Returns one
     /// failure line per pin that disappeared or lost its arm token.
+    /// NOTE: this read-surface guard lives in `embed_scheme.rs` only to
+    /// reuse the helpers already here (`string_literals`, `test_module_line`,
+    /// `collect_rs_files`); nothing about embed-scheming is implied.
     fn allowlist_guard_failures(files: &[(String, String)]) -> Vec<String> {
         let mut failures = Vec::new();
         for pin in READ_SURFACE_PINS {
@@ -1184,7 +1192,7 @@ mod tests {
                 ));
                 continue;
             };
-            let Some((fname, s, e)) = fn_windows(content)
+            let Some((fname, _, e)) = fn_windows(content)
                 .into_iter()
                 .find(|(_, ws, we)| anchor.line >= *ws && anchor.line <= *we)
             else {
@@ -1194,9 +1202,35 @@ mod tests {
                 ));
                 continue;
             };
-            let window: String = lits
+            // Scope to the pinned STATEMENT (review M1/m1–m3): the anchor
+            // literal plus only its own `push_str(...)` continuation
+            // literals (the statement-join semantics of the first-attempt
+            // scanner, task-11-report.md). Sibling statements and unrelated
+            // literals in the same fn — log strings, decoy `{…arm…}`
+            // placeholders, another SELECT — must NOT satisfy the checks
+            // below; every SQL statement in this crate is otherwise a
+            // single literal (see `string_literals`).
+            let src_lines: Vec<&str> = content.lines().collect();
+            let mut window_lits = vec![anchor.clone()];
+            for lit in lits
                 .iter()
-                .filter(|l| l.line >= s && l.line <= e)
+                .skip_while(|l| l.line != anchor.line)
+                .skip(1)
+                .take_while(|l| l.line <= e)
+            {
+                // A continuation literal sits inside (or within a few lines
+                // of) a `push_str(` call for this same statement.
+                let start = lit.line.saturating_sub(3).max(1);
+                let is_push_str_cont = src_lines[start - 1..lit.line.min(src_lines.len())]
+                    .iter()
+                    .any(|l| l.contains("push_str("));
+                if !is_push_str_cont {
+                    break;
+                }
+                window_lits.push(lit.clone());
+            }
+            let window: String = window_lits
+                .iter()
                 .map(|l| l.text.as_str())
                 .collect::<Vec<_>>()
                 .join(" ");
@@ -1206,8 +1240,8 @@ mod tests {
                 && window.contains("WHERE");
             if !reads_surface {
                 failures.push(format!(
-                    "{} ({}): pinned statement's window no longer reads llm_wiki_entries with deleted_at IS NULL",
-                    pin.file, pin.fn_hint
+                    "{} ({}): pinned statement at line {} no longer reads llm_wiki_entries with deleted_at IS NULL",
+                    pin.file, pin.fn_hint, anchor.line
                 ));
                 continue;
             }
@@ -1220,8 +1254,8 @@ mod tests {
                 }
             } else {
                 failures.push(format!(
-                    "{} ({}): pinned read-surface statement LOST ITS ARM TOKEN — no {{placeholder}} with an `arm` `_`-segment in fn `{fname}`'s window",
-                    pin.file, pin.fn_hint
+                    "{} ({}): pinned read-surface statement at line {} LOST ITS ARM TOKEN — no {{placeholder}} with an `arm` `_`-segment in the statement",
+                    pin.file, pin.fn_hint, anchor.line
                 ));
             }
         }
@@ -1262,6 +1296,88 @@ mod tests {
                 .iter()
                 .any(|f| f.contains("LOST ITS ARM TOKEN") && f.contains("get_entity_connections")),
             "guard did not catch the arm-loss fixture: {failures:?}"
+        );
+    }
+
+    #[test]
+    fn qg1_guard_catches_one_statement_losing_its_arm_among_two_in_a_fn() {
+        // RED-honesty fixture (review M1/m1/m2, test-local only): a fn with
+        // TWO pinned statements — the first keeps `{arm}`, the second loses
+        // it, and an unrelated log string in between carries a decoy
+        // `{forgotten_arm}` placeholder. The guard must fail the SECOND
+        // statement (by needle + line), and must NOT be satisfied by the
+        // sibling's arm or the decoy placeholder.
+        let fixture = r#"
+            fn dispatch_curated_get_wiki_entry_at() -> String {
+                let a = format!(
+                    "SELECT e.body, 0 AS position FROM llm_wiki_entries e
+                     WHERE e.deleted_at IS NULL AND (e.entity_id = ?1 OR e.id = ?1){arm}"
+                );
+                eprintln!("arm sweep done: {forgotten_arm}");
+                let b = format!(
+                    "SELECT e.body, 0 AS position FROM llm_wiki_entries e
+                     WHERE e.deleted_at IS NULL
+                       AND (e.title LIKE '%' || ?1 || '%'
+                            OR e.tags LIKE '%' || ?1 || '%')
+                     ORDER BY e.updated_at"
+                );
+                format!("{a}{b}")
+            }
+        "#;
+        let files = vec![("tool_dispatch.rs".to_string(), fixture.to_string())];
+        let failures = allowlist_guard_failures(&files);
+        // Statement B is the one that lost its arm: its literal starts on the
+        // line right after `let b = format!(`.
+        let b_line = fixture
+            .lines()
+            .position(|l| l.contains("let b = format!("))
+            .unwrap()
+            + 2;
+        let arm_loss = failures.iter().find(|f| f.contains("LOST ITS ARM TOKEN"));
+        assert!(
+            arm_loss.is_some_and(|f| {
+                f.contains("dispatch_curated_get_wiki_entry_at") && f.contains(&format!("at line {b_line}"))
+            }),
+            "guard did not catch the ONE statement that lost its arm (sibling arm and decoy placeholder must not satisfy it): {failures:?}"
+        );
+    }
+
+    #[test]
+    fn qg1_guard_catches_a_statement_losing_deleted_at_null_while_sibling_keeps_it() {
+        // RED-honesty fixture (review m3, test-local only): a fn with TWO
+        // pinned statements — the sibling keeps `deleted_at IS NULL`, but the
+        // pinned statement drops it (arm kept). The guard must fail THAT
+        // statement, not be satisfied by the sibling's predicate.
+        let fixture = r#"
+            fn wiki_entry_sql_at() -> String {
+                let a = format!(
+                    "SELECT e.body, 0 AS position FROM llm_wiki_entries e
+                     WHERE e.deleted_at IS NULL AND e.entity_id = ?1{arms_sql}"
+                );
+                let b = format!(
+                    "SELECT e.body, 0 AS position FROM llm_wiki_entries e
+                     WHERE e.entity_id = ?1 AND (e.tags LIKE '%' || ?1 || '%'){arms_sql}"
+                );
+                format!("{a}{b}")
+            }
+        "#;
+        let files = vec![("tools/queries.rs".to_string(), fixture.to_string())];
+        let failures = allowlist_guard_failures(&files);
+        // Statement B is the one that lost `deleted_at IS NULL`: its literal
+        // starts on the line right after `let b = format!(`.
+        let b_line = fixture
+            .lines()
+            .position(|l| l.contains("let b = format!("))
+            .unwrap()
+            + 2;
+        let surface = failures
+            .iter()
+            .find(|f| f.contains("no longer reads llm_wiki_entries"));
+        assert!(
+            surface.is_some_and(|f| {
+                f.contains("wiki_entry_sql_at") && f.contains(&format!("at line {b_line}"))
+            }),
+            "guard did not catch the statement that lost deleted_at IS NULL (sibling predicate must not satisfy it): {failures:?}"
         );
     }
 
