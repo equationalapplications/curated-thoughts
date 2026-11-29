@@ -667,28 +667,115 @@ fn entity_lookup(conn: &Connection, chunk_id: i64) -> String {
 // ---------------------------------------------------------------------------
 
 /// SQL for the MCP sidecar's `curated_get_wiki_entry`: lookup by entity id
-/// (`by_entity = true`) or by topic LIKE. Single `?1` parameter.
+/// (`by_entity = true`) or by topic LIKE. Single `?1` parameter (plus `:now`
+/// when the shared temporal arms need it — see [`wiki_entry_sql_at`]).
 pub fn wiki_entry_sql(conn: &Connection, by_entity: bool) -> Result<String> {
-    // Issue #378 ruling #1: shared forgotten arm (aliases `e.`), fail-closed.
-    let forgotten_arm = tauri_app_lib::wisdom_match::entry_not_forgotten_arm(conn)?;
-    Ok(if by_entity {
+    wiki_entry_sql_at(conn, by_entity, crate::cmds::now_ms()).map(|(sql, _)| sql)
+}
+
+/// Clock-injectable core of [`wiki_entry_sql`] (model:
+/// `rank_wiki_entries_at`): `now_ms` (epoch ms) drives the superseded and
+/// `valid_to` arms so tests control it. Returns the SQL plus whether the
+/// shared temporal arms reference `:now`.
+///
+/// Binding rule (spec §5.2): the shared temporal arms (superseded, valid_to,
+/// forgotten — via `entry_recall_arms`) interpolate `:now`, and `:now`
+/// follows `?1`, so it is parameter 2 — positional binding `[topic, now]`;
+/// bind `:now` by index ONLY when `needs_now` (rusqlite rejects an unused
+/// named parameter).
+pub fn wiki_entry_sql_at(
+    conn: &Connection,
+    by_entity: bool,
+    _now_ms: i64,
+) -> Result<(String, bool)> {
+    // Lane 1 Task 5: interpolate the shared temporal arms so superseded and
+    // expired facts hide (the forgotten arm already hid). The SQL body stays
+    // SEPARATE from the app copy and keeps its existing difference: this
+    // sidecar copy matches `e.entity_id = ?1` only. `?1` must appear in the
+    // text BEFORE `:now` (the arms sit after the LIKE group): SQLite assigns
+    // a named parameter the next index in order of first appearance, so a
+    // leading `:now` would collide with `?1` at index 1.
+    let arms = tauri_app_lib::wisdom_match::entry_recall_arms(conn)?;
+    let arms_sql = arms.sql;
+    let arms_sql_needs = arms.needs_now;
+    let sql = if by_entity {
         format!(
-            "SELECT e.body, 0 AS position, COALESCE(e.source_ref,''), NULL, NULL
+            "SELECT e.body, 0 AS position, COALESCE(e.source_ref,''), NULL, NULL,
+                    e.id, e.confidence, e.updated_at
              FROM llm_wiki_entries e
-             WHERE e.deleted_at IS NULL AND e.entity_id = ?1{forgotten_arm}
+             WHERE e.deleted_at IS NULL AND e.entity_id = ?1{arms_sql}
              ORDER BY e.updated_at"
         )
     } else {
         format!(
-            "SELECT e.body, 0 AS position, COALESCE(e.source_ref,''), NULL, NULL
+            "SELECT e.body, 0 AS position, COALESCE(e.source_ref,''), NULL, NULL,
+                    e.id, e.confidence, e.updated_at
              FROM llm_wiki_entries e
-             WHERE e.deleted_at IS NULL{forgotten_arm}
+             WHERE e.deleted_at IS NULL
                AND (e.title LIKE '%' || ?1 || '%'
                     OR e.body LIKE '%' || ?1 || '%'
-                    OR e.tags LIKE '%' || ?1 || '%')
-             ORDER BY e.confidence DESC, e.updated_at"
+                    OR e.tags LIKE '%' || ?1 || '%'){arms_sql}
+             ORDER BY e.updated_at"
         )
-    })
+    };
+    Ok((sql, arms_sql_needs))
+}
+
+/// One `curated_get_wiki_entry` row as the sidecar handler reads it.
+pub struct WikiEntryRow {
+    pub text: String,
+    pub position: usize,
+    pub doc_path: String,
+    pub start_line: Option<u32>,
+    pub end_line: Option<u32>,
+    pub id: String,
+    pub confidence: Option<String>,
+    pub updated_at: i64,
+}
+
+/// Clock-injectable rows for the sidecar's `curated_get_wiki_entry`: builds
+/// [`wiki_entry_sql_at`], binds `[arg, now]` per the binding rule there, and
+/// on the topic query applies the Q-G2 order (spec §5.7):
+/// `confidence_ordinal` desc, then `updated_at` asc, then `id` asc. SQL
+/// cannot call `confidence_ordinal`, so `e.confidence` is selected and the
+/// sort happens here in Rust. The entity query keeps `ORDER BY e.updated_at`.
+pub fn wiki_entry_rows_at(
+    conn: &Connection,
+    by_entity: bool,
+    arg: &str,
+    now_ms: i64,
+) -> Result<Vec<WikiEntryRow>> {
+    let (sql, needs_now) = wiki_entry_sql_at(conn, by_entity, now_ms)?;
+    let mut stmt = conn.prepare(&sql)?;
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<WikiEntryRow> {
+        Ok(WikiEntryRow {
+            text: row.get(0)?,
+            position: row.get(1)?,
+            doc_path: row.get(2)?,
+            start_line: row.get(3)?,
+            end_line: row.get(4)?,
+            id: row.get(5)?,
+            confidence: row.get(6)?,
+            updated_at: coerce_updated_at(row.get::<_, Option<rusqlite::types::Value>>(7)?),
+        })
+    };
+    let mut rows: Vec<WikiEntryRow> = if needs_now {
+        stmt.query_map(rusqlite::params![arg, now_ms], map_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    } else {
+        stmt.query_map([arg], map_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    if !by_entity {
+        use tauri_app_lib::wisdom_match::confidence_ordinal;
+        rows.sort_by(|a, b| {
+            confidence_ordinal(b.confidence.as_deref())
+                .cmp(&confidence_ordinal(a.confidence.as_deref()))
+                .then(a.updated_at.cmp(&b.updated_at))
+                .then(a.id.cmp(&b.id))
+        });
+    }
+    Ok(rows)
 }
 
 /// One wiki row as a JSON object (`ct wiki list --json`, eval-C2 gap).

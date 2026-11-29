@@ -739,46 +739,69 @@ pub async fn dispatch_curated_get_wiki_entry(
     ctx: &ToolDispatchContext,
     p: CuratedGetWikiEntryParams,
 ) -> Result<Value> {
+    dispatch_curated_get_wiki_entry_at(ctx, p, crate::wisdom_deposit::now_ms()).await
+}
+
+/// Clock-injectable core of [`dispatch_curated_get_wiki_entry`] (model:
+/// `rank_wiki_entries_at`): `now_ms` (epoch ms) drives the superseded and
+/// `valid_to` arms so tests control it.
+pub async fn dispatch_curated_get_wiki_entry_at(
+    ctx: &ToolDispatchContext,
+    p: CuratedGetWikiEntryParams,
+    now_ms: i64,
+) -> Result<Value> {
     let conn = ctx.conn.clone();
     let topic = p.topic.clone();
     let entity_id = p.entity_id.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<Value> {
         let conn_guard = lock_conn(&conn)?;
 
-        let arm = crate::wisdom_match::forgotten_entry_arm(
-            &crate::wisdom_match::temporal_columns_shape_only(&conn_guard)?,
-        );
-        let (sql, params): (String, Vec<Box<dyn rusqlite::ToSql>>) = if let Some(ref eid) = entity_id
-        {
+        // Lane 1 Task 5: interpolate the shared temporal arms (superseded,
+        // valid_to, forgotten) instead of the forgotten arm alone, so
+        // superseded and expired facts hide here too. Binding rule (spec
+        // §5.2): the arms interpolate `:now`, and `:now` follows `?1`, so it
+        // is parameter 2 — positional binding `[topic, now]`; bind `:now` by
+        // index ONLY when `needs_now` (rusqlite rejects an unused named
+        // parameter).
+        let t = crate::wisdom_match::temporal_columns_shape_only(&conn_guard)?;
+        let arm = crate::wisdom_match::temporal_arms_sql(&t);
+        let needs_now = t.needs_now();
+        let bind_now = |mut params: Vec<Box<dyn rusqlite::ToSql>>| {
+            if needs_now {
+                params.push(Box::new(now_ms));
+            }
+            params
+        };
+        let params: Vec<Box<dyn rusqlite::ToSql>>;
+        let sql = if let Some(ref eid) = entity_id {
             // The plan's precedence fixture passes the wiki ENTRY id ("w1")
             // as `entity_id`, so accept either the entity grouping id or the
             // per-entry id — entry ids are unique keys, so this only ever
             // widens the group with at most that one entry.
-            (
-                format!(
-                    "SELECT e.body, 0 AS position, COALESCE(e.source_ref,''), NULL, NULL
+            params = bind_now(vec![Box::new(eid.clone())]);
+            format!(
+                "SELECT e.body, 0 AS position, COALESCE(e.source_ref,''), NULL, NULL,
+                 e.id, e.confidence, e.updated_at
                  FROM llm_wiki_entries e
                  WHERE e.deleted_at IS NULL AND (e.entity_id = ?1 OR e.id = ?1){arm}
                  ORDER BY e.updated_at"
-                ),
-                vec![Box::new(eid.clone())],
             )
         } else if let Some(ref topic) = topic {
-            (
-                format!(
-                    "SELECT e.body, 0 AS position, COALESCE(e.source_ref,''), NULL, NULL
+            params = bind_now(vec![Box::new(topic.clone())]);
+            format!(
+                "SELECT e.body, 0 AS position, COALESCE(e.source_ref,''), NULL, NULL,
+                 e.id, e.confidence, e.updated_at
                  FROM llm_wiki_entries e
                  WHERE e.deleted_at IS NULL
                    AND (e.title LIKE '%' || ?1 || '%'
                         OR e.body LIKE '%' || ?1 || '%'
                         OR e.tags LIKE '%' || ?1 || '%'){arm}
-                 ORDER BY e.confidence DESC, e.updated_at"
-                ),
-                vec![Box::new(topic.clone())],
+                 ORDER BY e.updated_at"
             )
         } else {
             anyhow::bail!("must provide either topic or entity_id");
         };
+        let is_topic_query = entity_id.is_none() && topic.is_some();
 
         let mut stmt = conn_guard
             .prepare(&sql)
@@ -786,20 +809,40 @@ pub async fn dispatch_curated_get_wiki_entry(
         let rows = stmt
             .query_map(rusqlite::params_from_iter(params.iter()), |row| {
                 Ok((
-                    row.get::<_, String>(0)?,      // text
-                    row.get::<_, usize>(1)?,       // position
-                    row.get::<_, String>(2)?,      // doc_path
-                    row.get::<_, Option<u32>>(3)?, // start_line
-                    row.get::<_, Option<u32>>(4)?, // end_line
+                    row.get::<_, String>(0)?,         // text
+                    row.get::<_, usize>(1)?,          // position
+                    row.get::<_, String>(2)?,         // doc_path
+                    row.get::<_, Option<u32>>(3)?,    // start_line
+                    row.get::<_, Option<u32>>(4)?,    // end_line
+                    row.get::<_, String>(5)?,         // id
+                    row.get::<_, Option<String>>(6)?, // confidence (TEXT)
+                    coerce_updated_at(row.get(7)?),
                 ))
             })
-            .map_err(|e| anyhow::anyhow!("execute wiki entry query: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("execute wiki entry query: {e}"))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| anyhow::anyhow!("read wiki entry row: {e}"))?;
+        let mut rows = rows;
+        if is_topic_query {
+            // Q-G2 (spec §5.7): the topic query orders by `confidence_ordinal`
+            // desc, then `updated_at` asc, then `id` asc. SQL cannot call
+            // `confidence_ordinal`, so `e.confidence` is selected and the
+            // sort happens here in Rust. The entity query keeps
+            // `ORDER BY e.updated_at`.
+            use crate::wisdom_match::confidence_ordinal;
+            rows.sort_by(|a, b| {
+                confidence_ordinal(b.6.as_deref())
+                    .cmp(&confidence_ordinal(a.6.as_deref()))
+                    .then(a.7.cmp(&b.7))
+                    .then(a.5.cmp(&b.5))
+            });
+        }
 
         let mut full_text = String::new();
         let mut chunks = Vec::new();
         for row in rows {
-            let (text, position, doc_path, start_line, end_line) =
-                row.map_err(|e| anyhow::anyhow!("read wiki entry row: {e}"))?;
+            let (text, position, doc_path, start_line, end_line, _id, _confidence, _updated_at) =
+                row;
             full_text.push_str(&text);
             full_text.push('\n');
             chunks.push(serde_json::json!({
@@ -2692,6 +2735,171 @@ mod curated_memory_tests {
             .as_str()
             .unwrap()
             .contains("immutable documents"));
+    }
+
+    /// Task 5 get-entry fixture: full-shape brain, rows sharing body marker
+    /// `zebra` so the topic LIKE matches them all.
+    fn get_entry_seed(conn: &Connection, id: &str, confidence: &str, updated_at: i64) {
+        conn.execute(
+            "INSERT INTO llm_wiki_entries
+               (id, entity_id, title, body, tags, confidence, source_type,
+                created_at, updated_at)
+             VALUES (?1, 'ent', ?2, ?3, '[]', ?4, 'librarian_inferred', 100, ?5)",
+            rusqlite::params![
+                id,
+                format!("Title {id}"),
+                format!("zebra {id}"),
+                confidence,
+                updated_at
+            ],
+        )
+        .unwrap();
+    }
+
+    fn get_entry_chunk_texts(v: &Value) -> Vec<String> {
+        v["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["text"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    async fn get_entry_topic(ctx: &ToolDispatchContext, now_ms: i64) -> Value {
+        dispatch_curated_get_wiki_entry_at(
+            ctx,
+            CuratedGetWikiEntryParams {
+                topic: Some("zebra".into()),
+                entity_id: None,
+            },
+            now_ms,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Task 5 (spec §5.2): the app copy of `curated_get_wiki_entry` hides
+    /// superseded, expired and forgotten facts and keeps the live row.
+    #[tokio::test]
+    async fn get_entry_hides_superseded_expired_forgotten() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        for id in ["sup", "exp", "gone", "live"] {
+            get_entry_seed(&conn, id, "inferred", 100);
+        }
+        conn.execute(
+            "UPDATE llm_wiki_entries SET superseded_by='x', superseded_at=500 WHERE id='sup'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET valid_to=500 WHERE id='exp'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO llm_wiki_events
+               (id, entity_id, event_type, summary, related_entry_id, created_at, forgotten_at)
+             VALUES ('ev', 'ent', 'synthesized', 's', 'gone', 100, 900)",
+            [],
+        )
+        .unwrap();
+        let ctx = test_ctx(conn, dir.path());
+        let v = get_entry_topic(&ctx, 1_000).await;
+        let texts = get_entry_chunk_texts(&v);
+        assert!(!texts.iter().any(|t| t.contains("zebra sup")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("zebra exp")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("zebra gone")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("zebra live")), "{texts:?}");
+
+        // The entity lookup (S1b: entity_id OR id) honors the same arms.
+        let ctx2 = test_ctx(crate::db::connection::open_in_memory().unwrap(), dir.path());
+        {
+            let guard = ctx2.conn.clone();
+            let conn2 = guard.lock().unwrap();
+            for id in ["sup2", "live2"] {
+                get_entry_seed(&conn2, id, "inferred", 100);
+            }
+            conn2.execute(
+                "UPDATE llm_wiki_entries SET superseded_by='x', superseded_at=500 WHERE id='sup2'",
+                [],
+            )
+            .unwrap();
+        }
+        let v = dispatch_curated_get_wiki_entry_at(
+            &ctx2,
+            CuratedGetWikiEntryParams {
+                topic: None,
+                entity_id: Some("ent".into()),
+            },
+            1_000,
+        )
+        .await
+        .unwrap();
+        let texts = get_entry_chunk_texts(&v);
+        assert!(!texts.iter().any(|t| t.contains("zebra sup2")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("zebra live2")), "{texts:?}");
+    }
+
+    /// Task 5 degraded shape: no `superseded_by`, no `valid_to`, no events
+    /// `forgotten_at` — `:now` is not referenced, so only the topic is bound,
+    /// and rows still return.
+    #[tokio::test]
+    async fn get_entry_degraded_shape_still_returns_rows() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE llm_wiki_entries (
+               id TEXT PRIMARY KEY, entity_id TEXT, title TEXT, body TEXT,
+               tags TEXT, confidence TEXT, source_ref TEXT, updated_at INTEGER,
+               deleted_at INTEGER);
+             CREATE TABLE llm_wiki_events (id TEXT PRIMARY KEY, related_entry_id TEXT);
+             INSERT INTO llm_wiki_entries
+               (id, entity_id, title, body, tags, confidence, source_ref, updated_at, deleted_at)
+             VALUES ('d1', 'ent', 'Title d1', 'zebra d1', '[]', 'inferred', '', 100, NULL);",
+        )
+        .unwrap();
+        let ctx = test_ctx(conn, dir.path());
+        let v = get_entry_topic(&ctx, 1_000).await;
+        assert_eq!(get_entry_chunk_texts(&v), vec!["zebra d1".to_string()]);
+    }
+
+    /// Task 5 (spec §5.7, Q-G2): the topic query orders by
+    /// `confidence_ordinal` desc, then `updated_at` asc, then `id` asc.
+    /// Distinct `updated_at` values run opposite to the ordinal so only the
+    /// ordinal can produce the expected sequence; the tie case is decided by
+    /// `id` ascending.
+    #[tokio::test]
+    async fn get_entry_topic_orders_by_confidence_ordinal_then_updated_at_then_id() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        get_entry_seed(&conn, "con", "confirmed", 100);
+        get_entry_seed(&conn, "cer", "certain", 200);
+        get_entry_seed(&conn, "ver", "verified", 300);
+        get_entry_seed(&conn, "inf", "inferred", 400);
+        let ctx = test_ctx(conn, dir.path());
+        let texts = get_entry_chunk_texts(&get_entry_topic(&ctx, 1_000).await);
+        let ids: Vec<&str> = texts
+            .iter()
+            .map(|t| t.trim_start_matches("zebra "))
+            .collect();
+        assert_eq!(ids, vec!["con", "cer", "ver", "inf"]);
+    }
+
+    #[tokio::test]
+    async fn get_entry_topic_tie_breaks_by_id_ascending() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        for id in ["k", "a", "m"] {
+            get_entry_seed(&conn, id, "confirmed", 100);
+        }
+        let ctx = test_ctx(conn, dir.path());
+        let texts = get_entry_chunk_texts(&get_entry_topic(&ctx, 1_000).await);
+        let ids: Vec<&str> = texts
+            .iter()
+            .map(|t| t.trim_start_matches("zebra "))
+            .collect();
+        assert_eq!(ids, vec!["a", "k", "m"]);
     }
 
     #[tokio::test]

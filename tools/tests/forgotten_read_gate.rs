@@ -5,7 +5,7 @@
 mod common;
 
 use common::{brain_db, seed_fact, with_seeded_brain};
-use curated_thoughts_tools::queries::{rank_wiki_entries, wiki_entry_sql, wiki_rows};
+use curated_thoughts_tools::queries::{rank_wiki_entries, wiki_entry_sql_at, wiki_rows};
 
 fn event(id: &str, entry: &str, forgotten_at: Option<i64>) {
     brain_db()
@@ -20,12 +20,20 @@ fn event(id: &str, entry: &str, forgotten_at: Option<i64>) {
 
 fn mcp_bodies(by_entity: bool, arg: &str) -> Vec<String> {
     let conn = brain_db();
-    let sql = wiki_entry_sql(&conn, by_entity).unwrap();
+    // Task 5 coordination (plan §Task 5): the shared temporal arms add `:now`
+    // as parameter 2 after `?1`, so the body bind grows to `[arg, now]` —
+    // bound by index only when `needs_now`. The `wiki_rows` mode arg stays
+    // for Task 6.
+    let now = 1_000;
+    let (sql, needs_now) = wiki_entry_sql_at(&conn, by_entity, now).unwrap();
     let mut stmt = conn.prepare(&sql).unwrap();
-    stmt.query_map([arg], |r| r.get::<_, String>(0))
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap()
+    let get = |r: &rusqlite::Row<'_>| r.get::<_, String>(0);
+    let rows = if needs_now {
+        stmt.query_map(rusqlite::params![arg, now], get).unwrap()
+    } else {
+        stmt.query_map([arg], get).unwrap()
+    };
+    rows.collect::<Result<Vec<_>, _>>().unwrap()
 }
 
 #[test]
