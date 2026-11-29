@@ -57,6 +57,11 @@ pub struct WisdomDepositParams {
     /// to `hub_reason: "absent"` BEFORE the resolver runs (tier-3 r1 n1).
     #[serde(default)]
     pub repo_path: Option<String>,
+    /// Optional statement kind (deposit-kind-guidance spec §A.1). Must be in
+    /// [`crate::wisdom_match::KIND_VOCAB`] or the deposit fails at the door;
+    /// absent means untyped.
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -186,19 +191,25 @@ fn render_deposit_file(
     tags: &[String],
     attribution: Option<&DepositAttribution>,
     hub: Option<&str>,
+    kind: Option<&str>,
 ) -> String {
     let title = flatten_line(title);
     let mut out = String::new();
     // Frontmatter rides FIRST (D4): the deposit file itself is the
-    // authoritative carrier, downstream copies inherit it. NO attribution AND
-    // NO hub → no frontmatter at all, byte-identical to the pre-attribution
-    // render (pinned by test). When present, attribution lines come FIRST and
+    // authoritative carrier, downstream copies inherit it. NO attribution,
+    // NO hub and NO kind → no frontmatter at all, byte-identical to the
+    // pre-attribution
+    // render (pinned by test). When present, the kind line comes FIRST,
+    // attribution lines next and
     // `hub:` is LAST in the ONE leading block (§6.8.4: both Librarian legs
     // read the hub through the file). The speaker is line-flattened so a
     // newline cannot forge frontmatter lines; `source` is regex-validated at
     // argument validation; the hub id is the resolver's survivor output.
-    if attribution.is_some() || hub.is_some() {
+    if attribution.is_some() || hub.is_some() || kind.is_some() {
         out.push_str("---\n");
+        if let Some(k) = kind {
+            out.push_str(&format!("kind: {k}\n"));
+        }
         if let Some(a) = attribution {
             out.push_str(&format!("attributed_speaker: {}\n", flatten_line(&a.speaker)));
             out.push_str(&format!("attribution_kind: {}\n", a.kind.as_str()));
@@ -1014,6 +1025,17 @@ async fn deposit_inner(
     if p.title.trim().is_empty() || p.body.trim().is_empty() {
         bail!("title and body are required");
     }
+    // Door validation (deposit-kind-guidance spec §A.2): a kind outside
+    // KIND_VOCAB fails the deposit BEFORE any file exists. Absent = untyped.
+    if let Some(k) = &p.kind {
+        if !crate::wisdom_match::KIND_VOCAB.contains(&k.as_str()) {
+            bail!(
+                "invalid kind {:?} (must be one of: {})",
+                k,
+                crate::wisdom_match::KIND_VOCAB.join(", ")
+            );
+        }
+    }
     // Argument validation (spec rev 4.1 §1, rev 4 m8): attribution handles are
     // rendered into YAML frontmatter and parsed back, so free text is rejected
     // at the door — before any file is created.
@@ -1061,6 +1083,7 @@ async fn deposit_inner(
         p.tags.as_deref().unwrap_or(&[]),
         p.attribution.as_ref(),
         hub_id.as_deref(),
+        p.kind.as_deref(),
     );
     // The whole lane chain down to the deposit's parent must exist before
     // validation: safe_vault_path's MayCreate canonicalizes the parent and
@@ -1557,6 +1580,7 @@ mod tests {
                     body: "Alpha v2 ships 2026-11-01 behind a flag.".into(),
                     tags: Some(vec!["alpha".into()]),
                     attribution: None,
+                    kind: None,
                 },
             )
             .await
@@ -1577,6 +1601,7 @@ mod tests {
                     body: "y".into(),
                     tags: None,
                     attribution: None,
+                    kind: None,
                 },
             )
             .await
@@ -1601,6 +1626,7 @@ mod tests {
                     body: "y".into(),
                     tags: None,
                     attribution: None,
+                    kind: None,
                 },
             )
             .await
@@ -1630,6 +1656,7 @@ mod tests {
                     body: "body".into(),
                     tags: None,
                     attribution: None,
+                    kind: None,
                 },
             )
             .await
@@ -1755,6 +1782,7 @@ mod tests {
                         body: "b".into(),
                         tags: None,
                         attribution: None,
+                        kind: None,
                     },
                 )
                 .await
@@ -1770,6 +1798,7 @@ mod tests {
                     body: "b".into(),
                     tags: None,
                     attribution: None,
+                    kind: None,
                 },
             )
             .await
@@ -1795,6 +1824,7 @@ mod tests {
                     body: "Beta is written in Rust.".into(),
                     tags: None,
                     attribution: None,
+                    kind: None,
                 },
             )
             .await
@@ -2029,6 +2059,7 @@ mod tests {
                     body: "b".into(),
                     tags: None,
                     attribution: None,
+                    kind: None,
                 },
             )
             .await
@@ -2065,6 +2096,7 @@ mod tests {
             "Alpha ships v2\n\n# Unrelated heading",
             "body",
             &["tag\nwith newline".to_string()],
+            None,
             None,
             None,
         );
@@ -2382,6 +2414,7 @@ mod tests {
                     body: "Nested deposits land in fresh topic dirs.".into(),
                     tags: None,
                     attribution: None,
+                    kind: None,
                 },
             )
             .await
@@ -2409,6 +2442,7 @@ mod tests {
                     body: "b".into(),
                     tags: None,
                     attribution: None,
+                    kind: None,
                 },
             )
             .await
@@ -2498,6 +2532,7 @@ mod tests {
                     body: "b".into(),
                     tags: None,
                     attribution: None,
+                    kind: None,
                 },
             )
             .await
@@ -2542,6 +2577,7 @@ mod tests {
                     body: "b".into(),
                     tags: None,
                     attribution: None,
+                    kind: None,
                 },
             )
             .await
@@ -2615,6 +2651,7 @@ mod tests {
             &["alpha".to_string()],
             attribution,
             None,
+            None,
         )
     }
 
@@ -2627,6 +2664,7 @@ mod tests {
             &[],
             None,
             Some("hub-a"),
+            None,
         )
         .starts_with("---\nhub: hub-a\n---\n"));
         // attribution + hub: attribution lines FIRST, hub LAST, ONE block.
@@ -2641,11 +2679,86 @@ mod tests {
             &[],
             Some(&a),
             Some("hub-a"),
+            None,
         );
         assert_eq!(
             md,
             "---\nattributed_speaker: kurt\nattribution_kind: restated_at_direction\nattribution_source: discord:123\nhub: hub-a\n---\n# Test title\n\nBeta is written in Rust.\n",
             "attribution first, hub LAST in one leading block"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Task 1 (deposit-kind-guidance spec §A): deposit carries `kind`.
+    // ------------------------------------------------------------------
+
+    /// Each valid kind renders `kind: <value>` in the leading frontmatter
+    /// block; the vocabulary is [`crate::wisdom_match::KIND_VOCAB`].
+    #[test]
+    fn kind_renders_in_frontmatter_for_each_valid_kind() {
+        for kind in crate::wisdom_match::KIND_VOCAB {
+            let md = render_deposit_file(
+                "Test title",
+                "Beta is written in Rust.",
+                &[],
+                None,
+                None,
+                Some(kind),
+            );
+            assert!(
+                md.starts_with(&format!("---\nkind: {kind}\n---\n")),
+                "kind: {kind} must open the frontmatter block, got:\n{md}"
+            );
+        }
+    }
+
+    /// A kind outside [`crate::wisdom_match::KIND_VOCAB`] fails the deposit
+    /// at the door — before any file exists.
+    #[test]
+    fn invalid_kind_is_refused_before_any_file_exists() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dir.path().to_owned();
+        let dir_for_env = dir.clone();
+        with_brain(&dir_for_env, || async move {
+            let ctx = wisdom_ctx(&dir);
+            let err = dispatch_wisdom_deposit(
+                &ctx,
+                WisdomDepositParams {
+                    repo_path: None,
+                    path: "immutable-source-files/agents/bad-kind.md".into(),
+                    title: "x".into(),
+                    body: "y".into(),
+                    tags: None,
+                    attribution: None,
+                    kind: Some("book".into()),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("kind"), "got: {err}");
+            let refused_path = dir.join("immutable-source-files/agents/bad-kind.md");
+            assert!(
+                !refused_path.exists(),
+                "no file may exist after a refused deposit"
+            );
+        });
+    }
+
+    /// Legacy byte-identity: no attribution, no hub AND no kind renders
+    /// byte-identically to the pre-kind renderer.
+    #[test]
+    fn unkinded_unattributed_unhubbed_deposit_renders_byte_identical() {
+        let md = render_deposit_file(
+            "Test title",
+            "Beta is written in Rust.",
+            &["alpha".to_string()],
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            md, "# Test title\n\n`alpha`\n\nBeta is written in Rust.\n",
+            "no kind, no attribution, no hub: byte-identical legacy render"
         );
     }
 
@@ -2696,6 +2809,7 @@ mod tests {
                         kind: AttributionKind::RestatedAtDirection,
                         source: "discord:1562137256498569278".into(),
                     }),
+                    kind: None,
                 },
             )
             .await
@@ -2799,6 +2913,7 @@ mod tests {
                         kind: AttributionKind::Verbatim,
                         source: "discord:123".into(),
                     }),
+                    kind: None,
                 },
             )
             .await
@@ -2876,6 +2991,7 @@ mod tests {
                     body: "The exporter ships with retry budgets disabled.".into(),
                     tags: None,
                     attribution: None,
+                    kind: None,
                 },
             )
             .await
@@ -2978,6 +3094,7 @@ mod tests {
                     body: "The exporter ships with retry budgets disabled.".into(),
                     tags: None,
                     attribution: None,
+                    kind: None,
                 },
             )
             .await
@@ -3057,6 +3174,7 @@ mod tests {
                     body: "The exporter ships with retry budgets disabled.".into(),
                     tags: None,
                     attribution: None,
+                    kind: None,
                 },
             )
             .await
@@ -3164,6 +3282,7 @@ mod tests {
                     body: "The exporter ships with retry budgets disabled.".into(),
                     tags: None,
                     attribution: None,
+                    kind: None,
                 },
             )
             .await
@@ -3255,6 +3374,7 @@ mod tests {
                     body: "The exporter ships with retry budgets disabled.".into(),
                     tags: None,
                     attribution: None,
+                    kind: None,
                 },
             )
             .await
@@ -3368,6 +3488,7 @@ mod tests {
                     body: "The exporter ships with retry budgets disabled.".into(),
                     tags: None,
                     attribution: None,
+                    kind: None,
                 },
             )
             .await
@@ -3382,6 +3503,7 @@ mod tests {
                     body: "No kick ran for this one.".into(),
                     tags: None,
                     attribution: None,
+                    kind: None,
                 },
             )
             .await
@@ -3810,6 +3932,7 @@ mod tests {
                     body: "Milk, eggs, coffee filters.".into(),
                     tags: None,
                     attribution: None,
+                    kind: None,
                 },
             )
             .await
@@ -3893,6 +4016,7 @@ mod tests {
                         kind: AttributionKind::Verbatim,
                         source: "discord:123".into(),
                     }),
+                    kind: None,
                 },
             )
             .await

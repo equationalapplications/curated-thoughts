@@ -156,6 +156,7 @@ fn deposit_params(path: &str, title: &str, body: &str) -> WisdomDepositParams {
         tags: Some(vec!["alpha".to_string()]),
         attribution: None,
         repo_path: None,
+        kind: None,
     }
 }
 
