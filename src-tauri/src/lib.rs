@@ -2992,7 +2992,7 @@ fn trim_vector_removal_backlog(conn: &rusqlite::Connection) -> Result<BacklogOut
     if external_in_use {
         let (count, oldest_enqueued_at, max_attempts): (i64, Option<i64>, i64) = tx
             .query_row(
-                "SELECT COUNT(*), MIN(enqueued_at), MAX(attempts)
+                "SELECT COUNT(*), MIN(enqueued_at), COALESCE(MAX(attempts), 0)
                      FROM llm_wiki_vector_removals WHERE confirmed_at IS NULL",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -6343,6 +6343,43 @@ mod maintenance_command_tests {
             )
             .unwrap();
         assert_eq!(remaining, 0, "the librarian prune still executed");
+    }
+
+    #[test]
+    fn valve_quiet_noop_when_in_use_with_zero_pending() {
+        // CodeRabbit PR #411 review (Minor, functional correctness): with
+        // the marker at exactly '1' and NO pending rows, MAX(attempts)
+        // aggregates to NULL — the warn branch must still return the quiet
+        // Noop, never a trim failure. Two cases: an empty ledger and a
+        // confirmed-only ledger.
+        let empty_conn = open_in_memory().unwrap();
+        set_external_index_marker(&empty_conn, "1");
+        assert_eq!(
+            trim_vector_removal_backlog(&empty_conn).unwrap(),
+            BacklogOutcome::Noop
+        );
+        assert_eq!(total_count(&empty_conn), 0);
+
+        let confirmed_conn = open_in_memory().unwrap();
+        set_external_index_marker(&confirmed_conn, "1");
+        insert_pending_ledger_rows_prefix(&confirmed_conn, "confonly", 300);
+        confirmed_conn
+            .execute(
+                "UPDATE llm_wiki_vector_removals
+                     SET confirmed_at = 1 WHERE fact_id LIKE 'confonly-%'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            trim_vector_removal_backlog(&confirmed_conn).unwrap(),
+            BacklogOutcome::Noop
+        );
+        assert_eq!(
+            pending_count(&confirmed_conn),
+            0,
+            "confirmed-only ledger stays untouched"
+        );
+        assert_eq!(total_count(&confirmed_conn), 300);
     }
 
     #[test]
