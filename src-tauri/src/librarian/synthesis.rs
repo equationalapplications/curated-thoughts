@@ -684,7 +684,9 @@ const SYNTHESIS_SYSTEM_PROMPT_BASE_SUMMARIZE: &str =
              - For updates/archives, target_id must be a fact_id from CANDIDATE ENTITIES.\n\
              - existing_id must be from CANDIDATE ENTITIES.\n\
              - In summarize mode: only summary_update — leave facts, edges, tasks as empty arrays.\n\
-             - Contradictions with existing facts: propose fact_update or fact_archive+fact_add with reasoning (not in summarize mode).";
+             - Contradictions with existing facts: propose fact_update or fact_archive+fact_add with reasoning (not in summarize mode).\n\
+             - Memory leaves out what a better record already holds, and points to that record.\n\
+             - Would an agent act differently knowing this?";
 
 const SYNTHESIS_SYSTEM_PROMPT_BASE_SYNTHESIZE: &str =
             "You are a knowledge librarian. Analyze the document and emit structured JSON proposals for facts, edges, tasks, and optional summary updates. \
@@ -700,7 +702,9 @@ const SYNTHESIS_SYSTEM_PROMPT_BASE_SYNTHESIZE: &str =
              - For fact update/archive, target_id must be a fact_id from CANDIDATE ENTITIES.\n\
              - existing_id must be from CANDIDATE ENTITIES.\n\
              - Edge endpoints: \"self\" = this proposal's target entity; new_name refs sibling proposals in the same run.\n\
-             - Do not modify ANCHOR TRUTH chunks; contradictions become fact_update or fact_archive proposals with reasoning.";
+             - Do not modify ANCHOR TRUTH chunks; contradictions become fact_update or fact_archive proposals with reasoning.\n\
+             - Memory leaves out what a better record already holds, and points to that record.\n\
+             - Would an agent act differently knowing this?";
 
 /// Build the synthesis system prompt for `mode`.
 ///
@@ -2111,6 +2115,114 @@ mod tests {
     use crate::db::proposals::{list_proposals, ProposalFilter};
     use crate::db::queries::{insert_chunk, upsert_document};
     use std::sync::atomic::Ordering;
+
+    // ---- Task 4 freeze: pre-rule golden prompt bases --------------------
+    // Byte-exact copies of the two prompt bases BEFORE the Task 4 leave-out
+    // rule was appended. These are the benchmark's old-prompts arm and must
+    // NEVER be regenerated after the rule lands.
+    const GOLDEN_PRE_RULE_SUMMARIZE: &str =
+            "You are a knowledge librarian. Analyze the document and emit structured JSON proposals for entity summary updates only. \
+             Output ONLY valid JSON matching the schema — no markdown fences, no commentary.\n\n\
+             Schema:\n\
+             {\"proposals\":[{\"target\":{\"existing_id\":\"...\"}|{\"new\":{\"name\":\"...\",\"type\":\"person|project|concept|...\"}},\
+             \"reasoning\":\"one paragraph why\",\"summary_update\":\"full replacement prose or null\",\"facts\":[],\"edges\":[],\"tasks\":[]}]}\n\n\
+             Rules:\n\
+             - Chunks are labeled [C1]..[Cn]; cite them in evidence arrays as \"C3\", \"C7\", etc.\n\
+             - For updates/archives, target_id must be a fact_id from CANDIDATE ENTITIES.\n\
+             - existing_id must be from CANDIDATE ENTITIES.\n\
+             - In summarize mode: only summary_update — leave facts, edges, tasks as empty arrays.\n\
+             - Contradictions with existing facts: propose fact_update or fact_archive+fact_add with reasoning (not in summarize mode).";
+
+    const GOLDEN_PRE_RULE_SYNTHESIZE: &str =
+            "You are a knowledge librarian. Analyze the document and emit structured JSON proposals for facts, edges, tasks, and optional summary updates. \
+             Output ONLY valid JSON matching the schema — no markdown fences, no commentary.\n\n\
+             Schema:\n\
+             {\"proposals\":[{\"target\":{\"existing_id\":\"...\"}|{\"new\":{\"name\":\"...\",\"type\":\"person|project|concept|...\"}},\
+             \"reasoning\":\"one paragraph why\",\"summary_update\":\"full replacement prose or null\",\
+             \"facts\":[{\"op\":\"add|update|archive\",\"target_id\":null,\"area\":\"area name copied exactly from the target hub's areas list (hub targets only; omit otherwise)\",\"body\":\"...\",\"tags\":[],\"confidence\":\"certain|inferred\",\"evidence\":[\"C3\"]}],\
+             \"edges\":[{\"source\":\"self\"|{\"existing_id\":\"...\"}|{\"new_name\":\"...\"},\"target\":\"self\"|{\"existing_id\":\"...\"}|{\"new_name\":\"...\"},\"edge_type\":\"...\"}],\
+             \"tasks\":[{\"description\":\"...\",\"evidence\":[\"C2\"]}]}]}\n\n\
+             Rules:\n\
+             - Chunks are labeled [C1]..[Cn]; cite them in evidence arrays.\n\
+             - For fact update/archive, target_id must be a fact_id from CANDIDATE ENTITIES.\n\
+             - existing_id must be from CANDIDATE ENTITIES.\n\
+             - Edge endpoints: \"self\" = this proposal's target entity; new_name refs sibling proposals in the same run.\n\
+             - Do not modify ANCHOR TRUTH chunks; contradictions become fact_update or fact_archive proposals with reasoning.";
+
+    /// The two lines the leave-out rule appends (spec §B, ruling #343/1:
+    /// unconditional in CT, both bases).
+    const RULE_LINE: &str =
+        "Memory leaves out what a better record already holds, and points to that record.";
+    const FILTER_QUESTION_LINE: &str = "Would an agent act differently knowing this?";
+
+    /// Exact bytes the rule adds: two new last bullets on the Rules list.
+    fn rule_suffix() -> String {
+        format!("\n- {}\n- {}", RULE_LINE, FILTER_QUESTION_LINE)
+    }
+
+    #[test]
+    fn golden_pre_rule_freeze_matches_live_summarize() {
+        // Golden is the PRE-rule base; live = golden + the two rule lines.
+        // The golden itself is never regenerated.
+        assert_eq!(
+            SYNTHESIS_SYSTEM_PROMPT_BASE_SUMMARIZE.strip_suffix(&rule_suffix()),
+            Some(GOLDEN_PRE_RULE_SUMMARIZE)
+        );
+    }
+
+    #[test]
+    fn golden_pre_rule_freeze_matches_live_synthesize() {
+        assert_eq!(
+            SYNTHESIS_SYSTEM_PROMPT_BASE_SYNTHESIZE.strip_suffix(&rule_suffix()),
+            Some(GOLDEN_PRE_RULE_SYNTHESIZE)
+        );
+    }
+
+    #[test]
+    fn leave_out_rule_sentence_in_synthesize_base() {
+        assert!(
+            SYNTHESIS_SYSTEM_PROMPT_BASE_SYNTHESIZE.contains(RULE_LINE),
+            "rule sentence must be present character-for-character in the SYNTHESIZE base"
+        );
+    }
+
+    #[test]
+    fn leave_out_rule_sentence_in_summarize_base() {
+        assert!(
+            SYNTHESIS_SYSTEM_PROMPT_BASE_SUMMARIZE.contains(RULE_LINE),
+            "rule sentence must be present character-for-character in the SUMMARIZE base"
+        );
+    }
+
+    #[test]
+    fn pre_rule_to_live_diff_is_exactly_the_two_rule_lines_summarize() {
+        let suffix = rule_suffix();
+        assert_eq!(
+            SYNTHESIS_SYSTEM_PROMPT_BASE_SUMMARIZE.len(),
+            GOLDEN_PRE_RULE_SUMMARIZE.len() + suffix.len(),
+            "live SUMMARIZE base must be golden plus exactly the two rule lines (byte count)"
+        );
+        assert_eq!(
+            SYNTHESIS_SYSTEM_PROMPT_BASE_SUMMARIZE,
+            format!("{}{}", GOLDEN_PRE_RULE_SUMMARIZE, suffix),
+            "live SUMMARIZE base must equal golden with exactly the two rule lines appended (nothing else moves)"
+        );
+    }
+
+    #[test]
+    fn pre_rule_to_live_diff_is_exactly_the_two_rule_lines_synthesize() {
+        let suffix = rule_suffix();
+        assert_eq!(
+            SYNTHESIS_SYSTEM_PROMPT_BASE_SYNTHESIZE.len(),
+            GOLDEN_PRE_RULE_SYNTHESIZE.len() + suffix.len(),
+            "live SYNTHESIZE base must be golden plus exactly the two rule lines (byte count)"
+        );
+        assert_eq!(
+            SYNTHESIS_SYSTEM_PROMPT_BASE_SYNTHESIZE,
+            format!("{}{}", GOLDEN_PRE_RULE_SYNTHESIZE, suffix),
+            "live SYNTHESIZE base must equal golden with exactly the two rule lines appended (nothing else moves)"
+        );
+    }
 
     struct MockCompleter {
         responses: Vec<String>,
