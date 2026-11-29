@@ -1,12 +1,15 @@
 # Spec: expo-llm-wiki 9.20.1 adoption + rustfmt CI gate
 
-Status: Reviewed — APPROVED 2026-11-28 (Kurt, Discord msg 1576402727355944971,
-ruling `1, 3`). Approved scope: the two commits in §3 (bump + ledger-valve
-port) land on this PR now. The tree-wide `cargo fmt` + CI `fmt --check`
-half is a fast-follow PR that starts right after lane PRs #406–#409 merge,
-and its format commit must add `.git-blame-ignore-revs` (owner ruling,
-same message; owner spec-cleanups folded 2026-11-29, Discord msg
-1576404300077203641). See §8 for the deferred scope.
+Status: Implemented (code complete on this PR, awaiting owner ready-flip
+and merge). Review trail: Tier-3 Opus plan review CONVERGED (2 cycles);
+owner spec review folded (Kurt, Discord msg 1576425446537699482; note
+review dates in this spec are UTC); CodeRabbit diff review Minor fixed
+(2003921); final Opus full-diff review APPROVE WITH NITS (0 MAJOR,
+0 MINOR; nits folded — this cleanup commit). The tree-wide
+`cargo fmt` + CI `fmt --check` half is a fast-follow PR that starts
+right after lane PRs #406–#409 merge, and its format commit must add
+`.git-blame-ignore-revs` — which lands as its own tiny commit right
+after the format commit (a commit cannot contain its own SHA). See §8.
 Owner: Kurt VanDusen / Hermes Agent (Tessera)
 Date: 2026-11-28
 Owner directive (Kurt, Discord 2026-11-28): adopt the latest expo-llm-wiki
