@@ -392,10 +392,14 @@ const RECALL_CHUNKS_SQL_BODY: &str = "
 /// The recall-chunk SQL base with the shared deposit-lane gate (spec §5.8,
 /// Q-D5) interpolated. Single source for BOTH crates: the tools sidecar
 /// bridges to this fn, so the gate text exists exactly once.
-pub fn recall_chunks_sql_base() -> String {
+pub fn recall_chunks_sql_base(conn: &rusqlite::Connection) -> String {
+    // Shape-adaptive deposit gate (CodeRabbit round-1 Major fold): the gate
+    // interpolates ONLY when the brain carries BOTH evidence tables; a
+    // legacy read-only brain (plain open, no migration) gets the pre-gate
+    // chunk SQL unchanged. See `search::deposit_lane_gate`.
     format!(
         "{RECALL_CHUNKS_SQL_BODY}{}",
-        crate::search::DEPOSIT_LANE_GATE
+        crate::search::deposit_lane_gate(conn)
     )
 }
 
@@ -722,7 +726,10 @@ pub async fn dispatch_curated_recall_context(
         // separate embeddings table.
         let code_sql = {
             crate::register_ct_functions(&conn_guard);
-            format!("{}{RECALL_CHUNKS_AST_FILTER}", recall_chunks_sql_base())
+            format!(
+                "{}{RECALL_CHUNKS_AST_FILTER}",
+                recall_chunks_sql_base(&conn_guard)
+            )
         };
         let code_chunks = code_rows_to_json(fetch_ranked_chunks(
             &conn_guard,
@@ -892,7 +899,10 @@ pub async fn dispatch_curated_search_code(
     let result = tokio::task::spawn_blocking(move || -> Result<Value> {
         let conn_guard = lock_conn(&conn)?;
         crate::register_ct_functions(&conn_guard);
-        let sql = format!("{}{RECALL_CHUNKS_AST_FILTER}", recall_chunks_sql_base());
+        let sql = format!(
+                "{}{RECALL_CHUNKS_AST_FILTER}",
+                recall_chunks_sql_base(&conn_guard)
+            );
 
         if let Some(ref sym) = p.symbol {
             let with_symbol = format!("{sql} AND c.symbol_name LIKE '%' || ?1 || '%'");
@@ -2531,6 +2541,61 @@ mod curated_memory_tests {
         );
     }
 
+    /// CodeRabbit round-1 fold (finding 4731900117): the S7 byte-identity
+    /// proof must also exercise the CORRECTION path — a superseded id with
+    /// a live replacement passed through `exclude` — so the correction
+    /// resolver + loader run inside the pinned surface. The exact output
+    /// bytes are pinned: the corrections pipeline is pre-existing,
+    /// lane-unchanged code, so these bytes equal the merge-base bytes for
+    /// this fixture (verified by exact string equality, same mechanism as
+    /// `message_mode_output_byte_identical`).
+    #[test]
+    fn message_mode_excluded_superseded_head_correction_bytes_pinned() {
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        let mut v = [0f32; 8];
+        v[0] = 1.0;
+        let blob: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (
+                id, entity_id, title, body, tags, confidence, source_type,
+                created_at, updated_at, embedding_blob, superseded_by,
+                superseded_at, valid_to
+             ) VALUES ('mm_old', 'ent_t', 'Old fact',
+                   'Old body.', '[]', 'inferred', 'librarian_inferred',
+                   100, 100, ?1, 'mm_head', 50, 50)",
+            rusqlite::params![blob],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (
+                id, entity_id, title, body, tags, confidence, source_type,
+                created_at, updated_at, embedding_blob
+             ) VALUES ('mm_head', 'ent_t2', 'Head fact',
+                   'Head body.', '[]', 'inferred', 'librarian_inferred',
+                   100, 100, ?1)",
+            rusqlite::params![blob],
+        )
+        .unwrap();
+        // The superseded TAIL is excluded; the live replacement (head) is
+        // exercised as a correction — resolver + loader, not entries.
+        let out = crate::wisdom_match::wisdom_match_with_floor(
+            &conn,
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "message-mode-pin",
+            crate::embed_scheme::Scheme::Raw,
+            Some(0.5),
+            5,
+            &["mm_old".to_string()],
+            1_761_050_400_000,
+        )
+        .unwrap();
+        let bytes = serde_json::to_string(&out).unwrap();
+        assert_eq!(
+            bytes, "{\"schema\":1,\"gate\":\"semantic-v1:message-mode-pin\",\"entries\":[],\"corrections\":[{\"id\":\"mm_head\",\"title\":\"Head fact\",\"text\":\"Head body.\",\"score\":null,\"supersedes\":[\"mm_old\"],\"provenance\":\"librarian_inferred\"}]}",
+            "excluded-superseded correction surface must stay byte-identical (merge-base pin)"
+        );
+    }
+
     /// Changed-output proof beside `message_mode_output_byte_identical`
     /// (spec 2026-11-28-read-surface-eligibility §6.2, owner-ruled Q-D6
     /// fixture proof for S7): on a brain WITH a forgotten correction head,
@@ -2549,8 +2614,8 @@ mod curated_memory_tests {
                 created_at, updated_at, embedding_blob, superseded_by,
                 superseded_at, valid_to
              ) VALUES ('mm_old', 'ent_t', 'Old fact',
-                   'Old body.', '[]', 'inferred', 'librarian_inferred',
-                   100, 100, ?1, 'mm_head', 50, 50)",
+                    'Old body.', '[]', 'inferred', 'librarian_inferred',
+                    100, 100, ?1, 'mm_head', 50, 50)",
             rusqlite::params![blob],
         )
         .unwrap();
@@ -2593,6 +2658,43 @@ mod curated_memory_tests {
         assert!(
             out.entries.iter().all(|e| e.id != "mm_head"),
             "the forgotten head stays off the entries surface"
+        );
+
+        // CodeRabbit round-1 fold (finding 4731900124): the stale-fact test
+        // must ALSO run a separate match WITH a floor both fixtures clear
+        // (0.5; the blob above scores 1.0) and NO excluded ids, so the
+        // entries surface is actually scanned — assert neither stale id
+        // (`mm_old` the superseded tail, `mm_head` the forgotten head)
+        // appears and a live control does.
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (
+                id, entity_id, title, body, tags, confidence, source_type,
+                created_at, updated_at, embedding_blob
+             ) VALUES ('mm_live', 'ent_t3', 'Live fact',
+                   'Live body.', '[]', 'inferred', 'librarian_inferred',
+                   100, 100, ?1)",
+            rusqlite::params![blob],
+        )
+        .unwrap();
+        let scanned = crate::wisdom_match::wisdom_match_with_floor(
+            &conn,
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "message-mode-pin",
+            crate::embed_scheme::Scheme::Raw,
+            Some(0.5),
+            5,
+            &[],
+            1_761_050_400_000,
+        )
+        .unwrap();
+        let scanned_ids: Vec<&str> = scanned.entries.iter().map(|e| e.id.as_str()).collect();
+        assert!(
+            !scanned_ids.contains(&"mm_old") && !scanned_ids.contains(&"mm_head"),
+            "neither stale id (superseded tail nor forgotten head) may appear when entries are scanned: {scanned_ids:?}"
+        );
+        assert!(
+            scanned_ids.contains(&"mm_live"),
+            "a live control must survive the scanned match: {scanned_ids:?}"
         );
     }
 
@@ -3345,7 +3447,10 @@ mod recall_deposit_gate_tests {
     /// Run the twin recall SQL (base + AST filter) and return the doc paths.
     fn twin_sql_paths(conn: &rusqlite::Connection) -> Vec<String> {
         crate::register_ct_functions(conn);
-        let sql = format!("{}{RECALL_CHUNKS_AST_FILTER}", recall_chunks_sql_base());
+        let sql = format!(
+            "{}{RECALL_CHUNKS_AST_FILTER}",
+            recall_chunks_sql_base(conn)
+        );
         let mut stmt = conn.prepare(&sql).expect("prepare twin sql");
         let mut rows = stmt.query([]).expect("query twin sql");
         let mut paths = Vec::new();

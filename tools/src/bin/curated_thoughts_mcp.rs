@@ -236,7 +236,10 @@ impl VaultMcpServer {
 
         // Code chunks: real chunker strategies (ast_*). Vectors live in the
         // separate embeddings table.
-        let code_sql = format!("{}{RECALL_CHUNKS_AST_FILTER}", recall_chunks_sql_base());
+        let code_sql = format!(
+            "{}{RECALL_CHUNKS_AST_FILTER}",
+            recall_chunks_sql_base(&conn)
+        );
         tauri_app_lib::register_ct_functions(&conn);
         let code_chunks = fetch_ranked(&conn, &code_sql, limit_code)?;
 
@@ -335,8 +338,11 @@ impl VaultMcpServer {
                 rmcp::ErrorData::internal_error("no embedding returned for query", None)
             })?;
 
-        let mut sql = format!("{}{RECALL_CHUNKS_AST_FILTER}", recall_chunks_sql_base());
         tauri_app_lib::register_ct_functions(&conn);
+        let mut sql = format!(
+            "{}{RECALL_CHUNKS_AST_FILTER}",
+            recall_chunks_sql_base(&conn)
+        );
 
         if let Some(ref sym) = symbol {
             sql.push_str(" AND c.symbol_name LIKE '%' || ?1 || '%'");

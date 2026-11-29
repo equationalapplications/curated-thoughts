@@ -19,9 +19,12 @@
 //!   with `Instant`; prints machine-parsable output (corpus counts are read
 //!   back from the db, not remembered from build).
 //!
-//! The controller runs the real before/after measurement campaign (Q-D7 owner
-//! bound: p95 < 250 ms AND <= 1.5x the pre-change measurement at SHA
-//! `9fd72467`); this binary only supplies the method. It never makes network
+//! The controller runs the real before/after measurement campaign (Q-D7
+//! owner bound, CodeRabbit round-1 fold 4731900128: the p95 < 250 ms
+//! ABSOLUTE floor is WAIVED — it was machine-relative and not meaningful
+//! across hosts; the ACCEPTED criterion is the RATIO: p95/p50 of the change
+//! <= 1.5x the pre-change measurement at SHA `9fd72467` on the same
+//! machine); this binary only supplies the method. It never makes network
 //! embed calls unless the real profile demands them in the controller's run.
 //!
 //! ```text
@@ -167,6 +170,16 @@ fn chunk_text(doc_i: usize, c: usize) -> String {
 }
 
 fn build(args: &Args) -> anyhow::Result<()> {
+    // CodeRabbit round-1 fold 4731900134: --build must refuse to open an
+    // EXISTING database — reopening a scratch db silently appends onto a
+    // stale corpus. The operator picks a NEW path or removes the old
+    // scratch db. (--measure may reopen; nothing here gates it.)
+    if args.db_path.exists() {
+        return Err(anyhow::anyhow!(
+            "--build refuses an existing database path: {} — pick a new path or remove the old scratch db",
+            args.db_path.display()
+        ));
+    }
     let paths = resolve_brain_paths();
     if let Some(parent) = args.db_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -268,6 +281,24 @@ fn build(args: &Args) -> anyhow::Result<()> {
         let _ = conn.execute_batch("ROLLBACK;");
         return Err(e);
     }
+    // CodeRabbit round-1 fold 4731900140: persist the embedding profile
+    // key + vector dimension WITH the corpus, so --measure can validate the
+    // profile it resolves against the one the vectors were built with
+    // (rejecting same-dimension different-profile mismatches too).
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS bench_corpus_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );",
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO bench_corpus_meta (key, value) VALUES ('embed_profile', ?1)",
+        rusqlite::params![gate_model_key(&profile, active_embed_stub().as_deref())],
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO bench_corpus_meta (key, value) VALUES ('embed_dims', ?1)",
+        rusqlite::params![dims.to_string()],
+    )?;
     conn.execute_batch("COMMIT;")?;
 
     let (_, chunk_count, embedding_count) = read_back_counts(conn)?;
@@ -326,6 +357,47 @@ fn measure(args: &Args) -> anyhow::Result<()> {
     let profile = resolve_profile(args.stub)?;
     let query_vec = embed_one_fixed(&profile)?;
     let dims = query_vec.len();
+
+    // CodeRabbit round-1 fold 4731900140: validate the resolved profile
+    // key + dimension against the metadata persisted at build time BEFORE
+    // any warmups — a mismatch (including same-dimension
+    // different-profile) would silently measure the wrong vectors.
+    // Matching runs — offline/stub against offline/stub, real against real
+    // — are allowed.
+    let meta_err = |what: &str, stored: &str| -> anyhow::Error {
+        anyhow::anyhow!(
+            "bench db profile mismatch ({what}): built with {stored}, measuring with              profile={} dims={dims} — rebuild the scratch db with the SAME profile              or point the profile config at the build-time profile",
+            gate_model_key(&profile, active_embed_stub().as_deref())
+        )
+    };
+    let stored_profile: String = conn
+        .query_row(
+            "SELECT value FROM bench_corpus_meta WHERE key = 'embed_profile'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "bench db has no embed_profile metadata (built by an older --build): {e} — rebuild"
+            )
+        })?;
+    if stored_profile != gate_model_key(&profile, active_embed_stub().as_deref()) {
+        return Err(meta_err("profile key", &stored_profile));
+    }
+    let stored_dims: String = conn
+        .query_row(
+            "SELECT value FROM bench_corpus_meta WHERE key = 'embed_dims'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "bench db has no embed_dims metadata (built by an older --build): {e} — rebuild"
+            )
+        })?;
+    if stored_dims != dims.to_string() {
+        return Err(meta_err("vector dimension", &stored_dims));
+    }
 
     // Corpus counts from the db, plus the live-fact count the gate joins on.
     let (fact_count, chunk_count, _embedding_count) = read_back_counts(conn)?;

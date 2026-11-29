@@ -55,7 +55,10 @@ fn recall_chunks_and_mcp_bin_sql_filter_aged_docs_on_fresh_connections() {
             {
                 let conn = rusqlite::Connection::open(&paths.db_path).unwrap();
                 tauri_app_lib::register_ct_functions(&conn);
-                let sql = format!("{}{RECALL_CHUNKS_AST_FILTER}", recall_chunks_sql_base());
+                let sql = format!(
+                    "{}{RECALL_CHUNKS_AST_FILTER}",
+                    recall_chunks_sql_base(&conn)
+                );
                 let qvec = [0.0f32; 8];
                 let rows = fetch_ranked_chunks(&conn, &sql, &[], &qvec, 10)
                     .expect("bin SQL: missing registration");

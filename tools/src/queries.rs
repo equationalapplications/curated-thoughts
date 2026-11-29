@@ -78,8 +78,8 @@ pub const RECALL_CHUNKS_AST_FILTER: &str = " AND c.strategy LIKE 'ast%'";
 /// The recall-chunk SQL base with the shared deposit-lane gate (spec §5.8)
 /// interpolated. Single source for BOTH crates: this bridges to the app
 /// crate's `recall_chunks_sql_base`, so the gate text exists exactly once.
-pub fn recall_chunks_sql_base() -> String {
-    tauri_app_lib::tool_dispatch::recall_chunks_sql_base()
+pub fn recall_chunks_sql_base(conn: &rusqlite::Connection) -> String {
+    tauri_app_lib::tool_dispatch::recall_chunks_sql_base(conn)
 }
 
 /// Hard neighbor cap shared with the MCP sidecar's graph tool.
@@ -377,7 +377,7 @@ pub fn recall_chunks(
     // sidecar bin sites; this library entry point needs it too for the
     // shared-query gate to hold).
     tauri_app_lib::register_ct_functions(conn);
-    let mut sql = recall_chunks_sql_base();
+    let mut sql = recall_chunks_sql_base(conn);
     if ast_only {
         sql.push_str(RECALL_CHUNKS_AST_FILTER);
     }
@@ -849,17 +849,30 @@ pub fn wiki_rows(conn: &Connection, mode: WikiRowsMode) -> Result<Vec<serde_json
     // half-migrated brain the arms emit no superseded arm and the label
     // must agree (finding 1). And the label fires only when supersession
     // is IN EFFECT: `superseded_by` set with `superseded_at` NULL or
-    // `<= :now` (finding 2). `:now` is bound whenever the superseded arm
-    // exists, which is exactly when this guard exists.
+    // `<= :now` (finding 2).
     let has_superseded_shape = has_superseded_by && has_superseded_at;
-    let superseded_in_effect =
-        "e.superseded_by IS NOT NULL AND (e.superseded_at IS NULL OR e.superseded_at <= :now)";
-    let (extra_cols, superseded_guard) = match (has_superseded_shape, has_valid_to) {
-        (true, true) => ("e.superseded_by, e.valid_to,", superseded_in_effect),
-        (true, false) => ("e.superseded_by, NULL,", superseded_in_effect),
-        (false, true) => ("NULL, e.valid_to,", "0"),
-        (false, false) => ("NULL, NULL,", "0"),
+    // CodeRabbit round-1 folds: (1) `superseded_by` is PROJECTED whenever
+    // its column exists — the two-column (`superseded_by` AND `superseded_at`)
+    // guard stays only for the STATE calculation, so a half-migrated brain
+    // still surfaces the `superseded_by` value it carries; (2) `:now` is
+    // bound whenever the EMITTED SQL references it — the CASE guard's
+    // `superseded_in_effect` text contains `:now` on `has_superseded_shape`
+    // even when `arms.needs_now` is false (a narrow read-only probe race:
+    // the arms were resolved from a shape probe that saw fewer columns than
+    // this fn's probes), and binding an unused named parameter is a
+    // rusqlite error, so the bind decision must read the final SQL.
+    let extra_cols = match (has_superseded_by, has_valid_to) {
+        (true, true) => "e.superseded_by, e.valid_to,",
+        (true, false) => "e.superseded_by, NULL,",
+        (false, true) => "NULL, e.valid_to,",
+        (false, false) => "NULL, NULL,",
     };
+    let superseded_guard = if has_superseded_shape {
+        "e.superseded_by IS NOT NULL AND (e.superseded_at IS NULL OR e.superseded_at <= :now)"
+    } else {
+        "0"
+    };
+    let sql_uses_now = arms.needs_now || has_superseded_shape;
     let mut stmt = conn.prepare(&format!(
         "SELECT e.id, e.entity_id, e.title, e.body, e.confidence, e.updated_at,
                 {extra_cols}
@@ -872,7 +885,7 @@ pub fn wiki_rows(conn: &Connection, mode: WikiRowsMode) -> Result<Vec<serde_json
          ORDER BY e.updated_at DESC",
         arms_sql = arms.sql,
     ))?;
-    let out: Vec<serde_json::Value> = if arms.needs_now {
+    let out: Vec<serde_json::Value> = if sql_uses_now {
         stmt.query_map(rusqlite::params![crate::cmds::now_ms()], |row| {
             map_wiki_row(row, has_superseded_by || has_valid_to)
         })?
@@ -1870,14 +1883,31 @@ mod tests {
         // Sanity: the SQL base + AST filter must concatenate cleanly into a
         // valid WHERE clause without overlap. The exact strings are part of
         // the contract with the MCP sidecar.
-        assert!(recall_chunks_sql_base().contains("WHERE d.status = 'indexed'"));
+        let conn = gated_scratch_conn();
+        assert!(recall_chunks_sql_base(&conn).contains("WHERE d.status = 'indexed'"));
         assert!(RECALL_CHUNKS_AST_FILTER.starts_with(" AND "));
         assert!(!RECALL_CHUNKS_AST_FILTER.contains("indexed"));
-        let joined = format!("{}{RECALL_CHUNKS_AST_FILTER}", recall_chunks_sql_base());
+        let joined = format!(
+            "{}{RECALL_CHUNKS_AST_FILTER}",
+            recall_chunks_sql_base(&conn)
+        );
         // 4 WHEREs since Task 8: the base WHERE plus the two age-fragment
         // subqueries, plus the deposit gate's evidence-join subquery
         // (spec §5.8).
         assert!(joined.matches("WHERE").count() == 4);
+    }
+
+    /// An in-memory conn carrying BOTH evidence tables, so the
+    /// shape-adaptive deposit gate interpolates (CodeRabbit round-1 Major
+    /// fold: without them the base emits the pre-gate SQL).
+    fn gated_scratch_conn() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE librarian_evidence (proposal_id TEXT, entry_id TEXT);
+             CREATE TABLE curated_proposal_sources (proposal_id TEXT, doc_id TEXT);",
+        )
+        .unwrap();
+        conn
     }
 
     #[test]
@@ -1885,12 +1915,13 @@ mod tests {
         // The working-memory-age predicate (spec 2026-11-13): both NULL
         // arms mandatory, `outcome = 'indexed'` only. The exact text is
         // part of the verbatim-twin contract with src-tauri's copy.
-        assert!(recall_chunks_sql_base().contains("ct_folder_age_days(d.path) IS NULL"));
-        assert!(recall_chunks_sql_base().contains(
+        let conn = gated_scratch_conn();
+        assert!(recall_chunks_sql_base(&conn).contains("ct_folder_age_days(d.path) IS NULL"));
+        assert!(recall_chunks_sql_base(&conn).contains(
             "(SELECT MIN(ir.run_at) FROM ingest_runs ir\n        WHERE ir.doc_id = c.doc_id AND ir.outcome = 'indexed') IS NULL"
         ));
-        assert!(recall_chunks_sql_base().contains("<= ct_folder_age_days(d.path)"));
-        assert!(recall_chunks_sql_base().contains("unixepoch()"));
+        assert!(recall_chunks_sql_base(&conn).contains("<= ct_folder_age_days(d.path)"));
+        assert!(recall_chunks_sql_base(&conn).contains("unixepoch()"));
     }
 
     #[test]

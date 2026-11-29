@@ -455,6 +455,13 @@ fn wiki_rows_history_half_migrated_shape_labels_expired_not_superseded() {
         history[0]["state"], "expired",
         "no superseded_at column: no superseded arm, so the label must be expired, not superseded"
     );
+    // CodeRabbit round-1 fold (projection decoupled from the state guard):
+    // `superseded_by` is still PROJECTED whenever its column exists, even
+    // though the two-column state guard keeps the label `expired`.
+    assert_eq!(
+        history[0]["superseded_by"], "x",
+        "half-migrated brain must still surface the superseded_by value it carries"
+    );
 }
 
 /// Finding 2: supersession that has not taken effect yet (`superseded_at`
@@ -734,11 +741,11 @@ fn recall_chunks_ast_leg_excludes_markdown_deposit_chunks() {
 /// prefix is folded in as a literal) and carries the deposit gate.
 #[test]
 fn recall_chunks_sql_base_carries_the_deposit_gate() {
+    let conn = tauri_app_lib::db::connection::open_in_memory().unwrap();
     let sql = format!(
         "{} AND 1=0",
-        curated_thoughts_tools::queries::recall_chunks_sql_base()
+        curated_thoughts_tools::queries::recall_chunks_sql_base(&conn)
     );
-    let conn = tauri_app_lib::db::connection::open_in_memory().unwrap();
     tauri_app_lib::register_ct_functions(&conn);
     assert_eq!(conn.prepare(&sql).unwrap().parameter_count(), 0);
     assert!(sql.contains("immutable-source-files/agents/"));

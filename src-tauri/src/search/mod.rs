@@ -152,13 +152,44 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 /// evidence join: `ps.doc_id = d.id` with the fact entry not archived
 /// (`e.deleted_at IS NULL`) — the evidence-join predicate wins per Q-D5; the
 /// `synth_hash`/`synth_at` watermark option is rejected.
-pub(crate) const DEPOSIT_LANE_GATE: &str = "
+///
+/// Path matching is CASE-SENSITIVE (CodeRabbit round-1 fold): SQLite `LIKE`
+/// is case-insensitive for ASCII, so an uppercase-prefix path would have
+/// been gated while `safe_path::is_deposit_path` (case-sensitive) keeps it.
+/// The gate therefore uses `GLOB` (case-sensitive) over the four shapes:
+/// prefix-start and segment-embedded, raw and backslash-normalized.
+///
+/// SHAPE-ADAPTIVE (controller ruling on the round-1 Major): the gate's
+/// evidence join references `librarian_evidence` and
+/// `curated_proposal_sources`, which a legacy read-only brain (opened plain
+/// by `retrieval::open_brain_readonly`, no migration) does not carry. Like
+/// the lane's established shape-adaptive pattern (`has_area`/`has_okf_type`
+/// probe columns), the gate probes TABLE existence the same way and is
+/// included only when BOTH tables exist; on their absence the caller emits
+/// the pre-gate chunk SQL unchanged.
+pub(crate) fn deposit_lane_gate(conn: &Connection) -> String {
+    let table_exists = |name: &str| -> bool {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [name],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    };
+    if !(table_exists("librarian_evidence") && table_exists("curated_proposal_sources")) {
+        return String::new();
+    }
+    DEPOSIT_LANE_GATE_BODY.to_string()
+}
+
+const DEPOSIT_LANE_GATE_BODY: &str = "
     AND (
       NOT (
-        d.path LIKE 'immutable-source-files/agents/%'
-     OR d.path LIKE '%/immutable-source-files/agents/%'
-     OR REPLACE(d.path, '\\', '/') LIKE 'immutable-source-files/agents/%'
-     OR REPLACE(d.path, '\\', '/') LIKE '%/immutable-source-files/agents/%'
+        d.path GLOB 'immutable-source-files/agents/*'
+     OR d.path GLOB '*/immutable-source-files/agents/*'
+     OR REPLACE(d.path, '\\', '/') GLOB 'immutable-source-files/agents/*'
+     OR REPLACE(d.path, '\\', '/') GLOB '*/immutable-source-files/agents/*'
       )
    OR EXISTS (
         SELECT 1
@@ -176,14 +207,37 @@ mod deposit_gate_tests {
 
     /// The gate text must literally contain the prefix it claims to derive
     /// from (review fold m1): byte-stable SQL is kept, but the derivation
-    /// pin is behavioral, not just a constant-equality check.
+    /// pin is behavioral, not just a constant-equality check. The gate is
+    /// shape-adaptive (CodeRabbit round-1 Major fold): with BOTH evidence
+    /// tables present it emits the gated SQL; without them it emits the
+    /// empty pre-gate string (legacy read-only brains).
     #[test]
     fn deposit_gate_matches_safe_path() {
         assert_eq!(AGENTS_DEPOSIT_PREFIX, "immutable-source-files/agents/");
+        let conn = Connection::open_in_memory().unwrap();
+        let gated = super::deposit_lane_gate(gate_db(&conn));
         assert!(
-            super::DEPOSIT_LANE_GATE.contains(AGENTS_DEPOSIT_PREFIX),
+            gated.contains(AGENTS_DEPOSIT_PREFIX),
             "DEPOSIT_LANE_GATE must embed the safe_path deposit prefix"
         );
+        let bare = Connection::open_in_memory().unwrap();
+        assert!(
+            super::deposit_lane_gate(&bare).is_empty(),
+            "legacy brain without the evidence tables must get the pre-gate SQL"
+        );
+    }
+
+    /// Builds `conn`'s documents/evidence tables in place (the parity
+    /// fixture schema, used by both pin tests).
+    fn gate_db(conn: &Connection) -> &Connection {
+        conn.execute_batch(
+            "CREATE TABLE documents (id TEXT PRIMARY KEY, path TEXT NOT NULL);
+             CREATE TABLE librarian_evidence (proposal_id TEXT, entry_id TEXT);
+             CREATE TABLE curated_proposal_sources (proposal_id TEXT, doc_id TEXT);
+             CREATE TABLE llm_wiki_entries (id TEXT PRIMARY KEY, deleted_at INTEGER);",
+        )
+        .unwrap();
+        conn
     }
 
     /// Review fold m1: behavioral parity between the gate SQL predicate and
@@ -202,6 +256,12 @@ mod deposit_gate_tests {
             "deep/er/immutable-source-files/agents/deep.md",
             "immutable-source-files\\agents\\win.md",
             "notes\\immutable-source-files\\agents\\win.md",
+            // Uppercase-prefix variants (CodeRabbit round-1 fold: the gate's
+            // path match is CASE-SENSITIVE like is_deposit_path — under the
+            // old case-insensitive LIKE these were gated while the Rust
+            // predicate kept them).
+            "IMMUTABLE-SOURCE-FILES/AGENTS/upper.md",
+            "Notes/IMMUTABLE-SOURCE-FILES/AGENTS/upper-nested.md",
             // Prefix-adjacent traps: similar but NOT deposit paths.
             "immutable-source-files/agents-evil/x.md",
             "immutable-source-files/agents.md",
@@ -211,22 +271,17 @@ mod deposit_gate_tests {
             "immutable-source-files/agents-backup/deep/x.md",
         ];
 
-        let build_db = |with_evidence: bool| -> Connection {
-            let conn = Connection::open_in_memory().unwrap();
-            conn.execute_batch(
-                "CREATE TABLE documents (id TEXT PRIMARY KEY, path TEXT NOT NULL);
-                 CREATE TABLE librarian_evidence (proposal_id TEXT, entry_id TEXT);
-                 CREATE TABLE curated_proposal_sources (proposal_id TEXT, doc_id TEXT);
-                 CREATE TABLE llm_wiki_entries (id TEXT PRIMARY KEY, deleted_at INTEGER);",
+        let base = Connection::open_in_memory().unwrap();
+        let conn = gate_db(&base);
+        for (i, p) in paths.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO documents (id, path) VALUES (?1, ?2)",
+                rusqlite::params![format!("d{i}"), p],
             )
             .unwrap();
-            for (i, p) in paths.iter().enumerate() {
-                conn.execute(
-                    "INSERT INTO documents (id, path) VALUES (?1, ?2)",
-                    rusqlite::params![format!("d{i}"), p],
-                )
-                .unwrap();
-            }
+        }
+
+        for with_evidence in [false, true] {
             if with_evidence {
                 // Live librarian evidence attached to d0 only (the fixture's
                 // first path): the evidence join must rescue it even though
@@ -238,16 +293,10 @@ mod deposit_gate_tests {
                 )
                 .unwrap();
             }
-            conn
-        };
-
-        let sql = format!(
-            "SELECT COUNT(*) FROM documents d WHERE d.id = :doc_id {}",
-            super::DEPOSIT_LANE_GATE
-        );
-
-        for with_evidence in [false, true] {
-            let conn = build_db(with_evidence);
+            let sql = format!(
+                "SELECT COUNT(*) FROM documents d WHERE d.id = :doc_id {}",
+                super::deposit_lane_gate(conn)
+            );
             for (i, p) in paths.iter().enumerate() {
                 // Expected: the gate keeps every non-deposit path, and keeps
                 // a deposit path only when live librarian evidence exists
@@ -296,7 +345,8 @@ pub fn semantic_search(
                WHERE ir.doc_id = c.doc_id AND ir.outcome = 'indexed')) / 86400
             <= ct_folder_age_days(d.path)
          )
-         {DEPOSIT_LANE_GATE}"
+         {}",
+            deposit_lane_gate(conn)
         );
         conn.prepare(&sql)?
     };
@@ -367,7 +417,8 @@ pub fn related_chunks(
                    WHERE ir.doc_id = c.doc_id AND ir.outcome = 'indexed')) / 86400
                 <= ct_folder_age_days(d.path)
              )
-             {DEPOSIT_LANE_GATE}"
+             {}",
+                deposit_lane_gate(conn)
             );
             conn.prepare(&sql)?
         };
@@ -412,7 +463,8 @@ pub fn related_chunks(
                WHERE ir.doc_id = c.doc_id AND ir.outcome = 'indexed')) / 86400
             <= ct_folder_age_days(d.path)
          )
-         {DEPOSIT_LANE_GATE}"
+         {}",
+            deposit_lane_gate(conn)
         );
         conn.prepare(&sql)?
     };

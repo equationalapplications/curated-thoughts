@@ -60,8 +60,9 @@ fn recall_chunks_ast_only_and_resolve_symbol_case_insensitive() {
 /// deposit gate are present.
 #[test]
 fn recall_chunks_sql_base_fragment_is_identical_in_both_crates() {
-    let tools_copy = curated_thoughts_tools::queries::recall_chunks_sql_base();
-    let tauri_copy = tauri_app_lib::tool_dispatch::recall_chunks_sql_base();
+    let conn = tauri_app_lib::db::connection::open_in_memory().unwrap();
+    let tools_copy = curated_thoughts_tools::queries::recall_chunks_sql_base(&conn);
+    let tauri_copy = tauri_app_lib::tool_dispatch::recall_chunks_sql_base(&conn);
     assert_eq!(
         tools_copy, tauri_copy,
         "the verbatim twins drifted — fix the src-tauri copy, not the test"
@@ -78,12 +79,14 @@ fn recall_chunks_sql_base_fragment_is_identical_in_both_crates() {
             "age fragment missing arm: {needle:?}"
         );
     }
-    // The shared deposit-lane gate (spec §5.8, Q-D5): the two-shape
-    // tier_backfill path form and the doc-keyed live-evidence join.
+    // The shared deposit-lane gate (spec §5.8, Q-D5): the four-shape
+    // CASE-SENSITIVE (GLOB) tier_backfill path form (CodeRabbit round-1
+    // fold 4731900099) and the doc-keyed live-evidence join.
     for needle in [
-        "d.path LIKE 'immutable-source-files/agents/%'",
-        "d.path LIKE '%/immutable-source-files/agents/%'",
-        "REPLACE(d.path, '\\', '/')",
+        "d.path GLOB 'immutable-source-files/agents/*'",
+        "d.path GLOB '*/immutable-source-files/agents/*'",
+        "REPLACE(d.path, '\\', '/') GLOB 'immutable-source-files/agents/*'",
+        "REPLACE(d.path, '\\', '/') GLOB '*/immutable-source-files/agents/*'",
         "JOIN curated_proposal_sources ps ON ps.proposal_id = le.proposal_id",
         "JOIN llm_wiki_entries e ON e.id = le.entry_id AND e.deleted_at IS NULL",
         "WHERE ps.doc_id = d.id",

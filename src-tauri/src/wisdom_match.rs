@@ -943,8 +943,15 @@ pub(crate) fn temporal_arms_sql_for_alias(t: &Temporal, alias: &str) -> Result<S
     if arms.is_empty() || alias == "e" {
         return Ok(arms);
     }
+    // CodeRabbit round-1 fold (finding 4731900119): the FORGOTTEN-ONLY arm
+    // shape (V19 event columns present, V24 entry columns absent — an
+    // unmigrated-v19 brain) is ALSO accepted. Its text starts with the
+    // forgotten arm's first arm clause; the rewrite + stray-`e.` drift
+    // check below apply to it unchanged, and unknown shapes still error.
     anyhow::ensure!(
-        arms.starts_with(" AND (e.superseded_by") || arms.starts_with(" AND (e.valid_to"),
+        arms.starts_with(" AND (e.superseded_by")
+            || arms.starts_with(" AND (e.valid_to")
+            || arms.starts_with(" AND (e.source_type = 'user_stated'"),
         "temporal arm shape changed; update temporal_arms_sql_for_alias"
     );
     // Entries-table refs are `(e.` or ` e.`; subquery aliases (`fe.`, `le.`)
@@ -4597,15 +4604,10 @@ mod tests {
                 );
                 continue;
             }
-            // Shapes without a temporal arm (forgotten-only) are rejected by
-            // the shape guard, not rewritten.
-            if !base.starts_with(" AND (e.superseded_by") && !base.starts_with(" AND (e.valid_to") {
-                assert!(
-                    temporal_arms_sql_for_alias(&t, "x").is_err(),
-                    "shape {name}"
-                );
-                continue;
-            }
+            // Shapes without a temporal arm (forgotten-only) are now ALSO
+            // accepted (CodeRabbit round-1 fold 4731900119) — their text is
+            // rewritten like any accepted shape; nothing is rejected any
+            // more by pin_shapes (every shape here is a known arm).
             let got = temporal_arms_sql_for_alias(&t, "x").unwrap();
             let want = base.replace("(e.", "(x.").replace(" e.", " x.");
             assert_eq!(got, want, "shape {name}");
@@ -4675,9 +4677,11 @@ mod tests {
         }
     }
 
-    /// Shape guard: arm text that starts with neither temporal prefix must
-    /// fail loudly. A shape with only `has_forgotten_at` makes
-    /// `temporal_arms_sql` emit the forgotten arm — not a temporal arm.
+    /// Shape guard: arm text that starts with neither the temporal prefixes
+    /// NOR the forgotten arm's first clause must fail loudly. (CodeRabbit
+    /// round-1 fold 4731900119: the FORGOTTEN-ONLY shape is now ACCEPTED —
+    /// the alias rewrite applies to it — so the guard here only pins that a
+    /// truly unknown arm text still errors.)
     #[test]
     fn temporal_arms_sql_for_alias_shape_guard_fires_on_non_arm_text() {
         let t = Temporal {
@@ -4690,13 +4694,18 @@ mod tests {
         };
         // Bare shape yields empty arms: nothing to guard, still fine.
         assert_eq!(temporal_arms_sql_for_alias(&t, "x").unwrap(), "");
-        // Forgotten-only shape: the emitted text is the forgotten arm, which
-        // starts with ` AND (e.source_type = ` — the guard must reject it.
-        let mut bad = t;
-        bad.has_forgotten_at = true;
-        assert!(!temporal_arms_sql(&bad).is_empty());
-        let err = temporal_arms_sql_for_alias(&bad, "x").unwrap_err();
-        assert!(err.to_string().contains("temporal"), "got: {err}");
+        // The forgotten-only shape is accepted and fully rewritten (its
+        // subquery aliases fe/le survive untouched).
+        let mut forgotten_only = t;
+        forgotten_only.has_forgotten_at = true;
+        let got = temporal_arms_sql_for_alias(&forgotten_only, "x").unwrap();
+        assert!(got.starts_with(" AND (x.source_type = 'user_stated'"));
+        assert!(got.contains("x.entity_id GLOB 'tier_*'"));
+        assert!(got.contains("fe.related_entry_id") && got.contains("le.forgotten_at"));
+        assert!(
+            !got.contains("(e.") && !got.contains(" e."),
+            "no surviving `e.` ref"
+        );
     }
 
     #[test]

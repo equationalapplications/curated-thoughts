@@ -1229,11 +1229,18 @@ mod tests {
             files.sort();
             for file in files {
                 if let Ok(content) = std::fs::read_to_string(&file) {
+                    // Windows-safe pin keys (CodeRabbit round-1 fold
+                    // 4731900071): the pin table keys paths with `/`
+                    // separators, and `to_string_lossy` yields `\` on
+                    // Windows — rebuild the relative path from COMPONENTS
+                    // joined with `/` so the keys match on every host.
                     let rel = file
                         .strip_prefix(&root)
                         .unwrap_or(&file)
-                        .to_string_lossy()
-                        .to_string();
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().to_string())
+                        .collect::<Vec<_>>()
+                        .join("/");
                     out.push((format!("{prefix}{rel}"), content));
                 }
             }
@@ -1598,13 +1605,21 @@ mod tests {
                 sql
             }
         "#;
-        let files = vec![("tool_dispatch.rs".to_string(), fixture.to_string())];
+        // CodeRabbit round-1 fold (finding 4731900088): run the guard over
+        // the REAL production sources with ONLY `tool_dispatch.rs` swapped
+        // for the fixture, and require NO diagnostic AT ALL for the target
+        // pin (`rank_wiki_entries_at`) — filtering only on "LOST ITS ARM
+        // TOKEN" would mask a DISAPPEARED result (a drifted pin reports
+        // under a different message). Any failure naming the pin fails.
+        let mut files = both_crates_sources();
+        files.retain(|(rel, _)| rel != "tool_dispatch.rs");
+        files.push(("tool_dispatch.rs".to_string(), fixture.to_string()));
         let failures = allowlist_guard_failures(&files);
         assert!(
-            failures
+            !failures
                 .iter()
-                .all(|f| !(f.contains("LOST ITS ARM TOKEN") && f.contains("rank_wiki_entries_at"))),
-            "guard did not credit the anchor's own same-ident push_str continuation: {failures:?}"
+                .any(|f| f.contains("rank_wiki_entries_at")),
+            "guard must credit the anchor's own same-ident push_str continuation with NO diagnostic for the pinned fn: {failures:?}"
         );
     }
 
