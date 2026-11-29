@@ -8,7 +8,9 @@
 mod common;
 
 use common::{brain_db, seed_fact, with_seeded_brain};
-use curated_thoughts_tools::queries::{wiki_entry_rows_at, wiki_entry_sql_at};
+use curated_thoughts_tools::queries::{
+    WikiRowsMode, wiki_entry_rows_at, wiki_entry_sql_at, wiki_rows,
+};
 
 const NOW: i64 = 1_000;
 
@@ -234,4 +236,210 @@ fn topic_query_tie_breaks_by_id_ascending() {
         }
         assert_eq!(ids(&topic_rows()), vec!["a", "k", "m"]);
     });
+}
+
+// ---------------------------------------------------------------------------
+// Lane 1 Task 6 (spec §5.3, §6.1): S2 `wiki_rows` Live/History modes and the
+// SQL-derived `state` label on S3 rows (Q-D2 ruling: Label).
+// ---------------------------------------------------------------------------
+
+fn json_ids(rows: &[serde_json::Value]) -> Vec<String> {
+    rows.iter()
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn wiki_row(conn: &rusqlite::Connection, mode: WikiRowsMode, id: &str) -> serde_json::Value {
+    wiki_rows(conn, mode)
+        .unwrap()
+        .into_iter()
+        .find(|r| r["id"] == *id)
+        .unwrap_or_else(|| panic!("row {id} missing in {mode:?} mode"))
+}
+
+/// S2 (Live, `ct wiki list`): superseded, expired and forgotten rows hide;
+/// a live row stays visible.
+#[test]
+fn wiki_rows_live_mode_hides_all_three_states_and_keeps_live() {
+    with_seeded_brain(|| {
+        seed_fact("sup");
+        seed_fact("exp");
+        seed_fact("gone");
+        seed_fact("live");
+        let conn = brain_db();
+        set_superseded(&conn, "sup");
+        set_expired(&conn, "exp");
+        forget(&conn, "gone");
+        let got = json_ids(&wiki_rows(&conn, WikiRowsMode::Live).unwrap());
+        assert!(
+            !got.contains(&"sup".to_string()),
+            "superseded shown: {got:?}"
+        );
+        assert!(!got.contains(&"exp".to_string()), "expired shown: {got:?}");
+        assert!(
+            !got.contains(&"gone".to_string()),
+            "forgotten shown: {got:?}"
+        );
+        assert!(got.contains(&"live".to_string()), "live hidden: {got:?}");
+    });
+}
+
+/// S3 (History, `ct wiki get`): a superseded row returns, labeled
+/// `superseded`, with additive `superseded_by`/`valid_to` keys.
+#[test]
+fn wiki_rows_history_mode_labels_superseded() {
+    with_seeded_brain(|| {
+        seed_fact("old");
+        let conn = brain_db();
+        set_superseded(&conn, "old");
+        let r = wiki_row(&conn, WikiRowsMode::History, "old");
+        assert_eq!(r["state"], "superseded");
+        assert_eq!(r["superseded_by"], "x");
+        assert!(r.get("valid_to").is_some(), "valid_to key missing");
+    });
+}
+
+/// S3: an expired row returns, labeled `expired`.
+#[test]
+fn wiki_rows_history_mode_labels_expired() {
+    with_seeded_brain(|| {
+        seed_fact("stale");
+        let conn = brain_db();
+        set_expired(&conn, "stale");
+        let r = wiki_row(&conn, WikiRowsMode::History, "stale");
+        assert_eq!(r["state"], "expired");
+    });
+}
+
+/// Supersession wins (spec §3 pin): a row both superseded and expired reads
+/// `superseded`.
+#[test]
+fn wiki_rows_history_mode_superseded_wins_over_expired() {
+    with_seeded_brain(|| {
+        seed_fact("both");
+        let conn = brain_db();
+        set_superseded(&conn, "both");
+        set_expired(&conn, "both");
+        let r = wiki_row(&conn, WikiRowsMode::History, "both");
+        assert_eq!(r["state"], "superseded");
+    });
+}
+
+/// A live row reads `live` with the additive keys present.
+#[test]
+fn wiki_rows_history_mode_labels_live() {
+    with_seeded_brain(|| {
+        seed_fact("live");
+        let conn = brain_db();
+        let r = wiki_row(&conn, WikiRowsMode::History, "live");
+        assert_eq!(r["state"], "live");
+        assert!(r.get("superseded_by").is_some());
+        assert!(r.get("valid_to").is_some());
+    });
+}
+
+/// Forgotten is never returned by either mode (INTENT rule 4).
+#[test]
+fn wiki_rows_history_mode_never_returns_forgotten() {
+    with_seeded_brain(|| {
+        seed_fact("gone");
+        let conn = brain_db();
+        forget(&conn, "gone");
+        let got = json_ids(&wiki_rows(&conn, WikiRowsMode::History).unwrap());
+        assert!(
+            !got.contains(&"gone".to_string()),
+            "forgotten shown: {got:?}"
+        );
+    });
+}
+
+/// Drift guard (spec §5.3): `state == "live"` iff the row passes the shared
+/// arms — checked against the arms SQL itself, for every seeded state. The
+/// label never drifts from the predicate it mirrors.
+#[test]
+fn state_label_matches_shared_arms_for_every_seeded_state() {
+    with_seeded_brain(|| {
+        seed_fact("sup");
+        seed_fact("exp");
+        seed_fact("both");
+        seed_fact("live");
+        let conn = brain_db();
+        set_superseded(&conn, "sup");
+        set_expired(&conn, "exp");
+        set_superseded(&conn, "both");
+        set_expired(&conn, "both");
+        let now = curated_thoughts_tools::cmds::now_ms();
+        let arms = tauri_app_lib::wisdom_match::entry_recall_arms(&conn).unwrap();
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT e.id FROM llm_wiki_entries e WHERE 1=1{}",
+                arms.sql
+            ))
+            .unwrap();
+        let arms_live_ids: Vec<String> = if arms.needs_now {
+            stmt.query_map(rusqlite::params![now], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        } else {
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        for r in wiki_rows(&conn, WikiRowsMode::History).unwrap() {
+            let id = r["id"].as_str().unwrap();
+            let passes = arms_live_ids.iter().any(|i| i == id);
+            let labeled_live = r["state"] == "live";
+            assert_eq!(
+                passes, labeled_live,
+                "state/arms drift on {id}: state={}",
+                r["state"]
+            );
+        }
+    });
+}
+
+/// Degraded shape: a fully pre-migration `llm_wiki_entries` (no
+/// `superseded_by`, no `valid_to`, no events `forgotten_at`) still returns
+/// rows in both modes, labeled `live`.
+#[test]
+fn wiki_rows_degraded_fully_pre_migration_shape_returns_rows() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE llm_wiki_entries (
+           id TEXT PRIMARY KEY, entity_id TEXT, title TEXT, body TEXT,
+           tags TEXT, confidence TEXT, updated_at INTEGER, deleted_at INTEGER);
+         CREATE TABLE llm_wiki_events (id TEXT PRIMARY KEY, related_entry_id TEXT);
+         INSERT INTO llm_wiki_entries
+           (id, entity_id, title, body, tags, confidence, updated_at, deleted_at)
+         VALUES ('d1', 'ent', 'Title d1', 'Body d1', '[]', 'inferred', 100, NULL);",
+    )
+    .unwrap();
+    let live = wiki_rows(&conn, WikiRowsMode::Live).unwrap();
+    assert_eq!(json_ids(&live), vec!["d1".to_string()]);
+    let history = wiki_rows(&conn, WikiRowsMode::History).unwrap();
+    assert_eq!(json_ids(&history), vec!["d1".to_string()]);
+    assert_eq!(history[0]["state"], "live");
+}
+
+/// Degraded half-migrated shape (`superseded_by` present, `valid_to` absent):
+/// `:now` is referenced by the arms and must be bound; rows still return.
+#[test]
+fn wiki_rows_degraded_half_migrated_shape_binds_now() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE llm_wiki_entries (
+           id TEXT PRIMARY KEY, entity_id TEXT, title TEXT, body TEXT,
+           tags TEXT, confidence TEXT, updated_at INTEGER, deleted_at INTEGER,
+           superseded_by TEXT, superseded_at INTEGER);
+         CREATE TABLE llm_wiki_events (id TEXT PRIMARY KEY, related_entry_id TEXT);
+         INSERT INTO llm_wiki_entries
+           (id, entity_id, title, body, tags, confidence, updated_at, deleted_at)
+         VALUES ('d1', 'ent', 'Title d1', 'Body d1', '[]', 'inferred', 100, NULL);",
+    )
+    .unwrap();
+    let history = wiki_rows(&conn, WikiRowsMode::History).unwrap();
+    assert_eq!(json_ids(&history), vec!["d1".to_string()]);
+    assert_eq!(history[0]["state"], "live");
 }

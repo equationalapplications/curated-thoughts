@@ -5,7 +5,9 @@
 mod common;
 
 use common::{brain_db, seed_fact, with_seeded_brain};
-use curated_thoughts_tools::queries::{rank_wiki_entries, wiki_entry_sql_at, wiki_rows};
+use curated_thoughts_tools::queries::{
+    WikiRowsMode, rank_wiki_entries, wiki_entry_sql_at, wiki_rows,
+};
 
 fn event(id: &str, entry: &str, forgotten_at: Option<i64>) {
     brain_db()
@@ -22,8 +24,7 @@ fn mcp_bodies(by_entity: bool, arg: &str) -> Vec<String> {
     let conn = brain_db();
     // Task 5 coordination (plan §Task 5): the shared temporal arms add `:now`
     // as parameter 2 after `?1`, so the body bind grows to `[arg, now]` —
-    // bound by index only when `needs_now`. The `wiki_rows` mode arg stays
-    // for Task 6.
+    // bound by index only when `needs_now`. Task 6 landed the mode arg.
     let now = 1_000;
     let (sql, needs_now) = wiki_entry_sql_at(&conn, by_entity, now).unwrap();
     let mut stmt = conn.prepare(&sql).unwrap();
@@ -53,7 +54,7 @@ fn tools_surfaces_hide_fully_forgotten_entry_and_keep_survivors() {
                 .collect()
         };
 
-        let rows = ids(wiki_rows(&conn).unwrap());
+        let rows = ids(wiki_rows(&conn, WikiRowsMode::Live).unwrap());
         assert!(!rows.contains(&"gone".to_string()), "wiki_rows: {rows:?}");
         assert!(rows.contains(&"kept".to_string()), "wiki_rows survival: {rows:?}");
         assert!(rows.contains(&"plain".to_string()));

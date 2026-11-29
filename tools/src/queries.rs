@@ -780,34 +780,144 @@ pub fn wiki_entry_rows_at(
     Ok(rows)
 }
 
-/// One wiki row as a JSON object (`ct wiki list --json`, eval-C2 gap).
-pub fn wiki_rows(conn: &Connection) -> Result<Vec<serde_json::Value>> {
-    // Issue #378 ruling #1: shared forgotten arm (aliases `e.`), fail-closed.
-    let forgotten_arm = tauri_app_lib::wisdom_match::entry_not_forgotten_arm(conn)?;
-    let mut stmt = conn.prepare(&format!(
-        "SELECT e.id, e.entity_id, e.title, e.body, e.confidence, e.updated_at
-         FROM llm_wiki_entries e
-         WHERE e.deleted_at IS NULL{forgotten_arm}
-         ORDER BY e.updated_at DESC"
-    ))?;
-    let rows = stmt.query_map([], |row| {
-        Ok(json!({
-            "id": row.get::<_, String>(0)?,
-            "entity_id": row.get::<_, Option<String>>(1)?,
-            "title": row.get::<_, Option<String>>(2)?,
-            "body": row.get::<_, Option<String>>(3)?,
-            "confidence": row.get::<_, Option<String>>(4)?,
-            "updated_at": row.get::<_, Option<rusqlite::types::Value>>(5)
-                .ok()
-                .and_then(|v| v)
-                .map(|v| coerce_updated_at(Some(v))),
-        }))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
+/// Read mode for [`wiki_rows`] (spec §5.3, owner ruling Q-D2).
+/// - `Live` — interpolates the full shared recall arms
+///   ([`tauri_app_lib::wisdom_match::entry_recall_arms`]); superseded,
+///   expired and forgotten rows hide. Used by `wiki_list_cmd`.
+/// - `History` — the outer query interpolates ONLY the forgotten arm; the
+///   temporal states stay visible and each row carries a SQL-derived
+///   `state` label. Used by `wiki_get_cmd`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WikiRowsMode {
+    Live,
+    History,
+}
+
+/// Shape-only column probe for the History SELECT list and the superseded
+/// guard (mirror of the core's `temporal_columns_shape_only`, which is
+/// `pub(crate)` and invisible to this crate). This probes COLUMN PRESENCE
+/// only — the state logic itself lives in SQL below, never in Rust.
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(cols.iter().any(|c| c == column))
+}
+
+/// `rusqlite::types::Value` → `serde_json::Value`. `superseded_by` and
+/// `valid_to` are read as `Value` on purpose (spec §5.3 TEXT-leak case): a
+/// non-numeric TEXT cell flows through as a JSON string instead of
+/// crashing the read; the `state` label itself is still derived in SQL.
+fn sql_value_to_json(v: Option<rusqlite::types::Value>) -> serde_json::Value {
+    use rusqlite::types::Value as V;
+    match v {
+        Some(V::Integer(i)) => json!(i),
+        Some(V::Real(f)) => json!(f),
+        Some(V::Text(t)) => json!(t),
+        _ => serde_json::Value::Null,
     }
+}
+
+/// Wiki rows as JSON objects (`ct wiki list --json`, eval-C2 gap; `ct wiki
+/// get` filters and prints these rows). Every row gains the additive keys
+/// `state`, `superseded_by`, `valid_to` (spec §5.3, Q-D2 "Label"); in Live
+/// mode `state` is always `live` because the arms already hid the rest.
+///
+/// Binding rule (Task 5's rule, spec §5.2/§5.3): this statement has no `?N`
+/// positional parameters, so the arms' `:now` is parameter 1 — bound by
+/// index ONLY when `arms.needs_now` (rusqlite rejects an unused named
+/// parameter); the arms interpolate after any existing `?N` usage.
+///
+/// State derivation (spec §5.3 — never a Rust re-computation of the arms):
+/// the `live` flag comes from SQL, `e.id IN (SELECT e.id FROM
+/// llm_wiki_entries e WHERE 1=1{arms})`, so it reuses the shared arm text
+/// byte-for-byte. Superseded wins when both temporal states apply: a row
+/// that fails the arms with `superseded_by` set reads `superseded`, else
+/// `expired` (spec §3 pin; a `superseded_by` set with `superseded_at` NULL
+/// fails the arm and counts as superseded, matching the arm text).
+pub fn wiki_rows(conn: &Connection, mode: WikiRowsMode) -> Result<Vec<serde_json::Value>> {
+    // Issue #378 ruling #1: shared arms (aliases `e.`), fail-closed. The
+    // arms interpolate once per mode below — never copied.
+    let arms = tauri_app_lib::wisdom_match::entry_recall_arms(conn)?;
+    // History hides ONLY forgotten rows here (spec §5.3): temporal states
+    // stay visible, labeled. The forgotten arm text is the shared arm.
+    let outer_arm = match mode {
+        WikiRowsMode::Live => arms.sql.clone(),
+        WikiRowsMode::History => tauri_app_lib::wisdom_match::entry_not_forgotten_arm(conn)?,
+    };
+    let has_superseded_by = table_has_column(conn, "llm_wiki_entries", "superseded_by")?;
+    let has_valid_to = table_has_column(conn, "llm_wiki_entries", "valid_to")?;
+    let (extra_cols, superseded_guard) = match (has_superseded_by, has_valid_to) {
+        (true, true) => (
+            "e.superseded_by, e.valid_to,",
+            "e.superseded_by IS NOT NULL",
+        ),
+        (true, false) => ("e.superseded_by, NULL,", "e.superseded_by IS NOT NULL"),
+        (false, true) => ("NULL, e.valid_to,", "0"),
+        (false, false) => ("NULL, NULL,", "0"),
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT e.id, e.entity_id, e.title, e.body, e.confidence, e.updated_at,
+                {extra_cols}
+                CASE WHEN e.id IN (SELECT e.id FROM llm_wiki_entries e WHERE 1=1{arms_sql})
+                     THEN 'live'
+                     WHEN {superseded_guard} THEN 'superseded'
+                     ELSE 'expired' END AS state
+         FROM llm_wiki_entries e
+         WHERE e.deleted_at IS NULL{outer_arm}
+         ORDER BY e.updated_at DESC",
+        arms_sql = arms.sql,
+    ))?;
+    let out: Vec<serde_json::Value> = if arms.needs_now {
+        stmt.query_map(rusqlite::params![crate::cmds::now_ms()], |row| {
+            map_wiki_row(row, has_superseded_by || has_valid_to)
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?
+    } else {
+        stmt.query_map([], |row| {
+            map_wiki_row(row, has_superseded_by || has_valid_to)
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    // ORDER BY e.updated_at DESC stays in SQL; collect preserves it.
     Ok(out)
+}
+
+fn map_wiki_row(
+    row: &rusqlite::Row<'_>,
+    temporal_columns: bool,
+) -> rusqlite::Result<serde_json::Value> {
+    let (superseded_by, valid_to, state) = if temporal_columns {
+        (
+            sql_value_to_json(row.get::<_, Option<rusqlite::types::Value>>(6)?),
+            sql_value_to_json(row.get::<_, Option<rusqlite::types::Value>>(7)?),
+            json!(row.get::<_, String>(8)?),
+        )
+    } else {
+        // Degraded shape: no temporal columns exist, so no row can be
+        // superseded or expired — the label is constant `live` (matching
+        // the empty arms; no Rust arm re-computation).
+        (
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            json!("live"),
+        )
+    };
+    Ok(json!({
+        "id": row.get::<_, String>(0)?,
+        "entity_id": row.get::<_, Option<String>>(1)?,
+        "title": row.get::<_, Option<String>>(2)?,
+        "body": row.get::<_, Option<String>>(3)?,
+        "confidence": row.get::<_, Option<String>>(4)?,
+        "updated_at": row.get::<_, Option<rusqlite::types::Value>>(5)
+            .ok()
+            .and_then(|v| v)
+            .map(|v| coerce_updated_at(Some(v))),
+        "superseded_by": superseded_by,
+        "valid_to": valid_to,
+        "state": state,
+    }))
 }
 
 fn wiki_text_line(w: &serde_json::Value) -> String {
@@ -822,7 +932,7 @@ fn wiki_text_line(w: &serde_json::Value) -> String {
 pub fn wiki_list_cmd(json_mode: bool) -> Result<i32> {
     let brain = resolve()?;
     let conn = open_ro(&brain)?;
-    let rows = wiki_rows(&conn)?;
+    let rows = wiki_rows(&conn, WikiRowsMode::Live)?;
     if rows.is_empty() {
         eprintln!("no wiki entries");
         return Ok(EXIT_NO_RESULTS);
@@ -841,7 +951,7 @@ pub fn wiki_list_cmd(json_mode: bool) -> Result<i32> {
 pub fn wiki_get_cmd(entity_id: &str, json_mode: bool) -> Result<i32> {
     let brain = resolve()?;
     let conn = open_ro(&brain)?;
-    let rows: Vec<serde_json::Value> = wiki_rows(&conn)?
+    let rows: Vec<serde_json::Value> = wiki_rows(&conn, WikiRowsMode::History)?
         .into_iter()
         .filter(|w| w["entity_id"] == *entity_id)
         .collect();
