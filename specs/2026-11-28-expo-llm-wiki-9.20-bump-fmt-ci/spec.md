@@ -105,7 +105,15 @@ Anchors cite origin/main `c0959527` and expo-llm-wiki tag `v9.20.1`.
      cap), the chunk boundary is the pending row at
      `ORDER BY seq ASC LIMIT 1 OFFSET 4999`, cutoff = MIN of the two;
      the DELETE removes pending rows at or below the cutoff, so the
-     oldest pending rows go first and the newest 10 000 survive.
+     oldest pending rows go first. Bound per prune pass (owner review
+     2026-11-29, Discord msg 1576425446537699482, verified against
+     `d8185687`: the valve calls `trimPendingOverflow` ONCE per prune and
+     that call runs ONE cutoff-bounded DELETE — there is no loop): with N
+     pending rows, one pass reaches the 10 000 cap when N ≤ 15 000
+     (cutoff = cap boundary = N − 10 000 ≤ 5 000); with N > 15 000 each
+     prune trims exactly 5 000 (cutoff = chunk boundary), converging to
+     the cap after ⌈(N − 10 000) / 5 000⌉ passes. "The newest 10 000
+     survive" holds at convergence, not necessarily after one pass.
    - No cap row → no trim (the engine's `if (!capRow) return 0`).
    - The external-index marker is re-checked INSIDE the trim transaction:
      the DELETE carries `AND NOT EXISTS (SELECT 1 FROM llm_wiki_meta
@@ -115,12 +123,21 @@ Anchors cite origin/main `c0959527` and expo-llm-wiki tag `v9.20.1`.
      fires above 500 pending rows and stays quiet at 500 or fewer; only
      the exact marker value `'1'` blocks the trim (absent or `'0'`
      trims).
+   - Pending-only everywhere (owner review 2026-11-29): `confirmed_at
+     IS NULL` appears explicitly on BOTH seq boundary queries, on the
+     >500 warn count, and on the DELETE — confirmed rows are never
+     counted, never boundary rows, and never deleted, exactly as in the
+     engine SQL.
    - Every failure logs and never fails the prune; the valve runs as its
      own best-effort step, outside the librarian prune's result path.
    - Unit tests assert: the oldest pending rows are removed while the
-     newest 10 000 survive; nothing is deleted while
+     newest 10 000 survive at convergence; nothing is deleted while
      `external_index_in_use` is `1`; the warning fires above 500 and
-     stays quiet at or below 500; a healthy ledger is a no-op.
+     stays quiet at or below 500; a healthy ledger is a no-op; and a
+     real unit test proves the prune still SUCCEEDS when the trim step
+     errors (an injected-trim seam on the extracted prune-steps fn —
+     the trim error is logged as `vector_removals_trim_failed` while the
+     librarian prune's result still propagates normally).
    RED-first: pins written before the implementation, failing output
    captured, then implement, then green.
 
@@ -178,10 +195,13 @@ merge. Scope of that PR, moved out of this one:
 
 - `style(rust): apply cargo fmt to src-tauri and tools` — whole-tree
   `cargo fmt` on both crates (formatting only, no hand edits).
+- `.git-blame-ignore-revs` lands as its own tiny commit IMMEDIATELY AFTER
+  the format commit (owner review 2026-11-29): a commit cannot contain
+  its own SHA, so the ignore-file commit references the format commit's
+  SHA and must follow it.
 - `ci(rust): add cargo fmt --check gates` — fmt check steps for both
   manifests in `.github/workflows/ci.yml`, green from the format commit
   onward (`ci:` type releases nothing).
-- The format commit must add `.git-blame-ignore-revs` covering itself.
 - Files that therefore do NOT change in this PR:
   `.github/workflows/ci.yml` and every whole-tree reformat file in
   `src-tauri/` and `tools/`.

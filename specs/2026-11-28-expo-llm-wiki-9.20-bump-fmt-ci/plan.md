@@ -101,7 +101,11 @@ host). Both go in the commit body and the spec's adaptation note (§5):
    'external_index_in_use' AND value = '1')`. One chunk per prune call,
    converging to the 10 000 cap across repeated prunes, exactly like the
    engine. Return `Trimmed(changes)`. The ordering guarantees the OLDEST
-   pending rows are removed while the newest 10 000 survive.
+   pending rows are removed while the newest 10 000 survive. Bound per
+   call (owner review 2026-11-29, verified against `d8185687`: the engine
+   calls `trimPendingOverflow` once per prune, one cutoff-bounded DELETE,
+   no loop): N ≤ 15 000 converges in ONE call; N > 15 000 trims 5 000
+   per call, converging after ⌈(N − 10 000) / 5 000⌉ calls.
 6. Note in a code comment (r1 n1): the global `ORDER BY seq` cannot use
    `llm_wiki_vector_removals_pending (entity_id, attempts, seq)` for
    ordering — a full partial-index scan plus sort, fine at 10⁴ rows; do
@@ -153,15 +157,22 @@ fixture helpers — locate by symbol)
    `trim_overflow_inner_marker_one_deletes_nothing` (C2-m1 6b) pins it
    directly against the extracted inner fn.
 
-Call-site resilience (r1 m6, relabeled as a review duty, not a unit
-test): verify by reading that `run_wiki_prune` propagates the librarian
-result, runs the valve regardless of it, and never uses `?` on the valve.
+Call-site resilience — now a REAL unit test (owner review 2026-11-29,
+restoring the draft-1 fifth test): extract the command body into
+`run_wiki_prune_steps(conn, trim)` — the librarian prune, the valve
+`match` with its logging, then `librarian?` — with the trim step injected
+as a closure. `run_wiki_prune` passes the real
+`trim_vector_removal_backlog`; a new test
+`prune_succeeds_when_trim_errors` injects `Err("injected trim failure")`
+and asserts (a) the call returns Ok — a trim error NEVER fails the prune,
+and (b) the librarian prune still executed (the old entry is gone).
 
 ### Gates (all, in order, foreground; cargo SERIAL machine-wide)
 
 1. `cargo test --manifest-path src-tauri/Cargo.toml --features test-utils
-   --lib` — baseline 1909/0; expected 1909 + 10 new = 1919/0 (test 6
-   split into 6a/6b per C2-m1).
+   --lib` — main baseline 1896/0; expected 1896 + 11 new = 1907/0 (10
+   valve tests, 6 split into 6a/6b per C2-m1, plus the injected-trim
+   resilience test per the owner's 2026-11-29 review).
 2. `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
    --features test-utils -- -D warnings` — clean.
 3. `cargo test --manifest-path tools/Cargo.toml` — tools suites green.
