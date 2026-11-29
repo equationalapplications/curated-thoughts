@@ -968,6 +968,25 @@ fn collect_sources(
     }
     sources
 }
+/// Spec §A.7: the ONE lost-kind diagnostic message — Some exactly when a
+/// deposit declared a `kind` AND its synthesis yielded a `fact_update` (the
+/// declared kind cannot reach that row; Q8 settles that updates keep the
+/// existing okf_type). Pure so the once-only rule is testable; the caller
+/// prints the message at most once per synthesis run.
+pub(crate) fn lost_kind_diagnostic(
+    deposit_kind: Option<&str>,
+    yielded_update: bool,
+) -> Option<String> {
+    let kind = deposit_kind?;
+    if yielded_update {
+        Some(format!(
+            "deposit kind '{kind}' is not applied to fact updates (updates keep the row's existing type)"
+        ))
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_llm_output(
     raw: &LlmSynthesisOutput,
@@ -1383,6 +1402,7 @@ pub fn run_synthesis(
     vault_root: Option<&Path>,
     force: bool,
     deposit_hub: Option<&str>,
+    deposit_kind: Option<&str>,
     areas: &AreasVocab,
 ) -> Result<()> {
     let completer = build_llm_completer(model)?
@@ -1408,6 +1428,7 @@ pub fn run_synthesis(
         watermark_model.as_str(),
         force,
         deposit_hub,
+        deposit_kind,
         areas,
         areas_configured,
     )
@@ -1543,6 +1564,7 @@ pub(crate) fn run_synthesis_with_completer(
         watermark_model,
         force,
         None,
+        None,
         &BTreeMap::new(),
         false,
     )
@@ -1566,6 +1588,7 @@ pub(crate) fn run_synthesis_areas_with_completer(
     watermark_model: &str,
     force: bool,
     deposit_hub: Option<&str>,
+    deposit_kind: Option<&str>,
     areas: &AreasVocab,
     areas_configured: bool,
 ) -> Result<()> {
@@ -1694,7 +1717,7 @@ pub(crate) fn run_synthesis_areas_with_completer(
         }
     };
 
-    let (validated, dropped) = match parse_and_validate(
+    let (mut validated, dropped) = match parse_and_validate(
         &raw,
         mode,
         &candidates,
@@ -1715,6 +1738,30 @@ pub(crate) fn run_synthesis_areas_with_completer(
     // never lost silently. Still not committed.
     for reason in &dropped {
         eprintln!("[librarian] synthesis drop for {source_path}: {reason}");
+    }
+
+    // Spec §A.5/§A.8: the deposit's ONE declared kind stamps EVERY validated
+    // fact_add payload, AFTER the builder ran. The model never emits the kind
+    // (a model-returned `kind` is dropped by the builder); only the deposit
+    // frontmatter types a fact. Mirrors §6(i) — the value rides the payload;
+    // commit binds it verbatim.
+    let yield_update = validated
+        .iter()
+        .any(|p| p.items.iter().any(|i| i.item_type == "fact_update"));
+    if let Some(kind) = deposit_kind {
+        for prop in &mut validated {
+            for item in &mut prop.items {
+                if item.item_type == "fact_add" {
+                    item.payload["kind"] = serde_json::Value::String(kind.to_string());
+                }
+            }
+        }
+    }
+    // Spec §A.7: a declared kind on a deposit whose synthesis yields an
+    // UPDATE is lost (Q8 — updates keep the row's existing okf_type). Report
+    // it ONCE; never change the row.
+    if let Some(msg) = lost_kind_diagnostic(deposit_kind, yield_update) {
+        eprintln!("[librarian] {msg}");
     }
 
     if validated.is_empty() {
@@ -3974,6 +4021,7 @@ mod tests {
             "test-model",
             false,
             Some("ent-alpha"),
+            None,
             &areas,
             true,
         )
@@ -4055,6 +4103,7 @@ mod tests {
             "test-model",
             false,
             Some("ent-alpha"),
+            None,
             &areas,
             true,
         );
@@ -4142,6 +4191,7 @@ mod tests {
             "test-model",
             false,
             Some("ent-mixed"),
+            None,
             &areas,
             true,
         );
@@ -4289,6 +4339,271 @@ mod tests {
             fact.payload.get("area").and_then(|v| v.as_str()),
             Some("deploy"),
             "area must ride the fact_add payload"
+        );
+    }
+
+    /// §A.5/§A.8: the deposit's declared kind stamps EVERY fact_add payload
+    /// the synthesis builds from that deposit (multi-fact included); the
+    /// model never emits the kind.
+    #[test]
+    fn deposit_kind_stamps_every_fact_add_payload() {
+        let mut conn = open_in_memory().unwrap();
+        let (doc_id, chunk_id) = seed_doc_and_chunk(
+            &conn,
+            "/vault/immutable-source-files/alpha-deploy.md",
+            "Alpha deploy notes for the runbook",
+        );
+        seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
+        let areas = BTreeMap::new();
+        // TWO fact_adds on one proposal — §A.8: both get the deposit's one kind.
+        let json = serde_json::json!({
+            "proposals": [{
+                "target": { "existing_id": "ent-alpha" },
+                "reasoning": "Because",
+                "facts": [
+                    {
+                        "op": "add",
+                        "body": "First derived fact.",
+                        "tags": [],
+                        "evidence": []
+                    },
+                    {
+                        "op": "add",
+                        "body": "Second derived fact.",
+                        "tags": [],
+                        "evidence": []
+                    }
+                ],
+                "edges": [],
+                "tasks": []
+            }]
+        })
+        .to_string();
+        let mock = MockCompleter::new(vec![json]);
+        let chunks = vec![ChunkRow {
+            id: chunk_id,
+            entity_id: "tier_working::abc".into(),
+            text: "Alpha deploy notes for the runbook".into(),
+            symbol_name: None,
+            start_line: 1,
+            end_line: 3,
+            tier: "user_doc".into(),
+            path: "/vault/immutable-source-files/alpha-deploy.md".into(),
+        }];
+
+        run_synthesis_areas_with_completer(
+            &mut conn,
+            "/vault/immutable-source-files/alpha-deploy.md",
+            &chunks,
+            doc_id,
+            SynthesisMode::Synthesize,
+            false,
+            None,
+            &mock,
+            "test-model",
+            false,
+            None,
+            Some("rule"),
+            &areas,
+            false,
+        )
+        .unwrap();
+
+        let mut stmt = conn
+            .prepare("SELECT payload FROM curated_proposal_items WHERE item_type = 'fact_add'")
+            .unwrap();
+        let payloads: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(payloads.len(), 2, "both derived facts landed");
+        for p in &payloads {
+            let v: serde_json::Value = serde_json::from_str(p).unwrap();
+            assert_eq!(
+                v.get("kind").and_then(|k| k.as_str()),
+                Some("rule"),
+                "every fact_add carries the deposit's kind: {p}"
+            );
+        }
+    }
+
+    /// Test-plan 3: a stub model returning `kind: rule` in its fact JSON on
+    /// an UNTYPED deposit yields NULL — the builder drops the model's kind;
+    /// only the deposit frontmatter types a fact.
+    #[test]
+    fn stub_model_kind_is_dropped_untyped_deposit_yields_null() {
+        let mut conn = open_in_memory().unwrap();
+        let (doc_id, chunk_id) = seed_doc_and_chunk(
+            &conn,
+            "/vault/immutable-source-files/alpha-deploy.md",
+            "Alpha deploy notes for the runbook",
+        );
+        seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
+        let areas = BTreeMap::new();
+        let json = serde_json::json!({
+            "proposals": [{
+                "target": { "existing_id": "ent-alpha" },
+                "reasoning": "Because",
+                "facts": [{
+                    "op": "add",
+                    "body": "Model claims a kind.",
+                    "tags": [],
+                    "evidence": [],
+                    "kind": "rule"
+                }],
+                "edges": [],
+                "tasks": []
+            }]
+        })
+        .to_string();
+        let mock = MockCompleter::new(vec![json]);
+        let chunks = vec![ChunkRow {
+            id: chunk_id,
+            entity_id: "tier_working::abc".into(),
+            text: "Alpha deploy notes for the runbook".into(),
+            symbol_name: None,
+            start_line: 1,
+            end_line: 3,
+            tier: "user_doc".into(),
+            path: "/vault/immutable-source-files/alpha-deploy.md".into(),
+        }];
+
+        run_synthesis_areas_with_completer(
+            &mut conn,
+            "/vault/immutable-source-files/alpha-deploy.md",
+            &chunks,
+            doc_id,
+            SynthesisMode::Synthesize,
+            false,
+            None,
+            &mock,
+            "test-model",
+            false,
+            None,
+            None,
+            &areas,
+            false,
+        )
+        .unwrap();
+
+        let mut stmt = conn
+            .prepare("SELECT payload FROM curated_proposal_items WHERE item_type = 'fact_add'")
+            .unwrap();
+        let payloads: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(payloads.len(), 1);
+        let v: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
+        assert!(
+            v.get("kind").is_none(),
+            "a model-returned kind must be dropped on an untyped deposit: {}",
+            payloads[0]
+        );
+    }
+
+    /// §A.7 lost-kind diagnostic: the pure helper fires exactly one message
+    /// only when the deposit declared a kind AND synthesis yielded an update.
+    #[test]
+    fn lost_kind_diagnostic_fires_once_for_declared_kind_on_update() {
+        let msg = super::lost_kind_diagnostic(Some("rule"), true);
+        assert!(
+            msg.is_some(),
+            "declared kind + update ⇒ exactly one diagnostic"
+        );
+        let msg = msg.unwrap();
+        assert!(
+            msg.contains("rule"),
+            "the diagnostic names the lost kind: {msg}"
+        );
+        assert_eq!(
+            super::lost_kind_diagnostic(Some("rule"), false),
+            None,
+            "no update ⇒ no diagnostic"
+        );
+        assert_eq!(
+            super::lost_kind_diagnostic(None, true),
+            None,
+            "untyped deposit ⇒ no diagnostic"
+        );
+    }
+
+    /// §A.7: a declared kind on a deposit whose synthesis yields an UPDATE
+    /// does not reach the update payload — the row keeps its existing type.
+    #[test]
+    fn deposit_kind_never_rides_a_fact_update_payload() {
+        let mut conn = open_in_memory().unwrap();
+        let (doc_id, chunk_id) = seed_doc_and_chunk(
+            &conn,
+            "/vault/immutable-source-files/alpha-deploy.md",
+            "Alpha deploy notes for the runbook",
+        );
+        seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
+        let areas = BTreeMap::new();
+        let json = serde_json::json!({
+            "proposals": [{
+                "target": { "existing_id": "ent-alpha" },
+                "reasoning": "Because",
+                "facts": [{
+                    "op": "update",
+                    "target_id": "fact-a1",
+                    "body": "An updated body.",
+                    "tags": [],
+                    "evidence": []
+                }],
+                "edges": [],
+                "tasks": []
+            }]
+        })
+        .to_string();
+        let mock = MockCompleter::new(vec![json]);
+        let chunks = vec![ChunkRow {
+            id: chunk_id,
+            entity_id: "tier_working::abc".into(),
+            text: "Alpha deploy notes for the runbook".into(),
+            symbol_name: None,
+            start_line: 1,
+            end_line: 3,
+            tier: "user_doc".into(),
+            path: "/vault/immutable-source-files/alpha-deploy.md".into(),
+        }];
+
+        run_synthesis_areas_with_completer(
+            &mut conn,
+            "/vault/immutable-source-files/alpha-deploy.md",
+            &chunks,
+            doc_id,
+            SynthesisMode::Synthesize,
+            false,
+            None,
+            &mock,
+            "test-model",
+            false,
+            None,
+            Some("lesson"),
+            &areas,
+            false,
+        )
+        .unwrap();
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload FROM curated_proposal_items WHERE item_type = 'fact_update'",
+            )
+            .unwrap();
+        let payloads: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(payloads.len(), 1);
+        let v: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
+        assert!(
+            v.get("kind").is_none(),
+            "the kind never rides an update payload (Q8): {}",
+            payloads[0]
         );
     }
 

@@ -1980,6 +1980,35 @@ mod tests {
         assert_eq!(wiki_text_line(&v), "  ");
     }
 
+    /// Test-plan 2 (§A.8 surface): the `ct recall` wiki leg surfaces
+    /// `kind` for a typed fact and no kind for an untyped one.
+    #[test]
+    fn wiki_recall_surfaces_kind_for_typed_fact() {
+        let conn = tauri_app_lib::db::connection::open_in_memory().unwrap();
+        for (id, okf) in [("wiki_typed", Some("rule")), ("wiki_plain", None)] {
+            conn.execute(
+                "INSERT INTO llm_wiki_entries (
+                    id, entity_id, title, body, tags, confidence, source_type,
+                    source_hash, source_ref, okf_type, created_at, updated_at,
+                    last_accessed_at, access_count, deleted_at
+                 ) VALUES (?1, 'ent_kind', 'Helper facts', 'A helper body', '[]',
+                           'inferred', 'librarian_inferred', NULL, NULL, ?2,
+                           100, 100, NULL, 0, NULL)",
+                rusqlite::params![id, okf],
+            )
+            .unwrap();
+        }
+        let rows = rank_wiki_entries_at(&conn, "helper", 10, 1_000_000).unwrap();
+        assert_eq!(rows.len(), 2, "both rows match the query");
+        let typed = rows.iter().find(|r| r["id"] == "wiki_typed").unwrap();
+        let plain = rows.iter().find(|r| r["id"] == "wiki_plain").unwrap();
+        assert_eq!(typed["kind"], serde_json::json!("rule"));
+        assert!(
+            plain.get("kind").is_none(),
+            "an untyped fact carries no kind: {plain}"
+        );
+    }
+
     #[test]
     fn graph_dir_value_enum_variants_cover_callees_callers_both() {
         // Just confirm the variants exist; clap derive macros convert them

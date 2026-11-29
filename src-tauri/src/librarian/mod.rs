@@ -340,6 +340,12 @@ fn generate_summary_inner(
     // degrades to `absent` (the `note_declares_no_wisdom` reader precedent):
     // UNSCOPED synthesis, never an ingest refusal.
     let deposit_hub = read_deposit_hub_content(conn, source_path, note_content.as_deref());
+    // Spec §A.4/§A.5: the deposit's hand-written `kind:` — parsed from the
+    // SAME single content read the hub path uses (m5-lite). Out-of-vocab /
+    // non-deposit paths degrade to None inside the parser.
+    let deposit_kind = note_content
+        .as_deref()
+        .and_then(|c| deposit_kind_from_content(source_path, c));
     let areas = load_areas_vocab(conn);
     // §6.6: the §6.7 NULL-stamp exemption is keyed on CONFIGURATION, not on
     // the loaded vocabulary — a configured hub whose areas file failed to
@@ -433,6 +439,7 @@ fn generate_summary_inner(
                 watermark_model.as_str(),
                 force,
                 deposit_hub.as_deref(),
+                deposit_kind.as_deref(),
                 &areas,
                 areas_configured,
             )
@@ -449,6 +456,7 @@ fn generate_summary_inner(
                 vault_root,
                 force,
                 deposit_hub.as_deref(),
+                deposit_kind.as_deref(),
                 &areas,
             )
         }
@@ -530,9 +538,6 @@ pub(crate) fn deposit_hub_from_content(content: &str) -> Option<String> {
 /// empty, or out-of-vocab (matched exactly against [`crate::wisdom_match::
 /// KIND_VOCAB`], no case folding or trimming beyond the shared parse
 /// convention) → None; the out-of-vocab case prints ONE log line.
-// Task 3 binds the caller (deposit_origin_tier family); the lib-internal
-// convention (`deposit_hub_unresolved_count`) allows the gap meanwhile.
-#[allow(dead_code)]
 pub(crate) fn deposit_kind_from_content(path: &str, content: &str) -> Option<String> {
     if !crate::vault::safe_path::is_deposit_path(path) {
         return None;
