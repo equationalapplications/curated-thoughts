@@ -1,3 +1,14 @@
+## [3.21.1](https://github.com/equationalapplications/curated-thoughts/compare/v3.21.0...v3.21.1) (2026-11-29)
+
+### Bug Fixes
+
+* **prune:** COALESCE the warn-branch attempts aggregate (CodeRabbit Minor) ([2003921](https://github.com/equationalapplications/curated-thoughts/commit/200392187a5d97ec296492da2856af470bccc208))
+* **prune:** trim pending vector_removals backlog at prune time (port of engine 9.19.0 valve) ([69aa4a5](https://github.com/equationalapplications/curated-thoughts/commit/69aa4a5614f23e4344d89dc3dfe837dc276f1b70))
+
+### Dependencies
+
+* **deps:** adopt expo-llm-wiki 9.20.1 (pins, overrides, lockfile) ([bed8bfa](https://github.com/equationalapplications/curated-thoughts/commit/bed8bfa4e3236f2edee3a64a9764320267ba1015))
+
 ## [3.21.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.20.0...v3.21.0) (2026-11-28)
 
 ### Features
