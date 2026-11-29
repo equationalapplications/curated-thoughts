@@ -244,6 +244,8 @@ The guard must fail when a production SQL literal reads `llm_wiki_entries` with 
 
 A timing check: `semantic_search` p95 on a scratch brain with 10,000 facts and many chunks must not regress beyond the threshold the owner sets in Q-D7. The run uses real embeddings on a scratch brain, never the live brain.
 
+**Measured (Task 9, 2026-11-29).** Harness `tools/src/bin/semantic_search_bench.rs` (`4bf242a5`); one shared scratch brain (2,000 docs / 500 deposit-lane / 20,000 chunks × 2560-dim qwen3-embedding-4b via OpenRouter, 500 facts, live evidence join populated); fresh-process runs, 3 discarded warmups + 40 rounds, i5-3320M. BEFORE `9fd72467` p95 342.562 ms; AFTER `4bf242a5` p95 399.417 ms. Verdict and waiver: section 8, Q-D7 ruling.
+
 ## 7. INTENT alignment
 
 - **Rule 3.** "Recall and injection never read files that haven't been ingested." S8a-S8d close the gap for chunk search, including `ct recall` itself (rev 2). Section 5.8 limits the rule to deposit-lane documents, where rule 3 applies. The sidecar's `curated_recall_context` and `curated_search_code` legs are covered only if the AST filter excludes `.md` deposits; the implementer must confirm, and pull them in if it does not.
@@ -269,9 +271,12 @@ INTENT step 4, line 309: a compliance or eligibility fix whose **matcher SQL sta
 
 The ruling gets recorded in this spec and in the PR body, as INTENT requires. No INTENT edit is needed or allowed here.
 
+**Q-D7 ruling (owner, 2026-11-29).** The `< 250 ms` absolute p95 floor is **WAIVED**; Task 9 is **accepted on the `<= 1.5x` ratio arm** (1.166x: BEFORE `9fd72467` 342.562 ms p95 -> AFTER `4bf242a5` 399.417 ms p95, +56.9 ms) measured across 20,000 x 2560-dim real-embedding chunks on the ThinkPad T420 (i5-3320M). Errata for the record: the floor was unmeetable by ANY SQL eligibility gate at that corpus size on this host — the pre-change baseline alone misses it, because O(n) full-scan cosine over 20k × 2560-dim vectors costs ~343 ms p95 on Sandy Bridge hardware before the gate adds anything; the `<= 1.5x` relative bound is the true gate-overhead check and passes cleanly, well inside the 1.5 s `SKIP_AFTER` budget. PR #407 stays zero-migration per section 9 (no DDL index added in this PR); `curated_proposal_sources(doc_id)` was verified already indexed (`okf_ddl.rs:284`, present in the bench brain), so a follow-up index issue is NOT needed; the ANN architecture follow-up is filed as **#412**. Raw measurement tables: the LEDGER Task 9 row and the controller's `task9-measure-run.log`.
+
 ## 9. Out of scope
 
 - **TEXT-typed `superseded_at` and `valid_to`.** A non-numeric TEXT value compares greater than any integer `:now`, so the arm treats the row as live forever. The live gate shares this behavior. A fix changes pinned gate SQL and needs its own lane (owner comment, issue #403). **Candidate follow-up issue:** "Non-numeric TEXT `superseded_at`/`valid_to` defeats the temporal arms." The implementer must file or link it. This lane must not touch the arm text.
+- **O(n) chunk-search scan at scale.** `semantic_search` full-scans embeddings and misses the 250 ms p95 floor beyond ~20k × 2560-dim chunks on modest hosts (Task 9 measurement; Q-D7 waived on the ratio arm, section 8). **Filed as #412** (ANN vector indexing, sqlite-vec class). This lane adds no index and no migration; the deposit gate's EXISTS stays O(log N) via the existing `idx_curated_proposal_sources_doc` (`okf_ddl.rs:284`).
 - A second guard on `wisdom match` correction ordering.
 - Re-processing stored facts; any migration; any engine write.
 - A `--history` flag on `ct wiki list` (see Q-D2 alternative).
