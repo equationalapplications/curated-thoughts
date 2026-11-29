@@ -523,6 +523,38 @@ pub(crate) fn deposit_hub_from_content(content: &str) -> Option<String> {
     }
 }
 
+/// The raw `kind:` frontmatter key of a deposit note (spec §A.4 — HAND-WRITTEN
+/// by the deposit carrier). Gated FIRST on the deposit path: a `kind:` in a
+/// note OUTSIDE the deposit directory never types a fact (INTENT rule 1 — the
+/// Active Librarian is the sole writer of brain facts). Absent, non-string,
+/// empty, or out-of-vocab (matched exactly against [`crate::wisdom_match::
+/// KIND_VOCAB`], no case folding or trimming beyond the shared parse
+/// convention) → None; the out-of-vocab case prints ONE log line.
+// Task 3 binds the caller (deposit_origin_tier family); the lib-internal
+// convention (`deposit_hub_unresolved_count`) allows the gap meanwhile.
+#[allow(dead_code)]
+pub(crate) fn deposit_kind_from_content(path: &str, content: &str) -> Option<String> {
+    if !crate::vault::safe_path::is_deposit_path(path) {
+        return None;
+    }
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let (fm, _) = crate::okf::frontmatter::parse_frontmatter(content);
+    match fm.fields.get("kind") {
+        Some(crate::okf::types::OkfFrontmatterValue::String(s)) if !s.trim().is_empty() => {
+            let kind = s.trim().to_string();
+            if crate::wisdom_match::KIND_VOCAB.contains(&kind.as_str()) {
+                Some(kind)
+            } else {
+                // One-log-line convention: loud stderr like the module's
+                // other load-side diagnostics; the fact stays untyped.
+                eprintln!("[librarian] deposit kind '{kind}' not in KIND_VOCAB; leaving fact untyped ({path})");
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The brain config's `wisdom` block for THIS connection, plus every
 /// diagnostics line the lenient load produced (M4 ruling: the load report is
 /// NEVER discarded — Task 5 ruling 0dc079b7). The config.json beside the
@@ -1115,5 +1147,47 @@ mod tests {
                 "an unresolved hub must NOT tick wisdom_unconfigured"
             );
         });
+    }
+
+    // Task 2 (lane2-deposit-kind-guidance): `deposit_kind_from_content` —
+    // hand-written deposit files carry `kind:` (spec §A.4).
+
+    /// (a) A vocab `kind:` on a DEPOSIT path parses to Some(value).
+    #[test]
+    fn deposit_kind_parses_vocab_value_on_deposit_path() {
+        assert_eq!(
+            super::deposit_kind_from_content(
+                "immutable-source-files/agents/agent-a/rule.md",
+                "---\nkind: rule\n---\nbody\n",
+            ),
+            Some("rule".to_string())
+        );
+    }
+
+    /// (b) A `kind:` OUTSIDE the vocab is ignored: None, fact stays untyped,
+    /// and exactly ONE `[librarian]` log line is emitted to stderr.
+    #[test]
+    fn deposit_kind_ignores_out_of_vocab_value_on_deposit_path() {
+        assert_eq!(
+            super::deposit_kind_from_content(
+                "immutable-source-files/agents/agent-a/note.md",
+                "---\nkind: book\n---\nbody\n",
+            ),
+            None,
+            "an out-of-vocab kind must not type the fact"
+        );
+        // Log line verified by inspection: the function prints one
+        // `[librarian] deposit kind ...` eprintln for this case.
+    }
+
+    /// (c) A `kind:` on a NON-deposit path never types the fact — the path
+    /// gate fires before any frontmatter read (INTENT rule 1).
+    #[test]
+    fn deposit_kind_gates_on_deposit_path() {
+        assert_eq!(
+            super::deposit_kind_from_content("notes/foo.md", "---\nkind: rule\n---\nbody\n"),
+            None,
+            "kind: outside the deposit tree must not type a fact"
+        );
     }
 }
