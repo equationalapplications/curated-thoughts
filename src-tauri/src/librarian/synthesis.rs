@@ -2261,6 +2261,10 @@ mod tests {
         /// System prompts as actually sent, in call order — the only way to
         /// assert on prompt construction through the real call path.
         systems: std::sync::Mutex<Vec<String>>,
+        /// User prompts as actually sent, in call order — lets tests prove
+        /// a string stays out of the grounding context through the real
+        /// call path.
+        users: std::sync::Mutex<Vec<String>>,
     }
 
     impl MockCompleter {
@@ -2269,6 +2273,7 @@ mod tests {
                 responses,
                 call: std::sync::atomic::AtomicUsize::new(0),
                 systems: std::sync::Mutex::new(Vec::new()),
+                users: std::sync::Mutex::new(Vec::new()),
             }
         }
 
@@ -2280,11 +2285,21 @@ mod tests {
                 .cloned()
                 .expect("completer was never called")
         }
+
+        fn last_user(&self) -> String {
+            self.users
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .expect("completer was never called")
+        }
     }
 
     impl LlmCompleter for MockCompleter {
-        fn complete(&self, system: &str, _user: &str) -> Result<String> {
+        fn complete(&self, system: &str, user: &str) -> Result<String> {
             self.systems.lock().unwrap().push(system.to_string());
+            self.users.lock().unwrap().push(user.to_string());
             let idx = self.call.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.responses
                 .get(idx)
@@ -5211,22 +5226,45 @@ mod tests {
     }
 
     /// Q1: Summarize NEVER receives the section, even with guidance present.
+    /// The loop includes a NON-EMPTY value so the emptiness gate is not what
+    /// the test leans on; the byte-equality assert below pins the MODE gate —
+    /// with guidance present the Summarize prompt is still exactly the
+    /// pre-change bytes, so deleting the `Synthesize` arm in
+    /// `build_system_prompt` fails this test.
     #[test]
     fn summarize_mode_never_receives_brain_guidance() {
-        for empty in [None, Some(""), Some("   ")] {
+        for guidance in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("Answer like a curator."),
+        ] {
             let prompt = build_system_prompt(
                 SynthesisMode::Summarize,
                 &[],
                 &BTreeMap::new(),
                 &[],
                 &BTreeMap::new(),
-                empty,
+                guidance,
             );
             assert!(
                 !prompt.contains("Brain guidance"),
-                "Summarize must never carry the section (guidance {empty:?}):\n{prompt}"
+                "Summarize must never carry the section (guidance {guidance:?}):\n{prompt}"
             );
         }
+        // MODE gate, proven by byte equality with guidance PRESENT.
+        assert_eq!(
+            build_system_prompt(
+                SynthesisMode::Summarize,
+                &[],
+                &BTreeMap::new(),
+                &[],
+                &BTreeMap::new(),
+                Some("Answer like a curator."),
+            ),
+            format!("{}{}", GOLDEN_PRE_RULE_SUMMARIZE, rule_suffix()),
+            "Summarize with non-empty guidance must be byte-identical to the pre-change prompt (mode gate)"
+        );
     }
 
     /// test-plan 7: `{{...}}` passes through verbatim — no placeholder
@@ -5274,46 +5312,74 @@ mod tests {
         }
     }
 
-    /// test-plan 7's last clause: the guidance text must NEVER enter the
-    /// grounding/evidence corpus — it lives only inside the marked section
-    /// of the system prompt; the assembled chunk context is untouched.
+    /// test-plan 7's last clause, driven through the REAL production path:
+    /// `run_synthesis_areas_with_completer` resolves guidance from the brain
+    /// config, so the run carries a canary that must appear EXACTLY ONCE in
+    /// the captured system prompt (the marked section) and ZERO times in the
+    /// user message, which carries the grounding corpus.
     #[test]
     fn brain_guidance_never_enters_the_grounding_corpus() {
-        let conn = open_in_memory().unwrap();
-        let (_doc_id, chunk_id) = seed_doc_and_chunk(
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("config.json"),
+            r#"{"ingest":{"librarian_guidance":{"default":"CORPUSCANARY guidance text"}}}"#,
+        )
+        .unwrap();
+        let db_path = tmp.path().join("brain.db");
+        let mut conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+        let (doc_id, chunk_id) = seed_doc_and_chunk(
             &conn,
-            "/vault/documents/note.md",
-            "Alpha project details here",
+            "/vault/immutable-source-files/alpha-deploy.md",
+            "Alpha deploy notes for the runbook",
         );
+        seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
+        let areas = areas_vocab(&[("ent-alpha", &["deploy"])]);
+        let json = serde_json::json!({ "proposals": [] }).to_string();
+        let mock = MockCompleter::new(vec![json]);
         let chunks = vec![ChunkRow {
             id: chunk_id,
             entity_id: "tier_working::abc".into(),
-            text: "Alpha project details here".into(),
+            text: "Alpha deploy notes for the runbook".into(),
             symbol_name: None,
             start_line: 1,
             end_line: 3,
             tier: "user_doc".into(),
-            path: "/vault/documents/note.md".into(),
+            path: "/vault/immutable-source-files/alpha-deploy.md".into(),
         }];
-        let numbered = load_numbered_chunks(&conn, &chunks).unwrap();
-        let corpus = assemble_numbered_context(&chunks, &numbered);
-        let guidance = "CORPUSCANARY guidance text";
-        let system = build_system_prompt(
+
+        run_synthesis_areas_with_completer(
+            &mut conn,
+            "/vault/immutable-source-files/alpha-deploy.md",
+            &chunks,
+            doc_id,
             SynthesisMode::Synthesize,
-            &[],
-            &BTreeMap::new(),
-            &[],
-            &BTreeMap::new(),
-            Some(guidance),
-        );
+            false,
+            None,
+            &mock,
+            "test-model",
+            false,
+            Some("ent-alpha"),
+            None,
+            &areas,
+            true,
+        )
+        .unwrap();
+
+        let canary = "CORPUSCANARY guidance text";
+        let system = mock.last_system();
+        let user = mock.last_user();
         assert_eq!(
-            system.matches(guidance).count(),
+            system.matches(canary).count(),
             1,
             "guidance may appear exactly once (inside the marked section):\n{system}"
         );
         assert!(
-            !corpus.contains(guidance),
-            "the grounding corpus must never carry the guidance text:\n{corpus}"
+            !user.contains(canary),
+            "the user message (grounding corpus) must never carry the guidance text:\n{user}"
+        );
+        assert!(
+            user.contains("Alpha deploy notes for the runbook"),
+            "the user message must carry the assembled chunk context:\n{user}"
         );
     }
 
