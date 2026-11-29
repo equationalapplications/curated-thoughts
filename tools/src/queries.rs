@@ -832,6 +832,15 @@ fn sql_value_to_json(v: Option<rusqlite::types::Value>) -> serde_json::Value {
 /// NULL or `<= :now`; a future `superseded_at` row that fails the arms
 /// reads `expired` (task 6 review folds).
 pub fn wiki_rows(conn: &Connection, mode: WikiRowsMode) -> Result<Vec<serde_json::Value>> {
+    // CodeRabbit round-2 fold: the schema probes, recall-arm resolution and
+    // the final query must run against ONE snapshot — a concurrent writer
+    // between the separate prepares could classify state from a different
+    // shape than the rows returned. `unchecked_transaction` (not
+    // `transaction`, which needs write privileges and would break
+    // `open_brain_readonly` users) works on a read-only connection; the
+    // Transaction derefs to `Connection` for every probe/arm call below.
+    let tx = conn.unchecked_transaction()?;
+    let conn = &*tx;
     // Issue #378 ruling #1: shared arms (aliases `e.`), fail-closed. The
     // arms interpolate once per mode below — never copied.
     let arms = tauri_app_lib::wisdom_match::entry_recall_arms(conn)?;
