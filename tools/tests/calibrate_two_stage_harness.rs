@@ -43,7 +43,7 @@ use calibrate_two_stage::{
     pick_report, pick_winner, score_entries, stratified_splits, temporal_shape, write_flip_package,
     ArmMetrics, BaselineArm, CalibrationArtifact, CandidateCell, Coverage, EmbedStats, GridInfo,
     HeldOutInfo, HeldOutSplit, InjectionStats, MergeAttribution, ProbeSetInfo, ProbeVerdict,
-    TemporalShape, TopKAblation, V1MergeStats,
+    TopKAblation, V1MergeStats,
 };
 use rusqlite::Connection;
 use tauri_app_lib::embed_scheme::Scheme;
@@ -355,7 +355,12 @@ fn accepts_full_coverage_and_records_the_fraction() {
 /// same (shape, scheme) inputs, pinned VERBATIM — it was verified byte-equal
 /// to the driver's rebuild at task-14 review, and the fn is `pub(crate)`
 /// (not importable from the tools crate), so the pin is a literal.
-fn core_fragment_literal(has_superseded_by: bool, has_valid_to: bool, scheme: Scheme) -> String {
+fn core_fragment_literal(
+    has_superseded_by: bool,
+    has_valid_to: bool,
+    has_forgotten_at: bool,
+    scheme: Scheme,
+) -> String {
     let mut sql = format!(
         "e.deleted_at IS NULL \
          AND e.title IS NOT NULL AND e.body IS NOT NULL \
@@ -368,42 +373,108 @@ fn core_fragment_literal(has_superseded_by: bool, has_valid_to: bool, scheme: Sc
     if has_valid_to {
         sql.push_str(" AND (e.valid_to IS NULL OR e.valid_to > :now)");
     }
+    // The forgotten arm, verbatim `FORGOTTEN_ENTRY_ARM_SQL` (wisdom_match.rs).
+    // A pin copies by definition; the core interpolates its own constant.
+    if has_forgotten_at {
+        sql.push_str(
+            " AND (e.source_type = 'user_stated' \
+             OR e.id = e.entity_id \
+             OR e.id GLOB 'tier_*' \
+             OR e.entity_id GLOB 'tier_*' \
+             OR NOT EXISTS (SELECT 1 FROM llm_wiki_events fe \
+                            WHERE fe.related_entry_id = e.id AND fe.forgotten_at IS NOT NULL) \
+             OR EXISTS (SELECT 1 FROM llm_wiki_events le \
+                        WHERE le.related_entry_id = e.id AND le.forgotten_at IS NULL))",
+        );
+    }
     sql
+}
+
+/// In-memory schema realizing ONE `TemporalShape` combination. The mapping
+/// from flags to the new probe (the dual-column rule, core parity):
+///
+/// - `has_superseded_by` ⇔ `llm_wiki_entries` has BOTH `superseded_by` AND `superseded_at` (the arm reads both; V24 adds them one ALTER at a time).
+/// - `has_valid_to` ⇔ `valid_to`.
+/// - `has_forgotten_at` ⇔ `llm_wiki_events` has BOTH `forgotten_at` AND `related_entry_id` (the forgotten arm's subqueries need both).
+///
+/// OFFLINE: the pin never touches a benchmark brain, and
+/// `eligibility_where` builds SQL only — no rows are queried.
+fn shape_fixture(sup: bool, val: bool, forgot: bool) -> Connection {
+    let conn = Connection::open_in_memory().expect("in-memory fixture db");
+    let mut cols = "id TEXT PRIMARY KEY".to_string();
+    if sup {
+        cols.push_str(", superseded_by TEXT, superseded_at INTEGER");
+    }
+    if val {
+        cols.push_str(", valid_to INTEGER");
+    }
+    conn.execute_batch(&format!("CREATE TABLE llm_wiki_entries ({cols});"))
+        .expect("fixture schema");
+    if forgot {
+        conn.execute_batch(
+            "CREATE TABLE llm_wiki_events (
+                 related_entry_id TEXT,
+                 forgotten_at INTEGER
+             );",
+        )
+        .expect("fixture events schema");
+    }
+    conn
 }
 
 #[test]
 fn eligibility_where_pins_the_core_fragment_by_literal() {
-    // Every (temporal shape × scheme) combination the core can produce.
+    // Every (temporal shape × scheme) combination the core can produce. The
+    // `forgot` flag drives which literal the pin expects, and each
+    // combination is mapped to the new probe by `shape_fixture` (the
+    // dual-column mapping documented there) — `temporal_shape` on the
+    // fixture must reproduce the combination exactly.
     for scheme in [Scheme::Raw, Scheme::Instr1] {
         for sup in [false, true] {
             for val in [false, true] {
-                let shape = TemporalShape {
-                    has_superseded_by: sup,
-                    has_valid_to: val,
-                };
-                assert_eq!(
-                    eligibility_where(&shape, scheme),
-                    core_fragment_literal(sup, val, scheme),
-                    "driver eligibility_where drifted from the core fragment \
-                     (sup={sup} valid_to={val}, scheme {})",
-                    scheme.as_str()
-                );
+                for forgot in [false, true] {
+                    let conn = shape_fixture(sup, val, forgot);
+                    let shape = temporal_shape(&conn).expect("probe the fixture shape");
+                    assert_eq!(
+                        (
+                            shape.has_superseded_by,
+                            shape.has_valid_to,
+                            shape.has_forgotten_at
+                        ),
+                        (sup, val, forgot),
+                        "TemporalShape ⇔ probe mapping drifted \
+                         (sup={sup} valid_to={val} forgotten={forgot})"
+                    );
+                    assert_eq!(
+                        eligibility_where(&conn, scheme).expect("driver eligibility_where"),
+                        core_fragment_literal(sup, val, forgot, scheme),
+                        "driver eligibility_where drifted from the core fragment \
+                         (sup={sup} valid_to={val} forgotten={forgot}, scheme {})",
+                        scheme.as_str()
+                    );
+                }
             }
         }
     }
     // The live production shape, spelled out for audit: one generated string
-    // pinned character-for-character (incl. the scheme filter interpolation).
-    let live = TemporalShape {
-        has_superseded_by: true,
-        has_valid_to: true,
-    };
+    // pinned character-for-character (incl. the scheme filter interpolation
+    // and the forgotten arm).
+    let live = shape_fixture(true, true, true);
     assert_eq!(
-        eligibility_where(&live, Scheme::Raw),
+        eligibility_where(&live, Scheme::Raw).expect("driver eligibility_where"),
         "e.deleted_at IS NULL \
          AND e.title IS NOT NULL AND e.body IS NOT NULL \
          AND e.embedding_blob IS NOT NULL AND embed_scheme = 'raw' \
          AND (e.superseded_by IS NULL OR e.superseded_at > :now) \
-         AND (e.valid_to IS NULL OR e.valid_to > :now)"
+         AND (e.valid_to IS NULL OR e.valid_to > :now) \
+         AND (e.source_type = 'user_stated' \
+              OR e.id = e.entity_id \
+              OR e.id GLOB 'tier_*' \
+              OR e.entity_id GLOB 'tier_*' \
+              OR NOT EXISTS (SELECT 1 FROM llm_wiki_events fe \
+                             WHERE fe.related_entry_id = e.id AND fe.forgotten_at IS NOT NULL) \
+              OR EXISTS (SELECT 1 FROM llm_wiki_events le \
+                         WHERE le.related_entry_id = e.id AND le.forgotten_at IS NULL))"
     );
 }
 
@@ -427,6 +498,10 @@ fn parity_conn() -> Connection {
              superseded_at INTEGER,
              valid_to INTEGER,
              embed_scheme TEXT
+         );
+         CREATE TABLE llm_wiki_events (
+             related_entry_id TEXT,
+             forgotten_at INTEGER
          );",
     )
     .expect("fixture schema");
@@ -581,7 +656,26 @@ fn parity_fixture() -> (Connection, Vec<f32>, Vec<String>) {
         None,
         Some(NOW_MS),
     ); // raw 0.97
-       // Dimension skew — skipped by both sides, never fails the call.
+       // Fully forgotten fact — a backing event with `forgotten_at` set and
+       // no live one, no carve-out applies (plain, not tier_*/entity head).
+       // Raw 0.90 would rank second; the forgotten arm must hide it on BOTH
+       // sides (plan Task 4 RED: forgotten-shape parity).
+    seed_entry(
+        &conn,
+        "l-forgotten",
+        "plain",
+        &[0.9, 0.4358899, 0.0, 0.0],
+        None,
+        None,
+        None,
+        None,
+    ); // raw 0.90
+    conn.execute(
+        "INSERT INTO llm_wiki_events (related_entry_id, forgotten_at) VALUES ('l-forgotten', 1)",
+        [],
+    )
+    .expect("seed forgotten event");
+    // Dimension skew — skipped by both sides, never fails the call.
     seed_entry(
         &conn,
         "k-dim-skew",
@@ -613,21 +707,12 @@ fn score_entries_parity_with_core_gated_entries() {
     let (conn, qv, ids) = parity_fixture();
     let shape = temporal_shape(&conn).expect("fixture has all temporal columns");
     assert!(
-        shape.has_superseded_by && shape.has_valid_to,
-        "fixture must exercise both temporal arms"
+        shape.has_superseded_by && shape.has_valid_to && shape.has_forgotten_at,
+        "fixture must exercise every temporal arm (incl. forgotten)"
     );
 
-    let driver = score_entries(
-        &conn,
-        &qv,
-        Some(FLOOR),
-        10,
-        &ids,
-        &shape,
-        Scheme::Raw,
-        NOW_MS,
-    )
-    .expect("driver score_entries");
+    let driver = score_entries(&conn, &qv, Some(FLOOR), 10, &ids, Scheme::Raw, NOW_MS)
+        .expect("driver score_entries");
     let core = wisdom_match_with_floor(
         &conn,
         &qv,
@@ -680,17 +765,8 @@ fn score_entries_parity_with_core_gated_entries() {
     );
 
     // Cut-to-max: same inputs, max 2 — both sides truncate identically.
-    let driver_top2 = score_entries(
-        &conn,
-        &qv,
-        Some(FLOOR),
-        2,
-        &ids,
-        &shape,
-        Scheme::Raw,
-        NOW_MS,
-    )
-    .expect("driver score_entries (max 2)");
+    let driver_top2 = score_entries(&conn, &qv, Some(FLOOR), 2, &ids, Scheme::Raw, NOW_MS)
+        .expect("driver score_entries (max 2)");
     let core_top2 = wisdom_match_with_floor(
         &conn,
         &qv,

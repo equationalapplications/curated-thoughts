@@ -371,7 +371,7 @@ pub(crate) struct RankedChunkRow {
 /// Pub for the cross-crate verbatim-twin parity test
 /// (`tools/tests/shared_queries.rs`); the SQL is part of the MCP sidecar
 /// contract.
-pub const RECALL_CHUNKS_SQL_BASE: &str = "
+const RECALL_CHUNKS_SQL_BODY: &str = "
     SELECT c.id, c.chunk_text, e.vector, d.path, c.start_line, c.end_line,
            c.symbol_name, c.strategy, c.entity_id
     FROM chunks c
@@ -388,6 +388,23 @@ pub const RECALL_CHUNKS_SQL_BASE: &str = "
        <= ct_folder_age_days(d.path)
     )
 ";
+
+/// The recall-chunk SQL base with the shared deposit-lane gate (spec §5.8,
+/// Q-D5) interpolated. Single source for BOTH crates: the tools sidecar
+/// bridges to this fn, so the gate text exists exactly once.
+pub fn recall_chunks_sql_base(conn: &rusqlite::Connection) -> anyhow::Result<String> {
+    // Shape-adaptive deposit gate (CodeRabbit round-1 Major fold): the gate
+    // interpolates ONLY when the brain carries BOTH evidence tables; a
+    // legacy read-only brain (plain open, no migration) gets the pre-gate
+    // chunk SQL unchanged. See `search::deposit_lane_gate`. Errors
+    // PROPAGATE (tier-4 fold MINOR-1): a failed gate probe is `Err`,
+    // never a silently ungated SQL base.
+    Ok(format!(
+        "{RECALL_CHUNKS_SQL_BODY}{}",
+        crate::search::deposit_lane_gate(conn)?
+    ))
+}
+
 pub(crate) const RECALL_CHUNKS_AST_FILTER: &str = " AND c.strategy LIKE 'ast%'";
 
 /// Little-endian f32 bytes -> Vec<f32> (mirrors `search::bytes_to_f32`).
@@ -711,7 +728,10 @@ pub async fn dispatch_curated_recall_context(
         // separate embeddings table.
         let code_sql = {
             crate::register_ct_functions(&conn_guard);
-            format!("{RECALL_CHUNKS_SQL_BASE}{RECALL_CHUNKS_AST_FILTER}")
+            format!(
+                "{}{RECALL_CHUNKS_AST_FILTER}",
+                recall_chunks_sql_base(&conn_guard)?
+            )
         };
         let code_chunks = code_rows_to_json(fetch_ranked_chunks(
             &conn_guard,
@@ -739,46 +759,69 @@ pub async fn dispatch_curated_get_wiki_entry(
     ctx: &ToolDispatchContext,
     p: CuratedGetWikiEntryParams,
 ) -> Result<Value> {
+    dispatch_curated_get_wiki_entry_at(ctx, p, crate::wisdom_deposit::now_ms()).await
+}
+
+/// Clock-injectable core of [`dispatch_curated_get_wiki_entry`] (model:
+/// `rank_wiki_entries_at`): `now_ms` (epoch ms) drives the superseded and
+/// `valid_to` arms so tests control it.
+pub async fn dispatch_curated_get_wiki_entry_at(
+    ctx: &ToolDispatchContext,
+    p: CuratedGetWikiEntryParams,
+    now_ms: i64,
+) -> Result<Value> {
     let conn = ctx.conn.clone();
     let topic = p.topic.clone();
     let entity_id = p.entity_id.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<Value> {
         let conn_guard = lock_conn(&conn)?;
 
-        let arm = crate::wisdom_match::forgotten_entry_arm(
-            &crate::wisdom_match::temporal_columns_shape_only(&conn_guard)?,
-        );
-        let (sql, params): (String, Vec<Box<dyn rusqlite::ToSql>>) = if let Some(ref eid) = entity_id
-        {
+        // Lane 1 Task 5: interpolate the shared temporal arms (superseded,
+        // valid_to, forgotten) instead of the forgotten arm alone, so
+        // superseded and expired facts hide here too. Binding rule (spec
+        // §5.2): the arms interpolate `:now`, and `:now` follows `?1`, so it
+        // is parameter 2 — positional binding `[topic, now]`; bind `:now` by
+        // index ONLY when `needs_now` (rusqlite rejects an unused named
+        // parameter).
+        let t = crate::wisdom_match::temporal_columns_shape_only(&conn_guard)?;
+        let arm = crate::wisdom_match::temporal_arms_sql(&t);
+        let needs_now = t.needs_now();
+        let bind_now = |mut params: Vec<Box<dyn rusqlite::ToSql>>| {
+            if needs_now {
+                params.push(Box::new(now_ms));
+            }
+            params
+        };
+        let params: Vec<Box<dyn rusqlite::ToSql>>;
+        let sql = if let Some(ref eid) = entity_id {
             // The plan's precedence fixture passes the wiki ENTRY id ("w1")
             // as `entity_id`, so accept either the entity grouping id or the
             // per-entry id — entry ids are unique keys, so this only ever
             // widens the group with at most that one entry.
-            (
-                format!(
-                    "SELECT e.body, 0 AS position, COALESCE(e.source_ref,''), NULL, NULL
+            params = bind_now(vec![Box::new(eid.clone())]);
+            format!(
+                "SELECT e.body, 0 AS position, COALESCE(e.source_ref,''), NULL, NULL,
+                 e.id, e.confidence, e.updated_at
                  FROM llm_wiki_entries e
                  WHERE e.deleted_at IS NULL AND (e.entity_id = ?1 OR e.id = ?1){arm}
                  ORDER BY e.updated_at"
-                ),
-                vec![Box::new(eid.clone())],
             )
         } else if let Some(ref topic) = topic {
-            (
-                format!(
-                    "SELECT e.body, 0 AS position, COALESCE(e.source_ref,''), NULL, NULL
+            params = bind_now(vec![Box::new(topic.clone())]);
+            format!(
+                "SELECT e.body, 0 AS position, COALESCE(e.source_ref,''), NULL, NULL,
+                 e.id, e.confidence, e.updated_at
                  FROM llm_wiki_entries e
                  WHERE e.deleted_at IS NULL
                    AND (e.title LIKE '%' || ?1 || '%'
                         OR e.body LIKE '%' || ?1 || '%'
                         OR e.tags LIKE '%' || ?1 || '%'){arm}
-                 ORDER BY e.confidence DESC, e.updated_at"
-                ),
-                vec![Box::new(topic.clone())],
+                 ORDER BY e.updated_at"
             )
         } else {
             anyhow::bail!("must provide either topic or entity_id");
         };
+        let is_topic_query = entity_id.is_none() && topic.is_some();
 
         let mut stmt = conn_guard
             .prepare(&sql)
@@ -786,20 +829,40 @@ pub async fn dispatch_curated_get_wiki_entry(
         let rows = stmt
             .query_map(rusqlite::params_from_iter(params.iter()), |row| {
                 Ok((
-                    row.get::<_, String>(0)?,      // text
-                    row.get::<_, usize>(1)?,       // position
-                    row.get::<_, String>(2)?,      // doc_path
-                    row.get::<_, Option<u32>>(3)?, // start_line
-                    row.get::<_, Option<u32>>(4)?, // end_line
+                    row.get::<_, String>(0)?,         // text
+                    row.get::<_, usize>(1)?,          // position
+                    row.get::<_, String>(2)?,         // doc_path
+                    row.get::<_, Option<u32>>(3)?,    // start_line
+                    row.get::<_, Option<u32>>(4)?,    // end_line
+                    row.get::<_, String>(5)?,         // id
+                    row.get::<_, Option<String>>(6)?, // confidence (TEXT)
+                    coerce_updated_at(row.get(7)?),
                 ))
             })
-            .map_err(|e| anyhow::anyhow!("execute wiki entry query: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("execute wiki entry query: {e}"))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| anyhow::anyhow!("read wiki entry row: {e}"))?;
+        let mut rows = rows;
+        if is_topic_query {
+            // Q-G2 (spec §5.7): the topic query orders by `confidence_ordinal`
+            // desc, then `updated_at` asc, then `id` asc. SQL cannot call
+            // `confidence_ordinal`, so `e.confidence` is selected and the
+            // sort happens here in Rust. The entity query keeps
+            // `ORDER BY e.updated_at`.
+            use crate::wisdom_match::confidence_ordinal;
+            rows.sort_by(|a, b| {
+                confidence_ordinal(b.6.as_deref())
+                    .cmp(&confidence_ordinal(a.6.as_deref()))
+                    .then(a.7.cmp(&b.7))
+                    .then(a.5.cmp(&b.5))
+            });
+        }
 
         let mut full_text = String::new();
         let mut chunks = Vec::new();
         for row in rows {
-            let (text, position, doc_path, start_line, end_line) =
-                row.map_err(|e| anyhow::anyhow!("read wiki entry row: {e}"))?;
+            let (text, position, doc_path, start_line, end_line, _id, _confidence, _updated_at) =
+                row;
             full_text.push_str(&text);
             full_text.push('\n');
             chunks.push(serde_json::json!({
@@ -838,7 +901,10 @@ pub async fn dispatch_curated_search_code(
     let result = tokio::task::spawn_blocking(move || -> Result<Value> {
         let conn_guard = lock_conn(&conn)?;
         crate::register_ct_functions(&conn_guard);
-        let sql = format!("{RECALL_CHUNKS_SQL_BASE}{RECALL_CHUNKS_AST_FILTER}");
+        let sql = format!(
+            "{}{RECALL_CHUNKS_AST_FILTER}",
+            recall_chunks_sql_base(&conn_guard)?
+        );
 
         if let Some(ref sym) = p.symbol {
             let with_symbol = format!("{sql} AND c.symbol_name LIKE '%' || ?1 || '%'");
@@ -1544,6 +1610,15 @@ mod dispatch_tests {
                 position INTEGER, start_line INTEGER, end_line INTEGER, symbol_name TEXT,
                 strategy TEXT, entity_id TEXT);
              CREATE TABLE embeddings (chunk_id INTEGER PRIMARY KEY, vector BLOB);
+             -- S8 deposit-lane gate tables (spec §5.8): hand-built fixtures
+             -- must carry the evidence join's schema.
+             CREATE TABLE librarian_evidence (
+                entry_id TEXT PRIMARY KEY, proposal_id TEXT NOT NULL,
+                evidence_json TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE curated_proposal_sources (
+                proposal_id TEXT NOT NULL, doc_id INTEGER NOT NULL,
+                role TEXT NOT NULL DEFAULT 'evidence');
+             CREATE TABLE llm_wiki_entries (id TEXT PRIMARY KEY, deleted_at INTEGER);
              CREATE TABLE ingest_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
@@ -1575,6 +1650,15 @@ mod dispatch_tests {
                 position INTEGER, start_line INTEGER, end_line INTEGER, symbol_name TEXT,
                 strategy TEXT, entity_id TEXT);
              CREATE TABLE embeddings (chunk_id INTEGER PRIMARY KEY, vector BLOB);
+             -- S8 deposit-lane gate tables (spec §5.8): hand-built fixtures
+             -- must carry the evidence join's schema.
+             CREATE TABLE librarian_evidence (
+                entry_id TEXT PRIMARY KEY, proposal_id TEXT NOT NULL,
+                evidence_json TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE curated_proposal_sources (
+                proposal_id TEXT NOT NULL, doc_id INTEGER NOT NULL,
+                role TEXT NOT NULL DEFAULT 'evidence');
+             CREATE TABLE llm_wiki_entries (id TEXT PRIMARY KEY, deleted_at INTEGER);
              CREATE TABLE ingest_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
@@ -2058,6 +2142,14 @@ mod curated_memory_tests {
                 updated_at INTEGER NOT NULL,
                 deleted_at INTEGER
             );
+            -- S8 deposit-lane gate tables (spec §5.8): hand-built fixtures
+            -- must carry the evidence join's schema.
+            CREATE TABLE librarian_evidence (
+                entry_id TEXT PRIMARY KEY, proposal_id TEXT NOT NULL,
+                evidence_json TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE curated_proposal_sources (
+                proposal_id TEXT NOT NULL, doc_id INTEGER NOT NULL,
+                role TEXT NOT NULL DEFAULT 'evidence');
             CREATE TABLE curated_agent_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 client TEXT NOT NULL,
@@ -2451,6 +2543,163 @@ mod curated_memory_tests {
         );
     }
 
+    /// CodeRabbit round-1 fold (finding 4731900117): the S7 byte-identity
+    /// proof must also exercise the CORRECTION path — a superseded id with
+    /// a live replacement passed through `exclude` — so the correction
+    /// resolver + loader run inside the pinned surface. The exact output
+    /// bytes are pinned: the corrections pipeline is pre-existing,
+    /// lane-unchanged code, so these bytes equal the merge-base bytes for
+    /// this fixture (verified by exact string equality, same mechanism as
+    /// `message_mode_output_byte_identical`).
+    #[test]
+    fn message_mode_excluded_superseded_head_correction_bytes_pinned() {
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        let mut v = [0f32; 8];
+        v[0] = 1.0;
+        let blob: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (
+                id, entity_id, title, body, tags, confidence, source_type,
+                created_at, updated_at, embedding_blob, superseded_by,
+                superseded_at, valid_to
+             ) VALUES ('mm_old', 'ent_t', 'Old fact',
+                   'Old body.', '[]', 'inferred', 'librarian_inferred',
+                   100, 100, ?1, 'mm_head', 50, 50)",
+            rusqlite::params![blob],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (
+                id, entity_id, title, body, tags, confidence, source_type,
+                created_at, updated_at, embedding_blob
+             ) VALUES ('mm_head', 'ent_t2', 'Head fact',
+                   'Head body.', '[]', 'inferred', 'librarian_inferred',
+                   100, 100, ?1)",
+            rusqlite::params![blob],
+        )
+        .unwrap();
+        // The superseded TAIL is excluded; the live replacement (head) is
+        // exercised as a correction — resolver + loader, not entries.
+        let out = crate::wisdom_match::wisdom_match_with_floor(
+            &conn,
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "message-mode-pin",
+            crate::embed_scheme::Scheme::Raw,
+            Some(0.5),
+            5,
+            &["mm_old".to_string()],
+            1_761_050_400_000,
+        )
+        .unwrap();
+        let bytes = serde_json::to_string(&out).unwrap();
+        assert_eq!(
+            bytes, "{\"schema\":1,\"gate\":\"semantic-v1:message-mode-pin\",\"entries\":[],\"corrections\":[{\"id\":\"mm_head\",\"title\":\"Head fact\",\"text\":\"Head body.\",\"score\":null,\"supersedes\":[\"mm_old\"],\"provenance\":\"librarian_inferred\"}]}",
+            "excluded-superseded correction surface must stay byte-identical (merge-base pin)"
+        );
+    }
+
+    /// Changed-output proof beside `message_mode_output_byte_identical`
+    /// (spec 2026-11-28-read-surface-eligibility §6.2, owner-ruled Q-D6
+    /// fixture proof for S7): on a brain WITH a forgotten correction head,
+    /// `ct wisdom match` output changes — the head no longer appears as a
+    /// correction. The blanket byte-identical claim is false here, which is
+    /// why the pin was split.
+    #[test]
+    fn message_mode_forgotten_head_drops_correction() {
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        let mut v = [0f32; 8];
+        v[0] = 1.0;
+        let blob: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (
+                id, entity_id, title, body, tags, confidence, source_type,
+                created_at, updated_at, embedding_blob, superseded_by,
+                superseded_at, valid_to
+             ) VALUES ('mm_old', 'ent_t', 'Old fact',
+                    'Old body.', '[]', 'inferred', 'librarian_inferred',
+                    100, 100, ?1, 'mm_head', 50, 50)",
+            rusqlite::params![blob],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (
+                id, entity_id, title, body, tags, confidence, source_type,
+                created_at, updated_at, embedding_blob
+             ) VALUES ('mm_head', 'ent_t2', 'Head fact',
+                   'Head body.', '[]', 'inferred', 'librarian_inferred',
+                   100, 100, ?1)",
+            rusqlite::params![blob],
+        )
+        .unwrap();
+        // Fully forget the head: a forgotten backing event, no live one.
+        conn.execute(
+            "INSERT INTO llm_wiki_events
+                (id, entity_id, event_type, summary, related_entry_id,
+                 created_at, forgotten_at)
+             VALUES ('mm_ev', 'ent_t2', 'forgotten', 'f', 'mm_head', 0, 5)",
+            [],
+        )
+        .unwrap();
+
+        let out = crate::wisdom_match::wisdom_match_with_floor(
+            &conn,
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "message-mode-pin",
+            crate::embed_scheme::Scheme::Raw,
+            Some(0.5),
+            5,
+            &["mm_old".to_string()],
+            1_761_050_400_000,
+        )
+        .unwrap();
+        assert!(
+            out.corrections.is_empty(),
+            "a forgotten head must not appear as a correction, got {:?}",
+            out.corrections.iter().map(|c| &c.id).collect::<Vec<_>>()
+        );
+        assert!(
+            out.entries.iter().all(|e| e.id != "mm_head"),
+            "the forgotten head stays off the entries surface"
+        );
+
+        // CodeRabbit round-1 fold (finding 4731900124): the stale-fact test
+        // must ALSO run a separate match WITH a floor both fixtures clear
+        // (0.5; the blob above scores 1.0) and NO excluded ids, so the
+        // entries surface is actually scanned — assert neither stale id
+        // (`mm_old` the superseded tail, `mm_head` the forgotten head)
+        // appears and a live control does.
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (
+                id, entity_id, title, body, tags, confidence, source_type,
+                created_at, updated_at, embedding_blob
+             ) VALUES ('mm_live', 'ent_t3', 'Live fact',
+                   'Live body.', '[]', 'inferred', 'librarian_inferred',
+                   100, 100, ?1)",
+            rusqlite::params![blob],
+        )
+        .unwrap();
+        let scanned = crate::wisdom_match::wisdom_match_with_floor(
+            &conn,
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "message-mode-pin",
+            crate::embed_scheme::Scheme::Raw,
+            Some(0.5),
+            5,
+            &[],
+            1_761_050_400_000,
+        )
+        .unwrap();
+        let scanned_ids: Vec<&str> = scanned.entries.iter().map(|e| e.id.as_str()).collect();
+        assert!(
+            !scanned_ids.contains(&"mm_old") && !scanned_ids.contains(&"mm_head"),
+            "neither stale id (superseded tail nor forgotten head) may appear when entries are scanned: {scanned_ids:?}"
+        );
+        assert!(
+            scanned_ids.contains(&"mm_live"),
+            "a live control must survive the scanned match: {scanned_ids:?}"
+        );
+    }
+
     /// Second byte pin (spec 3.3): same fixture as
     /// `message_mode_output_byte_identical` but with `okf_type = 'rule'`. The
     /// ONLY difference is the additive `"kind":"rule"` key, which follows
@@ -2627,6 +2876,171 @@ mod curated_memory_tests {
             .as_str()
             .unwrap()
             .contains("immutable documents"));
+    }
+
+    /// Task 5 get-entry fixture: full-shape brain, rows sharing body marker
+    /// `zebra` so the topic LIKE matches them all.
+    fn get_entry_seed(conn: &Connection, id: &str, confidence: &str, updated_at: i64) {
+        conn.execute(
+            "INSERT INTO llm_wiki_entries
+               (id, entity_id, title, body, tags, confidence, source_type,
+                created_at, updated_at)
+             VALUES (?1, 'ent', ?2, ?3, '[]', ?4, 'librarian_inferred', 100, ?5)",
+            rusqlite::params![
+                id,
+                format!("Title {id}"),
+                format!("zebra {id}"),
+                confidence,
+                updated_at
+            ],
+        )
+        .unwrap();
+    }
+
+    fn get_entry_chunk_texts(v: &Value) -> Vec<String> {
+        v["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["text"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    async fn get_entry_topic(ctx: &ToolDispatchContext, now_ms: i64) -> Value {
+        dispatch_curated_get_wiki_entry_at(
+            ctx,
+            CuratedGetWikiEntryParams {
+                topic: Some("zebra".into()),
+                entity_id: None,
+            },
+            now_ms,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Task 5 (spec §5.2): the app copy of `curated_get_wiki_entry` hides
+    /// superseded, expired and forgotten facts and keeps the live row.
+    #[tokio::test]
+    async fn get_entry_hides_superseded_expired_forgotten() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        for id in ["sup", "exp", "gone", "live"] {
+            get_entry_seed(&conn, id, "inferred", 100);
+        }
+        conn.execute(
+            "UPDATE llm_wiki_entries SET superseded_by='x', superseded_at=500 WHERE id='sup'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET valid_to=500 WHERE id='exp'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO llm_wiki_events
+               (id, entity_id, event_type, summary, related_entry_id, created_at, forgotten_at)
+             VALUES ('ev', 'ent', 'synthesized', 's', 'gone', 100, 900)",
+            [],
+        )
+        .unwrap();
+        let ctx = test_ctx(conn, dir.path());
+        let v = get_entry_topic(&ctx, 1_000).await;
+        let texts = get_entry_chunk_texts(&v);
+        assert!(!texts.iter().any(|t| t.contains("zebra sup")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("zebra exp")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("zebra gone")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("zebra live")), "{texts:?}");
+
+        // The entity lookup (S1b: entity_id OR id) honors the same arms.
+        let ctx2 = test_ctx(crate::db::connection::open_in_memory().unwrap(), dir.path());
+        {
+            let guard = ctx2.conn.clone();
+            let conn2 = guard.lock().unwrap();
+            for id in ["sup2", "live2"] {
+                get_entry_seed(&conn2, id, "inferred", 100);
+            }
+            conn2.execute(
+                "UPDATE llm_wiki_entries SET superseded_by='x', superseded_at=500 WHERE id='sup2'",
+                [],
+            )
+            .unwrap();
+        }
+        let v = dispatch_curated_get_wiki_entry_at(
+            &ctx2,
+            CuratedGetWikiEntryParams {
+                topic: None,
+                entity_id: Some("ent".into()),
+            },
+            1_000,
+        )
+        .await
+        .unwrap();
+        let texts = get_entry_chunk_texts(&v);
+        assert!(!texts.iter().any(|t| t.contains("zebra sup2")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("zebra live2")), "{texts:?}");
+    }
+
+    /// Task 5 degraded shape: no `superseded_by`, no `valid_to`, no events
+    /// `forgotten_at` — `:now` is not referenced, so only the topic is bound,
+    /// and rows still return.
+    #[tokio::test]
+    async fn get_entry_degraded_shape_still_returns_rows() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE llm_wiki_entries (
+               id TEXT PRIMARY KEY, entity_id TEXT, title TEXT, body TEXT,
+               tags TEXT, confidence TEXT, source_ref TEXT, updated_at INTEGER,
+               deleted_at INTEGER);
+             CREATE TABLE llm_wiki_events (id TEXT PRIMARY KEY, related_entry_id TEXT);
+             INSERT INTO llm_wiki_entries
+               (id, entity_id, title, body, tags, confidence, source_ref, updated_at, deleted_at)
+             VALUES ('d1', 'ent', 'Title d1', 'zebra d1', '[]', 'inferred', '', 100, NULL);",
+        )
+        .unwrap();
+        let ctx = test_ctx(conn, dir.path());
+        let v = get_entry_topic(&ctx, 1_000).await;
+        assert_eq!(get_entry_chunk_texts(&v), vec!["zebra d1".to_string()]);
+    }
+
+    /// Task 5 (spec §5.7, Q-G2): the topic query orders by
+    /// `confidence_ordinal` desc, then `updated_at` asc, then `id` asc.
+    /// Distinct `updated_at` values run opposite to the ordinal so only the
+    /// ordinal can produce the expected sequence; the tie case is decided by
+    /// `id` ascending.
+    #[tokio::test]
+    async fn get_entry_topic_orders_by_confidence_ordinal_then_updated_at_then_id() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        get_entry_seed(&conn, "con", "confirmed", 100);
+        get_entry_seed(&conn, "cer", "certain", 200);
+        get_entry_seed(&conn, "ver", "verified", 300);
+        get_entry_seed(&conn, "inf", "inferred", 400);
+        let ctx = test_ctx(conn, dir.path());
+        let texts = get_entry_chunk_texts(&get_entry_topic(&ctx, 1_000).await);
+        let ids: Vec<&str> = texts
+            .iter()
+            .map(|t| t.trim_start_matches("zebra "))
+            .collect();
+        assert_eq!(ids, vec!["con", "cer", "ver", "inf"]);
+    }
+
+    #[tokio::test]
+    async fn get_entry_topic_tie_breaks_by_id_ascending() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        for id in ["k", "a", "m"] {
+            get_entry_seed(&conn, id, "confirmed", 100);
+        }
+        let ctx = test_ctx(conn, dir.path());
+        let texts = get_entry_chunk_texts(&get_entry_topic(&ctx, 1_000).await);
+        let ids: Vec<&str> = texts
+            .iter()
+            .map(|t| t.trim_start_matches("zebra "))
+            .collect();
+        assert_eq!(ids, vec!["a", "k", "m"]);
     }
 
     #[tokio::test]
@@ -2958,6 +3372,157 @@ mod wiki_query_prefix_tests {
         assert!(
             err.to_string().contains("bogus-scheme"),
             "error should name the scheme: {err}"
+        );
+    }
+}
+
+/// S8d (spec §5.8): the app recall chunk twin gates factless deposits.
+#[cfg(test)]
+mod recall_deposit_gate_tests {
+    use super::*;
+    use crate::db::connection::open_in_memory;
+
+    /// One indexed document with one chunk (given strategy) and one 2-D embedding.
+    fn seed_doc_with_chunk(
+        conn: &rusqlite::Connection,
+        path: &str,
+        text: &str,
+        strategy: &str,
+    ) -> i64 {
+        conn.execute(
+            "INSERT INTO documents (path, hash, tier, status) VALUES (?1, ?2, 'user_doc', 'indexed')",
+            [path, &format!("h-{}", text.len())],
+        )
+        .expect("insert doc");
+        let doc_id: i64 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO chunks (doc_id, chunk_text, position, start_line, end_line, strategy) \
+                 VALUES (?1, ?2, 0, 1, 1, ?3)",
+            rusqlite::params![doc_id, text, strategy],
+        )
+        .expect("insert chunk");
+        let chunk_id: i64 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO embeddings (chunk_id, vector) VALUES (?1, ?2)",
+            rusqlite::params![
+                chunk_id,
+                [1.0_f32, 0.0]
+                    .into_iter()
+                    .flat_map(|f| f.to_le_bytes())
+                    .collect::<Vec<u8>>()
+            ],
+        )
+        .expect("insert embedding");
+        doc_id
+    }
+
+    /// Live librarian evidence for `doc_id`, matching `wisdom_deposit_status`'s
+    /// join (`ps.doc_id = d.id`, entry `deleted_at IS NULL`).
+    fn seed_live_evidence(conn: &rusqlite::Connection, doc_id: i64) {
+        conn.execute(
+            "INSERT INTO curated_proposals (id, kind, entity_id, proposed_name, proposed_type, \
+                 reasoning, model, status, created_at) \
+                 VALUES (?1, 'new_entity', NULL, 'P', NULL, NULL, 'fixture-model', 'pending', 1)",
+            ["prop-s8d"],
+        )
+        .expect("insert proposal");
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (id, entity_id, title, body, created_at, updated_at) \
+                 VALUES ('fact-s8d', 'ent-s8d', 't', 'b', 1, 1)",
+            [],
+        )
+        .expect("insert entry");
+        conn.execute(
+            "INSERT INTO librarian_evidence (entry_id, proposal_id, evidence_json, created_at) \
+                 VALUES ('fact-s8d', 'prop-s8d', '{\"evidence\":[]}', 1)",
+            [],
+        )
+        .expect("insert evidence");
+        conn.execute(
+            "INSERT INTO curated_proposal_sources (proposal_id, doc_id, role) \
+                 VALUES ('prop-s8d', ?1, 'evidence')",
+            [doc_id],
+        )
+        .expect("insert proposal source");
+    }
+
+    /// Run the twin recall SQL (base + AST filter) and return the doc paths.
+    fn twin_sql_paths(conn: &rusqlite::Connection) -> anyhow::Result<Vec<String>> {
+        crate::register_ct_functions(conn);
+        let sql = format!(
+            "{}{RECALL_CHUNKS_AST_FILTER}",
+            recall_chunks_sql_base(conn)?
+        );
+        let mut stmt = conn.prepare(&sql).expect("prepare twin sql");
+        let mut rows = stmt.query([]).expect("query twin sql");
+        let mut paths = Vec::new();
+        while let Some(row) = rows.next().expect("row") {
+            let p: String = row.get(3).expect("path col");
+            paths.push(p);
+        }
+        Ok(paths)
+    }
+
+    #[test]
+    fn recall_twin_gates_factless_ast_deposit_and_shows_ordinary() {
+        let conn = open_in_memory().expect("db");
+        seed_doc_with_chunk(&conn, "wiki/page.rs", "fn wiki_fn() {}", "ast_symbol_rust");
+        let doc_id = seed_doc_with_chunk(
+            &conn,
+            "immutable-source-files/agents/patch.rs",
+            "fn deposited() {}",
+            "ast_symbol_rust",
+        );
+
+        let paths = twin_sql_paths(&conn).expect("twin sql");
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.contains("immutable-source-files/agents/")),
+            "factless deposit must be hidden from the recall twin, got {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p == "wiki/page.rs"),
+            "ordinary document must stay visible, got {paths:?}"
+        );
+
+        seed_live_evidence(&conn, doc_id);
+        let paths = twin_sql_paths(&conn).expect("twin sql");
+        assert!(
+            paths
+                .iter()
+                .any(|p| p == "immutable-source-files/agents/patch.rs"),
+            "deposit with live evidence must stay visible, got {paths:?}"
+        );
+    }
+
+    #[test]
+    fn recall_twin_hides_deposit_whose_facts_are_all_archived() {
+        let conn = open_in_memory().expect("db");
+        seed_doc_with_chunk(&conn, "wiki/page.rs", "fn wiki_fn() {}", "ast_symbol_rust");
+        let doc_id = seed_doc_with_chunk(
+            &conn,
+            "immutable-source-files/agents/patch.rs",
+            "fn deposited() {}",
+            "ast_symbol_rust",
+        );
+        seed_live_evidence(&conn, doc_id);
+        conn.execute(
+            "UPDATE llm_wiki_entries SET deleted_at = 2 WHERE id = 'fact-s8d'",
+            [],
+        )
+        .expect("archive fact");
+
+        let paths = twin_sql_paths(&conn).expect("twin sql");
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.contains("immutable-source-files/agents/")),
+            "deposit whose only facts are archived must be hidden, got {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p == "wiki/page.rs"),
+            "ordinary document must stay visible, got {paths:?}"
         );
     }
 }

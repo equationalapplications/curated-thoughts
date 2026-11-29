@@ -2,7 +2,7 @@
 //! (library + `ct recall`) and the SQL of the two `curated_thoughts_mcp`
 //! consumers (`curated_recall_context` / `curated_search_code`). The bin
 //! itself can't be linked from a test, so we run the EXACT statement it
-//! prepares (`format!("{RECALL_CHUNKS_SQL_BASE}{RECALL_CHUNKS_AST_FILTER}")`
+//! prepares (`format!("{}{RECALL_CHUNKS_AST_FILTER}", recall_chunks_sql_base())`
 //! via `fetch_ranked_chunks`) on a freshly opened raw connection after
 //! `register_ct_functions` — the same registration the bin performs before
 //! each prepare (added in Task 4).
@@ -14,7 +14,7 @@ use tempfile::tempdir;
 
 use common::ct_age::{doc_paths, seed_aged_brain};
 use curated_thoughts_tools::cli_common::{
-    RECALL_CHUNKS_AST_FILTER, RECALL_CHUNKS_SQL_BASE, fetch_ranked_chunks, recall_chunks,
+    fetch_ranked_chunks, recall_chunks, recall_chunks_sql_base, RECALL_CHUNKS_AST_FILTER,
 };
 use tauri_app_lib::retrieval;
 
@@ -55,7 +55,10 @@ fn recall_chunks_and_mcp_bin_sql_filter_aged_docs_on_fresh_connections() {
             {
                 let conn = rusqlite::Connection::open(&paths.db_path).unwrap();
                 tauri_app_lib::register_ct_functions(&conn);
-                let sql = format!("{RECALL_CHUNKS_SQL_BASE}{RECALL_CHUNKS_AST_FILTER}");
+                let sql = format!(
+                    "{}{RECALL_CHUNKS_AST_FILTER}",
+                    recall_chunks_sql_base(&conn).expect("recall base sql")
+                );
                 let qvec = [0.0f32; 8];
                 let rows = fetch_ranked_chunks(&conn, &sql, &[], &qvec, 10)
                     .expect("bin SQL: missing registration");

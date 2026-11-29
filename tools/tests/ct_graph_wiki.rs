@@ -153,3 +153,121 @@ fn wiki_get_unknown_id_exits_two() {
         assert_eq!(out.status.code(), Some(2));
     });
 }
+
+// ---------------------------------------------------------------------------
+// Lane 1 Task 6 (spec §5.3, Q-D2): `ct wiki list` hides superseded/expired
+// rows; `ct wiki get` returns them labeled with additive state keys.
+// ---------------------------------------------------------------------------
+
+/// Supersede the seeded wiki row (past `superseded_at` so the arm fires
+/// against the real clock) and add a live companion row so `ct wiki list`
+/// still has a row to serve.
+fn supersede_wiki_row() {
+    let dir = std::env::var("CURATED_BRAIN_DIR").unwrap();
+    let conn = rusqlite::Connection::open(std::path::Path::new(&dir).join("brain.db")).unwrap();
+    conn.execute(
+        "UPDATE llm_wiki_entries
+         SET superseded_by = 'wiki-2', superseded_at = 500
+         WHERE id = 'wiki-1'",
+        [],
+    )
+    .unwrap();
+    seed_live_wiki_row(&conn, "wiki-live");
+}
+
+fn expire_wiki_row() {
+    let dir = std::env::var("CURATED_BRAIN_DIR").unwrap();
+    let conn = rusqlite::Connection::open(std::path::Path::new(&dir).join("brain.db")).unwrap();
+    conn.execute(
+        "UPDATE llm_wiki_entries SET valid_to = 500 WHERE id = 'wiki-1'",
+        [],
+    )
+    .unwrap();
+    seed_live_wiki_row(&conn, "wiki-live");
+}
+
+fn seed_live_wiki_row(conn: &rusqlite::Connection, id: &str) {
+    conn.execute(
+        "INSERT INTO llm_wiki_entries
+         (id, entity_id, title, body, confidence, created_at, updated_at)
+         VALUES (?1, ?2, 'Live facts', 'live body', 'verified', 1000, 2000)",
+        rusqlite::params![id, ENTITY_ID],
+    )
+    .unwrap();
+}
+
+#[test]
+fn wiki_list_hides_superseded_and_get_labels_it() {
+    with_graph_brain(|_, _| {
+        supersede_wiki_row();
+        let list = run_ct(&["wiki", "list", "--json"]);
+        assert!(
+            list.status.success(),
+            "ct wiki list failed: {} stderr={}",
+            list.status,
+            String::from_utf8_lossy(&list.stderr)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+        assert!(
+            !v.as_array().unwrap().iter().any(|e| e["id"] == "wiki-1"),
+            "ct wiki list served a superseded row: {v}"
+        );
+        assert!(
+            v.as_array().unwrap().iter().any(|e| e["id"] == "wiki-live"),
+            "live companion hidden: {v}"
+        );
+        let get = run_ct(&["wiki", "get", ENTITY_ID, "--json"]);
+        assert!(get.status.success());
+        let rows: serde_json::Value = serde_json::from_slice(&get.stdout).unwrap();
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "wiki-1")
+            .expect("history row");
+        assert_eq!(row["state"], "superseded");
+        assert_eq!(row["superseded_by"], "wiki-2");
+    });
+}
+
+#[test]
+fn wiki_list_hides_expired_and_get_labels_it_expired() {
+    with_graph_brain(|_, _| {
+        expire_wiki_row();
+        let list = run_ct(&["wiki", "list", "--json"]);
+        assert!(list.status.success());
+        let v: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+        assert!(
+            !v.as_array().unwrap().iter().any(|e| e["id"] == "wiki-1"),
+            "ct wiki list served an expired row: {v}"
+        );
+        assert!(
+            v.as_array().unwrap().iter().any(|e| e["id"] == "wiki-live"),
+            "live companion hidden: {v}"
+        );
+        let get = run_ct(&["wiki", "get", ENTITY_ID, "--json"]);
+        assert!(get.status.success());
+        let rows: serde_json::Value = serde_json::from_slice(&get.stdout).unwrap();
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "wiki-1")
+            .expect("history row");
+        assert_eq!(row["state"], "expired");
+    });
+}
+
+#[test]
+fn wiki_get_text_mode_prints_state_key() {
+    with_graph_brain(|_, _| {
+        supersede_wiki_row();
+        let out = run_ct(&["wiki", "get", ENTITY_ID]);
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("\"state\""),
+            "text mode must print rows as JSON including the state key: {stdout}"
+        );
+    });
+}

@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use curated_thoughts_tools::cli_common::{
-    RECALL_CHUNKS_AST_FILTER, RECALL_CHUNKS_SQL_BASE, fetch_ranked_chunks,
+    RECALL_CHUNKS_AST_FILTER, fetch_ranked_chunks, recall_chunks_sql_base,
     rank_wiki_entries as shared_rank_wiki_entries, resolve_symbol,
 };
 use tauri_app_lib::embedder::{EmbedProfile, embed_batch};
@@ -236,7 +236,10 @@ impl VaultMcpServer {
 
         // Code chunks: real chunker strategies (ast_*). Vectors live in the
         // separate embeddings table.
-        let code_sql = format!("{RECALL_CHUNKS_SQL_BASE}{RECALL_CHUNKS_AST_FILTER}");
+        let code_sql = format!(
+            "{}{RECALL_CHUNKS_AST_FILTER}",
+            recall_chunks_sql_base(&conn).map_err(rmcp_internal)?
+        );
         tauri_app_lib::register_ct_functions(&conn);
         let code_chunks = fetch_ranked(&conn, &code_sql, limit_code)?;
 
@@ -261,22 +264,21 @@ impl VaultMcpServer {
     ) -> Result<String, rmcp::ErrorData> {
         let Parameters(CuratedGetWikiEntryParams { topic, entity_id }) = args;
         let conn = lock_conn(&self.conn)?;
+        let now_ms = curated_thoughts_tools::cmds::now_ms();
 
-        let sql_err = |e: anyhow::Error| {
-            rmcp::ErrorData::internal_error(format!("build wiki entry query: {}", e), None)
+        let rows_err = |e: anyhow::Error| {
+            rmcp::ErrorData::internal_error(format!("execute wiki entry query: {}", e), None)
         };
-        let (sql, params): (String, Vec<Box<dyn rusqlite::ToSql>>) = if let Some(ref eid) =
-            entity_id
-        {
-            (
-                curated_thoughts_tools::queries::wiki_entry_sql(&conn, true).map_err(sql_err)?,
-                vec![Box::new(eid.clone())],
-            )
+        // Lane 1 Task 5: `wiki_entry_rows_at` interpolates the shared
+        // temporal arms (superseded/expired/forgotten hide), binds `:now` as
+        // parameter 2 only when the arms need it, and applies the Q-G2
+        // confidence ordering on the topic query.
+        let rows = if let Some(ref eid) = entity_id {
+            curated_thoughts_tools::queries::wiki_entry_rows_at(&conn, true, eid, now_ms)
+                .map_err(rows_err)?
         } else if let Some(ref topic) = topic {
-            (
-                curated_thoughts_tools::queries::wiki_entry_sql(&conn, false).map_err(sql_err)?,
-                vec![Box::new(topic.clone())],
-            )
+            curated_thoughts_tools::queries::wiki_entry_rows_at(&conn, false, topic, now_ms)
+                .map_err(rows_err)?
         } else {
             return Err(rmcp::ErrorData::invalid_params(
                 "must provide either topic or entity_id",
@@ -284,37 +286,17 @@ impl VaultMcpServer {
             ));
         };
 
-        let mut stmt = conn.prepare(&sql).map_err(|e| {
-            rmcp::ErrorData::internal_error(format!("prepare wiki entry query: {e}"), None)
-        })?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(params.iter()), |row| {
-                Ok((
-                    row.get::<_, String>(0)?,      // text
-                    row.get::<_, usize>(1)?,       // position
-                    row.get::<_, String>(2)?,      // doc_path
-                    row.get::<_, Option<u32>>(3)?, // start_line
-                    row.get::<_, Option<u32>>(4)?, // end_line
-                ))
-            })
-            .map_err(|e| {
-                rmcp::ErrorData::internal_error(format!("execute wiki entry query: {e}"), None)
-            })?;
-
         let mut full_text = String::new();
         let mut chunks = Vec::new();
         for row in rows {
-            let (text, position, doc_path, start_line, end_line) = row.map_err(|e| {
-                rmcp::ErrorData::internal_error(format!("read wiki entry row: {e}"), None)
-            })?;
-            full_text.push_str(&text);
+            full_text.push_str(&row.text);
             full_text.push('\n');
             chunks.push(serde_json::json!({
-                "text": text,
-                "position": position,
-                "doc_path": doc_path,
-                "start_line": start_line,
-                "end_line": end_line
+                "text": row.text,
+                "position": row.position,
+                "doc_path": row.doc_path,
+                "start_line": row.start_line,
+                "end_line": row.end_line
             }));
         }
 
@@ -356,8 +338,11 @@ impl VaultMcpServer {
                 rmcp::ErrorData::internal_error("no embedding returned for query", None)
             })?;
 
-        let mut sql = format!("{RECALL_CHUNKS_SQL_BASE}{RECALL_CHUNKS_AST_FILTER}");
         tauri_app_lib::register_ct_functions(&conn);
+        let mut sql = format!(
+            "{}{RECALL_CHUNKS_AST_FILTER}",
+            recall_chunks_sql_base(&conn).map_err(rmcp_internal)?
+        );
 
         if let Some(ref sym) = symbol {
             sql.push_str(" AND c.symbol_name LIKE '%' || ?1 || '%'");

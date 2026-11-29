@@ -500,6 +500,66 @@ fn wiki_traverse_graph_unknown_source_returns_empty() {
     assert!(got.nodes.is_empty() && got.edges.is_empty());
 }
 
+/// CodeRabbit round-1 fold (finding 4731900119): traversal on the
+/// FORGOTTEN-ONLY arm shape — an ACTUAL unmigrated-V19 construction: the
+/// hand-built schema below carries the V19 events columns
+/// (`forgotten_at` + `related_entry_id` on `llm_wiki_events`) while
+/// `llm_wiki_entries` keeps its pre-V24 shape (no `superseded_by` /
+/// `superseded_at` / `valid_to`; the same schema `open_graph_db` uses).
+/// The alias-rewritten gate (`temporal_arms_sql_for_alias`) must accept
+/// this shape, the walk must return, forgotten entries stay excluded, and
+/// the remaining live results still come back.
+#[test]
+fn wiki_traverse_graph_on_v19_forgotten_only_shape_excludes_forgotten() {
+    let conn = open_graph_db();
+    conn.execute_batch(
+        "ALTER TABLE llm_wiki_entries ADD COLUMN source_type TEXT;
+         CREATE TABLE llm_wiki_events (
+            id TEXT PRIMARY KEY,
+            entity_id TEXT,
+            event_type TEXT,
+            summary TEXT,
+            related_entry_id TEXT,
+            created_at INTEGER,
+            forgotten_at INTEGER
+        );",
+    )
+    .unwrap();
+    // entity_id must NOT match the `tier_*` structural-container carve-out,
+    // so the forgotten predicate actually fires on `b`.
+    let ent = "ent_plain";
+    insert_node(&conn, "a", ent, "A", false);
+    insert_node(&conn, "b", ent, "B", false);
+    insert_node(&conn, "c", ent, "C", false);
+    insert_edge(&conn, "e1", ent, "a", "b", "relates");
+    insert_edge(&conn, "e2", ent, "a", "c", "relates");
+    // Forget `b`: one forgotten backing event, no live one — and no
+    // carve-outs apply (not user_stated, not a structural container).
+    conn.execute(
+        "INSERT INTO llm_wiki_events
+            (id, entity_id, event_type, summary, related_entry_id, created_at, forgotten_at)
+         VALUES ('ev1', 'ent_plain', 'forgotten', 'f', 'b', 0, 5)",
+        [],
+    )
+    .unwrap();
+
+    let got = wiki_traverse_graph(&conn, Some(ent), "a", 1, TraverseDirection::Outbound, &[])
+        .expect("the V19 forgotten-only arm shape must be accepted by the traversal gate");
+
+    let ids: HashSet<_> = got.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert!(
+        !ids.contains("b"),
+        "a forgotten entry must be excluded from the walk: {ids:?}"
+    );
+    assert_eq!(
+        ids,
+        HashSet::from(["a", "c"]),
+        "the remaining live results must still be returned: {ids:?}"
+    );
+    assert_eq!(got.edges.len(), 1);
+    assert_eq!(got.edges[0].edge_type, "relates");
+}
+
 #[test]
 fn wiki_traverse_graph_truncates_at_max_nodes() {
     let conn = open_graph_db();

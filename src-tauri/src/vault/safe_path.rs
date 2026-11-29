@@ -63,7 +63,13 @@ pub const AGENTS_DEPOSIT_PREFIX: &str = "immutable-source-files/agents/";
 /// other. Separators are normalized so a Windows-shaped path still matches.
 ///
 /// Kept in sync with the SQL predicate in `tools/src/tier_backfill.rs`, which
-/// makes the same two-shape test in `LIKE` form.
+/// makes the same two-shape test in `LIKE` form, and with the chunk-search
+/// deposit gate in `src-tauri/src/search/mod.rs` (`DEPOSIT_LANE_GATE`), which
+/// makes it in `GLOB` form. CASE NOTE: SQL `LIKE` is case-insensitive for
+/// ASCII while `GLOB` is case-sensitive — the gate is deliberately
+/// case-sensitive to match THIS function byte-for-byte (parity-tested); the
+/// `tier_backfill` `LIKE` form is not, and aligning it is a recorded
+/// follow-up, not part of lane 1.
 pub fn is_deposit_path(path: &str) -> bool {
     let normalized = path.replace('\\', "/");
     normalized.starts_with(AGENTS_DEPOSIT_PREFIX)

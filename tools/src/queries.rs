@@ -73,24 +73,15 @@ pub struct RankedChunkRow {
 /// Recall-leg SQL over real chunker strategies (ast_*). Vectors live in the
 /// separate embeddings table. With the AST predicate appended this matches the
 /// MCP sidecar's `curated_recall_context` / `curated_search_code` leg exactly.
-pub const RECALL_CHUNKS_SQL_BASE: &str = "
-    SELECT c.id, c.chunk_text, e.vector, d.path, c.start_line, c.end_line,
-           c.symbol_name, c.strategy, c.entity_id
-    FROM chunks c
-    JOIN documents d ON c.doc_id = d.id
-    JOIN embeddings e ON e.chunk_id = c.id
-    WHERE d.status = 'indexed'
-    AND (
-      ct_folder_age_days(d.path) IS NULL
-   OR (SELECT MIN(ir.run_at) FROM ingest_runs ir
-        WHERE ir.doc_id = c.doc_id AND ir.outcome = 'indexed') IS NULL
-   OR (unixepoch()
-       - (SELECT MIN(ir.run_at) FROM ingest_runs ir
-          WHERE ir.doc_id = c.doc_id AND ir.outcome = 'indexed')) / 86400
-       <= ct_folder_age_days(d.path)
-    )
-";
 pub const RECALL_CHUNKS_AST_FILTER: &str = " AND c.strategy LIKE 'ast%'";
+
+/// The recall-chunk SQL base with the shared deposit-lane gate (spec §5.8)
+/// interpolated. Single source for BOTH crates: this bridges to the app
+/// crate's `recall_chunks_sql_base`, so the gate text exists exactly once.
+/// Errors PROPAGATE (tier-4 fold MINOR-1, fail-closed gate probe).
+pub fn recall_chunks_sql_base(conn: &rusqlite::Connection) -> Result<String> {
+    tauri_app_lib::tool_dispatch::recall_chunks_sql_base(conn)
+}
 
 /// Hard neighbor cap shared with the MCP sidecar's graph tool.
 pub const GRAPH_MAX_NEIGHBORS: usize = 200;
@@ -193,7 +184,9 @@ pub fn rank_wiki_entries_at(
     limit_wiki: usize,
     now_ms: i64,
 ) -> Result<Vec<serde_json::Value>> {
-    use tauri_app_lib::wisdom_match::{confidence_ordinal, okf_type_text, recall_item, RecallItemInput};
+    use tauri_app_lib::wisdom_match::{
+        confidence_ordinal, okf_type_text, recall_item, RecallItemInput,
+    };
 
     // Keep terms of any length >= 2; short technical terms ("sql", "rag")
     // are often the most meaningful.
@@ -260,7 +253,18 @@ pub fn rank_wiki_entries_at(
         for row in rows {
             // A single malformed row must never abort the whole tool call:
             // log it and skip.
-            let (id, entity_id, title, text, source_ref, confidence, updated_at_raw, source_type, okf_verified, okf_type) = match row {
+            let (
+                id,
+                entity_id,
+                title,
+                text,
+                source_ref,
+                confidence,
+                updated_at_raw,
+                source_type,
+                okf_verified,
+                okf_type,
+            ) = match row {
                 Ok(row) => row,
                 Err(e) => {
                     eprintln!("curated-thoughts-mcp: skipping unreadable wiki row: {e}");
@@ -374,7 +378,7 @@ pub fn recall_chunks(
     // sidecar bin sites; this library entry point needs it too for the
     // shared-query gate to hold).
     tauri_app_lib::register_ct_functions(conn);
-    let mut sql = RECALL_CHUNKS_SQL_BASE.to_string();
+    let mut sql = recall_chunks_sql_base(conn)?;
     if ast_only {
         sql.push_str(RECALL_CHUNKS_AST_FILTER);
     }
@@ -667,58 +671,283 @@ fn entity_lookup(conn: &Connection, chunk_id: i64) -> String {
 // ---------------------------------------------------------------------------
 
 /// SQL for the MCP sidecar's `curated_get_wiki_entry`: lookup by entity id
-/// (`by_entity = true`) or by topic LIKE. Single `?1` parameter.
-pub fn wiki_entry_sql(conn: &Connection, by_entity: bool) -> Result<String> {
-    // Issue #378 ruling #1: shared forgotten arm (aliases `e.`), fail-closed.
-    let forgotten_arm = tauri_app_lib::wisdom_match::entry_not_forgotten_arm(conn)?;
-    Ok(if by_entity {
+/// (`by_entity = true`) or by topic LIKE. The SQL text is clock-free — the
+/// caller binds the actual `now` value as parameter 2 when the returned
+/// `needs_now` flag is true (see [`wiki_entry_rows_at`]).
+///
+/// Binding rule (spec §5.2): the shared temporal arms (superseded, valid_to,
+/// forgotten — via `entry_recall_arms`) interpolate `:now`, and `:now`
+/// follows `?1`, so it is parameter 2 — positional binding `[topic, now]`;
+/// bind `:now` by index ONLY when `needs_now` (rusqlite rejects an unused
+/// named parameter).
+pub fn wiki_entry_sql_at(conn: &Connection, by_entity: bool) -> Result<(String, bool)> {
+    // Lane 1 Task 5: interpolate the shared temporal arms so superseded and
+    // expired facts hide (the forgotten arm already hid). The SQL body stays
+    // SEPARATE from the app copy and keeps its existing difference: this
+    // sidecar copy matches `e.entity_id = ?1` only. `?1` must appear in the
+    // text BEFORE `:now` (the arms sit after the LIKE group): SQLite assigns
+    // a named parameter the next index in order of first appearance, so a
+    // leading `:now` would collide with `?1` at index 1.
+    let arms = tauri_app_lib::wisdom_match::entry_recall_arms(conn)?;
+    let arms_sql = arms.sql;
+    let arms_sql_needs = arms.needs_now;
+    let sql = if by_entity {
         format!(
-            "SELECT e.body, 0 AS position, COALESCE(e.source_ref,''), NULL, NULL
+            "SELECT e.body, 0 AS position, COALESCE(e.source_ref,''), NULL, NULL,
+                    e.id, e.confidence, e.updated_at
              FROM llm_wiki_entries e
-             WHERE e.deleted_at IS NULL AND e.entity_id = ?1{forgotten_arm}
+             WHERE e.deleted_at IS NULL AND e.entity_id = ?1{arms_sql}
              ORDER BY e.updated_at"
         )
     } else {
         format!(
-            "SELECT e.body, 0 AS position, COALESCE(e.source_ref,''), NULL, NULL
+            "SELECT e.body, 0 AS position, COALESCE(e.source_ref,''), NULL, NULL,
+                    e.id, e.confidence, e.updated_at
              FROM llm_wiki_entries e
-             WHERE e.deleted_at IS NULL{forgotten_arm}
+             WHERE e.deleted_at IS NULL
                AND (e.title LIKE '%' || ?1 || '%'
                     OR e.body LIKE '%' || ?1 || '%'
-                    OR e.tags LIKE '%' || ?1 || '%')
-             ORDER BY e.confidence DESC, e.updated_at"
+                    OR e.tags LIKE '%' || ?1 || '%'){arms_sql}
+             ORDER BY e.updated_at"
         )
-    })
+    };
+    Ok((sql, arms_sql_needs))
 }
 
-/// One wiki row as a JSON object (`ct wiki list --json`, eval-C2 gap).
-pub fn wiki_rows(conn: &Connection) -> Result<Vec<serde_json::Value>> {
-    // Issue #378 ruling #1: shared forgotten arm (aliases `e.`), fail-closed.
-    let forgotten_arm = tauri_app_lib::wisdom_match::entry_not_forgotten_arm(conn)?;
-    let mut stmt = conn.prepare(&format!(
-        "SELECT e.id, e.entity_id, e.title, e.body, e.confidence, e.updated_at
-         FROM llm_wiki_entries e
-         WHERE e.deleted_at IS NULL{forgotten_arm}
-         ORDER BY e.updated_at DESC"
-    ))?;
-    let rows = stmt.query_map([], |row| {
-        Ok(json!({
-            "id": row.get::<_, String>(0)?,
-            "entity_id": row.get::<_, Option<String>>(1)?,
-            "title": row.get::<_, Option<String>>(2)?,
-            "body": row.get::<_, Option<String>>(3)?,
-            "confidence": row.get::<_, Option<String>>(4)?,
-            "updated_at": row.get::<_, Option<rusqlite::types::Value>>(5)
-                .ok()
-                .and_then(|v| v)
-                .map(|v| coerce_updated_at(Some(v))),
-        }))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
+/// One `curated_get_wiki_entry` row as the sidecar handler reads it.
+pub struct WikiEntryRow {
+    pub text: String,
+    pub position: usize,
+    pub doc_path: String,
+    pub start_line: Option<u32>,
+    pub end_line: Option<u32>,
+    pub id: String,
+    pub confidence: Option<String>,
+    pub updated_at: i64,
+}
+
+/// Clock-injectable rows for the sidecar's `curated_get_wiki_entry`: builds
+/// [`wiki_entry_sql_at`], binds `[arg, now]` per the binding rule there, and
+/// on the topic query applies the Q-G2 order (spec §5.7):
+/// `confidence_ordinal` desc, then `updated_at` asc, then `id` asc. SQL
+/// cannot call `confidence_ordinal`, so `e.confidence` is selected and the
+/// sort happens here in Rust. The entity query keeps `ORDER BY e.updated_at`.
+pub fn wiki_entry_rows_at(
+    conn: &Connection,
+    by_entity: bool,
+    arg: &str,
+    now_ms: i64,
+) -> Result<Vec<WikiEntryRow>> {
+    let (sql, needs_now) = wiki_entry_sql_at(conn, by_entity)?;
+    let mut stmt = conn.prepare(&sql)?;
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<WikiEntryRow> {
+        Ok(WikiEntryRow {
+            text: row.get(0)?,
+            position: row.get(1)?,
+            doc_path: row.get(2)?,
+            start_line: row.get(3)?,
+            end_line: row.get(4)?,
+            id: row.get(5)?,
+            confidence: row.get(6)?,
+            updated_at: coerce_updated_at(row.get::<_, Option<rusqlite::types::Value>>(7)?),
+        })
+    };
+    let mut rows: Vec<WikiEntryRow> = if needs_now {
+        stmt.query_map(rusqlite::params![arg, now_ms], map_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    } else {
+        stmt.query_map([arg], map_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    if !by_entity {
+        use tauri_app_lib::wisdom_match::confidence_ordinal;
+        rows.sort_by(|a, b| {
+            confidence_ordinal(b.confidence.as_deref())
+                .cmp(&confidence_ordinal(a.confidence.as_deref()))
+                .then(a.updated_at.cmp(&b.updated_at))
+                .then(a.id.cmp(&b.id))
+        });
     }
+    Ok(rows)
+}
+
+/// Read mode for [`wiki_rows`] (spec §5.3, owner ruling Q-D2).
+/// - `Live` — interpolates the full shared recall arms
+///   ([`tauri_app_lib::wisdom_match::entry_recall_arms`]); superseded,
+///   expired and forgotten rows hide. Used by `wiki_list_cmd`.
+/// - `History` — the outer query interpolates ONLY the forgotten arm; the
+///   temporal states stay visible and each row carries a SQL-derived
+///   `state` label. Used by `wiki_get_cmd`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WikiRowsMode {
+    Live,
+    History,
+}
+
+/// Shape-only column probe for the History SELECT list and the superseded
+/// guard (mirror of the core's `temporal_columns_shape_only`, which is
+/// `pub(crate)` and invisible to this crate). This probes COLUMN PRESENCE
+/// only — the state logic itself lives in SQL below, never in Rust.
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(cols.iter().any(|c| c == column))
+}
+
+/// `rusqlite::types::Value` → `serde_json::Value`. `superseded_by` and
+/// `valid_to` are read as `Value` on purpose (spec §5.3 TEXT-leak case): a
+/// non-numeric TEXT cell flows through as a JSON string instead of
+/// crashing the read; the `state` label itself is still derived in SQL.
+fn sql_value_to_json(v: Option<rusqlite::types::Value>) -> serde_json::Value {
+    use rusqlite::types::Value as V;
+    match v {
+        Some(V::Integer(i)) => json!(i),
+        Some(V::Real(f)) => json!(f),
+        Some(V::Text(t)) => json!(t),
+        _ => serde_json::Value::Null,
+    }
+}
+
+/// Wiki rows as JSON objects (`ct wiki list --json`, eval-C2 gap; `ct wiki
+/// get` filters and prints these rows). Every row gains the additive keys
+/// `state`, `superseded_by`, `valid_to` (spec §5.3, Q-D2 "Label"); in Live
+/// mode `state` is always `live` because the arms already hid the rest.
+///
+/// Binding rule (Task 5's rule, spec §5.2/§5.3): this statement has no `?N`
+/// positional parameters, so the arms' `:now` is parameter 1 — bound by
+/// index ONLY when `arms.needs_now` (rusqlite rejects an unused named
+/// parameter); the arms interpolate after any existing `?N` usage.
+///
+/// State derivation (spec §5.3 — never a Rust re-computation of the arms):
+/// the `live` flag comes from SQL, `e.id IN (SELECT e.id FROM
+/// llm_wiki_entries e WHERE 1=1{arms})`, so it reuses the shared arm text
+/// byte-for-byte. Superseded wins when both temporal states apply: a row
+/// that fails the arms with `superseded_by` set reads `superseded`, else
+/// `expired` (spec §3 pin; a `superseded_by` set with `superseded_at` NULL
+/// fails the arm and counts as superseded, matching the arm text). The
+/// guard mirrors the core's dual probe (`superseded_by` AND `superseded_at`
+/// present) and fires only when supersession is IN EFFECT — `superseded_at`
+/// NULL or `<= :now`; a future `superseded_at` row that fails the arms
+/// reads `expired` (task 6 review folds).
+pub fn wiki_rows(conn: &Connection, mode: WikiRowsMode) -> Result<Vec<serde_json::Value>> {
+    // CodeRabbit round-2 fold: the schema probes, recall-arm resolution and
+    // the final query must run against ONE snapshot — a concurrent writer
+    // between the separate prepares could classify state from a different
+    // shape than the rows returned. `unchecked_transaction` (not
+    // `transaction`, which needs write privileges and would break
+    // `open_brain_readonly` users) works on a read-only connection; the
+    // Transaction derefs to `Connection` for every probe/arm call below.
+    let tx = conn.unchecked_transaction()?;
+    let conn = &*tx;
+    // Issue #378 ruling #1: shared arms (aliases `e.`), fail-closed. The
+    // arms interpolate once per mode below — never copied.
+    let arms = tauri_app_lib::wisdom_match::entry_recall_arms(conn)?;
+    // History hides ONLY forgotten rows here (spec §5.3): temporal states
+    // stay visible, labeled. The forgotten arm text is the shared arm.
+    let outer_arm = match mode {
+        WikiRowsMode::Live => arms.sql.clone(),
+        WikiRowsMode::History => tauri_app_lib::wisdom_match::entry_not_forgotten_arm(conn)?,
+    };
+    let has_superseded_by = table_has_column(conn, "llm_wiki_entries", "superseded_by")?;
+    let has_superseded_at = table_has_column(conn, "llm_wiki_entries", "superseded_at")?;
+    let has_valid_to = table_has_column(conn, "llm_wiki_entries", "valid_to")?;
+    // Task 6 review folds: the core's superseded arm is gated on BOTH
+    // `superseded_by` AND `superseded_at` (V24 adds them one ALTER at a
+    // time), so the non-live label probes the same dual shape — on a
+    // half-migrated brain the arms emit no superseded arm and the label
+    // must agree (finding 1). And the label fires only when supersession
+    // is IN EFFECT: `superseded_by` set with `superseded_at` NULL or
+    // `<= :now` (finding 2).
+    let has_superseded_shape = has_superseded_by && has_superseded_at;
+    // CodeRabbit round-1 folds: (1) `superseded_by` is PROJECTED whenever
+    // its column exists — the two-column (`superseded_by` AND `superseded_at`)
+    // guard stays only for the STATE calculation, so a half-migrated brain
+    // still surfaces the `superseded_by` value it carries; (2) `:now` is
+    // bound whenever the EMITTED SQL references it — the CASE guard's
+    // `superseded_in_effect` text contains `:now` on `has_superseded_shape`
+    // even when `arms.needs_now` is false (a narrow read-only probe race:
+    // the arms were resolved from a shape probe that saw fewer columns than
+    // this fn's probes), and binding an unused named parameter is a
+    // rusqlite error, so the bind decision must read the final SQL.
+    let extra_cols = match (has_superseded_by, has_valid_to) {
+        (true, true) => "e.superseded_by, e.valid_to,",
+        (true, false) => "e.superseded_by, NULL,",
+        (false, true) => "NULL, e.valid_to,",
+        (false, false) => "NULL, NULL,",
+    };
+    let superseded_guard = if has_superseded_shape {
+        // Tier-4 fold MINOR-2: DERIVED from the shared superseded arm
+        // clause (`SUPERSEDED_ARM_CLAUSE`, the exact text the arms
+        // interpolate) via `superseded_in_effect_sql` — never a hand-typed
+        // copy (#378 class).
+        tauri_app_lib::wisdom_match::superseded_in_effect_sql()
+    } else {
+        "0".to_string()
+    };
+    let sql_uses_now = arms.needs_now || has_superseded_shape;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT e.id, e.entity_id, e.title, e.body, e.confidence, e.updated_at,
+                {extra_cols}
+                CASE WHEN e.id IN (SELECT e.id FROM llm_wiki_entries e WHERE 1=1{arms_sql})
+                     THEN 'live'
+                     WHEN {superseded_guard} THEN 'superseded'
+                     ELSE 'expired' END AS state
+         FROM llm_wiki_entries e
+         WHERE e.deleted_at IS NULL{outer_arm}
+         ORDER BY e.updated_at DESC",
+        arms_sql = arms.sql,
+    ))?;
+    let out: Vec<serde_json::Value> = if sql_uses_now {
+        stmt.query_map(rusqlite::params![crate::cmds::now_ms()], |row| {
+            map_wiki_row(row, has_superseded_by || has_valid_to)
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?
+    } else {
+        stmt.query_map([], |row| {
+            map_wiki_row(row, has_superseded_by || has_valid_to)
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    // ORDER BY e.updated_at DESC stays in SQL; collect preserves it.
     Ok(out)
+}
+
+fn map_wiki_row(
+    row: &rusqlite::Row<'_>,
+    temporal_columns: bool,
+) -> rusqlite::Result<serde_json::Value> {
+    let (superseded_by, valid_to, state) = if temporal_columns {
+        (
+            sql_value_to_json(row.get::<_, Option<rusqlite::types::Value>>(6)?),
+            sql_value_to_json(row.get::<_, Option<rusqlite::types::Value>>(7)?),
+            json!(row.get::<_, String>(8)?),
+        )
+    } else {
+        // Degraded shape: no temporal columns exist, so no row can be
+        // superseded or expired — the label is constant `live` (matching
+        // the empty arms; no Rust arm re-computation).
+        (
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            json!("live"),
+        )
+    };
+    Ok(json!({
+        "id": row.get::<_, String>(0)?,
+        "entity_id": row.get::<_, Option<String>>(1)?,
+        "title": row.get::<_, Option<String>>(2)?,
+        "body": row.get::<_, Option<String>>(3)?,
+        "confidence": row.get::<_, Option<String>>(4)?,
+        "updated_at": row.get::<_, Option<rusqlite::types::Value>>(5)
+            .ok()
+            .and_then(|v| v)
+            .map(|v| coerce_updated_at(Some(v))),
+        "superseded_by": superseded_by,
+        "valid_to": valid_to,
+        "state": state,
+    }))
 }
 
 fn wiki_text_line(w: &serde_json::Value) -> String {
@@ -733,7 +962,7 @@ fn wiki_text_line(w: &serde_json::Value) -> String {
 pub fn wiki_list_cmd(json_mode: bool) -> Result<i32> {
     let brain = resolve()?;
     let conn = open_ro(&brain)?;
-    let rows = wiki_rows(&conn)?;
+    let rows = wiki_rows(&conn, WikiRowsMode::Live)?;
     if rows.is_empty() {
         eprintln!("no wiki entries");
         return Ok(EXIT_NO_RESULTS);
@@ -752,7 +981,7 @@ pub fn wiki_list_cmd(json_mode: bool) -> Result<i32> {
 pub fn wiki_get_cmd(entity_id: &str, json_mode: bool) -> Result<i32> {
     let brain = resolve()?;
     let conn = open_ro(&brain)?;
-    let rows: Vec<serde_json::Value> = wiki_rows(&conn)?
+    let rows: Vec<serde_json::Value> = wiki_rows(&conn, WikiRowsMode::History)?
         .into_iter()
         .filter(|w| w["entity_id"] == *entity_id)
         .collect();
@@ -931,10 +1160,11 @@ pub fn wisdom_match_cmd(
     // Active Verification Prompting root (issue #344 OQ1): the same vault the
     // app's drain reads — VaultConfig over this brain's config.json. `None`
     // (no vault configured) degrades to no prompts, never an error.
-    let vault_root = tauri_app_lib::vault::config::VaultConfig::new(brain.paths.config_path.clone())
-        .vault_root()
-        .ok()
-        .flatten();
+    let vault_root =
+        tauri_app_lib::vault::config::VaultConfig::new(brain.paths.config_path.clone())
+            .vault_root()
+            .ok()
+            .flatten();
     let profile = retrieval::load_embed_profile(&brain.paths.config_path)
         .context("loading embed profile from vault config.json")?;
     let stub = std::env::var("CURATED_EMBED_STUB").ok();
@@ -1352,7 +1582,7 @@ fn emit_wisdom_unverified(
     query: &str,
     result: &wm::WisdomMatch,
 ) {
-    use tauri_app_lib::prompt_drop::{ResolvedHit, emit_unverified_matches};
+    use tauri_app_lib::prompt_drop::{emit_unverified_matches, ResolvedHit};
     let Some(root) = vault_root else {
         return;
     };
@@ -1667,13 +1897,33 @@ mod tests {
         // Sanity: the SQL base + AST filter must concatenate cleanly into a
         // valid WHERE clause without overlap. The exact strings are part of
         // the contract with the MCP sidecar.
-        assert!(RECALL_CHUNKS_SQL_BASE.contains("WHERE d.status = 'indexed'"));
+        let conn = gated_scratch_conn();
+        assert!(recall_chunks_sql_base(&conn)
+            .expect("recall base sql")
+            .contains("WHERE d.status = 'indexed'"));
         assert!(RECALL_CHUNKS_AST_FILTER.starts_with(" AND "));
         assert!(!RECALL_CHUNKS_AST_FILTER.contains("indexed"));
-        let joined = format!("{RECALL_CHUNKS_SQL_BASE}{RECALL_CHUNKS_AST_FILTER}");
-        // 3 WHEREs since working-memory-age: the base WHERE plus the two
-        // age-fragment subqueries (plan Task 3 Step 2).
-        assert!(joined.matches("WHERE").count() == 3);
+        let joined = format!(
+            "{}{RECALL_CHUNKS_AST_FILTER}",
+            recall_chunks_sql_base(&conn).expect("recall base sql")
+        );
+        // 4 WHEREs since Task 8: the base WHERE plus the two age-fragment
+        // subqueries, plus the deposit gate's evidence-join subquery
+        // (spec §5.8).
+        assert!(joined.matches("WHERE").count() == 4);
+    }
+
+    /// An in-memory conn carrying BOTH evidence tables, so the
+    /// shape-adaptive deposit gate interpolates (CodeRabbit round-1 Major
+    /// fold: without them the base emits the pre-gate SQL).
+    fn gated_scratch_conn() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE librarian_evidence (proposal_id TEXT, entry_id TEXT);
+             CREATE TABLE curated_proposal_sources (proposal_id TEXT, doc_id TEXT);",
+        )
+        .unwrap();
+        conn
     }
 
     #[test]
@@ -1681,12 +1931,44 @@ mod tests {
         // The working-memory-age predicate (spec 2026-11-13): both NULL
         // arms mandatory, `outcome = 'indexed'` only. The exact text is
         // part of the verbatim-twin contract with src-tauri's copy.
-        assert!(RECALL_CHUNKS_SQL_BASE.contains("ct_folder_age_days(d.path) IS NULL"));
-        assert!(RECALL_CHUNKS_SQL_BASE.contains(
+        let conn = gated_scratch_conn();
+        assert!(recall_chunks_sql_base(&conn)
+            .expect("recall base sql")
+            .contains("ct_folder_age_days(d.path) IS NULL"));
+        assert!(recall_chunks_sql_base(&conn).expect("recall base sql").contains(
             "(SELECT MIN(ir.run_at) FROM ingest_runs ir\n        WHERE ir.doc_id = c.doc_id AND ir.outcome = 'indexed') IS NULL"
         ));
-        assert!(RECALL_CHUNKS_SQL_BASE.contains("<= ct_folder_age_days(d.path)"));
-        assert!(RECALL_CHUNKS_SQL_BASE.contains("unixepoch()"));
+        assert!(recall_chunks_sql_base(&conn)
+            .expect("recall base sql")
+            .contains("<= ct_folder_age_days(d.path)"));
+        assert!(recall_chunks_sql_base(&conn)
+            .expect("recall base sql")
+            .contains("unixepoch()"));
+    }
+
+    /// Tier-4 fold MINOR-2 parity pin: the non-live label guard is the
+    /// DERIVED negation of the SHARED superseded arm clause — the same
+    /// source the arms interpolate — so the superseded/expired split can
+    /// never drift from the arm (#378 class). Pins the exact 3VL text
+    /// (including the NULL-`superseded_at` IS NULL OR-arm) against the
+    /// shared clause's disjuncts.
+    #[test]
+    fn superseded_guard_is_derived_negation_of_shared_arm_clause() {
+        use tauri_app_lib::wisdom_match::SUPERSEDED_ARM_CLAUSE;
+        let guard = tauri_app_lib::wisdom_match::superseded_in_effect_sql();
+        // Negation of each shared disjunct, joined by AND:
+        assert_eq!(
+            guard,
+            "e.superseded_by IS NOT NULL AND (e.superseded_at IS NULL OR e.superseded_at <= :now)"
+        );
+        // The guard mentions every column the shared arm clause does (same
+        // source), and binds the same `:now`.
+        for token in ["superseded_by", "superseded_at", ":now"] {
+            assert!(
+                guard.contains(token) && SUPERSEDED_ARM_CLAUSE.contains(token),
+                "guard/shared-arm token mismatch: {token}"
+            );
+        }
     }
 
     #[test]

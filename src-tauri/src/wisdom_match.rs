@@ -349,8 +349,7 @@ pub fn recall_item(input: RecallItemInput) -> serde_json::Value {
     if let Some(label) = provenance_for(input.source_type) {
         v["source_type"] = serde_json::json!(label);
     }
-    if let Some(verified) =
-        crate::wiki_graph::verified_label(input.confidence, input.okf_verified)
+    if let Some(verified) = crate::wiki_graph::verified_label(input.confidence, input.okf_verified)
     {
         if let Ok(verified) = serde_json::to_value(verified) {
             v["verified"] = verified;
@@ -374,11 +373,11 @@ pub fn truncate_text(text: &str) -> &str {
 /// Task 3's `two_stage` consumers can hold the same value the gate resolved —
 /// the shared predicate and its consumers all take `&Temporal`).
 pub(crate) struct Temporal {
-// `pub(crate)` for the confirmation queue (user-confirmation-queue plan
-// Task 4): db::queue reuses the SAME probe + predicate fragments instead
-// of re-probing. `scheme` stays private — delivery-only concern.
-pub(crate) has_superseded_by: bool,
-pub(crate) has_valid_to: bool,
+    // `pub(crate)` for the confirmation queue (user-confirmation-queue plan
+    // Task 4): db::queue reuses the SAME probe + predicate fragments instead
+    // of re-probing. `scheme` stays private — delivery-only concern.
+    pub(crate) has_superseded_by: bool,
+    pub(crate) has_valid_to: bool,
     /// V30 area column present (PR #352 Task 1). The gated SELECT reads
     /// `e.area` ONLY when this holds — pre-V30 degraded shapes keep today's
     /// column list exactly.
@@ -536,7 +535,9 @@ pub fn wisdom_match(
     now_ms: i64,
 ) -> Result<WisdomMatch> {
     let temporal = temporal_columns(conn, None)?;
-    match_with_resolved_floor(conn, query_vec, gate_key, max, exclude, now_ms, temporal, None)
+    match_with_resolved_floor(
+        conn, query_vec, gate_key, max, exclude, now_ms, temporal, None,
+    )
 }
 
 /// [`wisdom_match`] under a scheme the CALLER resolved — the one it derived
@@ -698,7 +699,10 @@ pub struct BandBindings<'a> {
 /// caller to bind in BOTH execute branches of [`gated_entries`].
 /// Post-merge errata candidate: spec §9.2 pins a bare `String` return; the
 /// named-bind return pair is the plan-rev-8 governing form.
-pub fn band_predicate_where(bindings: &BandBindings, has_area: bool) -> (String, Vec<(String, rusqlite::types::Value)>) {
+pub fn band_predicate_where(
+    bindings: &BandBindings,
+    has_area: bool,
+) -> (String, Vec<(String, rusqlite::types::Value)>) {
     debug_assert!(
         !bindings.repo_group.is_empty(),
         "repo_group is never empty — the resolver's survivor+cluster expansion guarantees at least one id"
@@ -792,6 +796,37 @@ pub(crate) fn entry_eligibility_where(t: &Temporal) -> String {
     sql
 }
 
+/// The superseded arm's clause text, aliases `e.`, binds `:now`: a row is
+/// EXCLUDED from live when supersession is in effect. Single source for
+/// BOTH the arm ([`temporal_arms_sql`]) and the tools-sidecar's non-live
+/// label guard (via [`superseded_in_effect_sql`]) — the #378 copy-drift
+/// class is closed by derivation, never a hand-typed twin.
+pub const SUPERSEDED_ARM_CLAUSE: &str = "e.superseded_by IS NULL OR e.superseded_at > :now";
+
+/// The non-live `superseded` label guard, DERIVED from the shared
+/// [`SUPERSEDED_ARM_CLAUSE`] (tier-4 fold MINOR-2): negate each disjunct —
+/// `IS NULL` → `IS NOT NULL`, `>` → `<=` — plus the documented NULL rule
+/// (a NULL `superseded_at` counts as supersession already in effect, so
+/// its disjunct gains an `IS NULL` OR-arm). Under SQL 3VL this is exactly
+/// "fails the arm ⇒ labeled superseded": a row excluded from live by the
+/// superseded arm always satisfies this guard, so the label split can
+/// never drift from the arm text.
+pub fn superseded_in_effect_sql() -> String {
+    SUPERSEDED_ARM_CLAUSE
+        .split(" OR ")
+        .map(|disjunct| {
+            if let Some(col) = disjunct.strip_suffix(" IS NULL") {
+                format!("{col} IS NOT NULL")
+            } else if let Some(col) = disjunct.strip_suffix(" > :now") {
+                format!("({col} IS NULL OR {col} <= :now)")
+            } else {
+                unreachable!("SUPERSEDED_ARM_CLAUSE disjunct shape changed: {disjunct}");
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
 /// The three temporal arms of the eligibility predicate, in order: superseded,
 /// valid_to, forgotten (via [`forgotten_entry_arm`]). Each is shape-conditional
 /// (degraded pre-migration tables drop only that arm). Shared by
@@ -800,7 +835,7 @@ pub(crate) fn entry_eligibility_where(t: &Temporal) -> String {
 pub(crate) fn temporal_arms_sql(t: &Temporal) -> String {
     let mut sql = String::new();
     if t.has_superseded_by {
-        sql.push_str(" AND (e.superseded_by IS NULL OR e.superseded_at > :now)");
+        sql.push_str(&format!(" AND ({SUPERSEDED_ARM_CLAUSE})"));
     }
     if t.has_valid_to {
         sql.push_str(" AND (e.valid_to IS NULL OR e.valid_to > :now)");
@@ -829,8 +864,7 @@ pub(crate) fn forgotten_entry_arm(t: &Temporal) -> String {
 /// edit to the arm text that loses the planner's index fails the test
 /// instead of silently regressing to a SCAN. Keep the `e.` alias — every
 /// bypass site interpolates this verbatim.
-pub(crate) const FORGOTTEN_ENTRY_ARM_SQL: &str =
-    " AND (e.source_type = 'user_stated' \
+pub(crate) const FORGOTTEN_ENTRY_ARM_SQL: &str = " AND (e.source_type = 'user_stated' \
        OR e.id = e.entity_id \
        OR e.id GLOB 'tier_*' \
        OR e.entity_id GLOB 'tier_*' \
@@ -861,10 +895,7 @@ pub fn entry_not_forgotten_arm_for(conn: &Connection, alias: &str) -> Result<Str
 /// Alias-parameterized arm derived from an ALREADY-RESOLVED Temporal.
 /// `entry_not_forgotten_arm_for` = shape probe + this. Traversal (issue
 /// #400) resolves the shape once per walk and calls this per alias.
-pub(crate) fn entry_not_forgotten_arm_for_temporal(
-    t: &Temporal,
-    alias: &str,
-) -> Result<String> {
+pub(crate) fn entry_not_forgotten_arm_for_temporal(t: &Temporal, alias: &str) -> Result<String> {
     let arm = forgotten_entry_arm(t);
     // The alias is interpolated into SQL: it must be a plain identifier and
     // must not re-bind the arm's own subquery aliases.
@@ -889,6 +920,88 @@ pub(crate) fn entry_not_forgotten_arm_for_temporal(
     Ok(arm
         .replace("(e.", &format!("({alias}."))
         .replace(" e.", &format!(" {alias}.")))
+}
+
+/// B-M3 (rev 2) binding helper: fold `now_ms` into arm text as a literal
+/// integer so no `:now` parameter exists. Required where the arm sits before
+/// other `?N` placeholders (the traversal edge JOINs: a named `:now` there
+/// would take slot 2 and silently collide with the node id); used uniformly
+/// at every gate consumer so the arm-text treatment is one option, applied
+/// everywhere. Only `:now` — the sole named parameter the arms define — is
+/// rewritten; a negative clock yields a valid SQL integer literal.
+pub(crate) fn arms_with_now_literal(arms: &str, now_ms: i64) -> String {
+    // Word-boundary replace (task 7 review NIT-1): `:now` must not match the
+    // PREFIX of a longer named parameter (e.g. a future `:now_ms`) — rewrite
+    // only when the next character is not an identifier character. The only
+    // input is an i64 formatted to string, so no arbitrary text passes
+    // through.
+    let literal = now_ms.to_string();
+    let mut out = String::with_capacity(arms.len());
+    let mut rest = arms;
+    while let Some(pos) = rest.find(":now") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 4..];
+        if after.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+            out.push_str(":now");
+        } else {
+            out.push_str(&literal);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Alias-parameterized temporal arms derived from an ALREADY-RESOLVED
+/// `Temporal`, for joins that alias `llm_wiki_entries` as something other
+/// than `e`. Derived mechanically from [`temporal_arms_sql`] — never a copy —
+/// so an arm-text edit propagates for free. Only the `e.` references to the
+/// entries table are rewritten; the subquery aliases `fe`/`le` stay.
+/// Call sites land in Tasks 2 and 7 (traversal edge joins).
+pub(crate) fn temporal_arms_sql_for_alias(t: &Temporal, alias: &str) -> Result<String> {
+    let arms = temporal_arms_sql(t);
+    // The alias is interpolated into SQL: it must be a plain identifier and
+    // must not re-bind the arms' own subquery aliases.
+    // SQL identifiers are case-insensitive, so `FE`/`Le` re-bind too.
+    anyhow::ensure!(
+        !alias.is_empty() && alias.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+        "temporal_arms_sql_for_alias: alias must be a plain SQL identifier"
+    );
+    anyhow::ensure!(
+        !alias.eq_ignore_ascii_case("fe") && !alias.eq_ignore_ascii_case("le"),
+        "temporal_arms_sql_for_alias: alias must not collide with subquery aliases fe/le"
+    );
+    if arms.is_empty() || alias == "e" {
+        return Ok(arms);
+    }
+    // CodeRabbit round-1 fold (finding 4731900119): the FORGOTTEN-ONLY arm
+    // shape (V19 event columns present, V24 entry columns absent — an
+    // unmigrated-v19 brain) is ALSO accepted. Its text starts with the
+    // forgotten arm's first arm clause; the rewrite + stray-`e.` drift
+    // check below apply to it unchanged, and unknown shapes still error.
+    anyhow::ensure!(
+        arms.starts_with(" AND (e.superseded_by")
+            || arms.starts_with(" AND (e.valid_to")
+            || arms.starts_with(" AND (e.source_type = 'user_stated'"),
+        "temporal arm shape changed; update temporal_arms_sql_for_alias"
+    );
+    // Entries-table refs are `(e.` or ` e.`; subquery aliases (`fe.`, `le.`)
+    // are preceded by a letter and so never match.
+    let rewritten = arms
+        .replace("(e.", &format!("({alias}."))
+        .replace(" e.", &format!(" {alias}."));
+    // Drift tripwire: an `e.` preceded by a non-identifier char (`,e.`, `=e.`,
+    // a newline, start of string) would have slipped past both replaces and
+    // still bind to `e`. Reject loudly rather than emit broken SQL.
+    for (i, _) in rewritten.match_indices("e.") {
+        let prev = rewritten[..i].chars().next_back();
+        anyhow::ensure!(
+            matches!(prev, Some(c) if c.is_ascii_alphanumeric() || c == '_'),
+            "temporal_arms_sql_for_alias: rewrite left an unrewritten `e.` reference; \
+             arm text shape changed, update this function"
+        );
+    }
+    Ok(rewritten)
 }
 
 /// The shared predicate as a standalone query (spec §3.2): Rust-side consumers
@@ -958,9 +1071,15 @@ fn gated_entries(
     // so the index math below (`6 + has_area`) stays valid and degraded shapes
     // keep today's SQL.
     let sql = if temporal.has_okf_type {
-        let projected =
-            sql.replacen(" FROM llm_wiki_entries e", ", e.okf_type FROM llm_wiki_entries e", 1);
-        debug_assert!(projected.contains("e.okf_type"), "okf_type projection not applied");
+        let projected = sql.replacen(
+            " FROM llm_wiki_entries e",
+            ", e.okf_type FROM llm_wiki_entries e",
+            1,
+        );
+        debug_assert!(
+            projected.contains("e.okf_type"),
+            "okf_type projection not applied"
+        );
         projected
     } else {
         sql
@@ -993,15 +1112,11 @@ fn gated_entries(
     };
     let mut stmt = conn.prepare(&sql)?;
     let mapper = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CandidateRow> {
-        let area = if temporal.has_area {
-            r.get(6)?
-        } else {
-            None
-        };
+        let area = if temporal.has_area { r.get(6)? } else { None };
         let okf_type = if temporal.has_okf_type {
-            okf_type_text(r.get::<_, Option<rusqlite::types::Value>>(
-                6 + temporal.has_area as usize,
-            )?)
+            okf_type_text(
+                r.get::<_, Option<rusqlite::types::Value>>(6 + temporal.has_area as usize)?,
+            )
         } else {
             None
         };
@@ -1039,14 +1154,10 @@ fn gated_entries(
     // Band-membership sets, built once per call (§17 gate-5 m3: the band is
     // the bound group the row's entity_id falls in). Corrections are NOT
     // banded — they never pass through this loop.
-    let band_lookup: Option<(
-        HashSet<&str>,
-        Option<HashSet<&str>>,
-    )> = bindings.map(|b| {
+    let band_lookup: Option<(HashSet<&str>, Option<HashSet<&str>>)> = bindings.map(|b| {
         (
             b.repo_group.iter().map(String::as_str).collect(),
-            b.org_group
-                .map(|g| g.iter().map(String::as_str).collect()),
+            b.org_group.map(|g| g.iter().map(String::as_str).collect()),
         )
     });
     for row in rows {
@@ -1094,8 +1205,8 @@ fn gated_entries(
         // is admitted on the activity path. The filter application below survives
         // for the parameter's remaining callers; both arms now pass `None`.
         if let Some(want) = provenance_filter {
-            let admitted = provenance_for(source_type.as_deref())
-                .is_some_and(|p| want.contains(&p.as_str()));
+            let admitted =
+                provenance_for(source_type.as_deref()).is_some_and(|p| want.contains(&p.as_str()));
             if !admitted {
                 continue;
             }
@@ -1889,7 +2000,7 @@ fn find_corrections(
             out[i].supersedes.push(old.clone());
             continue;
         }
-        let Some(mut item) = load_item(conn, &head, temporal.has_okf_type)? else {
+        let Some(mut item) = load_item(conn, &head, temporal)? else {
             continue;
         };
         item.supersedes.push(old.clone());
@@ -1908,6 +2019,7 @@ fn resolve_head(
     now_ms: i64,
     temporal: &Temporal,
 ) -> Result<Option<String>> {
+    let forgotten_arm = forgotten_entry_arm(temporal);
     let first: Option<Option<String>> = conn
         .query_row(
             "SELECT superseded_by FROM llm_wiki_entries WHERE id = ?1",
@@ -1923,9 +2035,12 @@ fn resolve_head(
     } else {
         "NULL"
     };
+    // Every hop is gated by the forgotten arm (spec 2026-11-28 §5.6): a
+    // forgotten hop returns no row, the `None` branch below ends the chain —
+    // same handling as deleted hops. No new branch.
     let sql = format!(
-        "SELECT superseded_by, deleted_at IS NOT NULL, {valid_to_col}
-         FROM llm_wiki_entries WHERE id = ?1"
+        "SELECT e.superseded_by, e.deleted_at IS NOT NULL, {valid_to_col}
+         FROM llm_wiki_entries AS e WHERE e.id = ?1{forgotten_arm}"
     );
     let mut visited: HashSet<String> = HashSet::from([start.to_string()]);
     for _ in 0..MAX_CHAIN_DEPTH {
@@ -1955,15 +2070,27 @@ fn resolve_head(
 }
 
 /// `(title, body, source_type, okf_type)` as `load_item` reads them.
-type LoadedItemRow = (Option<String>, Option<String>, Option<String>, Option<String>);
+type LoadedItemRow = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
-fn load_item(conn: &Connection, id: &str, has_okf_type: bool) -> Result<Option<WisdomItem>> {
+fn load_item(conn: &Connection, id: &str, temporal: &Temporal) -> Result<Option<WisdomItem>> {
     // `okf_type` is selected only when the shape has it (probed once by the
     // caller's `Temporal`; no per-correction PRAGMA).
-    let kind_col = if has_okf_type { "okf_type" } else { "NULL" };
+    let kind_col = if temporal.has_okf_type {
+        "okf_type"
+    } else {
+        "NULL"
+    };
+    // The forgotten arm gates the loaded head (spec 2026-11-28 §5.6): a
+    // fully-forgotten head returns no row, so it never becomes a correction.
+    let forgotten_arm = forgotten_entry_arm(temporal);
     let sql = format!(
-        "SELECT title, body, source_type, {kind_col} FROM llm_wiki_entries
-         WHERE id = ?1 AND deleted_at IS NULL"
+        "SELECT e.title, e.body, e.source_type, {kind_col} FROM llm_wiki_entries AS e
+         WHERE e.id = ?1 AND e.deleted_at IS NULL{forgotten_arm}"
     );
     let row: Option<LoadedItemRow> = conn
         .query_row(&sql, params![id], |r| {
@@ -2171,12 +2298,16 @@ mod tests {
     fn temporal_probe_has_forgotten_at_follows_events_shape() {
         let conn = open_in_memory().unwrap();
         assert!(
-            temporal_columns(&conn, Some(Scheme::Raw)).unwrap().has_forgotten_at,
+            temporal_columns(&conn, Some(Scheme::Raw))
+                .unwrap()
+                .has_forgotten_at,
             "v19 shape probes true"
         );
         crate::db::test_support::drop_forgotten_column(&conn);
         assert!(
-            !temporal_columns(&conn, Some(Scheme::Raw)).unwrap().has_forgotten_at,
+            !temporal_columns(&conn, Some(Scheme::Raw))
+                .unwrap()
+                .has_forgotten_at,
             "pre-v19 shape probes false"
         );
     }
@@ -2193,12 +2324,18 @@ mod tests {
         )
         .unwrap();
         let t = temporal_columns(&conn, Some(Scheme::Raw)).unwrap();
-        assert!(!t.has_forgotten_at, "forgotten_at without related_entry_id probes false");
+        assert!(
+            !t.has_forgotten_at,
+            "forgotten_at without related_entry_id probes false"
+        );
         assert!(forgotten_entry_arm(&t).is_empty());
         assert!(entry_not_forgotten_arm_for(&conn, "s").unwrap().is_empty());
         seed(&conn, "a", "ent-a", &at(0.9));
         assert!(
-            run(&conn, Some(0.5), 50, &[]).entries.iter().any(|e| e.id == "a"),
+            run(&conn, Some(0.5), 50, &[])
+                .entries
+                .iter()
+                .any(|e| e.id == "a"),
             "gated read works on the degraded shape"
         );
     }
@@ -2266,7 +2403,10 @@ mod tests {
         forget_event(&conn, "ev2", Some(6));
         assert!(!visible_everywhere(&conn, "a"), "both forgotten -> hidden");
         seed_event(&conn, "ev3", "a", None);
-        assert!(visible_everywhere(&conn, "a"), "re-added live event resurfaces");
+        assert!(
+            visible_everywhere(&conn, "a"),
+            "re-added live event resurfaces"
+        );
     }
 
     /// Issue #378 D3 / test plan 6: a fully-forgotten entry scoring highest must
@@ -2285,9 +2425,15 @@ mod tests {
             .map(|e| e.id.clone())
             .collect();
         assert_eq!(ids.len(), 5, "no hole in top-5: {ids:?}");
-        assert!(!ids.contains(&"gone".to_string()), "forgotten hidden: {ids:?}");
+        assert!(
+            !ids.contains(&"gone".to_string()),
+            "forgotten hidden: {ids:?}"
+        );
         for i in 0..5 {
-            assert!(ids.contains(&format!("live{i}")), "live{i} present: {ids:?}");
+            assert!(
+                ids.contains(&format!("live{i}")),
+                "live{i} present: {ids:?}"
+            );
         }
     }
 
@@ -2318,15 +2464,23 @@ mod tests {
         };
         assert_eq!(engine_forget("ev1"), 1);
         assert_eq!(engine_forget("tl1"), 1);
-        assert_eq!(engine_forget("ev1"), 0, "engine guard: second forget is a no-op");
+        assert_eq!(
+            engine_forget("ev1"),
+            0,
+            "engine guard: second forget is a no-op"
+        );
 
-        assert!(!visible_everywhere(&conn, "a"), "gate drops the forgotten entry");
-        let tl = crate::db::events::list_events(
-            &conn,
-            &crate::db::events::TimelineFilter::default(),
-        )
-        .unwrap();
-        assert!(tl.iter().all(|e| e.id != "tl1"), "event reader hides forgotten event");
+        assert!(
+            !visible_everywhere(&conn, "a"),
+            "gate drops the forgotten entry"
+        );
+        let tl =
+            crate::db::events::list_events(&conn, &crate::db::events::TimelineFilter::default())
+                .unwrap();
+        assert!(
+            tl.iter().all(|e| e.id != "tl1"),
+            "event reader hides forgotten event"
+        );
     }
 
     #[test]
@@ -2347,7 +2501,10 @@ mod tests {
         }
         assert!(!visible_everywhere(&conn, "plain"), "control hidden");
         for id in ["self-ref", "tier_x", "leaf-t", "stated"] {
-            assert!(visible_everywhere(&conn, id), "carve-out {id} stays visible");
+            assert!(
+                visible_everywhere(&conn, id),
+                "carve-out {id} stays visible"
+            );
         }
     }
 
@@ -2428,7 +2585,9 @@ mod tests {
         let (sql, params) = band_predicate_where(&b, true);
         // Same omission rule (§9.4) for the org arm.
         assert!(!sql.contains(":band_org"));
-        assert!(!param_names(&params).iter().any(|n| n.starts_with(":band_org")));
+        assert!(!param_names(&params)
+            .iter()
+            .any(|n| n.starts_with(":band_org")));
         assert_eq!(sql.matches("e.area IS NULL").count(), 1);
     }
 
@@ -2440,10 +2599,14 @@ mod tests {
         // The id_filter inline-literal precedent does NOT transfer: an
         // inlined `o'reilly` is a SQL syntax error. The name travels as a
         // named binding.
-        assert!(!sql.contains("o'reilly"), "name must never be inlined: {sql}");
+        assert!(
+            !sql.contains("o'reilly"),
+            "name must never be inlined: {sql}"
+        );
         assert!(sql.contains("= :band_area"));
-        assert!(params.iter().any(|(n, v)| n == ":band_area"
-            && *v == rusqlite::types::Value::Text("o'reilly".into())));
+        assert!(params.iter().any(
+            |(n, v)| n == ":band_area" && *v == rusqlite::types::Value::Text("o'reilly".into())
+        ));
         // Behavioral: the quote-bearing name matches through a real query.
         let conn = open_in_memory().unwrap();
         seed_area(&conn, "q1", "r1", Some("o'reilly"), &Q);
@@ -2461,7 +2624,10 @@ mod tests {
             Some(&b),
         )
         .unwrap();
-        assert_eq!(gated.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["q1"]);
+        assert_eq!(
+            gated.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            vec!["q1"]
+        );
     }
 
     #[test]
@@ -2578,7 +2744,10 @@ mod tests {
             Some(&b),
         )
         .unwrap();
-        assert_eq!(gated.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["mine"]);
+        assert_eq!(
+            gated.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            vec!["mine"]
+        );
     }
 
     #[test]
@@ -2636,13 +2805,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            m.corrections.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            m.corrections
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["live"]
         );
         for c in &m.corrections {
-            assert!(c.band.is_none() && c.area.is_none(), "§10.3: corrections carry neither");
+            assert!(
+                c.band.is_none() && c.area.is_none(),
+                "§10.3: corrections carry neither"
+            );
             let bytes = serde_json::to_string(c).unwrap();
-            assert!(!bytes.contains("\"band\"") && !bytes.contains("\"area\""), "{bytes}");
+            assert!(
+                !bytes.contains("\"band\"") && !bytes.contains("\"area\""),
+                "{bytes}"
+            );
         }
         // The entries side still respects the band predicate AND "one id,
         // one list": the correction head `live` is skipped from entries —
@@ -2668,17 +2846,8 @@ mod tests {
             .unwrap();
             let repo = strings(&["ent-repo"]);
             let b = repo_bindings(&repo, None, Some("auth"));
-            let m = wisdom_match_in_scheme(
-                &conn,
-                &Q,
-                KEY,
-                Scheme::Raw,
-                10,
-                &[],
-                NOW,
-                Some(&b),
-            )
-            .unwrap();
+            let m = wisdom_match_in_scheme(&conn, &Q, KEY, Scheme::Raw, 10, &[], NOW, Some(&b))
+                .unwrap();
             serde_json::to_string(&m).unwrap()
         };
         let a = scoped("librarian_inferred");
@@ -2818,6 +2987,89 @@ mod tests {
         );
         assert_eq!(ids(&m.corrections), vec!["a3"]);
         assert_eq!(m.corrections[0].supersedes, vec!["a1"]);
+    }
+
+    /// `forgotten_at` backing event on `id` (issue #378 shape): the entry
+    /// becomes fully forgotten (no live event), so the survival-guard arm
+    /// hides it. Tests using this assert through the REAL migration-path
+    /// schema (`open_in_memory`), never a hand-built one.
+    fn forget(conn: &Connection, id: &str) {
+        conn.execute(
+            "INSERT INTO llm_wiki_events
+                (id, entity_id, event_type, summary, related_entry_id, created_at, forgotten_at)
+             VALUES (?1, ?2, 'forgotten', 'f', ?1, 0, 5)",
+            params![id, format!("ent-{id}")],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn forgotten_head_yields_no_correction() {
+        let conn = open_in_memory().unwrap();
+        seed(&conn, "old", "ent", &at(0.1));
+        seed(&conn, "head", "ent", &at(0.1));
+        supersede(&conn, "old", "head");
+        forget(&conn, "head");
+        assert!(
+            run(&conn, None, 0, &["old"]).corrections.is_empty(),
+            "a forgotten head must not appear as a correction"
+        );
+    }
+
+    #[test]
+    fn superseded_fact_stays_hidden_when_head_forgotten() {
+        let conn = open_in_memory().unwrap();
+        seed(&conn, "old", "ent", &at(0.1));
+        seed(&conn, "head", "ent", &at(0.1));
+        supersede(&conn, "old", "head");
+        forget(&conn, "head");
+        let m = run(&conn, None, 10, &["old"]);
+        assert!(m.corrections.is_empty(), "no correction for the old fact");
+        assert!(
+            m.entries.iter().all(|e| e.id != "head"),
+            "the forgotten head stays hidden on the entries surface"
+        );
+    }
+
+    #[test]
+    fn forgotten_mid_chain_hop_ends_chain_no_correction() {
+        // A -> B (forgotten) -> C (live): every-hop gating ends the chain at
+        // B, so A gets NO correction (spec §5.6 named choice).
+        let conn = open_in_memory().unwrap();
+        for id in ["a1", "a2", "a3"] {
+            seed(&conn, id, "ent", &at(0.1));
+        }
+        supersede(&conn, "a1", "a2");
+        supersede(&conn, "a2", "a3");
+        forget(&conn, "a2");
+        let m = run(&conn, None, 0, &["a1"]);
+        assert!(
+            m.corrections.is_empty(),
+            "a forgotten mid-chain hop must end the chain (no correction), got {:?}",
+            ids(&m.corrections)
+        );
+    }
+
+    #[test]
+    fn live_correction_still_resolves_beside_forgotten_chain() {
+        // Same shape as the mid-chain fixture but WITHOUT the forgotten
+        // event: the live correction still resolves, and a forgotten chain
+        // in the same brain does not leak into it.
+        let conn = open_in_memory().unwrap();
+        for id in ["a1", "a2", "a3", "b1", "b2", "b3"] {
+            seed(&conn, id, "ent", &at(0.1));
+        }
+        supersede(&conn, "a1", "a2");
+        supersede(&conn, "a2", "a3");
+        forget(&conn, "a2"); // forgotten chain: a1 resolves to nothing
+        supersede(&conn, "b1", "b2");
+        supersede(&conn, "b2", "b3"); // live chain: b1 -> b3
+        let m = run(&conn, None, 0, &["a1", "b1"]);
+        assert_eq!(
+            ids(&m.corrections),
+            vec!["b3"],
+            "live correction resolves; forgotten chain contributes nothing"
+        );
     }
 
     #[test]
@@ -3092,8 +3344,7 @@ mod tests {
         .unwrap();
         // The caller resolved raw; the meta has since flipped to instr1.
         set_active_scheme(&conn, "instr1");
-        let m =
-            wisdom_match_in_scheme(&conn, &Q, KEY_EXT, Scheme::Raw, 5, &[], NOW, None).unwrap();
+        let m = wisdom_match_in_scheme(&conn, &Q, KEY_EXT, Scheme::Raw, 5, &[], NOW, None).unwrap();
         assert_eq!(ids(&m.entries), vec!["raw_row"]);
         assert_eq!(m.gate, format!("semantic-v1:{KEY_EXT}"));
         let m =
@@ -3236,9 +3487,19 @@ mod tests {
             .collect();
         assert_eq!(after_skip, vec!["b".to_string()]);
         // v1 path with the same oversize skip set:
-        let gated =
-            gated_entries(&conn, &Q, Some(0.0), 10, &skip, NOW, &temporal, None, None, None)
-            .unwrap();
+        let gated = gated_entries(
+            &conn,
+            &Q,
+            Some(0.0),
+            10,
+            &skip,
+            NOW,
+            &temporal,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             gated.iter().map(|e| e.id.clone()).collect::<Vec<_>>(),
             vec!["b".to_string()]
@@ -4225,8 +4486,13 @@ mod tests {
         .unwrap()
         .result;
         let entries_count = |id: &str| m.entries.iter().filter(|e| e.id == id).count();
-        let total_count =
-            |id: &str| m.entries.iter().chain(m.corrections.iter()).filter(|e| e.id == id).count();
+        let total_count = |id: &str| {
+            m.entries
+                .iter()
+                .chain(m.corrections.iter())
+                .filter(|e| e.id == id)
+                .count()
+        };
         // Entries-level assertions (unchanged shape for the unrelated rows).
         // The head itself is carried by the CORRECTIONS channel: it joins
         // the selection skip set, so it never also appears as an entry.
@@ -4240,7 +4506,11 @@ mod tests {
             1,
             "the ordinary agent-tier fact appears EXACTLY once"
         );
-        assert_eq!(entries_count("f-old"), 0, "the superseded id never delivers");
+        assert_eq!(
+            entries_count("f-old"),
+            0,
+            "the superseded id never delivers"
+        );
         // Across BOTH lists: the head is delivered exactly once TOTAL.
         assert_eq!(
             total_count("f-corr"),
@@ -4350,6 +4620,125 @@ mod tests {
         }
     }
 
+    /// Task 1 (lane1 read-surface): `temporal_arms_sql_for_alias` must derive
+    /// its text from `temporal_arms_sql` by rewriting only the `e.` prefix.
+    #[test]
+    fn temporal_arms_sql_for_alias_rewrites_e_prefix() {
+        for (name, t) in pin_shapes() {
+            let base = temporal_arms_sql(&t);
+            // Bare shape: empty arms, nothing to guard or rewrite.
+            if base.is_empty() {
+                assert_eq!(
+                    temporal_arms_sql_for_alias(&t, "x").unwrap(),
+                    "",
+                    "shape {name}"
+                );
+                continue;
+            }
+            // Shapes without a temporal arm (forgotten-only) are now ALSO
+            // accepted (CodeRabbit round-1 fold 4731900119) — their text is
+            // rewritten like any accepted shape; nothing is rejected any
+            // more by pin_shapes (every shape here is a known arm).
+            let got = temporal_arms_sql_for_alias(&t, "x").unwrap();
+            let want = base.replace("(e.", "(x.").replace(" e.", " x.");
+            assert_eq!(got, want, "shape {name}");
+            assert_eq!(
+                temporal_arms_sql_for_alias(&t, "e").unwrap(),
+                base,
+                "shape {name}: alias e is identity"
+            );
+        }
+    }
+
+    /// Review NIT: one literal expected string for a real shape, so the test
+    /// is not tautological with the implementation's own replace chain.
+    /// Pin shape: `no_forgotten` = Temporal { has_superseded_by: true,
+    /// has_valid_to: true, has_area: false, has_okf_type: false,
+    /// has_forgotten_at: false, scheme: None }.
+    #[test]
+    fn temporal_arms_sql_for_alias_matches_literal_pin() {
+        let t = pin_shapes()
+            .into_iter()
+            .find(|(n, _)| *n == "no_forgotten")
+            .unwrap()
+            .1;
+        assert_eq!(
+            temporal_arms_sql_for_alias(&t, "x").unwrap(),
+            " AND (x.superseded_by IS NULL OR x.superseded_at > :now) \
+             AND (x.valid_to IS NULL OR x.valid_to > :now)"
+        );
+    }
+
+    /// Review MINOR drift tripwire + NIT alias edges: the tripwire inside
+    /// `temporal_arms_sql_for_alias` cannot be made to fire honestly through
+    /// `Temporal` fields (the base fn only emits `(e.` / ` e.` forms), so it
+    /// is an always-on assertion; these tests pin the alias-acceptance edges
+    /// instead: empty and non-ASCII aliases rejected, a table-name alias is a
+    /// harmless pass-through rewrite.
+    #[test]
+    fn temporal_arms_sql_for_alias_alias_edges() {
+        let t = pin_shapes()
+            .into_iter()
+            .find(|(n, _)| *n == "no_forgotten")
+            .unwrap()
+            .1;
+        for alias in ["", "entrée", "таблица", "x.y"] {
+            let err = temporal_arms_sql_for_alias(&t, alias).unwrap_err();
+            assert!(
+                err.to_string().contains("plain SQL identifier"),
+                "alias {alias:?}: got: {err}"
+            );
+        }
+        // A table-name alias is accepted; every `e.` ref is rewritten.
+        let got = temporal_arms_sql_for_alias(&t, "llm_wiki_entries").unwrap();
+        assert!(got.contains("llm_wiki_entries.superseded_by"));
+        assert!(!got.contains("e."), "no surviving `e.` token");
+    }
+
+    /// `fe`/`le` re-bind the arm's subquery aliases; reject them exactly like
+    /// the forgotten variant does.
+    #[test]
+    fn temporal_arms_sql_for_alias_rejects_fe_le() {
+        let t = pin_shapes().remove(0).1;
+        for alias in ["fe", "le", "FE", "Le"] {
+            assert!(
+                temporal_arms_sql_for_alias(&t, alias).is_err(),
+                "alias {alias} must be rejected"
+            );
+        }
+    }
+
+    /// Shape guard: arm text that starts with neither the temporal prefixes
+    /// NOR the forgotten arm's first clause must fail loudly. (CodeRabbit
+    /// round-1 fold 4731900119: the FORGOTTEN-ONLY shape is now ACCEPTED —
+    /// the alias rewrite applies to it — so the guard here only pins that a
+    /// truly unknown arm text still errors.)
+    #[test]
+    fn temporal_arms_sql_for_alias_shape_guard_fires_on_non_arm_text() {
+        let t = Temporal {
+            has_superseded_by: false,
+            has_valid_to: false,
+            has_area: false,
+            has_okf_type: false,
+            has_forgotten_at: false,
+            scheme: None,
+        };
+        // Bare shape yields empty arms: nothing to guard, still fine.
+        assert_eq!(temporal_arms_sql_for_alias(&t, "x").unwrap(), "");
+        // The forgotten-only shape is accepted and fully rewritten (its
+        // subquery aliases fe/le survive untouched).
+        let mut forgotten_only = t;
+        forgotten_only.has_forgotten_at = true;
+        let got = temporal_arms_sql_for_alias(&forgotten_only, "x").unwrap();
+        assert!(got.starts_with(" AND (x.source_type = 'user_stated'"));
+        assert!(got.contains("x.entity_id GLOB 'tier_*'"));
+        assert!(got.contains("fe.related_entry_id") && got.contains("le.forgotten_at"));
+        assert!(
+            !got.contains("(e.") && !got.contains(" e."),
+            "no surviving `e.` ref"
+        );
+    }
+
     #[test]
     fn entry_recall_arms_probe_shapes() {
         // Full shape: all three arms, flags all present.
@@ -4431,12 +4820,80 @@ mod tests {
         assert!(entry_recall_arms(&conn).is_err());
     }
 
+    /// Review fold m2 (option A — migration-path proof): the
+    /// `temporal_arms_sql_for_alias` shape guard ACCEPTS the
+    /// forgotten-only shape (`forgotten_at` present, no `superseded_by` /
+    /// `valid_to`; accepted since the forgotten-only alias arm fold): the
+    /// forgotten predicate is ACTIVE on that shape, so
+    /// `wiki_traverse_graph` / `wiki_context` keep excluding forgotten
+    /// rows there. Truly unknown shapes still error (fail-closed). This
+    /// test additionally pins that the accepted shapes all arise from the
+    /// real migration path: a fresh brain opened through CT's actual open
+    /// path (`AppDb::open_with_config`, migrate + every-open guard — the
+    /// same pattern as `db::schema_guard`'s fresh-install test) always has
+    /// the columns its accepted shape requires.
+    #[test]
+    fn migrated_brain_always_has_all_three_temporal_columns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let config = tmp.path().join("config.json");
+        std::fs::write(
+            &config,
+            serde_json::json!({ "vault_path": vault.to_str().unwrap() }).to_string(),
+        )
+        .unwrap();
+        let db =
+            crate::db::connection::AppDb::open_with_config(&tmp.path().join("brain.db"), &config)
+                .expect("fresh rooted brain opens through the real migration path");
+        let conn = &db.0;
+
+        let columns = |table: &str| -> Vec<String> {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1)).unwrap();
+            rows.collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        let entry_cols = columns("llm_wiki_entries");
+        let event_cols = columns("llm_wiki_events");
+        assert!(
+            entry_cols.iter().any(|c| c == "superseded_by")
+                && entry_cols.iter().any(|c| c == "valid_to"),
+            "migrated llm_wiki_entries must carry superseded_by AND valid_to: {entry_cols:?}"
+        );
+        assert!(
+            event_cols.iter().any(|c| c == "forgotten_at")
+                && event_cols.iter().any(|c| c == "related_entry_id"),
+            "migrated llm_wiki_events must carry forgotten_at AND related_entry_id: {event_cols:?}"
+        );
+
+        // On the migrated shape the forgotten arm rides along with the
+        // temporal arms: the alias variant resolves (no error) and its text
+        // starts with a temporal arm — the guard's error shape never fires.
+        let t = temporal_columns_shape_only(conn).unwrap();
+        assert!(t.has_superseded_by && t.has_valid_to && t.has_forgotten_at);
+        let arms = temporal_arms_sql_for_alias(&t, "t").unwrap();
+        assert!(
+            arms.starts_with(" AND (t.superseded_by") || arms.starts_with(" AND (t.valid_to"),
+            "alias arms must start with a temporal arm on the migrated shape: {arms}"
+        );
+    }
+
     #[test]
     fn kind_for_normalizes() {
         for k in ["rule", "decision", "lesson", "trap"] {
             assert_eq!(kind_for(Some(k)).as_deref(), Some(k));
         }
-        for bad in [None, Some("fact"), Some("handoff"), Some("session_recap"), Some("Rule"), Some(""), Some("zebra")] {
+        for bad in [
+            None,
+            Some("fact"),
+            Some("handoff"),
+            Some("session_recap"),
+            Some("Rule"),
+            Some(""),
+            Some("zebra"),
+        ] {
             assert_eq!(kind_for(bad), None, "{bad:?}");
         }
     }
@@ -4488,14 +4945,27 @@ mod tests {
         sorted.sort_unstable();
         assert_eq!(
             sorted,
-            ["confidence", "entity_id", "id", "source_ref", "text", "title"]
+            [
+                "confidence",
+                "entity_id",
+                "id",
+                "source_ref",
+                "text",
+                "title"
+            ]
         );
         assert!(v["source_ref"].is_null());
 
         // Provenance in vocabulary is emitted; out-of-vocabulary omitted.
-        let v = recall_item(RecallItemInput { source_type: Some("user_stated"), ..base_input() });
+        let v = recall_item(RecallItemInput {
+            source_type: Some("user_stated"),
+            ..base_input()
+        });
         assert_eq!(v["source_type"], "user_stated");
-        let v = recall_item(RecallItemInput { source_type: Some("bogus"), ..base_input() });
+        let v = recall_item(RecallItemInput {
+            source_type: Some("bogus"),
+            ..base_input()
+        });
         assert!(v.get("source_type").is_none());
 
         // verified: confirmed facts only.
@@ -4507,14 +4977,26 @@ mod tests {
         });
         assert_eq!(v["verified"]["by"], "human:t");
         assert_eq!(v["verified"]["at"], "2026-11-27T00:00:00Z");
-        let v = recall_item(RecallItemInput { okf_verified: Some(list), ..base_input() });
-        assert!(v.get("verified").is_none(), "inferred never carries verified");
+        let v = recall_item(RecallItemInput {
+            okf_verified: Some(list),
+            ..base_input()
+        });
+        assert!(
+            v.get("verified").is_none(),
+            "inferred never carries verified"
+        );
 
         // kind: vocabulary only.
-        let v = recall_item(RecallItemInput { okf_type: Some("rule"), ..base_input() });
+        let v = recall_item(RecallItemInput {
+            okf_type: Some("rule"),
+            ..base_input()
+        });
         assert_eq!(v["kind"], "rule");
         for bad in ["fact", "Rule", "zebra"] {
-            let v = recall_item(RecallItemInput { okf_type: Some(bad), ..base_input() });
+            let v = recall_item(RecallItemInput {
+                okf_type: Some(bad),
+                ..base_input()
+            });
             assert!(v.get("kind").is_none(), "{bad}");
         }
     }
@@ -4562,8 +5044,11 @@ mod tests {
     fn blob_okf_type_row_still_matches_without_kind() {
         let conn = open_in_memory().unwrap();
         seed(&conn, "b", "ent", &Q);
-        conn.execute("UPDATE llm_wiki_entries SET okf_type = x'0102' WHERE id = 'b'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET okf_type = x'0102' WHERE id = 'b'",
+            [],
+        )
+        .unwrap();
         let m = run(&conn, Some(0.5), 5, &[]);
         assert_eq!(ids(&m.entries), vec!["b"]);
         assert_eq!(m.entries[0].kind, None);
@@ -4575,8 +5060,11 @@ mod tests {
         seed(&conn, "old", "ent", &Q);
         seed(&conn, "new", "ent", &Q);
         supersede(&conn, "old", "new");
-        conn.execute("UPDATE llm_wiki_entries SET okf_type = x'0102' WHERE id = 'new'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET okf_type = x'0102' WHERE id = 'new'",
+            [],
+        )
+        .unwrap();
         let m = run(&conn, Some(0.5), 5, &["old"]);
         assert_eq!(ids(&m.corrections), vec!["new"]);
         assert_eq!(m.corrections[0].kind, None);

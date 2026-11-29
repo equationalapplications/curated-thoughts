@@ -139,6 +139,194 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     (dot / (norm_a * norm_b)).clamp(-1.0, 1.0)
 }
 
+/// The shared deposit-lane eligibility gate (spec §5.8, Q-D5): exclude a
+/// chunk when its document is in the deposit lane AND has no live librarian
+/// evidence. Ordinary documents are untouched.
+///
+/// Derivation (never a third path-match rule, issue #378 class): the
+/// deposit-lane test is the `tier_backfill.rs` `deposit_path_predicate`
+/// two-shape SQL form, which mirrors `vault::safe_path::is_deposit_path`
+/// (prefix-start OR `/<prefix>` segment, backslash-normalized). The prefix
+/// literal below is `AGENTS_DEPOSIT_PREFIX`; `deposit_gate_matches_safe_path`
+/// pins that derivation. "Live evidence" is the `wisdom_deposit_status`
+/// evidence join: `ps.doc_id = d.id` with the fact entry not archived
+/// (`e.deleted_at IS NULL`) — the evidence-join predicate wins per Q-D5; the
+/// `synth_hash`/`synth_at` watermark option is rejected.
+///
+/// Path matching is CASE-SENSITIVE (CodeRabbit round-1 fold): SQLite `LIKE`
+/// is case-insensitive for ASCII, so an uppercase-prefix path would have
+/// been gated while `safe_path::is_deposit_path` (case-sensitive) keeps it.
+/// The gate therefore uses `GLOB` (case-sensitive) over the four shapes:
+/// prefix-start and segment-embedded, raw and backslash-normalized.
+///
+/// SHAPE-ADAPTIVE (controller ruling on the round-1 Major): the gate's
+/// evidence join references `librarian_evidence` and
+/// `curated_proposal_sources`, which a legacy read-only brain (opened plain
+/// by `retrieval::open_brain_readonly`, no migration) does not carry. Like
+/// the lane's established shape-adaptive pattern (`has_area`/`has_okf_type`
+/// probe columns), the gate probes TABLE existence the same way and is
+/// included only when BOTH tables exist; on their absence the caller emits
+/// the pre-gate chunk SQL unchanged.
+///
+/// FAIL-CLOSED (tier-4 fold MINOR-1): the sqlite_master probes PROPAGATE
+/// errors — a probe failure makes this fn return `Err`, which every caller
+/// forwards, so a broken probe can no longer be read as "tables absent"
+/// (the old `.unwrap_or(false)` silently fail-OPENED, skipping the gate).
+/// The ONLY inert path is the probes succeeding with EITHER table absent
+/// (`!(has_evidence && has_sources)` — the legacy one-present case is the
+/// tier-3 ruling's actual target: `librarian_evidence` ships in the base
+/// schema while `curated_proposal_sources` arrives with the later OKF DDL).
+pub(crate) fn deposit_lane_gate(conn: &Connection) -> rusqlite::Result<String> {
+    let table_exists = |name: &str| -> rusqlite::Result<bool> {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [name],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+    };
+    if !(table_exists("librarian_evidence")? && table_exists("curated_proposal_sources")?) {
+        return Ok(String::new());
+    }
+    Ok(DEPOSIT_LANE_GATE_BODY.to_string())
+}
+
+const DEPOSIT_LANE_GATE_BODY: &str = "
+    AND (
+      NOT (
+        d.path GLOB 'immutable-source-files/agents/*'
+     OR d.path GLOB '*/immutable-source-files/agents/*'
+     OR REPLACE(d.path, '\\', '/') GLOB 'immutable-source-files/agents/*'
+     OR REPLACE(d.path, '\\', '/') GLOB '*/immutable-source-files/agents/*'
+      )
+   OR EXISTS (
+        SELECT 1
+          FROM librarian_evidence le
+          JOIN curated_proposal_sources ps ON ps.proposal_id = le.proposal_id
+          JOIN llm_wiki_entries e ON e.id = le.entry_id AND e.deleted_at IS NULL
+         WHERE ps.doc_id = d.id
+      )
+    )";
+
+#[cfg(test)]
+mod deposit_gate_tests {
+    use crate::vault::safe_path::{is_deposit_path, AGENTS_DEPOSIT_PREFIX};
+    use rusqlite::Connection;
+
+    /// The gate text must literally contain the prefix it claims to derive
+    /// from (review fold m1): byte-stable SQL is kept, but the derivation
+    /// pin is behavioral, not just a constant-equality check. The gate is
+    /// shape-adaptive (CodeRabbit round-1 Major fold): with BOTH evidence
+    /// tables present it emits the gated SQL; without them it emits the
+    /// empty pre-gate string (legacy read-only brains).
+    #[test]
+    fn deposit_gate_matches_safe_path() {
+        assert_eq!(AGENTS_DEPOSIT_PREFIX, "immutable-source-files/agents/");
+        let conn = Connection::open_in_memory().unwrap();
+        let gated = super::deposit_lane_gate(gate_db(&conn)).unwrap();
+        assert!(
+            gated.contains(AGENTS_DEPOSIT_PREFIX),
+            "DEPOSIT_LANE_GATE must embed the safe_path deposit prefix"
+        );
+        let bare = Connection::open_in_memory().unwrap();
+        assert!(
+            super::deposit_lane_gate(&bare).unwrap().is_empty(),
+            "legacy brain without the evidence tables must get the pre-gate SQL"
+        );
+    }
+
+    /// Builds `conn`'s documents/evidence tables in place (the parity
+    /// fixture schema, used by both pin tests).
+    fn gate_db(conn: &Connection) -> &Connection {
+        conn.execute_batch(
+            "CREATE TABLE documents (id TEXT PRIMARY KEY, path TEXT NOT NULL);
+             CREATE TABLE librarian_evidence (proposal_id TEXT, entry_id TEXT);
+             CREATE TABLE curated_proposal_sources (proposal_id TEXT, doc_id TEXT);
+             CREATE TABLE llm_wiki_entries (id TEXT PRIMARY KEY, deleted_at INTEGER);",
+        )
+        .unwrap();
+        conn
+    }
+
+    /// Review fold m1: behavioral parity between the gate SQL predicate and
+    /// `safe_path::is_deposit_path`. Each test path (deposit prefixes,
+    /// non-deposit paths, prefix-adjacent traps, nested and backslash
+    /// variants) runs through BOTH the gate SQL (with `:doc_id` bound the
+    /// way the real callers bind it) and the Rust predicate — identical
+    /// accept/reject for every path. The evidence join is exercised with
+    /// both empty and populated evidence tables.
+    #[test]
+    fn deposit_gate_sql_parity_with_safe_path() {
+        let paths = [
+            "immutable-source-files/agents/x.md",
+            "immutable-source-files/agents/",
+            "notes/immutable-source-files/agents/nested.md",
+            "deep/er/immutable-source-files/agents/deep.md",
+            "immutable-source-files\\agents\\win.md",
+            "notes\\immutable-source-files\\agents\\win.md",
+            // Uppercase-prefix variants (CodeRabbit round-1 fold: the gate's
+            // path match is CASE-SENSITIVE like is_deposit_path — under the
+            // old case-insensitive LIKE these were gated while the Rust
+            // predicate kept them).
+            "IMMUTABLE-SOURCE-FILES/AGENTS/upper.md",
+            "Notes/IMMUTABLE-SOURCE-FILES/AGENTS/upper-nested.md",
+            // Prefix-adjacent traps: similar but NOT deposit paths.
+            "immutable-source-files/agents-evil/x.md",
+            "immutable-source-files/agents.md",
+            "immutable-source-files/agents",
+            "immutable-source-files/other/x.md",
+            "docs/plain.md",
+            "immutable-source-files/agents-backup/deep/x.md",
+        ];
+
+        let base = Connection::open_in_memory().unwrap();
+        let conn = gate_db(&base);
+        for (i, p) in paths.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO documents (id, path) VALUES (?1, ?2)",
+                rusqlite::params![format!("d{i}"), p],
+            )
+            .unwrap();
+        }
+
+        for with_evidence in [false, true] {
+            if with_evidence {
+                // Live librarian evidence attached to d0 only (the fixture's
+                // first path): the evidence join must rescue it even though
+                // it is a deposit path.
+                conn.execute_batch(
+                    "INSERT INTO llm_wiki_entries (id, deleted_at) VALUES ('e1', NULL);
+                     INSERT INTO librarian_evidence VALUES ('p1', 'e1');
+                     INSERT INTO curated_proposal_sources VALUES ('p1', 'd0');",
+                )
+                .unwrap();
+            }
+            let sql = format!(
+                "SELECT COUNT(*) FROM documents d WHERE d.id = :doc_id {}",
+                super::deposit_lane_gate(conn).unwrap()
+            );
+            for (i, p) in paths.iter().enumerate() {
+                // Expected: the gate keeps every non-deposit path, and keeps
+                // a deposit path only when live librarian evidence exists
+                // (evidence is attached to d0 in this fixture).
+                let expected = !is_deposit_path(p) || (with_evidence && p == &paths[0]);
+                let got: i64 = conn
+                    .query_row(
+                        &sql,
+                        rusqlite::named_params! {":doc_id": format!("d{i}")},
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    got,
+                    i64::from(expected),
+                    "gate/is_deposit_path disagree on {p:?} (with_evidence={with_evidence})"
+                );
+            }
+        }
+    }
+}
+
 /// Ranks every indexed chunk by cosine similarity to `query_vec` (full scan).
 ///
 /// Cost grows linearly with embedding row count; see module docs for ANN migration notes.
@@ -149,8 +337,8 @@ pub fn semantic_search(
 ) -> Result<Vec<SearchResult>> {
     let mut stmt = {
         crate::register_ct_functions(conn);
-        conn.prepare(
-        "SELECT e.chunk_id, e.vector, c.chunk_text, c.position, c.start_line, c.end_line, \
+        let sql = format!(
+            "SELECT e.chunk_id, e.vector, c.chunk_text, c.position, c.start_line, c.end_line, \
          COALESCE(c.symbol_name, '') as symbol_name, c.strategy, c.entity_id, d.path
          FROM embeddings e
          JOIN chunks c ON c.id = e.chunk_id
@@ -164,8 +352,11 @@ pub fn semantic_search(
             - (SELECT MIN(ir.run_at) FROM ingest_runs ir
                WHERE ir.doc_id = c.doc_id AND ir.outcome = 'indexed')) / 86400
             <= ct_folder_age_days(d.path)
-         )",
-    )?
+         )
+         {}",
+            deposit_lane_gate(conn)?
+        );
+        conn.prepare(&sql)?
     };
 
     let mut results: Vec<(f32, SearchResult)> = Vec::new();
@@ -220,8 +411,8 @@ pub fn related_chunks(
     let doc_vecs: Vec<Vec<f32>> = {
         let mut stmt = {
             crate::register_ct_functions(conn);
-            conn.prepare(
-            "SELECT e.vector FROM embeddings e
+            let sql = format!(
+                "SELECT e.vector FROM embeddings e
              JOIN chunks c ON c.id = e.chunk_id
              JOIN documents d ON d.id = c.doc_id
              WHERE d.path = ?1 AND d.status = 'indexed'
@@ -233,8 +424,11 @@ pub fn related_chunks(
                 - (SELECT MIN(ir.run_at) FROM ingest_runs ir
                    WHERE ir.doc_id = c.doc_id AND ir.outcome = 'indexed')) / 86400
                 <= ct_folder_age_days(d.path)
-             )",
-        )?
+             )
+             {}",
+                deposit_lane_gate(conn)?
+            );
+            conn.prepare(&sql)?
         };
         let mut rows = stmt.query([doc_path])?;
         let mut vecs = Vec::new();
@@ -261,8 +455,8 @@ pub fn related_chunks(
 
     let mut stmt = {
         crate::register_ct_functions(conn);
-        conn.prepare(
-        "SELECT e.chunk_id, e.vector, c.chunk_text, c.position, c.start_line, c.end_line, \
+        let sql = format!(
+            "SELECT e.chunk_id, e.vector, c.chunk_text, c.position, c.start_line, c.end_line, \
          COALESCE(c.symbol_name, '') as symbol_name, c.strategy, c.entity_id, d.path
          FROM embeddings e
          JOIN chunks c ON c.id = e.chunk_id
@@ -276,8 +470,11 @@ pub fn related_chunks(
             - (SELECT MIN(ir.run_at) FROM ingest_runs ir
                WHERE ir.doc_id = c.doc_id AND ir.outcome = 'indexed')) / 86400
             <= ct_folder_age_days(d.path)
-         )",
-    )?
+         )
+         {}",
+            deposit_lane_gate(conn)?
+        );
+        conn.prepare(&sql)?
     };
 
     let mut results: Vec<(f32, SearchResult)> = Vec::new();
@@ -546,5 +743,117 @@ mod tests {
         assert_eq!(back.doc_path, "/a.md");
         assert_eq!(back.symbol_name.as_deref(), Some("foo"));
         assert_eq!(back.strategy, "prose");
+    }
+
+    // --- S8 (spec §5.8): chunk search gates factless deposits ---
+
+    /// One indexed document with one prose chunk and one 2-D embedding.
+    fn seed_doc_with_chunk(conn: &rusqlite::Connection, path: &str, text: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO documents (path, hash, tier, status) VALUES (?1, ?2, 'user_doc', 'indexed')",
+            [path, &format!("h-{}", text.len())],
+        )
+        .expect("insert doc");
+        let doc_id: i64 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO chunks (doc_id, chunk_text, position, start_line, end_line, strategy) \
+                 VALUES (?1, ?2, 0, 1, 1, 'prose')",
+            rusqlite::params![doc_id, text],
+        )
+        .expect("insert chunk");
+        let chunk_id: i64 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO embeddings (chunk_id, vector) VALUES (?1, ?2)",
+            rusqlite::params![chunk_id, vec_blob2(1.0, 0.0)],
+        )
+        .expect("insert embedding");
+        doc_id
+    }
+
+    /// Live librarian evidence for `doc_id`: one proposal, one fact, the
+    /// evidence row, and the doc-keyed source row (`ps.doc_id = d.id`).
+    fn seed_live_evidence(conn: &rusqlite::Connection, doc_id: i64) {
+        conn.execute(
+            "INSERT INTO curated_proposals (id, kind, entity_id, proposed_name, proposed_type, \
+                 reasoning, model, status, created_at) \
+                 VALUES (?1, 'new_entity', NULL, 'P', NULL, NULL, 'fixture-model', 'pending', 1)",
+            ["prop-s8"],
+        )
+        .expect("insert proposal");
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (id, entity_id, title, body, created_at, updated_at) \
+                 VALUES ('fact-s8', 'ent-s8', 't', 'b', 1, 1)",
+            [],
+        )
+        .expect("insert entry");
+        conn.execute(
+            "INSERT INTO librarian_evidence (entry_id, proposal_id, evidence_json, created_at) \
+                 VALUES ('fact-s8', 'prop-s8', '{\"evidence\":[]}', 1)",
+            [],
+        )
+        .expect("insert evidence");
+        conn.execute(
+            "INSERT INTO curated_proposal_sources (proposal_id, doc_id, role) \
+                 VALUES ('prop-s8', ?1, 'evidence')",
+            [doc_id],
+        )
+        .expect("insert proposal source");
+    }
+
+    #[test]
+    fn semantic_search_hides_factless_deposit_and_shows_ordinary() {
+        let conn = seed_two_doc_fixture();
+        let deposit_path = "immutable-source-files/agents/note.md";
+        seed_doc_with_chunk(&conn, deposit_path, "deposit prose");
+
+        let hits = semantic_search(&conn, &[1.0_f32, 0.0], 10).expect("semantic_search");
+        assert!(
+            hits.iter()
+                .all(|h| !h.doc_path.contains("immutable-source-files/agents/")),
+            "factless deposit chunks must be hidden, got {hits:?}"
+        );
+        assert!(
+            hits.iter().any(|h| h.doc_path == "stored-b"),
+            "ordinary document must stay visible, got {hits:?}"
+        );
+    }
+
+    #[test]
+    fn semantic_search_shows_deposit_with_live_evidence() {
+        let conn = seed_two_doc_fixture();
+        let doc_id = seed_doc_with_chunk(
+            &conn,
+            "immutable-source-files/agents/note.md",
+            "deposit prose",
+        );
+        seed_live_evidence(&conn, doc_id);
+
+        let hits = semantic_search(&conn, &[1.0_f32, 0.0], 10).expect("semantic_search");
+        assert!(
+            hits.iter()
+                .any(|h| h.doc_path == "immutable-source-files/agents/note.md"),
+            "deposit with live evidence must stay visible, got {hits:?}"
+        );
+    }
+
+    #[test]
+    fn related_chunks_gates_factless_deposit_both_sides() {
+        let conn = seed_two_doc_fixture();
+        let deposit_path = "immutable-source-files/agents/note.md";
+        let doc_id = seed_doc_with_chunk(&conn, deposit_path, "deposit prose");
+
+        let hits = related_chunks(&conn, "stored-a", 10).expect("related_chunks");
+        assert!(
+            hits.iter().all(|h| h.doc_path != deposit_path),
+            "factless deposit must be hidden from related view, got {hits:?}"
+        );
+
+        // Once live librarian evidence exists, the same document shows.
+        seed_live_evidence(&conn, doc_id);
+        let shown = related_chunks(&conn, "stored-a", 10).expect("related_chunks");
+        assert!(
+            shown.iter().any(|h| h.doc_path == deposit_path),
+            "deposit with live evidence must appear in related view, got {shown:?}"
+        );
     }
 }
