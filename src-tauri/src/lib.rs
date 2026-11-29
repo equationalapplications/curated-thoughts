@@ -3083,6 +3083,47 @@ fn trim_pending_overflow(
     Ok(deleted)
 }
 
+/// Body of `run_wiki_prune`, extracted with the trim step injected as a
+/// closure so a unit test can prove the failure contract. Order matters
+/// (engine valve placement): the librarian prune runs first; the ledger
+/// valve is its own best-effort step — its error is logged as
+/// `vector_removals_trim_failed` and NEVER fails the prune; the librarian
+/// result still propagates normally.
+fn run_wiki_prune_steps(
+    conn: &rusqlite::Connection,
+    trim: impl FnOnce(&rusqlite::Connection) -> Result<BacklogOutcome, String>,
+) -> Result<(), String> {
+    let librarian = prune_old_librarian_inferred(conn, crate::db::commit::ms_now());
+    match trim(conn) {
+        Ok(BacklogOutcome::Trimmed(n)) if n > 0 => {
+            eprintln!(
+                "[wiki-prune] vector_removals backlog trimmed {n} pending rows (oldest first)"
+            );
+        }
+        Ok(BacklogOutcome::WarnBacklog {
+            count,
+            oldest_enqueued_at,
+            max_attempts,
+        }) => {
+            // Engine diagnostic code `vector_removals_backlog`
+            // (operation prune): the host owns the owed deletions.
+            eprintln!(
+                "[wiki-prune] vector_removals_backlog: {count} pending rows exceed the \
+                     {WARN_PENDING_LEDGER_ROWS}-row warn threshold while the external index \
+                     is in use (oldest enqueued_at = {oldest_enqueued_at:?}, \
+                     max_attempts = {max_attempts}); drain owed deletions"
+            );
+        }
+        Ok(_) => {}
+        Err(reason) => {
+            // Engine diagnostic code `vector_removals_trim_failed`:
+            // logged, never rethrown.
+            eprintln!("[wiki-prune] vector_removals_trim_failed: {reason}");
+        }
+    }
+    librarian.map(|_| ())
+}
+
 /// Run a bounded null-embedding sweep against the app's live DB connection.
 ///
 /// The sweep is the recovery path for entries whose write-time embed did not
@@ -3217,44 +3258,10 @@ async fn run_wiki_prune(
         flags.pruning = true;
     });
 
-    let result = (|| -> Result<(), String> {
+    let result = {
         let guard = db_state.0.lock().unwrap();
-        let conn = &guard.0;
-        // The ledger valve is its own best-effort step, outside every
-        // prunable/retention guard (engine valve placement, spec §3.2):
-        // it runs whether or not the librarian prune succeeded, and its
-        // own failure NEVER fails the prune.
-        let librarian = prune_old_librarian_inferred(conn, crate::db::commit::ms_now());
-        match trim_vector_removal_backlog(conn) {
-            Ok(BacklogOutcome::Trimmed(n)) if n > 0 => {
-                eprintln!(
-                    "[wiki-prune] vector_removals backlog trimmed {n} pending rows (oldest first)"
-                );
-            }
-            Ok(BacklogOutcome::WarnBacklog {
-                count,
-                oldest_enqueued_at,
-                max_attempts,
-            }) => {
-                // Engine diagnostic code `vector_removals_backlog`
-                // (operation prune): the host owns the owed deletions.
-                eprintln!(
-                    "[wiki-prune] vector_removals_backlog: {count} pending rows exceed the \
-                     {WARN_PENDING_LEDGER_ROWS}-row warn threshold while the external index \
-                     is in use (oldest enqueued_at = {oldest_enqueued_at:?}, \
-                     max_attempts = {max_attempts}); drain owed deletions"
-                );
-            }
-            Ok(_) => {}
-            Err(reason) => {
-                // Engine diagnostic code `vector_removals_trim_failed`:
-                // logged, never rethrown.
-                eprintln!("[wiki-prune] vector_removals_trim_failed: {reason}");
-            }
-        }
-        librarian?;
-        Ok(())
-    })();
+        run_wiki_prune_steps(&guard.0, trim_vector_removal_backlog)
+    };
 
     update_wiki_status(&app, &status_state, |flags| {
         flags.pruning = false;
@@ -5895,9 +5902,9 @@ mod workspace_id_tests {
 mod maintenance_command_tests {
     use super::{
         heal_invalid_sources, heal_lost_librarian_inferred, prune_old_librarian_inferred,
-        run_embedding_sweep, trim_pending_overflow, trim_vector_removal_backlog, BacklogOutcome,
-        DbState, VaultConfigState, MAX_PENDING_LEDGER_ROWS, TRIM_CHUNK_ROWS,
-        WARN_PENDING_LEDGER_ROWS,
+        run_embedding_sweep, run_wiki_prune_steps, trim_pending_overflow,
+        trim_vector_removal_backlog, BacklogOutcome, DbState, VaultConfigState,
+        MAX_PENDING_LEDGER_ROWS, TRIM_CHUNK_ROWS, WARN_PENDING_LEDGER_ROWS,
     };
     use crate::db::connection::open_in_memory;
     use rusqlite::{params, Connection, OptionalExtension};
@@ -6299,6 +6306,43 @@ mod maintenance_command_tests {
             .unwrap();
         assert_eq!(confirmed, 200, "confirmed rows survive the trim");
         assert_eq!(pending_count(&conn), 10_000);
+    }
+
+    #[test]
+    fn prune_succeeds_when_trim_errors() {
+        // Owner review 2026-11-29: the failure contract as a REAL unit
+        // test. An injected trim error must be contained (logged, never
+        // rethrown) while the librarian prune still runs and the call
+        // still succeeds.
+        let conn = open_in_memory().unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let old = (now - Duration::from_secs(7 * 86400 + 60)).as_millis() as i64;
+        insert_wiki_entry_ms(
+            &conn,
+            "trim-err-old",
+            "librarian_inferred",
+            "documents/trim-err.md",
+            Some(old),
+        );
+
+        let injected = |_: &Connection| -> Result<BacklogOutcome, String> {
+            Err("injected trim failure".to_string())
+        };
+        let result = run_wiki_prune_steps(&conn, injected);
+        assert!(
+            result.is_ok(),
+            "a trim failure must NEVER fail the prune: {result:?}"
+        );
+
+        // The librarian prune still executed despite the trim error.
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM llm_wiki_entries WHERE id = 'trim-err-old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0, "the librarian prune still executed");
     }
 
     #[test]
