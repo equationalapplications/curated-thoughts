@@ -1,6 +1,10 @@
 # Spec: expo-llm-wiki 9.20.1 adoption + rustfmt CI gate
 
-Status: Draft
+Status: Reviewed — APPROVED 2026-11-28 (Kurt, Discord msg 1576402727355944971).
+Approved scope: tasks 1 and 2 below (bump + ledger-valve port) land on this
+PR now. The tree-wide `cargo fmt` + CI `fmt --check` half is a fast-follow
+PR that starts right after lane PRs #406–#409 merge, and its format commit
+must add `.git-blame-ignore-revs` (owner ruling, same message).
 Owner: Kurt VanDusen / Hermes Agent (Tessera)
 Date: 2026-11-28
 Owner directive (Kurt, Discord 2026-11-28): adopt the latest expo-llm-wiki
