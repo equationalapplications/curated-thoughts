@@ -277,7 +277,7 @@ The ruling gets recorded in this spec and in the PR body, as INTENT requires. No
 
 ## 9. Out of scope
 
-- **TEXT-typed `superseded_at` and `valid_to`.** A non-numeric TEXT value compares greater than any integer `:now`, so the arm treats the row as live forever. The live gate shares this behavior. A fix changes pinned gate SQL and needs its own lane (owner comment, issue #403). **Candidate follow-up issue:** "Non-numeric TEXT `superseded_at`/`valid_to` defeats the temporal arms." The implementer must file or link it. This lane must not touch the arm text.
+- **TEXT-typed `superseded_at` and `valid_to`.** A non-numeric TEXT value compares greater than any integer `:now`, so the arm treats the row as live forever. The live gate shares this behavior. A fix changes pinned gate SQL and needs its own lane (owner comment, issue #403). **Filed as [#413](https://github.com/equationalapplications/curated-thoughts/issues/413)** ("Non-numeric TEXT `superseded_at`/`valid_to` defeats the temporal arms") at Task 12 closeout, per the Task 12 duty to file or link it. This lane must not touch the arm text.
 - **O(n) chunk-search scan at scale.** `semantic_search` full-scans embeddings and misses the 250 ms p95 floor beyond ~20k × 2560-dim chunks on modest hosts (Task 9 measurement; Q-D7 waived on the ratio arm, section 8). **Filed as #412** (ANN vector indexing, sqlite-vec class). This lane adds no index and no migration; the deposit gate's EXISTS stays O(log N) via the existing `idx_curated_proposal_sources_doc` (`okf_ddl.rs:284`).
 - A second guard on `wisdom match` correction ordering.
 - Re-processing stored facts; any migration; any engine write.
