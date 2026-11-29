@@ -899,7 +899,26 @@ pub(crate) fn entry_not_forgotten_arm_for_temporal(
 /// everywhere. Only `:now` — the sole named parameter the arms define — is
 /// rewritten; a negative clock yields a valid SQL integer literal.
 pub(crate) fn arms_with_now_literal(arms: &str, now_ms: i64) -> String {
-    arms.replace(":now", &now_ms.to_string())
+    // Word-boundary replace (task 7 review NIT-1): `:now` must not match the
+    // PREFIX of a longer named parameter (e.g. a future `:now_ms`) — rewrite
+    // only when the next character is not an identifier character. The only
+    // input is an i64 formatted to string, so no arbitrary text passes
+    // through.
+    let literal = now_ms.to_string();
+    let mut out = String::with_capacity(arms.len());
+    let mut rest = arms;
+    while let Some(pos) = rest.find(":now") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 4..];
+        if after.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+            out.push_str(":now");
+        } else {
+            out.push_str(&literal);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Alias-parameterized temporal arms derived from an ALREADY-RESOLVED

@@ -371,8 +371,9 @@ pub fn wiki_search_in_scheme(
     limit: usize,
     scheme: Option<crate::embed_scheme::Scheme>,
 ) -> Result<Vec<WikiSearchHit>> {
-    // Real clock: the only non-injected caller path (Task 5 pattern — thin
-    // wrapper over the clock-injectable body below).
+    // Real clock: a non-injected caller path (Task 5 pattern — thin wrapper
+    // over the clock-injectable body below); `wiki_search` above is the
+    // other real-clock wrapper.
     wiki_search_in_scheme_at(
         conn,
         query_vec,
