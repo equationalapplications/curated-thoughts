@@ -1,31 +1,36 @@
 # Spec: expo-llm-wiki 9.20.1 adoption + rustfmt CI gate
 
-Status: Reviewed — APPROVED 2026-11-28 (Kurt, Discord msg 1576402727355944971).
-Approved scope: tasks 1 and 2 below (bump + ledger-valve port) land on this
-PR now. The tree-wide `cargo fmt` + CI `fmt --check` half is a fast-follow
-PR that starts right after lane PRs #406–#409 merge, and its format commit
-must add `.git-blame-ignore-revs` (owner ruling, same message).
+Status: Reviewed — APPROVED 2026-11-28 (Kurt, Discord msg 1576402727355944971,
+ruling `1, 3`). Approved scope: the two commits in §3 (bump + ledger-valve
+port) land on this PR now. The tree-wide `cargo fmt` + CI `fmt --check`
+half is a fast-follow PR that starts right after lane PRs #406–#409 merge,
+and its format commit must add `.git-blame-ignore-revs` (owner ruling,
+same message; owner spec-cleanups folded 2026-11-29, Discord msg
+1576404300077203641). See §8 for the deferred scope.
 Owner: Kurt VanDusen / Hermes Agent (Tessera)
 Date: 2026-11-28
 Owner directive (Kurt, Discord 2026-11-28): adopt the latest expo-llm-wiki
 packages and patterns, and add rust formatting with fmt to CI, in one PR.
 Prior lane: `specs/engine-9x-adoption/spec.md` (8.0.2 → 9.18.0, merged).
 Authority check: checked against `INTENT.md` §12 ("The Rust side follows the
-engine's words") on 2026-11-28. Task 3 mirrors the engine's prune-time
-ledger valve verbatim in semantics; the one adaptation (whole-DB scope vs
-the engine's per-entity scope) is disclosed in §5.
+engine's words") on 2026-11-28. Commit 2 mirrors the engine's prune-time
+ledger valve verbatim in semantics; the two adaptations (whole-DB scope vs
+the engine's per-entity scope; the backlog warning not gated on
+`owner === 'host'`, because CT is always the host) are disclosed in §5.
 
 ## 1. Problem
 
 Curated Thoughts pins six first-party package lines at 9.18.0 while
-expo-llm-wiki is at 9.20.1. Three engine releases (9.18.1, 9.19.0, 9.20.0,
+expo-llm-wiki is at 9.20.1. Four engine releases (9.18.1, 9.19.0, 9.20.0,
 9.20.1) landed on 2026-11-28. One engine fix closes a growth hole CT still
 has: CT's Rust side never trims or confirms `llm_wiki_vector_removals`
 ledger rows, so pending rows accumulate without bound in hookless brains.
 The engine fixed this in 9.19.0 with a prune-time drain valve.
 
 The repo also has no `cargo fmt` gate in CI. Whole-tree `cargo fmt --check`
-is red on main today: 372 diff hunks in `src-tauri`, 124 in `tools`.
+is red on main today: 372 diff hunks in `src-tauri`, 124 in `tools`
+(496 files total). The gate is part of the deferred fast-follow (§8), so
+this PR never runs `cargo fmt --check` against the still-red tree.
 
 ## 2. Evidence (verified 2026-11-28)
 
@@ -78,36 +83,52 @@ Anchors cite origin/main `c0959527` and expo-llm-wiki tag `v9.20.1`.
    checks Cargo.lock and Python lockfiles only; the workflow header states
    the JS side is gated by `pnpm-workspace.yaml`. This PR changes no
    Cargo.lock entry.
+8. Lockstep releases (owner cleanup 3, verified 2026-11-29 via
+   `npm view`): `@equationalapplications/core-llm-wiki`, `core-okf`,
+   `react-llm-wiki`, `schema-org-llm-wiki`, and `schema-software-org` all
+   publish `9.20.1` in lockstep, so the `core-okf` pnpm override moves to
+   9.20.1 alongside `core-llm-wiki`.
 
-## 3. Proposed change (one PR, four commits)
+## 3. Proposed change (this PR: two commits)
 
 1. `chore(deps): adopt expo-llm-wiki 9.20.1` — bump the six dependency
-   lines, the two pnpm overrides, and `PINNED_CORE_LLM_WIKI_VERSION` to
+   lines, the two pnpm overrides (core-llm-wiki AND core-okf — lockstep
+   verified, evidence §2.8), and `PINNED_CORE_LLM_WIKI_VERSION` to
    9.20.1; regenerate `pnpm-lock.yaml`. Disclosed: `.releaserc.json`
    releases a patch on `chore(deps)`, so merging cuts CT 3.21.1.
-2. `style(rust): apply cargo fmt to src-tauri and tools` — whole-tree
-   `cargo fmt` on both crates. Formatting only; no hand edits ride in this
-   commit.
-3. `ci(rust): add cargo fmt --check gates` — add fmt check steps for both
-   manifests to `.github/workflows/ci.yml` so the gate is green from the
-   commit that formats the tree onward. `ci:` type releases nothing.
-4. `fix(prune): port the engine's prune-time ledger valve` — trim the
+2. `fix(prune): port the engine's prune-time ledger valve` — trim the
    `llm_wiki_vector_removals` pending backlog inside `run_wiki_prune`,
-   following the engine's semantics (evidence §2.6): trim only when the
-   external index is not in use; cap 10 000, chunk 5 000; emit the backlog
-   warning at 500 pending when the external index is in use; every failure
-   logs and never fails the prune. RED-first tests cover: trim fires above
-   the cap and stops at it; nothing is deleted while
-   `external_index_in_use` is `1`; a prune with a healthy ledger is a
-   no-op; prune still succeeds when the trim statement errors.
+   following the engine's semantics (evidence §2.6), with these pins:
+   - Oldest-first FIFO trim order, matching
+     `trimPendingOverflow`: the cap boundary is the pending row at
+     `ORDER BY seq DESC LIMIT 1 OFFSET 10000` (newest row just past the
+     cap), the chunk boundary is the pending row at
+     `ORDER BY seq ASC LIMIT 1 OFFSET 4999`, cutoff = MIN of the two;
+     the DELETE removes pending rows at or below the cutoff, so the
+     oldest pending rows go first and the newest 10 000 survive.
+   - No cap row → no trim (the engine's `if (!capRow) return 0`).
+   - The external-index marker is re-checked INSIDE the trim transaction:
+     the DELETE carries `AND NOT EXISTS (SELECT 1 FROM llm_wiki_meta
+     WHERE key = 'external_index_in_use' AND value = '1')`, and the
+     probes plus the DELETE share one transaction.
+   - Warn path: when the external index is in use, the backlog warning
+     fires above 500 pending rows and stays quiet at 500 or fewer; only
+     the exact marker value `'1'` blocks the trim (absent or `'0'`
+     trims).
+   - Every failure logs and never fails the prune; the valve runs as its
+     own best-effort step, outside the librarian prune's result path.
+   - Unit tests assert: the oldest pending rows are removed while the
+     newest 10 000 survive; nothing is deleted while
+     `external_index_in_use` is `1`; the warning fires above 500 and
+     stays quiet at or below 500; a healthy ledger is a no-op.
+   RED-first: pins written before the implementation, failing output
+   captured, then implement, then green.
 
 ## 4. Files touched
 
 - `package.json`, `pnpm-lock.yaml` (bump).
 - `src-tauri/src/db/schema_guard.rs` (pin constant only).
 - `src-tauri/src/lib.rs` (`run_wiki_prune` valve + unit tests).
-- `.github/workflows/ci.yml` (fmt gates).
-- All files `cargo fmt` reformats in `src-tauri/` and `tools/`.
 - `specs/2026-11-28-expo-llm-wiki-9.20-bump-fmt-ci/` (this folder).
 
 ## 5. Rejected alternatives and disclosed adaptations
@@ -117,13 +138,17 @@ Anchors cite origin/main `c0959527` and expo-llm-wiki tag `v9.20.1`.
   Rejected in this PR; no follow-up owed.
 - Per-entity valve scope (the engine's shape): CT's prune is whole-DB, not
   per-entity. The port applies the same cap, chunk, and guards with no
-  `entity_id` filter. This is the one semantic adaptation; INTENT §12
-  still holds (same states, same verbs, same thresholds).
+  `entity_id` filter. Adaptation 1; INTENT §12 still holds (same states,
+  same verbs, same thresholds).
+- Owner-gated warning (the engine warns only when `owner === 'host'`):
+  CT's Rust prune is the host by construction, so the warning fires
+  whenever the external index is in use and pending rows exceed 500.
+  Adaptation 2, disclosed here and in the commit body.
 - Formatting only new hunks (the lane rule during the memory-sharpening
   epic): a CI `--check` gate needs a clean tree, so the gate would be
-  permanently red. Rejected; the whole-tree format lands here instead.
-  Known cost: the four open lane PRs (#406–#409) will need a rebase pass
-  over the format commit; disclosed to the owner before merge.
+  permanently red. Rejected; the whole-tree format goes to the deferred
+  fast-follow (§8), keeping the four open lane PRs (#406–#409) free of
+  496-file conflicts mid-flight.
 
 ## 6. Test plan
 
@@ -133,18 +158,33 @@ Gates on the PR head, in order, all exit codes read:
    9.20.1 on all six packages.
 2. `pnpm test` (frontend suite, includes `engine9-setup-compat` against
    the real 9.20.1 engine) and `pnpm typecheck`.
-3. `cargo fmt --check --manifest-path src-tauri/Cargo.toml` and
-   `--manifest-path tools/Cargo.toml` — exit 0.
-4. `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
-   --features test-utils -- -D warnings` and the tools equivalent — exit 0,
-   proving the format commit added no lint regressions.
-5. `cargo test --manifest-path src-tauri/Cargo.toml --features test-utils
+3. `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
+   --features test-utils -- -D warnings` and the tools equivalent — exit 0.
+4. `cargo test --manifest-path src-tauri/Cargo.toml --features test-utils
    --lib` — zero failures, including the new valve tests and the
    `ddl_compat` mirror test against the installed 9.20.1 dist.
-6. `cargo test --manifest-path tools/Cargo.toml` — zero failures.
+5. `cargo test --manifest-path tools/Cargo.toml` — zero failures.
 
 ## 7. Rollback
 
 Revert the PR; the pin returns to 9.18.0 and the ledger valve disappears
 with it. No schema or data migration exists in this PR, so a revert never
 strands a brain file.
+
+## 8. Deferred to fast-follow PR (post #406–#409 merge)
+
+Owner ruling `1, 3`: the fmt half starts right after the active lane PRs
+merge. Scope of that PR, moved out of this one:
+
+- `style(rust): apply cargo fmt to src-tauri and tools` — whole-tree
+  `cargo fmt` on both crates (formatting only, no hand edits).
+- `ci(rust): add cargo fmt --check gates` — fmt check steps for both
+  manifests in `.github/workflows/ci.yml`, green from the format commit
+  onward (`ci:` type releases nothing).
+- The format commit must add `.git-blame-ignore-revs` covering itself.
+- Files that therefore do NOT change in this PR:
+  `.github/workflows/ci.yml` and every whole-tree reformat file in
+  `src-tauri/` and `tools/`.
+- The §6 gate this PR deliberately omits: `cargo fmt --check` on the
+  whole tree — it fails on main's existing 496 unformatted files and is
+  meaningless before the fast-follow lands.
