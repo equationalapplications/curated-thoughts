@@ -111,9 +111,13 @@ Anchors cite origin/main `c0959527` and expo-llm-wiki tag `v9.20.1`.
      oldest pending rows go first. Bound per prune pass (owner review
      2026-11-29, Discord msg 1576425446537699482, verified against
      `d8185687`: the valve calls `trimPendingOverflow` ONCE per prune and
-     that call runs ONE cutoff-bounded DELETE — there is no loop): with N
-     pending rows, one pass reaches the 10 000 cap when N ≤ 15 000
-     (cutoff = cap boundary = N − 10 000 ≤ 5 000); with N > 15 000 each
+     that call runs ONE cutoff-bounded DELETE — there is no loop). For
+     N < 10 000 pending rows the cap row does not exist and the valve
+     trims nothing. With 10 000 ≤ N ≤ 15 000, one pass reaches the
+     10 000 cap: the cutoff is the seq of the cap boundary row (defined
+     by the OFFSET probes above — a seq VALUE, not a row count), and it
+     deletes N − 10 000 ≤ 5 000 rows (a COUNT, equal to the cutoff's seq
+     only when pending seqs are contiguous). With N > 15 000 each
      prune trims exactly 5 000 (cutoff = chunk boundary), converging to
      the cap after ⌈(N − 10 000) / 5 000⌉ passes. "The newest 10 000
      survive" holds at convergence, not necessarily after one pass.
