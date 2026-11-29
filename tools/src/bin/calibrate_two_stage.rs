@@ -74,8 +74,8 @@ use tauri_app_lib::two_stage::{
 };
 use tauri_app_lib::wiki_graph::tier_weight;
 use tauri_app_lib::wisdom_match::{
-    find_corrections_public, gate_floor, gate_model_key, provenance_for, truncate_text,
-    two_stage_entries, wisdom_match_in_scheme, TwoStageRule, WisdomItem,
+    entry_recall_arms, find_corrections_public, gate_floor, gate_model_key, provenance_for,
+    truncate_text, two_stage_entries, wisdom_match_in_scheme, TwoStageRule, WisdomItem,
 };
 
 /// `hit@2`: both arms run with `max = 2` — a relevant probe hits iff any of
@@ -1123,49 +1123,62 @@ fn verdict_of(entries: &[WisdomItem], open: bool, probe: &Probe) -> ProbeVerdict
     }
 }
 
-/// The temporal shape of `llm_wiki_entries` (which of `superseded_by` /
-/// `valid_to` exist). Mirrors the core's `temporal_columns` column probe —
-/// the driver needs the shape to rebuild the shared eligibility predicate
-/// for its driver-side rule-(ii) arm (see `eligibility_where`).
-/// `pub` for the harness's parity tests (`calibrate_two_stage_harness.rs`,
-/// task-14-fix I-1).
+/// The temporal shape of `llm_wiki_entries` / `llm_wiki_events`. Mirrors the
+/// core's `temporal_from_snapshot` column probes — the shape feeds the
+/// OFFLINE harness pins (`calibrate_two_stage_harness.rs`), which map each
+/// `TemporalShape` combination to the probed columns:
+///
+/// - `has_superseded_by` ⇔ entries has BOTH `superseded_by` AND `superseded_at` (the core dual-probes; V24 adds them one ALTER at a time, and the arm reads both).
+/// - `has_forgotten_at` ⇔ events has BOTH `forgotten_at` AND `related_entry_id` (the forgotten arm's subqueries need both).
+///
+/// The runtime predicate comes from the shared `entry_recall_arms` (see
+/// `eligibility_where`); these flags never decide the `:now` bind — only
+/// `RecallArms::needs_now` may (spec §5.5). Used by the harness tests only
+/// (the bin is included there as a module); hence `allow(dead_code)` on the
+/// bin target.
+#[allow(dead_code)]
 pub struct TemporalShape {
     pub has_superseded_by: bool,
     pub has_valid_to: bool,
+    pub has_forgotten_at: bool,
 }
 
+#[allow(dead_code)]
 pub fn temporal_shape(conn: &Connection) -> Result<TemporalShape> {
     let mut stmt = conn.prepare("PRAGMA table_info(llm_wiki_entries)")?;
     let names: Vec<String> = stmt
         .query_map([], |r| r.get::<_, String>(1))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut events_stmt = conn.prepare("PRAGMA table_info(llm_wiki_events)")?;
+    let event_names: Vec<String> = events_stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(TemporalShape {
-        has_superseded_by: names.iter().any(|c| c == "superseded_by"),
+        has_superseded_by: names.iter().any(|c| c == "superseded_by")
+            && names.iter().any(|c| c == "superseded_at"),
         has_valid_to: names.iter().any(|c| c == "valid_to"),
+        has_forgotten_at: event_names.iter().any(|c| c == "forgotten_at")
+            && event_names.iter().any(|c| c == "related_entry_id"),
     })
 }
 
 /// The shared eligibility predicate (spec §3.2), rebuilt for the driver-side
-/// rule-(ii) arm. BYTE-EQUAL to the core's private
-/// `wisdom_match::entry_eligibility_where` (same fragment `gated_entries`
-/// interpolates): `deleted_at IS NULL`, non-null title/body/blob, the live
-/// scheme filter, and the not-yet-in-effect supersession/expiry arms.
-/// Keep in sync with the core — the parity tests in `wisdom_match.rs` are
-/// the authority.
-pub fn eligibility_where(shape: &TemporalShape, scheme: Scheme) -> String {
+/// rule-(ii) arm: the base plus the SHARED arms from the core's
+/// `entry_recall_arms` (`temporal_arms_sql` — the same fragment `gated_entries`
+/// interpolates, forgotten arm included). BYTE-EQUAL to the core's private
+/// `wisdom_match::entry_eligibility_where` on every shape — the claim the
+/// doc comment always made is now TRUE and enforced by the harness pin
+/// (`eligibility_where_pins_the_core_fragment_by_literal`) on all
+/// `TemporalShape` combinations. Keep in sync with the core — the parity
+/// tests in `wisdom_match.rs` are the authority.
+pub fn eligibility_where(conn: &Connection, scheme: Scheme) -> Result<String> {
+    let arms = entry_recall_arms(conn)?;
     let scheme_filter = tauri_app_lib::embed_scheme::scheme_filter_sql(Some(scheme));
-    let mut sql = format!(
+    Ok(format!(
         "e.deleted_at IS NULL \
          AND e.title IS NOT NULL AND e.body IS NOT NULL \
          AND e.embedding_blob IS NOT NULL{scheme_filter}"
-    );
-    if shape.has_superseded_by {
-        sql.push_str(" AND (e.superseded_by IS NULL OR e.superseded_at > :now)");
-    }
-    if shape.has_valid_to {
-        sql.push_str(" AND (e.valid_to IS NULL OR e.valid_to > :now)");
-    }
-    sql
+    ) + &arms.sql)
 }
 
 /// Score a filtered entry-id set exactly like the core's `gated_entries`:
@@ -1192,7 +1205,6 @@ pub fn score_entries(
     floor: Option<f32>,
     max: usize,
     ids: &[String],
-    shape: &TemporalShape,
     scheme: Scheme,
     now_ms: i64,
 ) -> Result<Vec<(f32, WisdomItem)>> {
@@ -1207,10 +1219,13 @@ pub fn score_entries(
     let sql = format!(
         "SELECT e.id, e.entity_id, e.title, e.body, e.source_type, e.embedding_blob \
          FROM llm_wiki_entries e WHERE {} AND e.id IN ({list})",
-        eligibility_where(shape, scheme),
+        eligibility_where(conn, scheme)?,
     );
     let mut stmt = conn.prepare(&sql)?;
-    let bind_now = shape.has_superseded_by || shape.has_valid_to;
+    // Flags never decide the `:now` bind — only `RecallArms::needs_now` may
+    // (rusqlite rejects an unused named parameter on a half-migrated shape).
+    let arms = entry_recall_arms(conn)?;
+    let bind_now = arms.needs_now;
     let map = |r: &rusqlite::Row<'_>| {
         Ok((
             r.get::<_, String>(0)?,
@@ -1307,7 +1322,6 @@ fn chunk_hop_arm(
     max: usize,
     now_ms: i64,
     cands: &CandidateSet,
-    shape: &TemporalShape,
     top_k_opening: bool,
     corrections_absent: &HashSet<String>,
 ) -> Result<ChunkHopRun> {
@@ -1348,16 +1362,7 @@ fn chunk_hop_arm(
         }
     }
     // Rule-(ii) entries: NO fact-level floor (r25-M4/r26 m2).
-    let rule_entries = score_entries(
-        conn,
-        query_schemed,
-        None,
-        max,
-        &fact_ids,
-        shape,
-        scheme,
-        now_ms,
-    )?;
+    let rule_entries = score_entries(conn, query_schemed, None, max, &fact_ids, scheme, now_ms)?;
     // §3 v1-merge over the STRUCTURAL complement, v1 floor, then ONE
     // weighted re-rank + truncate (r28-m2: schemed vector; r27-M1/r29-M1:
     // structural complement, never provenance).
@@ -1376,7 +1381,6 @@ fn chunk_hop_arm(
             Some(vf),
             usize::MAX,
             &complement,
-            shape,
             scheme,
             now_ms,
         )?;
@@ -1632,7 +1636,6 @@ fn main() -> Result<()> {
         complement_entry_ids(&conn, &cands, rule.as_str(), now, Some(scheme))?
             .into_iter()
             .collect();
-    let shape = temporal_shape(&conn)?;
 
     let labels: Vec<bool> = probes.iter().map(|p| !p.expect.is_empty()).collect();
     let mut ss_verdicts: Vec<ProbeVerdict> = Vec::with_capacity(probes.len());
@@ -1712,7 +1715,6 @@ fn main() -> Result<()> {
                     HIT_K,
                     now,
                     &cands,
-                    &shape,
                     false, // the arm opens TOP-1 (pinned r30-m1)
                     &corrections_absent,
                 )?;
@@ -1752,7 +1754,6 @@ fn main() -> Result<()> {
                 HIT_K,
                 now,
                 &cands,
-                &shape,
                 true, // top-k member-chunk opening
                 &corrections_absent,
             )?;
