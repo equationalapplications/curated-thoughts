@@ -172,7 +172,10 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 /// errors — a probe failure makes this fn return `Err`, which every caller
 /// forwards, so a broken probe can no longer be read as "tables absent"
 /// (the old `.unwrap_or(false)` silently fail-OPENED, skipping the gate).
-/// The ONLY inert path is the probe succeeding with both tables absent.
+/// The ONLY inert path is the probes succeeding with EITHER table absent
+/// (`!(has_evidence && has_sources)` — the legacy one-present case is the
+/// tier-3 ruling's actual target: `librarian_evidence` ships in the base
+/// schema while `curated_proposal_sources` arrives with the later OKF DDL).
 pub(crate) fn deposit_lane_gate(conn: &Connection) -> rusqlite::Result<String> {
     let table_exists = |name: &str| -> rusqlite::Result<bool> {
         conn.query_row(

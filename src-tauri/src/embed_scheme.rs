@@ -1040,9 +1040,10 @@ mod tests {
     // production source, or when the pin's whole function window (the
     // statement's `push_str` join semantics) no longer carries an arm
     // token under the segment naming rule: a `{placeholder}` is an arm
-    // token when any `_`-segment of its name starts or ends with `arm`
-    // (covers `arm`, `arm_s`, `arm_t`, `forgotten_arm`, `arms_sql`,
-    // `temporal_arms`, `outer_arm`; no bare substring matching).
+    // token when any `_`-segment of its name EXACTLY equals `arm` or
+    // `arms` (covers `arm`, `arm_s`, `arm_t`, `forgotten_arm`, `arms_sql`,
+    // `temporal_arms`, `outer_arm`; tightened from prefix/suffix matching
+    // at tier-4 loop 1 so `{alarm}`/`{farm}`-style names can never match).
     struct Pin {
         file: &'static str,
         needle: &'static str,
