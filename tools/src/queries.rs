@@ -674,9 +674,11 @@ pub fn wiki_entry_sql(conn: &Connection, by_entity: bool) -> Result<String> {
 }
 
 /// Clock-injectable core of [`wiki_entry_sql`] (model:
-/// `rank_wiki_entries_at`): `now_ms` (epoch ms) drives the superseded and
-/// `valid_to` arms so tests control it. Returns the SQL plus whether the
-/// shared temporal arms reference `:now`.
+/// `rank_wiki_entries_at`). The `now_ms` argument shapes the RETURN VALUE
+/// (the `needs_now` flag is computed for THIS clock), not the SQL text:
+/// the SQL is clock-free — the caller binds the actual `now` value as
+/// parameter 2 in `wiki_entry_rows_at` when `needs_now` is true. Returns
+/// the SQL plus whether the shared temporal arms reference `:now`.
 ///
 /// Binding rule (spec §5.2): the shared temporal arms (superseded, valid_to,
 /// forgotten — via `entry_recall_arms`) interpolate `:now`, and `:now`
