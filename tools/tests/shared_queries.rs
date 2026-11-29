@@ -52,14 +52,16 @@ fn recall_chunks_ast_only_and_resolve_symbol_case_insensitive() {
     );
 }
 
-/// Verbatim-twin parity (working-memory-age plan Task 3, Step 2): BOTH
-/// crates' RECALL_CHUNKS_SQL_BASE copies must carry the age-out fragment
-/// with IDENTICAL text, and the src-tauri copy must byte-equal the tools
-/// copy.
+/// Verbatim-twin parity (working-memory-age plan Task 3, Step 2; updated for
+/// Lane 1 Task 8): BOTH crates' recall SQL derives from ONE source — the
+/// tools sidecar bridges to the app crate's `recall_chunks_sql_base` — so the
+/// deposit-lane gate (spec §5.8) exists exactly once. The test asserts the
+/// bridge stays byte-identical and that both the age-out fragment and the
+/// deposit gate are present.
 #[test]
 fn recall_chunks_sql_base_fragment_is_identical_in_both_crates() {
-    let tools_copy = curated_thoughts_tools::queries::RECALL_CHUNKS_SQL_BASE;
-    let tauri_copy = tauri_app_lib::tool_dispatch::RECALL_CHUNKS_SQL_BASE;
+    let tools_copy = curated_thoughts_tools::queries::recall_chunks_sql_base();
+    let tauri_copy = tauri_app_lib::tool_dispatch::recall_chunks_sql_base();
     assert_eq!(
         tools_copy, tauri_copy,
         "the verbatim twins drifted — fix the src-tauri copy, not the test"
@@ -74,6 +76,21 @@ fn recall_chunks_sql_base_fragment_is_identical_in_both_crates() {
         assert!(
             tools_copy.contains(needle),
             "age fragment missing arm: {needle:?}"
+        );
+    }
+    // The shared deposit-lane gate (spec §5.8, Q-D5): the two-shape
+    // tier_backfill path form and the doc-keyed live-evidence join.
+    for needle in [
+        "d.path LIKE 'immutable-source-files/agents/%'",
+        "d.path LIKE '%/immutable-source-files/agents/%'",
+        "REPLACE(d.path, '\\', '/')",
+        "JOIN curated_proposal_sources ps ON ps.proposal_id = le.proposal_id",
+        "JOIN llm_wiki_entries e ON e.id = le.entry_id AND e.deleted_at IS NULL",
+        "WHERE ps.doc_id = d.id",
+    ] {
+        assert!(
+            tools_copy.contains(needle),
+            "deposit gate missing arm: {needle:?}"
         );
     }
 }

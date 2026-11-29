@@ -73,24 +73,14 @@ pub struct RankedChunkRow {
 /// Recall-leg SQL over real chunker strategies (ast_*). Vectors live in the
 /// separate embeddings table. With the AST predicate appended this matches the
 /// MCP sidecar's `curated_recall_context` / `curated_search_code` leg exactly.
-pub const RECALL_CHUNKS_SQL_BASE: &str = "
-    SELECT c.id, c.chunk_text, e.vector, d.path, c.start_line, c.end_line,
-           c.symbol_name, c.strategy, c.entity_id
-    FROM chunks c
-    JOIN documents d ON c.doc_id = d.id
-    JOIN embeddings e ON e.chunk_id = c.id
-    WHERE d.status = 'indexed'
-    AND (
-      ct_folder_age_days(d.path) IS NULL
-   OR (SELECT MIN(ir.run_at) FROM ingest_runs ir
-        WHERE ir.doc_id = c.doc_id AND ir.outcome = 'indexed') IS NULL
-   OR (unixepoch()
-       - (SELECT MIN(ir.run_at) FROM ingest_runs ir
-          WHERE ir.doc_id = c.doc_id AND ir.outcome = 'indexed')) / 86400
-       <= ct_folder_age_days(d.path)
-    )
-";
 pub const RECALL_CHUNKS_AST_FILTER: &str = " AND c.strategy LIKE 'ast%'";
+
+/// The recall-chunk SQL base with the shared deposit-lane gate (spec §5.8)
+/// interpolated. Single source for BOTH crates: this bridges to the app
+/// crate's `recall_chunks_sql_base`, so the gate text exists exactly once.
+pub fn recall_chunks_sql_base() -> String {
+    tauri_app_lib::tool_dispatch::recall_chunks_sql_base()
+}
 
 /// Hard neighbor cap shared with the MCP sidecar's graph tool.
 pub const GRAPH_MAX_NEIGHBORS: usize = 200;
@@ -374,7 +364,7 @@ pub fn recall_chunks(
     // sidecar bin sites; this library entry point needs it too for the
     // shared-query gate to hold).
     tauri_app_lib::register_ct_functions(conn);
-    let mut sql = RECALL_CHUNKS_SQL_BASE.to_string();
+    let mut sql = recall_chunks_sql_base();
     if ast_only {
         sql.push_str(RECALL_CHUNKS_AST_FILTER);
     }
@@ -1879,13 +1869,14 @@ mod tests {
         // Sanity: the SQL base + AST filter must concatenate cleanly into a
         // valid WHERE clause without overlap. The exact strings are part of
         // the contract with the MCP sidecar.
-        assert!(RECALL_CHUNKS_SQL_BASE.contains("WHERE d.status = 'indexed'"));
+        assert!(recall_chunks_sql_base().contains("WHERE d.status = 'indexed'"));
         assert!(RECALL_CHUNKS_AST_FILTER.starts_with(" AND "));
         assert!(!RECALL_CHUNKS_AST_FILTER.contains("indexed"));
-        let joined = format!("{RECALL_CHUNKS_SQL_BASE}{RECALL_CHUNKS_AST_FILTER}");
-        // 3 WHEREs since working-memory-age: the base WHERE plus the two
-        // age-fragment subqueries (plan Task 3 Step 2).
-        assert!(joined.matches("WHERE").count() == 3);
+        let joined = format!("{}{RECALL_CHUNKS_AST_FILTER}", recall_chunks_sql_base());
+        // 4 WHEREs since Task 8: the base WHERE plus the two age-fragment
+        // subqueries, plus the deposit gate's evidence-join subquery
+        // (spec §5.8).
+        assert!(joined.matches("WHERE").count() == 4);
     }
 
     #[test]
@@ -1893,12 +1884,12 @@ mod tests {
         // The working-memory-age predicate (spec 2026-11-13): both NULL
         // arms mandatory, `outcome = 'indexed'` only. The exact text is
         // part of the verbatim-twin contract with src-tauri's copy.
-        assert!(RECALL_CHUNKS_SQL_BASE.contains("ct_folder_age_days(d.path) IS NULL"));
-        assert!(RECALL_CHUNKS_SQL_BASE.contains(
+        assert!(recall_chunks_sql_base().contains("ct_folder_age_days(d.path) IS NULL"));
+        assert!(recall_chunks_sql_base().contains(
             "(SELECT MIN(ir.run_at) FROM ingest_runs ir\n        WHERE ir.doc_id = c.doc_id AND ir.outcome = 'indexed') IS NULL"
         ));
-        assert!(RECALL_CHUNKS_SQL_BASE.contains("<= ct_folder_age_days(d.path)"));
-        assert!(RECALL_CHUNKS_SQL_BASE.contains("unixepoch()"));
+        assert!(recall_chunks_sql_base().contains("<= ct_folder_age_days(d.path)"));
+        assert!(recall_chunks_sql_base().contains("unixepoch()"));
     }
 
     #[test]

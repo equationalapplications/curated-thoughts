@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use curated_thoughts_tools::cli_common::{
-    RECALL_CHUNKS_AST_FILTER, RECALL_CHUNKS_SQL_BASE, fetch_ranked_chunks,
+    RECALL_CHUNKS_AST_FILTER, fetch_ranked_chunks, recall_chunks_sql_base,
     rank_wiki_entries as shared_rank_wiki_entries, resolve_symbol,
 };
 use tauri_app_lib::embedder::{EmbedProfile, embed_batch};
@@ -236,7 +236,7 @@ impl VaultMcpServer {
 
         // Code chunks: real chunker strategies (ast_*). Vectors live in the
         // separate embeddings table.
-        let code_sql = format!("{RECALL_CHUNKS_SQL_BASE}{RECALL_CHUNKS_AST_FILTER}");
+        let code_sql = format!("{}{RECALL_CHUNKS_AST_FILTER}", recall_chunks_sql_base());
         tauri_app_lib::register_ct_functions(&conn);
         let code_chunks = fetch_ranked(&conn, &code_sql, limit_code)?;
 
@@ -335,7 +335,7 @@ impl VaultMcpServer {
                 rmcp::ErrorData::internal_error("no embedding returned for query", None)
             })?;
 
-        let mut sql = format!("{RECALL_CHUNKS_SQL_BASE}{RECALL_CHUNKS_AST_FILTER}");
+        let mut sql = format!("{}{RECALL_CHUNKS_AST_FILTER}", recall_chunks_sql_base());
         tauri_app_lib::register_ct_functions(&conn);
 
         if let Some(ref sym) = symbol {

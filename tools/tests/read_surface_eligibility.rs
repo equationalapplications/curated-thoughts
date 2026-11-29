@@ -548,3 +548,195 @@ fn wiki_rows_degraded_half_migrated_shape_binds_now() {
     assert_eq!(json_ids(&history), vec!["d1".to_string()]);
     assert_eq!(history[0]["state"], "live");
 }
+
+// --- Lane 1 Task 8 (spec §5.8): `recall_chunks` gates factless deposits ---
+
+use curated_thoughts_tools::cli_common::recall_chunks;
+use tauri_app_lib::chunker::{Chunk, ChunkStrategyTag};
+use tauri_app_lib::embedder::embed_one;
+use tauri_app_lib::retrieval::{
+    self, insert_chunk, insert_embedding, mark_document_indexed, upsert_document, AppDb,
+};
+use temp_env::with_vars;
+use tempfile::tempdir;
+
+const DEPOSIT_MD: &str = "immutable-source-files/agents/note.md";
+
+/// Seed one indexed markdown deposit chunk (Prose strategy) into the ambient
+/// temp brain, optionally carrying live librarian evidence. Uses the real
+/// retrieval API, like `common::seed_vault`.
+fn seed_markdown_deposit(evidence: bool) -> i64 {
+    let brain_dir = std::env::var("CURATED_BRAIN_DIR").expect("with_seeded_brain sets it");
+    let paths = retrieval::resolve_brain_paths();
+    let db = AppDb::open_with_config(&paths.db_path, &paths.config_path).expect("brain db open");
+    let doc_id = upsert_document(&db.0, DEPOSIT_MD, "h-deposit").unwrap();
+    let chunk = Chunk {
+        text: "deposited markdown prose about my_fn".into(),
+        start_line: 1,
+        end_line: 1,
+        symbol_name: None,
+        defined_symbol: None,
+        strategy: ChunkStrategyTag::Prose,
+    };
+    let chunk_id = insert_chunk(&db.0, doc_id, &chunk, 9, "ent_fixture", "chash-dep").unwrap();
+    let profile = retrieval::load_embed_profile(&paths.config_path).unwrap();
+    insert_embedding(
+        &db.0,
+        chunk_id,
+        &embed_one(&profile, chunk.text.clone()).unwrap(),
+    )
+    .unwrap();
+    mark_document_indexed(&db.0, doc_id, "seed-h").unwrap();
+
+    if evidence {
+        let conn =
+            rusqlite::Connection::open(std::path::Path::new(&brain_dir).join("brain.db")).unwrap();
+        conn.execute(
+            "INSERT INTO curated_proposals (id, kind, entity_id, proposed_name, proposed_type, \
+                 reasoning, model, status, created_at) \
+                 VALUES ('prop-dep', 'new_entity', NULL, 'P', NULL, NULL, 'fixture-model', 'pending', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (id, entity_id, title, body, tags, confidence, \
+                 source_type, source_hash, source_ref, created_at, updated_at, \
+                 last_accessed_at, access_count, deleted_at, embedding_blob, embedding) \
+                 VALUES ('fact-dep', 'ent_fixture', 'T', 'B', '[]', 'inferred', \
+                 'librarian_inferred', NULL, NULL, 100, 100, NULL, 0, NULL, NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO librarian_evidence (entry_id, proposal_id, evidence_json, created_at) \
+                 VALUES ('fact-dep', 'prop-dep', '{\"evidence\":[]}', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO curated_proposal_sources (proposal_id, doc_id, role) \
+                 VALUES ('prop-dep', ?1, 'evidence')",
+            [doc_id],
+        )
+        .unwrap();
+    }
+    doc_id
+}
+
+/// Open the ambient brain read-only and load the stub embed profile.
+fn recall_env() -> (rusqlite::Connection, tauri_app_lib::embedder::EmbedProfile) {
+    let paths = retrieval::resolve_brain_paths();
+    let conn = retrieval::open_brain_readonly(&paths.db_path).unwrap();
+    let profile = retrieval::load_embed_profile(&paths.config_path).unwrap();
+    (conn, profile)
+}
+
+fn run_recall(ast_only: bool) -> Vec<curated_thoughts_tools::cli_common::ScoredChunk> {
+    let (conn, profile) = recall_env();
+    recall_chunks(&conn, &profile, "my_fn", 10, ast_only).expect("recall_chunks")
+}
+
+fn deposit_brain<F: FnOnce()>(f: F) {
+    let brain = tempdir().unwrap();
+    let brain_path = brain.path().to_path_buf();
+    let brain_path_str = brain_path.to_str().unwrap().to_string();
+    with_vars(
+        [
+            ("CURATED_BRAIN_DIR", Some(brain_path_str.as_str())),
+            ("CURATED_EMBED_STUB", Some("constant8")),
+        ],
+        move || {
+            common::seed_vault(&brain_path);
+            f();
+        },
+    );
+}
+
+#[test]
+fn recall_chunks_hides_markdown_deposit_without_facts_and_shows_ordinary() {
+    deposit_brain(|| {
+        seed_markdown_deposit(false);
+
+        let hits = run_recall(false);
+        assert!(
+            hits.iter().all(|h| h.doc_path != DEPOSIT_MD),
+            "markdown deposit without facts must be hidden, got {hits:?}"
+        );
+        assert!(
+            hits.iter().any(|h| h.doc_path == common::DOC_PATH),
+            "ordinary documents (live-fact rows) must be unaffected, got {hits:?}"
+        );
+    });
+}
+
+#[test]
+fn recall_chunks_shows_markdown_deposit_with_facts() {
+    deposit_brain(|| {
+        seed_markdown_deposit(true);
+
+        let hits = run_recall(false);
+        assert!(
+            hits.iter().any(|h| h.doc_path == DEPOSIT_MD),
+            "markdown deposit with live facts must be shown, got {hits:?}"
+        );
+    });
+}
+
+#[test]
+fn recall_chunks_hides_deposit_whose_facts_are_all_archived() {
+    deposit_brain(|| {
+        seed_markdown_deposit(true);
+        brain_db()
+            .execute(
+                "UPDATE llm_wiki_entries SET deleted_at = 200 WHERE id = 'fact-dep'",
+                [],
+            )
+            .unwrap();
+
+        let hits = run_recall(false);
+        assert!(
+            hits.iter().all(|h| h.doc_path != DEPOSIT_MD),
+            "deposit whose only facts are archived must be hidden, got {hits:?}"
+        );
+    });
+}
+
+/// AST-filter confirmation duty (spec §2/§7): the
+/// `curated_recall_context`/`curated_search_code` legs append
+/// `RECALL_CHUNKS_AST_FILTER` (`strategy LIKE 'ast%'`), so markdown deposit
+/// chunks never reach those legs — with or without evidence. The legs are
+/// therefore already covered by the S8c gate through the shared base.
+#[test]
+fn recall_chunks_ast_leg_excludes_markdown_deposit_chunks() {
+    deposit_brain(|| {
+        seed_markdown_deposit(true);
+
+        let hits = run_recall(true);
+        assert!(
+            hits.iter().all(|h| h.doc_path != DEPOSIT_MD),
+            "AST leg must exclude markdown (prose) deposit chunks, got {hits:?}"
+        );
+        assert_eq!(
+            hits.iter()
+                .filter(|h| h.chunk_text == common::AST_CHUNK_TEXT)
+                .count(),
+            1,
+            "AST leg still returns the ast-strategy chunk"
+        );
+    });
+}
+
+/// The shared base stays bindable with zero extra parameters (the deposit
+/// prefix is folded in as a literal) and carries the deposit gate.
+#[test]
+fn recall_chunks_sql_base_carries_the_deposit_gate() {
+    let sql = format!(
+        "{} AND 1=0",
+        curated_thoughts_tools::queries::recall_chunks_sql_base()
+    );
+    let conn = tauri_app_lib::db::connection::open_in_memory().unwrap();
+    tauri_app_lib::register_ct_functions(&conn);
+    assert_eq!(conn.prepare(&sql).unwrap().parameter_count(), 0);
+    assert!(sql.contains("immutable-source-files/agents/"));
+    assert!(sql.contains("ps.doc_id = d.id"));
+}

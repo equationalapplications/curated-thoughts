@@ -371,7 +371,7 @@ pub(crate) struct RankedChunkRow {
 /// Pub for the cross-crate verbatim-twin parity test
 /// (`tools/tests/shared_queries.rs`); the SQL is part of the MCP sidecar
 /// contract.
-pub const RECALL_CHUNKS_SQL_BASE: &str = "
+const RECALL_CHUNKS_SQL_BODY: &str = "
     SELECT c.id, c.chunk_text, e.vector, d.path, c.start_line, c.end_line,
            c.symbol_name, c.strategy, c.entity_id
     FROM chunks c
@@ -388,6 +388,17 @@ pub const RECALL_CHUNKS_SQL_BASE: &str = "
        <= ct_folder_age_days(d.path)
     )
 ";
+
+/// The recall-chunk SQL base with the shared deposit-lane gate (spec §5.8,
+/// Q-D5) interpolated. Single source for BOTH crates: the tools sidecar
+/// bridges to this fn, so the gate text exists exactly once.
+pub fn recall_chunks_sql_base() -> String {
+    format!(
+        "{RECALL_CHUNKS_SQL_BODY}{}",
+        crate::search::DEPOSIT_LANE_GATE
+    )
+}
+
 pub(crate) const RECALL_CHUNKS_AST_FILTER: &str = " AND c.strategy LIKE 'ast%'";
 
 /// Little-endian f32 bytes -> Vec<f32> (mirrors `search::bytes_to_f32`).
@@ -711,7 +722,7 @@ pub async fn dispatch_curated_recall_context(
         // separate embeddings table.
         let code_sql = {
             crate::register_ct_functions(&conn_guard);
-            format!("{RECALL_CHUNKS_SQL_BASE}{RECALL_CHUNKS_AST_FILTER}")
+            format!("{}{RECALL_CHUNKS_AST_FILTER}", recall_chunks_sql_base())
         };
         let code_chunks = code_rows_to_json(fetch_ranked_chunks(
             &conn_guard,
@@ -881,7 +892,7 @@ pub async fn dispatch_curated_search_code(
     let result = tokio::task::spawn_blocking(move || -> Result<Value> {
         let conn_guard = lock_conn(&conn)?;
         crate::register_ct_functions(&conn_guard);
-        let sql = format!("{RECALL_CHUNKS_SQL_BASE}{RECALL_CHUNKS_AST_FILTER}");
+        let sql = format!("{}{RECALL_CHUNKS_AST_FILTER}", recall_chunks_sql_base());
 
         if let Some(ref sym) = p.symbol {
             let with_symbol = format!("{sql} AND c.symbol_name LIKE '%' || ?1 || '%'");
@@ -1587,6 +1598,15 @@ mod dispatch_tests {
                 position INTEGER, start_line INTEGER, end_line INTEGER, symbol_name TEXT,
                 strategy TEXT, entity_id TEXT);
              CREATE TABLE embeddings (chunk_id INTEGER PRIMARY KEY, vector BLOB);
+             -- S8 deposit-lane gate tables (spec §5.8): hand-built fixtures
+             -- must carry the evidence join's schema.
+             CREATE TABLE librarian_evidence (
+                entry_id TEXT PRIMARY KEY, proposal_id TEXT NOT NULL,
+                evidence_json TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE curated_proposal_sources (
+                proposal_id TEXT NOT NULL, doc_id INTEGER NOT NULL,
+                role TEXT NOT NULL DEFAULT 'evidence');
+             CREATE TABLE llm_wiki_entries (id TEXT PRIMARY KEY, deleted_at INTEGER);
              CREATE TABLE ingest_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
@@ -1618,6 +1638,15 @@ mod dispatch_tests {
                 position INTEGER, start_line INTEGER, end_line INTEGER, symbol_name TEXT,
                 strategy TEXT, entity_id TEXT);
              CREATE TABLE embeddings (chunk_id INTEGER PRIMARY KEY, vector BLOB);
+             -- S8 deposit-lane gate tables (spec §5.8): hand-built fixtures
+             -- must carry the evidence join's schema.
+             CREATE TABLE librarian_evidence (
+                entry_id TEXT PRIMARY KEY, proposal_id TEXT NOT NULL,
+                evidence_json TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE curated_proposal_sources (
+                proposal_id TEXT NOT NULL, doc_id INTEGER NOT NULL,
+                role TEXT NOT NULL DEFAULT 'evidence');
+             CREATE TABLE llm_wiki_entries (id TEXT PRIMARY KEY, deleted_at INTEGER);
              CREATE TABLE ingest_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
@@ -2101,6 +2130,14 @@ mod curated_memory_tests {
                 updated_at INTEGER NOT NULL,
                 deleted_at INTEGER
             );
+            -- S8 deposit-lane gate tables (spec §5.8): hand-built fixtures
+            -- must carry the evidence join's schema.
+            CREATE TABLE librarian_evidence (
+                entry_id TEXT PRIMARY KEY, proposal_id TEXT NOT NULL,
+                evidence_json TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE curated_proposal_sources (
+                proposal_id TEXT NOT NULL, doc_id INTEGER NOT NULL,
+                role TEXT NOT NULL DEFAULT 'evidence');
             CREATE TABLE curated_agent_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 client TEXT NOT NULL,
@@ -3231,6 +3268,149 @@ mod wiki_query_prefix_tests {
         assert!(
             err.to_string().contains("bogus-scheme"),
             "error should name the scheme: {err}"
+        );
+    }
+}
+
+/// S8d (spec §5.8): the app recall chunk twin gates factless deposits.
+#[cfg(test)]
+mod recall_deposit_gate_tests {
+    use super::*;
+    use crate::db::connection::open_in_memory;
+
+    /// One indexed document with one chunk (given strategy) and one 2-D embedding.
+    fn seed_doc_with_chunk(
+        conn: &rusqlite::Connection,
+        path: &str,
+        text: &str,
+        strategy: &str,
+    ) -> i64 {
+        conn.execute(
+            "INSERT INTO documents (path, hash, tier, status) VALUES (?1, ?2, 'user_doc', 'indexed')",
+            [path, &format!("h-{}", text.len())],
+        )
+        .expect("insert doc");
+        let doc_id: i64 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO chunks (doc_id, chunk_text, position, start_line, end_line, strategy) \
+                 VALUES (?1, ?2, 0, 1, 1, ?3)",
+            rusqlite::params![doc_id, text, strategy],
+        )
+        .expect("insert chunk");
+        let chunk_id: i64 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO embeddings (chunk_id, vector) VALUES (?1, ?2)",
+            rusqlite::params![
+                chunk_id,
+                [1.0_f32, 0.0]
+                    .into_iter()
+                    .flat_map(|f| f.to_le_bytes())
+                    .collect::<Vec<u8>>()
+            ],
+        )
+        .expect("insert embedding");
+        doc_id
+    }
+
+    /// Live librarian evidence for `doc_id`, matching `wisdom_deposit_status`'s
+    /// join (`ps.doc_id = d.id`, entry `deleted_at IS NULL`).
+    fn seed_live_evidence(conn: &rusqlite::Connection, doc_id: i64) {
+        conn.execute(
+            "INSERT INTO curated_proposals (id, kind, entity_id, proposed_name, proposed_type, \
+                 reasoning, model, status, created_at) \
+                 VALUES (?1, 'new_entity', NULL, 'P', NULL, NULL, 'fixture-model', 'pending', 1)",
+            ["prop-s8d"],
+        )
+        .expect("insert proposal");
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (id, entity_id, title, body, created_at, updated_at) \
+                 VALUES ('fact-s8d', 'ent-s8d', 't', 'b', 1, 1)",
+            [],
+        )
+        .expect("insert entry");
+        conn.execute(
+            "INSERT INTO librarian_evidence (entry_id, proposal_id, evidence_json, created_at) \
+                 VALUES ('fact-s8d', 'prop-s8d', '{\"evidence\":[]}', 1)",
+            [],
+        )
+        .expect("insert evidence");
+        conn.execute(
+            "INSERT INTO curated_proposal_sources (proposal_id, doc_id, role) \
+                 VALUES ('prop-s8d', ?1, 'evidence')",
+            [doc_id],
+        )
+        .expect("insert proposal source");
+    }
+
+    /// Run the twin recall SQL (base + AST filter) and return the doc paths.
+    fn twin_sql_paths(conn: &rusqlite::Connection) -> Vec<String> {
+        crate::register_ct_functions(conn);
+        let sql = format!("{}{RECALL_CHUNKS_AST_FILTER}", recall_chunks_sql_base());
+        let mut stmt = conn.prepare(&sql).expect("prepare twin sql");
+        let mut rows = stmt.query([]).expect("query twin sql");
+        let mut paths = Vec::new();
+        while let Some(row) = rows.next().expect("row") {
+            let p: String = row.get(3).expect("path col");
+            paths.push(p);
+        }
+        paths
+    }
+
+    #[test]
+    fn recall_twin_gates_factless_ast_deposit_and_shows_ordinary() {
+        let conn = open_in_memory().expect("db");
+        seed_doc_with_chunk(&conn, "wiki/page.rs", "fn wiki_fn() {}", "ast_symbol_rust");
+        let doc_id = seed_doc_with_chunk(
+            &conn,
+            "immutable-source-files/agents/patch.rs",
+            "fn deposited() {}",
+            "ast_symbol_rust",
+        );
+
+        let paths = twin_sql_paths(&conn);
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.contains("immutable-source-files/agents/")),
+            "factless deposit must be hidden from the recall twin, got {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p == "wiki/page.rs"),
+            "ordinary document must stay visible, got {paths:?}"
+        );
+
+        seed_live_evidence(&conn, doc_id);
+        let paths = twin_sql_paths(&conn);
+        assert!(
+            paths
+                .iter()
+                .any(|p| p == "immutable-source-files/agents/patch.rs"),
+            "deposit with live evidence must stay visible, got {paths:?}"
+        );
+    }
+
+    #[test]
+    fn recall_twin_hides_deposit_whose_facts_are_all_archived() {
+        let conn = open_in_memory().expect("db");
+        let doc_id = seed_doc_with_chunk(
+            &conn,
+            "immutable-source-files/agents/patch.rs",
+            "fn deposited() {}",
+            "ast_symbol_rust",
+        );
+        seed_live_evidence(&conn, doc_id);
+        conn.execute(
+            "UPDATE llm_wiki_entries SET deleted_at = 2 WHERE id = 'fact-s8d'",
+            [],
+        )
+        .expect("archive fact");
+
+        let paths = twin_sql_paths(&conn);
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.contains("immutable-source-files/agents/")),
+            "deposit whose only facts are archived must be hidden, got {paths:?}"
         );
     }
 }
