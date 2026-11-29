@@ -891,13 +891,23 @@ pub(crate) fn entry_not_forgotten_arm_for_temporal(
         .replace(" e.", &format!(" {alias}.")))
 }
 
+/// B-M3 (rev 2) binding helper: fold `now_ms` into arm text as a literal
+/// integer so no `:now` parameter exists. Required where the arm sits before
+/// other `?N` placeholders (the traversal edge JOINs: a named `:now` there
+/// would take slot 2 and silently collide with the node id); used uniformly
+/// at every gate consumer so the arm-text treatment is one option, applied
+/// everywhere. Only `:now` — the sole named parameter the arms define — is
+/// rewritten; a negative clock yields a valid SQL integer literal.
+pub(crate) fn arms_with_now_literal(arms: &str, now_ms: i64) -> String {
+    arms.replace(":now", &now_ms.to_string())
+}
+
 /// Alias-parameterized temporal arms derived from an ALREADY-RESOLVED
 /// `Temporal`, for joins that alias `llm_wiki_entries` as something other
 /// than `e`. Derived mechanically from [`temporal_arms_sql`] — never a copy —
 /// so an arm-text edit propagates for free. Only the `e.` references to the
 /// entries table are rewritten; the subquery aliases `fe`/`le` stay.
-/// Call site lands in Task 2; until then only tests use it.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Call sites land in Tasks 2 and 7 (traversal edge joins).
 pub(crate) fn temporal_arms_sql_for_alias(t: &Temporal, alias: &str) -> Result<String> {
     let arms = temporal_arms_sql(t);
     // The alias is interpolated into SQL: it must be a plain identifier and

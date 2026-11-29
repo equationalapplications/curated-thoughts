@@ -371,6 +371,30 @@ pub fn wiki_search_in_scheme(
     limit: usize,
     scheme: Option<crate::embed_scheme::Scheme>,
 ) -> Result<Vec<WikiSearchHit>> {
+    // Real clock: the only non-injected caller path (Task 5 pattern — thin
+    // wrapper over the clock-injectable body below).
+    wiki_search_in_scheme_at(
+        conn,
+        query_vec,
+        entity_ids,
+        tier,
+        limit,
+        scheme,
+        crate::wisdom_deposit::now_ms(),
+    )
+}
+
+/// [`wiki_search_in_scheme`] at an explicit clock (`now_ms`), so tests and
+/// future callers pin the eligibility arms to a fixed instant.
+pub fn wiki_search_in_scheme_at(
+    conn: &Connection,
+    query_vec: &[f32],
+    entity_ids: Option<&[&str]>,
+    tier: Option<&str>,
+    limit: usize,
+    scheme: Option<crate::embed_scheme::Scheme>,
+    now_ms: i64,
+) -> Result<Vec<WikiSearchHit>> {
     if entity_ids.is_some_and(|ids| ids.is_empty()) {
         return Ok(Vec::new());
     }
@@ -390,8 +414,15 @@ pub fn wiki_search_in_scheme(
     // omits the filter — those rows are de-facto raw — mirroring the
     // temporal-column degradation.
     let scheme_filter = crate::embed_scheme::scheme_filter_sql(scheme);
-    let arm = crate::wisdom_match::forgotten_entry_arm(
-        &crate::wisdom_match::temporal_columns_shape_only(conn)?,
+    // S4 (spec §5.4): the shared temporal arms (superseded + valid_to +
+    // forgotten) replace the forgotten-only arm. B-M3 (rev 2) binding option:
+    // fold `now_ms` into the arm text as a literal integer — no `:now`
+    // parameter, so the `?`-numbered binds below keep their slots.
+    let arm = crate::wisdom_match::arms_with_now_literal(
+        &crate::wisdom_match::temporal_arms_sql(&crate::wisdom_match::temporal_columns_shape_only(
+            conn,
+        )?),
+        now_ms,
     );
     let sql = format!(
         "SELECT e.id, e.entity_id, e.title, e.embedding_blob, e.tier, e.confidence, e.source_type, e.okf_verified
@@ -472,6 +503,14 @@ enum NodeSpace {
 /// (`fetch_entity_neighbors`) does NOT gate: it joins `curated_entities`,
 /// which has no `forgotten_at`.
 ///
+/// S4 (spec §5.4): each arm carries the FULL shared eligibility predicate —
+/// `entry_arm` the temporal arms for alias `e` (superseded + valid_to +
+/// forgotten), `arm_s`/`arm_t` the alias-rewritten arms via
+/// `temporal_arms_sql_for_alias` (spec §5.1, Task 1). B-M3 (rev 2): the
+/// clocks are folded into the arm text as literal integers at resolve time
+/// (see [`crate::wisdom_match::arms_with_now_literal`]) — no `:now` bound by
+/// name anywhere, so the edge JOINs' `?2` node-id slot cannot collide.
+///
 /// No `Default` impl, ever: empty arms mean an inert gate, i.e. the walk
 /// FAILS OPEN on a v19 brain. `CompositeWalk` therefore has no
 /// `#[derive(Default)]` either — it is constructed only through
@@ -483,13 +522,25 @@ struct TraversalGate {
 }
 
 impl TraversalGate {
-    fn resolve(conn: &Connection) -> Result<Self> {
+    fn resolve(conn: &Connection, now_ms: i64) -> Result<Self> {
         let t = crate::wisdom_match::temporal_columns_shape_only(conn)?;
-        let entry_arm = crate::wisdom_match::forgotten_entry_arm(&t);
+        // B-M3 (rev 2) binding option: fold `now_ms` into the arm text as a
+        // literal integer (no named parameter) — applied to EVERY arm here,
+        // so `load_live_entry`, `live_entry_exists` and the edge JOINs all
+        // consume parameter-free arm text.
         Ok(Self {
-            arm_s: crate::wisdom_match::entry_not_forgotten_arm_for_temporal(&t, "s")?,
-            arm_t: crate::wisdom_match::entry_not_forgotten_arm_for_temporal(&t, "t")?,
-            entry_arm,
+            entry_arm: crate::wisdom_match::arms_with_now_literal(
+                &crate::wisdom_match::temporal_arms_sql(&t),
+                now_ms,
+            ),
+            arm_s: crate::wisdom_match::arms_with_now_literal(
+                &crate::wisdom_match::temporal_arms_sql_for_alias(&t, "s")?,
+                now_ms,
+            ),
+            arm_t: crate::wisdom_match::arms_with_now_literal(
+                &crate::wisdom_match::temporal_arms_sql_for_alias(&t, "t")?,
+                now_ms,
+            ),
         })
     }
 }
@@ -500,6 +551,9 @@ fn load_live_entry(
     id: &str,
     arm: &str,
 ) -> Result<Option<WikiTraverseNode>> {
+    // B-M3 (rev 2): `arm` carries the eligibility arms with `now_ms` folded
+    // in as a literal integer (folded once at `TraversalGate::resolve`), so
+    // the fixed-length `params![..]` bind below is unchanged.
     let mut stmt = conn.prepare(&format!(
         "SELECT e.id, e.title, e.entity_id FROM llm_wiki_entries e
          WHERE e.id = ?1 AND e.entity_id = ?2 AND e.deleted_at IS NULL{arm}"
@@ -671,6 +725,10 @@ fn fetch_outbound_neighbors(
     edge_types: &[&str],
     out: &mut Vec<(WikiTraverseEdge, String)>,
 ) -> Result<()> {
+    // B-M3 (rev 2): the arms carry `now_ms` folded in as a literal integer
+    // (folded once at `TraversalGate::resolve`), NOT a named `:now` — a named
+    // parameter inside the JOIN here would take slot 2 and collide with the
+    // node id bound before `WHERE .. = ?2`.
     let arm_s = &gate.arm_s;
     let arm_t = &gate.arm_t;
     let sql = format!(
@@ -712,6 +770,10 @@ fn fetch_inbound_neighbors(
     edge_types: &[&str],
     out: &mut Vec<(WikiTraverseEdge, String)>,
 ) -> Result<()> {
+    // B-M3 (rev 2): the arms carry `now_ms` folded in as a literal integer
+    // (folded once at `TraversalGate::resolve`), NOT a named `:now` — a named
+    // parameter inside the JOIN here would take slot 2 and collide with the
+    // node id bound before `WHERE .. = ?2`.
     let arm_s = &gate.arm_s;
     let arm_t = &gate.arm_t;
     let sql = format!(
@@ -823,7 +885,9 @@ pub fn wiki_traverse_graph(
     direction: TraverseDirection,
     edge_types: &[&str],
 ) -> Result<WikiTraverseResult> {
-    let gate = TraversalGate::resolve(conn)?;
+    // Clock source (S4, spec §5.4): the real wall clock, named here at the
+    // public entry; the gate resolves ONCE with it before the walk.
+    let gate = TraversalGate::resolve(conn, crate::wisdom_deposit::now_ms())?;
     match entity_id {
         Some(entity_id) => scoped_traverse(
             conn,
@@ -1202,6 +1266,9 @@ fn live_entry_exists(conn: &Connection, id: &str, arm: &str) -> Result<bool> {
     if !table_exists(conn, "llm_wiki_entries")? {
         return Ok(false);
     }
+    // B-M3 (rev 2): `arm` carries the eligibility arms with `now_ms` folded
+    // in as a literal integer (folded once at `TraversalGate::resolve`), so
+    // the fixed-length `params![..]` bind below is unchanged.
     let mut stmt = conn.prepare(&format!(
         "SELECT 1 FROM llm_wiki_entries e WHERE e.id = ?1 AND e.deleted_at IS NULL{arm} LIMIT 1"
     ))?;
@@ -1269,7 +1336,7 @@ mod unit_tests {
         assert!(!ids.contains(&"gone"), "forgotten entry in search: {ids:?}");
         assert!(ids.contains(&"kept"), "survival-guard entry missing: {ids:?}");
 
-        let gate = TraversalGate::resolve(&conn).unwrap();
+        let gate = TraversalGate::resolve(&conn, crate::wisdom_deposit::now_ms()).unwrap();
         // With the resolved arms, these now prove a RESOLVED gate excludes
         // the forgotten entry (an empty arm would let "gone" through).
         assert!(load_live_entry(&conn, "ent", "gone", &gate.entry_arm)
@@ -1282,6 +1349,182 @@ mod unit_tests {
         );
         assert!(!live_entry_exists(&conn, "gone", &gate.entry_arm).unwrap());
         assert!(live_entry_exists(&conn, "kept", &gate.entry_arm).unwrap());
+    }
+
+    /// Seeds an entry carrying the temporal-eligibility columns
+    /// (`superseded_by`/`superseded_at`/`valid_to`), for the S4 RED tests.
+    fn seed_temporal_entry(
+        conn: &Connection,
+        entity_id: &str,
+        id: &str,
+        superseded_by: Option<&str>,
+        superseded_at: Option<i64>,
+        valid_to: Option<i64>,
+    ) {
+        let embedding: [f32; 8] = [1.0; 8];
+        let embedding_blob: Vec<u8> = embedding.iter().flat_map(|f| f.to_le_bytes()).collect();
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (
+                id, entity_id, title, body, tags, confidence, source_type,
+                source_hash, source_ref, created_at, updated_at, last_accessed_at,
+                access_count, deleted_at, embedding_blob, embedding,
+                superseded_by, superseded_at, valid_to
+             ) VALUES (?1, ?2, ?1, 'Body', '[]', 'inferred', 'librarian_inferred',
+                       NULL, NULL, 100, 100, NULL, 0, NULL, ?3, NULL, ?4, ?5, ?6)",
+            params![
+                id,
+                entity_id,
+                embedding_blob,
+                superseded_by,
+                superseded_at,
+                valid_to
+            ],
+        )
+        .unwrap();
+    }
+
+    /// S4 (§6.1): a superseded neighbor (supersession already in effect at
+    /// the walk clock) must be unreachable through the traversal edge joins.
+    /// Live assertion on the same surface: a neighbor whose supersession has
+    /// NOT yet taken effect stays reachable.
+    #[test]
+    fn temporal_superseded_neighbor_unreachable_in_traversal() {
+        let conn = open_in_memory().unwrap();
+        let now = crate::wisdom_deposit::now_ms();
+        seed_entry(&conn, "ent", "a");
+        seed_temporal_entry(&conn, "ent", "sup", Some("repl"), Some(now - 1_000), None);
+        seed_temporal_entry(
+            &conn,
+            "ent",
+            "kept",
+            Some("repl"),
+            Some(now + 600_000),
+            None,
+        );
+        seed_ev(&conn, "e1", "sup", None);
+        seed_ev(&conn, "e2", "kept", None);
+        seed_edge(&conn, "ent", "a", "sup", "relates_to");
+        seed_edge(&conn, "ent", "a", "kept", "relates_to");
+
+        for direction in [TraverseDirection::Outbound, TraverseDirection::Both] {
+            let result = wiki_traverse_graph(&conn, Some("ent"), "a", 2, direction, &[]).unwrap();
+            assert!(
+                !result
+                    .edges
+                    .iter()
+                    .any(|e| e.source_id == "sup" || e.target_id == "sup"),
+                "superseded neighbor leaked via edge ({direction:?}): {:?}",
+                result.edges
+            );
+        }
+    }
+
+    /// S4 (§6.1): an expired neighbor (`valid_to` in the past at the walk
+    /// clock) must be unreachable through the traversal edge joins.
+    #[test]
+    fn temporal_expired_neighbor_unreachable_in_traversal() {
+        let conn = open_in_memory().unwrap();
+        let now = crate::wisdom_deposit::now_ms();
+        seed_entry(&conn, "ent", "a");
+        seed_temporal_entry(&conn, "ent", "expired", None, None, Some(now - 1_000));
+        seed_ev(&conn, "e1", "expired", None);
+        seed_edge(&conn, "ent", "a", "expired", "relates_to");
+
+        for direction in [TraverseDirection::Outbound, TraverseDirection::Both] {
+            let result = wiki_traverse_graph(&conn, Some("ent"), "a", 2, direction, &[]).unwrap();
+            assert!(
+                !result.edges.iter().any(|e| e.target_id == "expired"),
+                "expired neighbor leaked via edge ({direction:?}): {:?}",
+                result.edges
+            );
+        }
+    }
+
+    /// S4 edge-row assertion (rev 2): the superseded neighbor's edge ROWS are
+    /// gone from the walk in both directions — not merely the neighbor node.
+    #[test]
+    fn superseded_neighbor_edge_rows_are_dropped_in_traversal() {
+        let conn = open_in_memory().unwrap();
+        let now = crate::wisdom_deposit::now_ms();
+        seed_entry(&conn, "ent", "a");
+        seed_temporal_entry(&conn, "ent", "sup", Some("repl"), Some(now - 1_000), None);
+        seed_ev(&conn, "e1", "sup", None);
+        seed_edge(&conn, "ent", "a", "sup", "relates_to");
+        seed_edge(&conn, "ent", "sup", "a", "relates_to");
+
+        for direction in [
+            TraverseDirection::Outbound,
+            TraverseDirection::Inbound,
+            TraverseDirection::Both,
+        ] {
+            let result = wiki_traverse_graph(&conn, Some("ent"), "a", 2, direction, &[]).unwrap();
+            assert!(
+                result.edges.is_empty(),
+                "superseded neighbor edge rows leaked ({direction:?}): {:?}",
+                result.edges
+            );
+        }
+    }
+
+    /// S4 (§6.1): a LIVE temporal neighbor (supersession not yet in effect,
+    /// `valid_to` in the future) stays reachable — the gate must not over-hide.
+    #[test]
+    fn temporal_live_neighbor_reachable_in_traversal() {
+        let conn = open_in_memory().unwrap();
+        let now = crate::wisdom_deposit::now_ms();
+        seed_entry(&conn, "ent", "a");
+        seed_temporal_entry(
+            &conn,
+            "ent",
+            "live",
+            Some("repl"),
+            Some(now + 600_000),
+            Some(now + 600_000),
+        );
+        seed_ev(&conn, "e1", "live", None);
+        seed_edge(&conn, "ent", "a", "live", "relates_to");
+
+        let result =
+            wiki_traverse_graph(&conn, Some("ent"), "a", 2, TraverseDirection::Both, &[]).unwrap();
+        assert!(
+            result
+                .edges
+                .iter()
+                .any(|e| e.source_id == "a" && e.target_id == "live"),
+            "live temporal neighbor edge missing: {:?}",
+            result.edges
+        );
+    }
+
+    /// S4 (§6.1): search hides superseded AND expired entries while a live
+    /// entry on the same surface stays visible.
+    #[test]
+    fn temporal_search_hides_superseded_and_expired_with_live_visible() {
+        let conn = open_in_memory().unwrap();
+        let now = crate::wisdom_deposit::now_ms();
+        seed_temporal_entry(&conn, "ent", "sup", Some("repl"), Some(now - 1_000), None);
+        seed_temporal_entry(&conn, "ent", "expired", None, None, Some(now - 1_000));
+        seed_temporal_entry(
+            &conn,
+            "ent",
+            "live",
+            Some("repl"),
+            Some(now + 600_000),
+            Some(now + 600_000),
+        );
+
+        let scheme = crate::embed_scheme::reader_scheme(&conn).unwrap();
+        let hits = wiki_search_in_scheme_at(&conn, &[1.0; 8], None, None, 10, scheme, now).unwrap();
+        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert!(!ids.contains(&"sup"), "superseded entry in search: {ids:?}");
+        assert!(
+            !ids.contains(&"expired"),
+            "expired entry in search: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"live"),
+            "live temporal entry missing: {ids:?}"
+        );
     }
 
     /// Issue #378 Task 6c: traversal edge joins must not expose a fully
@@ -2166,7 +2409,7 @@ mod unit_tests {
 
         // r4 minor 2: the gate's origin is written out — resolved from this
         // fixture, then handed to the walk.
-        let gate = TraversalGate::resolve(&conn).unwrap();
+        let gate = TraversalGate::resolve(&conn, crate::wisdom_deposit::now_ms()).unwrap();
         let mut walk = CompositeWalk::new(gate, false);
         walk.walk_seed(&conn, "e_lose", "e_lose", 1, TraverseDirection::Both, &[])
             .unwrap();
@@ -2299,7 +2542,7 @@ mod unit_tests {
             "forgotten entry leaked via traversal: {:?}",
             result.nodes
         );
-        let gate = TraversalGate::resolve(&conn).unwrap();
+        let gate = TraversalGate::resolve(&conn, crate::wisdom_deposit::now_ms()).unwrap();
         assert!(
             !live_entry_exists(&conn, "gone", &gate.entry_arm).unwrap(),
             "forgotten entry reported live"
@@ -2344,10 +2587,13 @@ mod unit_tests {
         );
     }
 
-    /// Issue #400 Task 5: `TraversalGate::resolve` produces arms for BOTH
-    /// schema shapes. Unit test on TraversalGate::resolve: v19 fixture → all
-    /// three arms non-empty; pre-v19 fixture (drop_forgotten_column helper)
-    /// → all three arms EMPTY (gate inert, behavior identical to today).
+    /// Issue #400 Task 5; REWRITTEN for S4 (spec §6.2, rev 2). `TraversalGate`
+    /// now carries the FULL eligibility predicate: `entry_arm` the temporal
+    /// arms for alias `e`, `arm_s`/`arm_t` the alias-rewritten arms. After
+    /// this lane, "pre-v19 shape" means the FORGOTTEN arm is absent — NOT
+    /// that the gate is inert: the superseded/`valid_to` arms stay armed on
+    /// both shapes (the shape columns survive `drop_forgotten_column`).
+    /// Unit test on TraversalGate::resolve at a pinned clock.
     ///
     /// r1-M4: the once-per-walk property is enforced STRUCTURALLY, not by a
     /// trace counter — every gate consumer takes &TraversalGate or &str arm
@@ -2358,20 +2604,50 @@ mod unit_tests {
     fn traversal_gate_resolves_both_shapes() {
         use crate::db::test_support::drop_forgotten_column;
 
-        // v19 shape (live fixture): all three arms armed.
-        let conn = open_in_memory().unwrap();
-        let gate = TraversalGate::resolve(&conn).unwrap();
-        assert!(!gate.entry_arm.is_empty(), "entry_arm empty on v19 shape");
-        assert!(!gate.arm_s.is_empty(), "arm_s empty on v19 shape");
-        assert!(!gate.arm_t.is_empty(), "arm_t empty on v19 shape");
+        const FORGOTTEN_MARKER: &str = "e.source_type = 'user_stated'";
+        const SUPERSEDED_MARKER: &str = "superseded_at > ";
+        const VALID_TO_MARKER: &str = "valid_to > ";
 
-        // pre-v19 shape: all three arms EMPTY — the gate is inert.
+        // v19 shape (live fixture): all three arms armed with the full
+        // predicate — forgotten marker AND both temporal arms.
+        let conn = open_in_memory().unwrap();
+        let gate = TraversalGate::resolve(&conn, crate::wisdom_deposit::now_ms()).unwrap();
+        assert!(!gate.entry_arm.is_empty(), "entry_arm empty on v19 shape");
+        assert!(
+            gate.entry_arm.contains(FORGOTTEN_MARKER),
+            "entry_arm missing the forgotten arm on v19 shape"
+        );
+        assert!(
+            gate.entry_arm.contains(SUPERSEDED_MARKER) && gate.entry_arm.contains(VALID_TO_MARKER),
+            "entry_arm missing the temporal arms on v19 shape"
+        );
+        for (name, arm) in [("arm_s", &gate.arm_s), ("arm_t", &gate.arm_t)] {
+            assert!(!arm.is_empty(), "{name} empty on v19 shape");
+            assert!(
+                arm.contains("s.superseded_at > ") || arm.contains("t.superseded_at > "),
+                "{name} not alias-rewritten on v19 shape: {arm}"
+            );
+            assert!(
+                !arm.contains(":now"),
+                "{name} still binds :now by name (B-M3 violation): {arm}"
+            );
+        }
+
+        // pre-v19 shape (events.forgotten_at dropped): the FORGOTTEN arm is
+        // absent, but the gate is NOT inert — the temporal arms stay armed.
         let conn = open_in_memory().unwrap();
         drop_forgotten_column(&conn);
-        let gate = TraversalGate::resolve(&conn).unwrap();
-        assert!(gate.entry_arm.is_empty(), "entry_arm non-empty on pre-v19");
-        assert!(gate.arm_s.is_empty(), "arm_s non-empty on pre-v19");
-        assert!(gate.arm_t.is_empty(), "arm_t non-empty on pre-v19");
+        let gate = TraversalGate::resolve(&conn, crate::wisdom_deposit::now_ms()).unwrap();
+        assert!(
+            !gate.entry_arm.contains(FORGOTTEN_MARKER),
+            "forgotten arm present on pre-v19 shape"
+        );
+        assert!(
+            gate.entry_arm.contains(SUPERSEDED_MARKER) && gate.entry_arm.contains(VALID_TO_MARKER),
+            "entry_arm lost the temporal arms on pre-v19 shape"
+        );
+        assert!(!gate.arm_s.is_empty(), "arm_s empty on pre-v19 shape");
+        assert!(!gate.arm_t.is_empty(), "arm_t empty on pre-v19 shape");
     }
 }
 
@@ -2647,7 +2923,8 @@ pub fn wiki_context_in_scheme(
     let clamped_depth = clamp_max_depth(depth);
     // Walk-start gate arms (issue #400): resolved ONCE at this public entry,
     // before the seed loop (up to 25 seeds), and handed to the CompositeWalk.
-    let gate = TraversalGate::resolve(conn)?;
+    // Clock source (S4, spec §5.4): the real wall clock, named here.
+    let gate = TraversalGate::resolve(conn, crate::wisdom_deposit::now_ms())?;
 
     // The default all-live-entries contract from #133 is preserved: entity_ids
     // stays `None`, and `tier` narrows only when the caller asked it to.
