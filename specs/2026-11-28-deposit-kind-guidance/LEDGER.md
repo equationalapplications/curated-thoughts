@@ -4,4 +4,4 @@ Row per task: status, head SHA, adjudication summary. Companion crash-resume sur
 
 | Task | Status | Head | Summary |
 |---|---|---|---|
-| (baseline) | PENDING | `e354f90c` | Gate baseline queued behind Lane 1's (cargo serial machine-wide); counts recorded in the SDD ledger when green. |
+| (baseline) | GREEN 2026-11-29 | `96ee58c5` | Cold build, heavy-build wrapper. lib 1895/0 (369.68s); tools lib 72/0 + integration suites green; ct_wisdom_match 30/0; clippy 0 warnings; check --tests test-utils ok. Log: gitignored SDD `baseline-gates.log`. Wrapper exit 2 after `done rc=0` = post-chain bash brace artifact, all gates green (ledger correction: single-line `bash -c` strings in future wrapper launches). |
