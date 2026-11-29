@@ -616,8 +616,377 @@ fn write_config_mode(
 }
 
 // ---------------------------------------------------------------------------
-// Wiki merge-duplicates (spec 2026-10-03 §2.7 / R2.7.1)
+// `ct librarian set` (spec 2026-11-28-deposit-kind-guidance §D)
 // ---------------------------------------------------------------------------
+
+/// One guidance entry in the `ct librarian set` output: length, source and a
+/// hash — NEVER the text (privacy rule, spec §D + §Privacy).
+#[derive(serde::Serialize)]
+struct GuidanceEntryOut {
+    /// `default` or `folders:<normalized key>`.
+    target: String,
+    /// `text`, `file:<path>`, or `cleared`.
+    source: String,
+    /// UTF-16 code units of the written text (0 when cleared) — the same
+    /// unit the §C cap counts.
+    length: usize,
+    /// SHA-256 (hex) of the written text; `None` when cleared. A hash is
+    /// NOT the text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hash: Option<String>,
+}
+
+/// Flag bundle for [`librarian_set_run`] (kept as a struct: the flag
+/// surface is 8-wide and clippy's `too_many_arguments` binds this writer to
+/// the same discipline as its siblings).
+pub struct LibrarianSetArgs<'a> {
+    pub guidance: Option<&'a str>,
+    pub guidance_file: Option<&'a str>,
+    pub dir: Option<&'a str>,
+    pub clear: bool,
+    pub tiers: &'a [String],
+    pub schema: Option<&'a str>,
+    pub json: bool,
+    pub yes: bool,
+}
+
+/// `ct librarian set` body (spec §D, test-plan 11). One command sets
+/// Librarian guidance (`--guidance`/`--guidance-file`, optionally scoped to
+/// a folder with `--dir`), clears it (`--clear`), writes `folder_tiers`
+/// (`--tier`, repeatable) and routes `--schema` through the SAME code path
+/// as [`ontology_set_run`] so two writers cannot drift.
+///
+/// MUST rules (spec §D): every value is validated BEFORE the first write;
+/// any refusal leaves config.json byte-unchanged; a degraded or tied config
+/// refuses exactly like [`ontology_set_run`] (r3-M3 /
+/// `ontology_degraded_or_tied`); prefixes go through
+/// [`validated_folder_key`]; the ONLY write path is [`BrainConfig::write`];
+/// no diagnostic ever echoes guidance text (length + source only).
+///
+/// `--yes` confirms the write; without it the plan is printed and nothing
+/// is written. Empty/whitespace-only guidance counts as unset (spec §C)
+/// and is refused as a no-op.
+pub fn librarian_set_run(
+    LibrarianSetArgs {
+        guidance,
+        guidance_file,
+        dir,
+        clear,
+        tiers,
+        schema,
+        json,
+        yes,
+    }: LibrarianSetArgs<'_>,
+) -> Result<i32> {
+    use tauri_app_lib::config::{
+        normalize_key, BrainConfig, GUIDANCE_TOO_LONG_CODE, IngestTier,
+        LIBRARIAN_GUIDANCE_MAX_UTF16_UNITS,
+    };
+    // UTF-16 code units — the unit the §C cap counts (Q4).
+    let units = |s: &str| -> usize { s.chars().map(char::len_utf16).sum() };
+
+    // ---- validation: everything that can refuse runs before any write ----
+    if guidance.is_some() && guidance_file.is_some() {
+        bail!("--guidance and --guidance-file are mutually exclusive — one text source per invocation");
+    }
+    if clear && (guidance.is_some() || guidance_file.is_some()) {
+        bail!("--clear cannot be combined with --guidance/--guidance-file — one intent per invocation");
+    }
+    let schema = match schema {
+        None => None,
+        Some("off") | Some("strict") => Some(schema.unwrap().to_string()),
+        Some(other) => bail!("--schema must be `off` or `strict`, got {other:?}"),
+    };
+    let dir_key = dir.map(validated_folder_key).transpose()?;
+    let mut tier_pairs: Vec<(String, IngestTier)> = Vec::new();
+    for spec in tiers {
+        let Some((prefix, value)) = spec.rsplit_once('=') else {
+            bail!("--tier must be <prefix>=<full|chunks-only|none>, got {spec:?}");
+        };
+        let tier = match value {
+            "full" => IngestTier::Full,
+            "chunks-only" => IngestTier::ChunksOnly,
+            "none" => IngestTier::None,
+            other => bail!(
+                "--tier value must be `full`, `chunks-only` or `none`, got {other:?}"
+            ),
+        };
+        let key = validated_folder_key(prefix)?;
+        if tier_pairs
+            .iter()
+            .any(|(existing, _)| normalize_key(existing) == normalize_key(&key))
+        {
+            bail!(
+                "two --tier prefixes normalize to the same key {key:?} — that would write a tie; one entry per prefix"
+            );
+        }
+        tier_pairs.push((key, tier));
+    }
+
+    // Text form resolution. Empty/whitespace-only counts as unset (§C) and
+    // is refused as a no-op; the diagnostic carries length + source, never
+    // the text.
+    let mut guidance_out: Option<(String, String)> = None; // (trimmed text, source)
+    match (guidance, guidance_file) {
+        (Some(text), _) => {
+            let text = text.trim();
+            if text.is_empty() {
+                eprintln!(
+                    "refusing: --guidance is empty or whitespace-only — counts as unset \
+                     (0 units, source text); nothing was written"
+                );
+                return Ok(1);
+            }
+            guidance_out = Some((text.to_string(), "text".to_string()));
+        }
+        (_, Some(path)) => {
+            let raw = std::fs::read_to_string(path)
+                .with_context(|| format!("read --guidance-file {path}"))?;
+            let text = raw.trim();
+            if text.is_empty() {
+                eprintln!(
+                    "refusing: --guidance-file {path} holds only whitespace — counts as \
+                     unset (0 units, source file:{path}); nothing was written"
+                );
+                return Ok(1);
+            }
+            guidance_out = Some((text.to_string(), format!("file:{path}")));
+        }
+        (None, None) => {}
+    }
+    if dir.is_some() && guidance_out.is_none() && !clear {
+        bail!("--dir scopes a guidance text (--guidance/--guidance-file) or a --clear — pass one of them");
+    }
+    if guidance_out.is_none() && !clear && tier_pairs.is_empty() && schema.is_none() {
+        bail!("nothing to set — pass --guidance/--guidance-file, --clear, --tier, or --schema");
+    }
+
+    let paths = retrieval::resolve_brain_paths();
+    if !paths.db_path.exists() {
+        bail!(
+            "brain.db not found at {} — run ingest first",
+            paths.db_path.display()
+        );
+    }
+    // Degraded/tied-config refusal, detected exactly as `ontology_set_run`
+    // detects it (same policy loader, same predicates) — spec §D binds the
+    // two verbs to one refuse behavior.
+    let policy = tauri_app_lib::config::ingest_policy_for_db(paths.db_path.to_str());
+    let ties = tauri_app_lib::config::ontology_ties(&policy.tiers);
+    if policy.ontology_degraded_state().is_degraded() || !ties.is_empty() {
+        let detail = if policy.ontology_degraded_state().is_degraded() {
+            "the brain config loaded DEGRADED (dropped ontology keys)".to_string()
+        } else {
+            format!(
+                "folder_ontology has ambiguous (same-normalized-key) entries: {}",
+                ties.iter()
+                    .map(|(k, _)| k.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        eprintln!(
+            "refusing: {detail} — fix the config before running \
+             `ct librarian set` (r3-M3 / ontology_degraded_or_tied)"
+        );
+        return Ok(1);
+    }
+
+    // Load with `BrainConfig::load` (not `load_lenient`) for the same
+    // reason `write_config_mode` does; the degraded check above has already
+    // refused a config that cannot load strictly.
+    let mut cfg = if paths.config_path.exists() {
+        BrainConfig::load(&paths)
+            .map_err(|e| anyhow::anyhow!("load brain config {}: {e}", paths.config_path.display()))?
+    } else {
+        BrainConfig::default()
+    };
+
+    // Assembled-cap check (Q4): a written folder value plus the existing
+    // default must each fit; the joined text is joined at resolution time
+    // with one newline.
+    if let Some((text, _)) = &guidance_out {
+        if units(text) > LIBRARIAN_GUIDANCE_MAX_UTF16_UNITS {
+            eprintln!(
+                "refusing: guidance value is {} UTF-16 units, over the \
+                 {}-unit cap (code {GUIDANCE_TOO_LONG_CODE}); all guidance refused \
+                 (not truncated); nothing was written",
+                units(text),
+                LIBRARIAN_GUIDANCE_MAX_UTF16_UNITS
+            );
+            return Ok(1);
+        }
+        if dir_key.is_some() {
+            if let Some(default) = cfg
+                .ingest
+                .librarian_guidance
+                .as_ref()
+                .and_then(|g| g.default.as_deref().map(str::trim))
+                .filter(|t| !t.is_empty())
+            {
+                let assembled = units(default) + 1 + units(text);
+                if assembled > LIBRARIAN_GUIDANCE_MAX_UTF16_UNITS {
+                    eprintln!(
+                        "refusing: default ({units_d} units) + folder value ({units_f} units) \
+                         assemble to {assembled} UTF-16 units, over the {}-unit cap \
+                         (code {GUIDANCE_TOO_LONG_CODE}); nothing was written",
+                        LIBRARIAN_GUIDANCE_MAX_UTF16_UNITS,
+                        units_d = units(default),
+                        units_f = units(text),
+                    );
+                    return Ok(1);
+                }
+            }
+        }
+    }
+
+    // Plan output entries (no --yes prints the same shape, applied=false).
+    let mut entries: Vec<GuidanceEntryOut> = Vec::new();
+    if let Some((text, source)) = &guidance_out {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(text.as_bytes());
+        entries.push(GuidanceEntryOut {
+            target: dir_key
+                .as_deref()
+                .map(|k| format!("folders:{k}"))
+                .unwrap_or_else(|| "default".to_string()),
+            source: source.clone(),
+            length: units(text),
+            hash: Some(hex::encode(h.finalize())),
+        });
+    }
+    if clear {
+        entries.push(GuidanceEntryOut {
+            target: dir_key
+                .as_deref()
+                .map(|k| format!("folders:{k}"))
+                .unwrap_or_else(|| "default".to_string()),
+            source: "cleared".to_string(),
+            length: 0,
+            hash: None,
+        });
+    }
+
+    if !yes {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "applied": false,
+                    "config_written": false,
+                    "guidance": entries,
+                    "tiers": tier_pairs
+                        .iter()
+                        .map(|(k, t)| (k.clone(), serde_json::to_value(t).unwrap()))
+                        .collect::<serde_json::Map<String, serde_json::Value>>(),
+                    "schema": schema,
+                }))?
+            );
+        } else {
+            for e in &entries {
+                println!(
+                    "plan: guidance {} — {} units (source {})",
+                    e.target, e.length, e.source
+                );
+            }
+            for (k, t) in &tier_pairs {
+                println!("plan: tier {k} = {t:?}");
+            }
+            if let Some(s) = &schema {
+                println!("plan: schema {s} (via ct ontology set's code path)");
+            }
+            println!("plan only — pass --yes to write");
+        }
+        return Ok(0);
+    }
+
+    // `--schema` routes through the SAME code path as `ct ontology set`
+    // (spec §D: two writers cannot drift). Its internal validation and
+    // degraded refusal already ran here, so it writes after every value
+    // above validated clean. The config is RELOADED afterwards so this
+    // command's single `BrainConfig::write` never clobbers the schema
+    // write with a stale in-memory copy.
+    if let Some(selection) = &schema {
+        let code = ontology_set_run(Some(selection), None, None, None)?;
+        if code != 0 {
+            return Ok(code);
+        }
+        cfg = if paths.config_path.exists() {
+            BrainConfig::load(&paths).map_err(|e| {
+                anyhow::anyhow!("load brain config {}: {e}", paths.config_path.display())
+            })?
+        } else {
+            BrainConfig::default()
+        };
+    }
+
+    // Apply guidance/tier edits and write ONCE via BrainConfig::write.
+    match (&guidance_out, clear) {
+        (Some((text, _)), false) => {
+            let g = cfg.ingest.librarian_guidance.get_or_insert_with(Default::default);
+            match &dir_key {
+                Some(key) => {
+                    g.folders
+                        .retain(|existing, _| normalize_key(existing) != *key);
+                    g.folders.insert(key.clone(), text.clone());
+                }
+                None => g.default = Some(text.clone()),
+            }
+        }
+        (None, true) => {
+            match &dir_key {
+                Some(key) => {
+                    if let Some(g) = cfg.ingest.librarian_guidance.as_mut() {
+                        g.folders.retain(|existing, _| normalize_key(existing) != *key);
+                        if g.default.is_none() && g.folders.is_empty() {
+                            cfg.ingest.librarian_guidance = None;
+                        }
+                    }
+                }
+                None => cfg.ingest.librarian_guidance = None,
+            }
+        }
+        _ => {}
+    }
+    for (key, tier) in &tier_pairs {
+        cfg.ingest
+            .folder_tiers
+            .retain(|existing, _| normalize_key(existing) != *key);
+        cfg.ingest.folder_tiers.insert(key.clone(), *tier);
+    }
+    cfg.write(&paths)?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "applied": true,
+                "config_written": true,
+                "guidance": entries,
+                "tiers": tier_pairs
+                    .iter()
+                    .map(|(k, t)| (k.clone(), serde_json::to_value(t).unwrap()))
+                    .collect::<serde_json::Map<String, serde_json::Value>>(),
+                "schema": schema,
+            }))?
+        );
+    } else {
+        for e in &entries {
+            println!(
+                "wrote: guidance {} — {} units (source {})",
+                e.target, e.length, e.source
+            );
+        }
+        for (k, t) in &tier_pairs {
+            println!("wrote: tier {k} = {t:?}");
+        }
+        if schema.is_some() {
+            println!("wrote: schema (via ct ontology set's code path)");
+        }
+    }
+    Ok(0)
+}
 
 /// `ct wiki merge-duplicates` body (spec R2.7.1: REPORT first, destructive
 /// pass behind `--yes`). The one-time merge command over the Task 6 library
