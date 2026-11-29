@@ -2902,6 +2902,228 @@ fn prune_old_librarian_inferred(conn: &rusqlite::Connection, now_ms: i64) -> Res
     Ok(doomed.len())
 }
 
+/// Named thresholds for the prune-time vector-removal valve, matching the
+/// engine's `MaintenanceService` constants verbatim (engine commit
+/// `d8185687`, spec `specs/2026-11-28-expo-llm-wiki-9.20-bump-fmt-ci`).
+const MAX_PENDING_LEDGER_ROWS: i64 = 10_000;
+const WARN_PENDING_LEDGER_ROWS: i64 = 500;
+const TRIM_CHUNK_ROWS: i64 = 5_000;
+
+// Compile-time version of the engine's `chunk > cap` guard
+// (`trimPendingOverflow` throws when chunk > cap); clippy
+// `assertions_on_constants` requires the const form here.
+const _: () = assert!(TRIM_CHUNK_ROWS <= MAX_PENDING_LEDGER_ROWS);
+
+/// Outcome of the prune-time ledger valve. An enum, not a log parse: tests
+/// assert outcomes directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BacklogOutcome {
+    /// Pending rows deleted (oldest first).
+    Trimmed(usize),
+    /// External index in use and pending rows exceed the warn threshold;
+    /// nothing was deleted (the host owns the owed deletions).
+    WarnBacklog {
+        count: i64,
+        oldest_enqueued_at: Option<i64>,
+        max_attempts: i64,
+    },
+    /// Nothing to do (no ledger table, no overflow, or quiet warn region).
+    Noop,
+}
+
+/// Prune-time drain valve for the `llm_wiki_vector_removals` backlog —
+/// port of the engine's 9.19.0 prune-time valve (`MaintenanceService.ts`,
+/// commit `d8185687`); INTENT §12: the Rust side follows the engine's
+/// words. Two disclosed adaptations (spec §5): the trim is whole-DB (no
+/// `entity_id` filter — CT's prune is whole-DB, the engine's is
+/// per-entity) and the backlog warning is not gated on
+/// `owner === 'host'` (CT's Rust prune IS the host).
+///
+/// Best-effort by contract: every error returns `Err(reason)` and the
+/// caller logs it as `vector_removals_trim_failed`; the prune NEVER fails
+/// because the valve failed.
+///
+/// The engine's valve runs only for hookless stores (`gate === 'none'`,
+/// i.e. no deletion hook). CT has no deletion hook (grep `deletionHook` /
+/// `removalGate` over `src-tauri/src/`: zero hits), so that gate always
+/// holds today; a future hook adoption must revisit this valve (C2-n2).
+///
+/// Semantics (engine `trimPendingOverflow` + valve branch):
+/// - missing ledger table → `Noop` (engine `ledgerPresent()` probe);
+/// - `external_index_in_use` exactly `'1'` → warn above
+///   `WARN_PENDING_LEDGER_ROWS`, delete nothing; absent or `'0'` trims;
+/// - trim: the cap boundary is the newest pending row just past
+///   `MAX_PENDING_LEDGER_ROWS` (`ORDER BY seq DESC LIMIT 1 OFFSET cap`);
+///   no cap row → `Noop` (engine `if (!capRow) return 0`), whatever the
+///   chunk probe says. The chunk boundary is the pending row at
+///   `ORDER BY seq ASC LIMIT 1 OFFSET chunk-1`; cutoff = MIN of the two
+///   (chunk row missing → cutoff = cap row). One chunk per call,
+///   converging to the cap across repeated prunes, oldest pending rows
+///   first — the newest `MAX_PENDING_LEDGER_ROWS` survive.
+fn trim_vector_removal_backlog(conn: &rusqlite::Connection) -> Result<BacklogOutcome, String> {
+    // Engine `ledgerPresent()`: stores predating the ledger migration have
+    // no table; that is a no-op, never a trim failure.
+    let present: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master
+                 WHERE type = 'table' AND name = 'llm_wiki_vector_removals')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !present {
+        return Ok(BacklogOutcome::Noop);
+    }
+
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+
+    // Engine structure: when the external index is in use, the host owns
+    // the owed deletions — warn above the threshold, delete nothing. (The
+    // engine additionally gates the warning on `owner === 'host'`; CT is
+    // always the host — disclosed adaptation, spec §5.)
+    let external_in_use: bool = tx
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM llm_wiki_meta
+                 WHERE key = 'external_index_in_use' AND value = '1')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if external_in_use {
+        let (count, oldest_enqueued_at, max_attempts): (i64, Option<i64>, i64) = tx
+            .query_row(
+                "SELECT COUNT(*), MIN(enqueued_at), COALESCE(MAX(attempts), 0)
+                     FROM llm_wiki_vector_removals WHERE confirmed_at IS NULL",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        if count > WARN_PENDING_LEDGER_ROWS {
+            return Ok(BacklogOutcome::WarnBacklog {
+                count,
+                oldest_enqueued_at,
+                max_attempts,
+            });
+        }
+        return Ok(BacklogOutcome::Noop);
+    }
+
+    // NOTE: the global `ORDER BY seq` (no `entity_id` filter) cannot use the
+    // partial index llm_wiki_vector_removals_pending (entity_id, attempts,
+    // seq) for ordering — full partial-index scan plus sort, fine at 10^4
+    // rows. Do not add an index for this (spec plan rev 2, r1 n1).
+    //
+    // Transaction placement (C2-n3, stated): only the sqlite_master probe
+    // above runs outside the transaction; the marker read, both boundary
+    // probes, and the DELETE all share this one transaction — stricter than
+    // the engine, which reads the marker outside its trim transaction.
+    let deleted = trim_pending_overflow(&tx, MAX_PENDING_LEDGER_ROWS, TRIM_CHUNK_ROWS)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    match deleted {
+        0 => Ok(BacklogOutcome::Noop),
+        n => Ok(BacklogOutcome::Trimmed(n)),
+    }
+}
+
+/// Engine `trimPendingOverflow` ported verbatim (VectorRemovalRepository.ts
+/// at tag v9.20.1, lines 278-308). Oldest-first FIFO: the cap boundary is
+/// the newest pending row just past `cap` (`ORDER BY seq DESC LIMIT 1
+/// OFFSET cap`); no cap row → 0 deletions, whatever the chunk probe says
+/// (engine `if (!capRow) return 0`). The chunk boundary is the pending row
+/// at `ORDER BY seq ASC LIMIT 1 OFFSET chunk-1`; cutoff = MIN of the two
+/// (chunk row missing → cutoff = cap row). One chunk per call, converging
+/// to the cap across repeated calls.
+///
+/// The DELETE carries the engine's in-transaction `NOT EXISTS` re-check
+/// verbatim: the `external_index_in_use` marker can flip between the
+/// caller's branch read and this DELETE (r1 m1 — check-then-act gap closed
+/// inside the transaction). Extracted as its own fn so a test can pin that
+/// guard directly (C2-m1, test `trim_overflow_inner_marker_one_deletes_nothing`).
+fn trim_pending_overflow(
+    tx: &rusqlite::Transaction<'_>,
+    cap: i64,
+    chunk: i64,
+) -> Result<usize, String> {
+    let cap_seq: Option<i64> = tx
+        .query_row(
+            "SELECT seq FROM llm_wiki_vector_removals WHERE confirmed_at IS NULL
+                 ORDER BY seq DESC LIMIT 1 OFFSET ?1",
+            [cap],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(cap_seq) = cap_seq else {
+        return Ok(0);
+    };
+    let chunk_seq: Option<i64> = tx
+        .query_row(
+            "SELECT seq FROM llm_wiki_vector_removals WHERE confirmed_at IS NULL
+                 ORDER BY seq ASC LIMIT 1 OFFSET ?1",
+            [chunk - 1],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let cutoff = match chunk_seq {
+        Some(chunk_seq) => cap_seq.min(chunk_seq),
+        None => cap_seq,
+    };
+    let deleted = tx
+        .execute(
+            "DELETE FROM llm_wiki_vector_removals
+                 WHERE confirmed_at IS NULL AND seq <= ?1
+                   AND NOT EXISTS (SELECT 1 FROM llm_wiki_meta
+                                       WHERE key = 'external_index_in_use'
+                                         AND value = '1')",
+            [cutoff],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(deleted)
+}
+
+/// Body of `run_wiki_prune`, extracted with the trim step injected as a
+/// closure so a unit test can prove the failure contract. Order matters
+/// (engine valve placement): the librarian prune runs first; the ledger
+/// valve is its own best-effort step — its error is logged as
+/// `vector_removals_trim_failed` and NEVER fails the prune; the librarian
+/// result still propagates normally.
+fn run_wiki_prune_steps(
+    conn: &rusqlite::Connection,
+    trim: impl FnOnce(&rusqlite::Connection) -> Result<BacklogOutcome, String>,
+) -> Result<(), String> {
+    let librarian = prune_old_librarian_inferred(conn, crate::db::commit::ms_now());
+    match trim(conn) {
+        Ok(BacklogOutcome::Trimmed(n)) if n > 0 => {
+            eprintln!(
+                "[wiki-prune] vector_removals backlog trimmed {n} pending rows (oldest first)"
+            );
+        }
+        Ok(BacklogOutcome::WarnBacklog {
+            count,
+            oldest_enqueued_at,
+            max_attempts,
+        }) => {
+            // Engine diagnostic code `vector_removals_backlog`
+            // (operation prune): the host owns the owed deletions.
+            eprintln!(
+                "[wiki-prune] vector_removals_backlog: {count} pending rows exceed the \
+                     {WARN_PENDING_LEDGER_ROWS}-row warn threshold while the external index \
+                     is in use (oldest enqueued_at = {oldest_enqueued_at:?}, \
+                     max_attempts = {max_attempts}); drain owed deletions"
+            );
+        }
+        Ok(_) => {}
+        Err(reason) => {
+            // Engine diagnostic code `vector_removals_trim_failed`:
+            // logged, never rethrown.
+            eprintln!("[wiki-prune] vector_removals_trim_failed: {reason}");
+        }
+    }
+    librarian.map(|_| ())
+}
+
 /// Run a bounded null-embedding sweep against the app's live DB connection.
 ///
 /// The sweep is the recovery path for entries whose write-time embed did not
@@ -3036,12 +3258,10 @@ async fn run_wiki_prune(
         flags.pruning = true;
     });
 
-    let result = (|| -> Result<(), String> {
+    let result = {
         let guard = db_state.0.lock().unwrap();
-        let conn = &guard.0;
-        prune_old_librarian_inferred(conn, crate::db::commit::ms_now())?;
-        Ok(())
-    })();
+        run_wiki_prune_steps(&guard.0, trim_vector_removal_backlog)
+    };
 
     update_wiki_status(&app, &status_state, |flags| {
         flags.pruning = false;
@@ -5682,7 +5902,9 @@ mod workspace_id_tests {
 mod maintenance_command_tests {
     use super::{
         heal_invalid_sources, heal_lost_librarian_inferred, prune_old_librarian_inferred,
-        run_embedding_sweep, DbState, VaultConfigState,
+        run_embedding_sweep, run_wiki_prune_steps, trim_pending_overflow,
+        trim_vector_removal_backlog, BacklogOutcome, DbState, VaultConfigState,
+        MAX_PENDING_LEDGER_ROWS, TRIM_CHUNK_ROWS, WARN_PENDING_LEDGER_ROWS,
     };
     use crate::db::connection::open_in_memory;
     use rusqlite::{params, Connection, OptionalExtension};
@@ -5820,6 +6042,344 @@ mod maintenance_command_tests {
             )
             .unwrap();
         assert_eq!(orphaned, 0, "evidence row must be deleted with its entry");
+    }
+
+    // ===== Prune-time vector-removal ledger valve (engine 9.19.0 port) =====
+    //
+    // Tests assert `BacklogOutcome` values directly — never logs. The RED
+    // pin for this battery: the cap boundary is the newest pending row just
+    // past the cap (ORDER BY seq DESC OFFSET cap), the chunk boundary is
+    // the oldest-side chunk row (ORDER BY seq ASC OFFSET chunk-1), so the
+    // OLDEST pending rows go first and the newest MAX_PENDING_LEDGER_ROWS
+    // survive (spec plan rev 2, r1 M1-M3 + owner cleanup 2a).
+
+    /// Bulk-insert `n` pending ledger rows (`confirmed_at IS NULL`) with
+    /// monotonically increasing `enqueued_at` (= insertion order) so the
+    /// oldest-first assertions are exact. `prefix` keeps `fact_id` UNIQUE
+    /// across helper calls in one connection.
+    fn insert_pending_ledger_rows_prefix(conn: &Connection, prefix: &str, n: usize) {
+        let tx = conn.unchecked_transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO llm_wiki_vector_removals (entity_id, fact_id, enqueued_at)
+                     VALUES ('ent-1', ?1, ?2)",
+                )
+                .unwrap();
+            for i in 0..n {
+                stmt.execute(params![format!("{prefix}-fact-{i}"), i as i64])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+
+    fn pending_count(conn: &Connection) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM llm_wiki_vector_removals WHERE confirmed_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn total_count(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM llm_wiki_vector_removals", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
+    fn min_pending_seq(conn: &Connection) -> i64 {
+        conn.query_row(
+            "SELECT MIN(seq) FROM llm_wiki_vector_removals WHERE confirmed_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn set_external_index_marker(conn: &Connection, value: &str) {
+        conn.execute(
+            "INSERT OR REPLACE INTO llm_wiki_meta (key, value)
+             VALUES ('external_index_in_use', ?1)",
+            params![value],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn valve_noop_when_ledger_table_absent() {
+        // Raw in-memory connection: no CT schema at all, so the
+        // `ledgerPresent()` probe finds nothing. Must be `Noop`, never an
+        // error — a pre-ledger store must not log trim failures.
+        let conn = Connection::open_in_memory().unwrap();
+        assert_eq!(
+            trim_vector_removal_backlog(&conn).unwrap(),
+            BacklogOutcome::Noop
+        );
+    }
+
+    #[test]
+    fn valve_noop_on_empty_ledger() {
+        let conn = open_in_memory().unwrap();
+        assert_eq!(
+            trim_vector_removal_backlog(&conn).unwrap(),
+            BacklogOutcome::Noop
+        );
+        assert_eq!(total_count(&conn), 0);
+    }
+
+    #[test]
+    fn valve_noop_under_cap() {
+        let conn = open_in_memory().unwrap();
+        // 6 000 pending: past the 5 000 chunk boundary, under the 10 000
+        // cap. The engine's `if (!capRow) return 0` means NO trim — the
+        // chunk probe alone must never delete (r1 M2).
+        insert_pending_ledger_rows_prefix(&conn, "undercap", 6_000);
+        assert_eq!(
+            trim_vector_removal_backlog(&conn).unwrap(),
+            BacklogOutcome::Noop
+        );
+        assert_eq!(pending_count(&conn), 6_000, "nothing deleted under the cap");
+    }
+
+    #[test]
+    fn valve_trims_overflow_at_cap() {
+        let conn = open_in_memory().unwrap();
+        // 10 500 pending → exactly the 500 OLDEST go (cap boundary DESC
+        // OFFSET 10 000 = seq 500 beats chunk boundary ASC OFFSET 4 999 =
+        // seq 5 000; cutoff = MIN = 500). The newest 10 000 survive.
+        insert_pending_ledger_rows_prefix(&conn, "cap", 10_500);
+        assert_eq!(
+            trim_vector_removal_backlog(&conn).unwrap(),
+            BacklogOutcome::Trimmed(500)
+        );
+        assert_eq!(pending_count(&conn), 10_000);
+        assert_eq!(
+            min_pending_seq(&conn),
+            501,
+            "the 500 oldest pending rows (seq 1..=500) are gone"
+        );
+        // The second call is a Noop: exactly 10 000 remain, none past the cap.
+        assert_eq!(
+            trim_vector_removal_backlog(&conn).unwrap(),
+            BacklogOutcome::Noop
+        );
+        assert_eq!(pending_count(&conn), MAX_PENDING_LEDGER_ROWS);
+    }
+
+    #[test]
+    fn valve_trims_chunk_when_far_above_cap() {
+        let conn = open_in_memory().unwrap();
+        // 16 000 pending → call 1 trims one chunk of the 5 000 oldest
+        // (cutoff = chunk boundary seq 5 000), call 2 trims the next 1 000
+        // (cutoff = cap boundary seq 6 000), call 3 is a Noop at the cap.
+        insert_pending_ledger_rows_prefix(&conn, "chunk", 16_000);
+        assert_eq!(
+            trim_vector_removal_backlog(&conn).unwrap(),
+            BacklogOutcome::Trimmed(TRIM_CHUNK_ROWS as usize)
+        );
+        assert_eq!(min_pending_seq(&conn), 5_001);
+        assert_eq!(
+            trim_vector_removal_backlog(&conn).unwrap(),
+            BacklogOutcome::Trimmed(1_000)
+        );
+        assert_eq!(min_pending_seq(&conn), 6_001);
+        assert_eq!(pending_count(&conn), MAX_PENDING_LEDGER_ROWS);
+        assert_eq!(
+            trim_vector_removal_backlog(&conn).unwrap(),
+            BacklogOutcome::Noop
+        );
+        assert_eq!(pending_count(&conn), MAX_PENDING_LEDGER_ROWS);
+    }
+
+    #[test]
+    fn valve_deletes_nothing_while_external_index_in_use() {
+        let conn = open_in_memory().unwrap();
+        set_external_index_marker(&conn, "1");
+        // Above both the warn threshold and the cap: the host owns the owed
+        // deletions, so the valve warns and deletes NOTHING. The DELETE's
+        // in-transaction NOT EXISTS guard has its own direct pin below
+        // (`trim_overflow_inner_marker_one_deletes_nothing`, C2-m1 6b) —
+        // through the valve, this branch can never reach the DELETE.
+        insert_pending_ledger_rows_prefix(&conn, "extuse", 10_501);
+        assert_eq!(
+            trim_vector_removal_backlog(&conn).unwrap(),
+            BacklogOutcome::WarnBacklog {
+                count: 10_501,
+                oldest_enqueued_at: Some(0),
+                max_attempts: 0,
+            }
+        );
+        assert_eq!(total_count(&conn), 10_501, "nothing deleted while in use");
+    }
+
+    #[test]
+    fn trim_overflow_inner_marker_one_deletes_nothing() {
+        // C2-m1 6b — the DIRECT pin on the DELETE's in-transaction
+        // `NOT EXISTS` guard: with the marker set to exactly '1', calling
+        // the extracted engine `trimPendingOverflow` port above the cap
+        // must delete 0 rows. Dropping the NOT EXISTS clause from the
+        // DELETE turns this test red; no branch-level test can.
+        let conn = open_in_memory().unwrap();
+        set_external_index_marker(&conn, "1");
+        insert_pending_ledger_rows_prefix(&conn, "innerpin", 10_501);
+        let tx = conn.unchecked_transaction().unwrap();
+        let deleted = trim_pending_overflow(&tx, MAX_PENDING_LEDGER_ROWS, TRIM_CHUNK_ROWS).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(deleted, 0, "NOT EXISTS guard must block every deletion");
+        assert_eq!(total_count(&conn), 10_501, "table unchanged");
+    }
+
+    #[test]
+    fn valve_quiet_below_warn_threshold() {
+        let conn = open_in_memory().unwrap();
+        set_external_index_marker(&conn, "1");
+        // Boundary pin (C2-n1): quiet AT 500 (the warning is strictly
+        // `>`), firing AT 501.
+        insert_pending_ledger_rows_prefix(&conn, "quiet", WARN_PENDING_LEDGER_ROWS as usize);
+        assert_eq!(
+            trim_vector_removal_backlog(&conn).unwrap(),
+            BacklogOutcome::Noop
+        );
+        assert_eq!(pending_count(&conn), 500);
+        // One more row crosses the threshold in the same fixture (different
+        // prefix: fact_id is UNIQUE).
+        insert_pending_ledger_rows_prefix(&conn, "quietx", 1);
+        match trim_vector_removal_backlog(&conn).unwrap() {
+            BacklogOutcome::WarnBacklog { count, .. } => {
+                assert_eq!(count, 501);
+            }
+            other => panic!("expected WarnBacklog at 501 pending, got {other:?}"),
+        }
+        assert_eq!(pending_count(&conn), 501, "warning deletes nothing");
+    }
+
+    #[test]
+    fn valve_marker_zero_or_absent_trims() {
+        // Only the EXACT marker value '1' blocks the trim (r1 m3).
+        let zero_conn = open_in_memory().unwrap();
+        set_external_index_marker(&zero_conn, "0");
+        insert_pending_ledger_rows_prefix(&zero_conn, "zero", 10_500);
+        assert_eq!(
+            trim_vector_removal_backlog(&zero_conn).unwrap(),
+            BacklogOutcome::Trimmed(500)
+        );
+
+        // Key entirely absent: same trim semantics (test 4's case, pinned
+        // here explicitly next to the '0' case).
+        let absent_conn = open_in_memory().unwrap();
+        insert_pending_ledger_rows_prefix(&absent_conn, "absent", 10_500);
+        assert_eq!(
+            trim_vector_removal_backlog(&absent_conn).unwrap(),
+            BacklogOutcome::Trimmed(500)
+        );
+    }
+
+    #[test]
+    fn valve_trims_only_pending() {
+        let conn = open_in_memory().unwrap();
+        insert_pending_ledger_rows_prefix(&conn, "mix", 10_500);
+        // Confirm the 200 lowest-seq rows; they must SURVIVE the trim even
+        // though their seq is below the cutoff — only pending rows go.
+        conn.execute(
+            "UPDATE llm_wiki_vector_removals SET confirmed_at = 1 WHERE seq <= 200",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            // Pending = seq 201..10500 (10 300 rows). Cap boundary
+            // (DESC OFFSET 10 000) = seq 500; chunk boundary (ASC OFFSET
+            // 4 999) = seq 5 200; cutoff = MIN = 500 → the 300 pending
+            // rows at seq 201..=500 go, the 200 confirmed rows at seq
+            // 1..=200 survive.
+            trim_vector_removal_backlog(&conn).unwrap(),
+            BacklogOutcome::Trimmed(300)
+        );
+        let confirmed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM llm_wiki_vector_removals WHERE confirmed_at IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(confirmed, 200, "confirmed rows survive the trim");
+        assert_eq!(pending_count(&conn), 10_000);
+    }
+
+    #[test]
+    fn prune_succeeds_when_trim_errors() {
+        // Owner review 2026-11-29: the failure contract as a REAL unit
+        // test. An injected trim error must be contained (logged, never
+        // rethrown) while the librarian prune still runs and the call
+        // still succeeds.
+        let conn = open_in_memory().unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let old = (now - Duration::from_secs(7 * 86400 + 60)).as_millis() as i64;
+        insert_wiki_entry_ms(
+            &conn,
+            "trim-err-old",
+            "librarian_inferred",
+            "documents/trim-err.md",
+            Some(old),
+        );
+
+        let injected = |_: &Connection| -> Result<BacklogOutcome, String> {
+            Err("injected trim failure".to_string())
+        };
+        let result = run_wiki_prune_steps(&conn, injected);
+        assert!(
+            result.is_ok(),
+            "a trim failure must NEVER fail the prune: {result:?}"
+        );
+
+        // The librarian prune still executed despite the trim error.
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM llm_wiki_entries WHERE id = 'trim-err-old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0, "the librarian prune still executed");
+    }
+
+    #[test]
+    fn valve_quiet_noop_when_in_use_with_zero_pending() {
+        // CodeRabbit PR #411 review (Minor, functional correctness): with
+        // the marker at exactly '1' and NO pending rows, MAX(attempts)
+        // aggregates to NULL — the warn branch must still return the quiet
+        // Noop, never a trim failure. Two cases: an empty ledger and a
+        // confirmed-only ledger.
+        let empty_conn = open_in_memory().unwrap();
+        set_external_index_marker(&empty_conn, "1");
+        assert_eq!(
+            trim_vector_removal_backlog(&empty_conn).unwrap(),
+            BacklogOutcome::Noop
+        );
+        assert_eq!(total_count(&empty_conn), 0);
+
+        let confirmed_conn = open_in_memory().unwrap();
+        set_external_index_marker(&confirmed_conn, "1");
+        insert_pending_ledger_rows_prefix(&confirmed_conn, "confonly", 300);
+        confirmed_conn
+            .execute(
+                "UPDATE llm_wiki_vector_removals
+                     SET confirmed_at = 1 WHERE fact_id LIKE 'confonly-%'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            trim_vector_removal_backlog(&confirmed_conn).unwrap(),
+            BacklogOutcome::Noop
+        );
+        assert_eq!(
+            pending_count(&confirmed_conn),
+            0,
+            "confirmed-only ledger stays untouched"
+        );
+        assert_eq!(total_count(&confirmed_conn), 300);
     }
 
     #[test]
