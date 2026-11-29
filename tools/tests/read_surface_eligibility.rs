@@ -423,6 +423,111 @@ fn wiki_rows_degraded_fully_pre_migration_shape_returns_rows() {
     assert_eq!(history[0]["state"], "live");
 }
 
+// ---------------------------------------------------------------------------
+// Task 6 review folds: the non-live label must mirror the core's dual probe
+// (`superseded_by` AND `superseded_at`) and only fire when supersession is
+// IN EFFECT (`superseded_at` NULL or `<= :now`).
+// ---------------------------------------------------------------------------
+
+/// Finding 1: on the half-migrated shape (`superseded_by` present,
+/// `superseded_at` absent, `valid_to` present) the core emits no superseded
+/// arm, so a row with `superseded_by` set that fails only the `valid_to` arm
+/// is `expired` per the arms — never labeled `superseded`.
+#[test]
+fn wiki_rows_history_half_migrated_shape_labels_expired_not_superseded() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE llm_wiki_entries (
+           id TEXT PRIMARY KEY, entity_id TEXT, title TEXT, body TEXT,
+           tags TEXT, confidence TEXT, updated_at INTEGER, deleted_at INTEGER,
+           superseded_by TEXT, valid_to INTEGER);
+         CREATE TABLE llm_wiki_events (id TEXT PRIMARY KEY, related_entry_id TEXT);
+         INSERT INTO llm_wiki_entries
+           (id, entity_id, title, body, tags, confidence, updated_at, deleted_at,
+            superseded_by, valid_to)
+         VALUES ('half', 'ent', 'Title half', 'Body half', '[]', 'inferred', 100,
+                 NULL, 'x', 500);",
+    )
+    .unwrap();
+    let history = wiki_rows(&conn, WikiRowsMode::History).unwrap();
+    assert_eq!(json_ids(&history), vec!["half".to_string()]);
+    assert_eq!(
+        history[0]["state"], "expired",
+        "no superseded_at column: no superseded arm, so the label must be expired, not superseded"
+    );
+}
+
+/// Finding 2: supersession that has not taken effect yet (`superseded_at`
+/// in the future) must not label the row `superseded` — a row with a future
+/// `superseded_at` and a past `valid_to` fails the arms because it is
+/// expired, and reads `expired`.
+#[test]
+fn wiki_rows_history_future_superseded_at_labels_expired_not_superseded() {
+    with_seeded_brain(|| {
+        seed_fact("future");
+        let conn = brain_db();
+        let future = curated_thoughts_tools::cmds::now_ms() + 1_000_000;
+        conn.execute(
+            "UPDATE llm_wiki_entries SET superseded_by='x', superseded_at=?1, valid_to=500
+             WHERE id='future'",
+            rusqlite::params![future],
+        )
+        .unwrap();
+        let r = wiki_row(&conn, WikiRowsMode::History, "future");
+        assert_eq!(
+            r["state"], "expired",
+            "supersession not yet in effect: must read expired, not superseded"
+        );
+    });
+}
+
+/// Drift guard for the fold states (finding 3): `state == "live"` iff the
+/// row passes the shared arms, for the half-migrated and future-`superseded_at`
+/// states the bugs live in.
+#[test]
+fn state_label_matches_shared_arms_for_fold_states() {
+    with_seeded_brain(|| {
+        seed_fact("future");
+        seed_fact("live");
+        let conn = brain_db();
+        let future = curated_thoughts_tools::cmds::now_ms() + 1_000_000;
+        conn.execute(
+            "UPDATE llm_wiki_entries SET superseded_by='x', superseded_at=?1, valid_to=500
+             WHERE id='future'",
+            rusqlite::params![future],
+        )
+        .unwrap();
+        let now = curated_thoughts_tools::cmds::now_ms();
+        let arms = tauri_app_lib::wisdom_match::entry_recall_arms(&conn).unwrap();
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT e.id FROM llm_wiki_entries e WHERE 1=1{}",
+                arms.sql
+            ))
+            .unwrap();
+        let arms_live_ids: Vec<String> = if arms.needs_now {
+            stmt.query_map(rusqlite::params![now], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        } else {
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        for r in wiki_rows(&conn, WikiRowsMode::History).unwrap() {
+            let id = r["id"].as_str().unwrap();
+            let passes = arms_live_ids.iter().any(|i| i == id);
+            let labeled_live = r["state"] == "live";
+            assert_eq!(
+                passes, labeled_live,
+                "state/arms drift on {id}: state={}",
+                r["state"]
+            );
+        }
+    });
+}
 /// Degraded half-migrated shape (`superseded_by` present, `valid_to` absent):
 /// `:now` is referenced by the arms and must be bound; rows still return.
 #[test]

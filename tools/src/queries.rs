@@ -835,7 +835,11 @@ fn sql_value_to_json(v: Option<rusqlite::types::Value>) -> serde_json::Value {
 /// byte-for-byte. Superseded wins when both temporal states apply: a row
 /// that fails the arms with `superseded_by` set reads `superseded`, else
 /// `expired` (spec §3 pin; a `superseded_by` set with `superseded_at` NULL
-/// fails the arm and counts as superseded, matching the arm text).
+/// fails the arm and counts as superseded, matching the arm text). The
+/// guard mirrors the core's dual probe (`superseded_by` AND `superseded_at`
+/// present) and fires only when supersession is IN EFFECT — `superseded_at`
+/// NULL or `<= :now`; a future `superseded_at` row that fails the arms
+/// reads `expired` (task 6 review folds).
 pub fn wiki_rows(conn: &Connection, mode: WikiRowsMode) -> Result<Vec<serde_json::Value>> {
     // Issue #378 ruling #1: shared arms (aliases `e.`), fail-closed. The
     // arms interpolate once per mode below — never copied.
@@ -847,13 +851,22 @@ pub fn wiki_rows(conn: &Connection, mode: WikiRowsMode) -> Result<Vec<serde_json
         WikiRowsMode::History => tauri_app_lib::wisdom_match::entry_not_forgotten_arm(conn)?,
     };
     let has_superseded_by = table_has_column(conn, "llm_wiki_entries", "superseded_by")?;
+    let has_superseded_at = table_has_column(conn, "llm_wiki_entries", "superseded_at")?;
     let has_valid_to = table_has_column(conn, "llm_wiki_entries", "valid_to")?;
-    let (extra_cols, superseded_guard) = match (has_superseded_by, has_valid_to) {
-        (true, true) => (
-            "e.superseded_by, e.valid_to,",
-            "e.superseded_by IS NOT NULL",
-        ),
-        (true, false) => ("e.superseded_by, NULL,", "e.superseded_by IS NOT NULL"),
+    // Task 6 review folds: the core's superseded arm is gated on BOTH
+    // `superseded_by` AND `superseded_at` (V24 adds them one ALTER at a
+    // time), so the non-live label probes the same dual shape — on a
+    // half-migrated brain the arms emit no superseded arm and the label
+    // must agree (finding 1). And the label fires only when supersession
+    // is IN EFFECT: `superseded_by` set with `superseded_at` NULL or
+    // `<= :now` (finding 2). `:now` is bound whenever the superseded arm
+    // exists, which is exactly when this guard exists.
+    let has_superseded_shape = has_superseded_by && has_superseded_at;
+    let superseded_in_effect =
+        "e.superseded_by IS NOT NULL AND (e.superseded_at IS NULL OR e.superseded_at <= :now)";
+    let (extra_cols, superseded_guard) = match (has_superseded_shape, has_valid_to) {
+        (true, true) => ("e.superseded_by, e.valid_to,", superseded_in_effect),
+        (true, false) => ("e.superseded_by, NULL,", superseded_in_effect),
         (false, true) => ("NULL, e.valid_to,", "0"),
         (false, false) => ("NULL, NULL,", "0"),
     };
