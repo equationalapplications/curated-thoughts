@@ -1,3 +1,32 @@
+## [3.22.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.21.1...v3.22.0) (2026-11-29)
+
+### Features
+
+* **cli:** wiki_rows Live/History modes + ct wiki get state labels (task 6) ([178d503](https://github.com/equationalapplications/curated-thoughts/commit/178d5036bb49c267bccfbc0d863bd2ffd7d5eac5))
+* **tools:** calibration driver adopts shared eligibility arms (task 4) ([7bb9926](https://github.com/equationalapplications/curated-thoughts/commit/7bb9926f2a2606aa485c80d0a4ce94ae3309acb6))
+* **tools:** semantic_search p95 bench harness (task 9) ([4bf242a](https://github.com/equationalapplications/curated-thoughts/commit/4bf242a517381b28ad77fe2bd0691f07887251bc))
+* **wisdom-match:** corrections chain drops forgotten facts (task 2) ([c1c4cec](https://github.com/equationalapplications/curated-thoughts/commit/c1c4cec266c3c56d7361e9949633d7d308f4ee56))
+* **wisdom-match:** temporal arms alias variant + shape guard (task 1) ([6972a45](https://github.com/equationalapplications/curated-thoughts/commit/6972a45e305790314719d544673e4a532368e055))
+
+### Bug Fixes
+
+* **cli:** task 6 review folds (superseded guard mirrors the core probe, in-effect label) ([66a9ab9](https://github.com/equationalapplications/curated-thoughts/commit/66a9ab9dda516600421d85af18314ba7f384ce4e))
+* coderabbit round-1 folds — shape-adaptive deposit gate, case-sensitive path match, forgotten-only alias arm, bench profile validation (tier-3 loop 1) ([1875a78](https://github.com/equationalapplications/curated-thoughts/commit/1875a78cf3e11e4c27b7a1a70a22e8555c720b35))
+* **graph:** task 7 review folds (word-boundary :now literal replace, wrapper comment truth) ([bacf11b](https://github.com/equationalapplications/curated-thoughts/commit/bacf11bd945a8ff4bab7ec41bb3f209b5679c18c))
+* **graph:** wiki graph + search gate temporal arms (task 7) ([f3ae963](https://github.com/equationalapplications/curated-thoughts/commit/f3ae963382b0e338f9c34da899ff6287f4fe1495))
+* **guard:** same-ident push_str continuations + needle-uniqueness assertion (task 11 fold n1) ([07b1ba8](https://github.com/equationalapplications/curated-thoughts/commit/07b1ba891c13196c80360854fcee1101d46daae4))
+* **guard:** scope allowlist arm + surface checks to the pinned statement (task 11 review M1) ([3d7c17e](https://github.com/equationalapplications/curated-thoughts/commit/3d7c17e78bca6d6b9674e56e1d2188e3cfe4af07))
+* **librarian:** synthesis candidates gate temporal arms (task 10) ([846d42e](https://github.com/equationalapplications/curated-thoughts/commit/846d42eff31ecd70b46d57b494592481e925c81c))
+* **librarian:** task 10 review fold (clock-source comment truth) + LEDGER row ([7b209d2](https://github.com/equationalapplications/curated-thoughts/commit/7b209d24dbacf8bc0a967cdd30be0bac91a1a070))
+* **mcp:** curated_get_wiki_entry hides superseded/expired, confidence ordering (task 5) ([7809494](https://github.com/equationalapplications/curated-thoughts/commit/780949420374d1d3a0e6e077ae3effb45ec06b68))
+* **queue:** confirmation queue drops forgotten facts (task 3) ([72ebf87](https://github.com/equationalapplications/curated-thoughts/commit/72ebf870ed1f6e8712dc60ac1043d84196d23bba))
+* **queue:** task 3 review folds (comment truth, conditional :now bind, re-learned fact pin) ([05e746b](https://github.com/equationalapplications/curated-thoughts/commit/05e746b5cb1d4b3294735dc08c7c966181acd106))
+* **search:** chunk surfaces gate factless deposits (task 8) ([d714319](https://github.com/equationalapplications/curated-thoughts/commit/d7143191154bd7768fd2329732b88b7667a65dc5))
+* **search:** task 8 fold (spec §6.1 live-row assertions on archived-state hidden tests) ([a6b50e1](https://github.com/equationalapplications/curated-thoughts/commit/a6b50e16a7ee1a04d616ab9558cddc3da4ec4b2f))
+* tier-4 fable folds — fail-closed gate probe, derived label split, segment rule tightened (loop 1) ([7fb7236](https://github.com/equationalapplications/curated-thoughts/commit/7fb7236007b5332c553b30b98f5b7414aa3d5168))
+* whole-branch review folds m1-m4 + n1-n2, edition-2021 fmt (lane 1 closeout) ([8bbbddb](https://github.com/equationalapplications/curated-thoughts/commit/8bbbddb4d0724944c690df9cbd249d3be539d2e4))
+* wiki_rows probes + query in one read transaction (coderabbit round-2) ([e88a5af](https://github.com/equationalapplications/curated-thoughts/commit/e88a5af06b6154b64830ffc0c5210f3ed5cf8ed7))
+
 ## [3.21.1](https://github.com/equationalapplications/curated-thoughts/compare/v3.21.0...v3.21.1) (2026-11-29)
 
 ### Bug Fixes
