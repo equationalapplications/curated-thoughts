@@ -10,8 +10,12 @@ re-check pin, warn-threshold assertions, lockstep-release check).
 
 Rev 2 — 2026-11-29. Folds the Tier-3 Opus plan-review r1 (REQUEST
 CHANGES: 3 MAJOR, 6 MINOR, 4 NIT — all ACCEPTED; spend $0.73) and the
-owner's spec cleanups. Cycle 2 review dispatched after this fold. The r1
-findings file:
+owner's spec cleanups. Cycle 2 (spend $0.55): APPROVE WITH NITS — 0
+MAJOR, 0 blockers; C2-m1/m2 and C2-n1..n4 all ADOPTED in the
+implementation (inner `trim_pending_overflow` fn + direct NOT EXISTS
+pin test; warn fields carried on the outcome; 500/501 boundary; hookless
+gate note; transaction placement stated; 9.19.0 tag verified for
+`d8185687`). Cycle CONVERGED. Findings:
 `.hermes/cache/scratch/ct-epic/ct-deps-pr411-plan-review-findings.md`.
 
 Worktree: `~/code/github/equationalapplications/ct-deps-fmt`, branch
@@ -146,6 +150,9 @@ fixture helpers — locate by symbol)
    the cap → confirmed rows survive; only pending rows at or below the
    cutoff go.
 
+   `trim_overflow_inner_marker_one_deletes_nothing` (C2-m1 6b) pins it
+   directly against the extracted inner fn.
+
 Call-site resilience (r1 m6, relabeled as a review duty, not a unit
 test): verify by reading that `run_wiki_prune` propagates the librarian
 result, runs the valve regardless of it, and never uses `?` on the valve.
@@ -153,7 +160,8 @@ result, runs the valve regardless of it, and never uses `?` on the valve.
 ### Gates (all, in order, foreground; cargo SERIAL machine-wide)
 
 1. `cargo test --manifest-path src-tauri/Cargo.toml --features test-utils
-   --lib` — baseline 1909/0; expected 1909 + 9 new = 1918/0.
+   --lib` — baseline 1909/0; expected 1909 + 10 new = 1919/0 (test 6
+   split into 6a/6b per C2-m1).
 2. `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
    --features test-utils -- -D warnings` — clean.
 3. `cargo test --manifest-path tools/Cargo.toml` — tools suites green.
