@@ -3392,6 +3392,7 @@ mod recall_deposit_gate_tests {
     #[test]
     fn recall_twin_hides_deposit_whose_facts_are_all_archived() {
         let conn = open_in_memory().expect("db");
+        seed_doc_with_chunk(&conn, "wiki/page.rs", "fn wiki_fn() {}", "ast_symbol_rust");
         let doc_id = seed_doc_with_chunk(
             &conn,
             "immutable-source-files/agents/patch.rs",
@@ -3411,6 +3412,10 @@ mod recall_deposit_gate_tests {
                 .iter()
                 .any(|p| p.contains("immutable-source-files/agents/")),
             "deposit whose only facts are archived must be hidden, got {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p == "wiki/page.rs"),
+            "ordinary document must stay visible, got {paths:?}"
         );
     }
 }

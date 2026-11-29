@@ -698,6 +698,10 @@ fn recall_chunks_hides_deposit_whose_facts_are_all_archived() {
             hits.iter().all(|h| h.doc_path != DEPOSIT_MD),
             "deposit whose only facts are archived must be hidden, got {hits:?}"
         );
+        assert!(
+            hits.iter().any(|h| h.doc_path == common::DOC_PATH),
+            "ordinary documents (live-fact rows) must stay visible, got {hits:?}"
+        );
     });
 }
 
