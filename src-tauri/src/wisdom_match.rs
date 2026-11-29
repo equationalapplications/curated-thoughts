@@ -796,6 +796,37 @@ pub(crate) fn entry_eligibility_where(t: &Temporal) -> String {
     sql
 }
 
+/// The superseded arm's clause text, aliases `e.`, binds `:now`: a row is
+/// EXCLUDED from live when supersession is in effect. Single source for
+/// BOTH the arm ([`temporal_arms_sql`]) and the tools-sidecar's non-live
+/// label guard (via [`superseded_in_effect_sql`]) — the #378 copy-drift
+/// class is closed by derivation, never a hand-typed twin.
+pub const SUPERSEDED_ARM_CLAUSE: &str = "e.superseded_by IS NULL OR e.superseded_at > :now";
+
+/// The non-live `superseded` label guard, DERIVED from the shared
+/// [`SUPERSEDED_ARM_CLAUSE`] (tier-4 fold MINOR-2): negate each disjunct —
+/// `IS NULL` → `IS NOT NULL`, `>` → `<=` — plus the documented NULL rule
+/// (a NULL `superseded_at` counts as supersession already in effect, so
+/// its disjunct gains an `IS NULL` OR-arm). Under SQL 3VL this is exactly
+/// "fails the arm ⇒ labeled superseded": a row excluded from live by the
+/// superseded arm always satisfies this guard, so the label split can
+/// never drift from the arm text.
+pub fn superseded_in_effect_sql() -> String {
+    SUPERSEDED_ARM_CLAUSE
+        .split(" OR ")
+        .map(|disjunct| {
+            if let Some(col) = disjunct.strip_suffix(" IS NULL") {
+                format!("{col} IS NOT NULL")
+            } else if let Some(col) = disjunct.strip_suffix(" > :now") {
+                format!("({col} IS NULL OR {col} <= :now)")
+            } else {
+                unreachable!("SUPERSEDED_ARM_CLAUSE disjunct shape changed: {disjunct}");
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
 /// The three temporal arms of the eligibility predicate, in order: superseded,
 /// valid_to, forgotten (via [`forgotten_entry_arm`]). Each is shape-conditional
 /// (degraded pre-migration tables drop only that arm). Shared by
@@ -804,7 +835,7 @@ pub(crate) fn entry_eligibility_where(t: &Temporal) -> String {
 pub(crate) fn temporal_arms_sql(t: &Temporal) -> String {
     let mut sql = String::new();
     if t.has_superseded_by {
-        sql.push_str(" AND (e.superseded_by IS NULL OR e.superseded_at > :now)");
+        sql.push_str(&format!(" AND ({SUPERSEDED_ARM_CLAUSE})"));
     }
     if t.has_valid_to {
         sql.push_str(" AND (e.valid_to IS NULL OR e.valid_to > :now)");
@@ -4790,15 +4821,17 @@ mod tests {
     }
 
     /// Review fold m2 (option A — migration-path proof): the
-    /// `temporal_arms_sql_for_alias` shape guard errors on a
+    /// `temporal_arms_sql_for_alias` shape guard ACCEPTS the
     /// forgotten-only shape (`forgotten_at` present, no `superseded_by` /
-    /// `valid_to`), which would make `wiki_traverse_graph` / `wiki_context`
-    /// fail hard. This test pins that such a shape CANNOT arise from the
+    /// `valid_to`; accepted since the forgotten-only alias arm fold): the
+    /// forgotten predicate is ACTIVE on that shape, so
+    /// `wiki_traverse_graph` / `wiki_context` keep excluding forgotten
+    /// rows there. Truly unknown shapes still error (fail-closed). This
+    /// test additionally pins that the accepted shapes all arise from the
     /// real migration path: a fresh brain opened through CT's actual open
     /// path (`AppDb::open_with_config`, migrate + every-open guard — the
     /// same pattern as `db::schema_guard`'s fresh-install test) always has
-    /// all three columns together, so the guard's error branch is
-    /// unreachable in production.
+    /// the columns its accepted shape requires.
     #[test]
     fn migrated_brain_always_has_all_three_temporal_columns() {
         let tmp = tempfile::tempdir().unwrap();

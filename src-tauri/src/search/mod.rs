@@ -167,20 +167,25 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 /// probe columns), the gate probes TABLE existence the same way and is
 /// included only when BOTH tables exist; on their absence the caller emits
 /// the pre-gate chunk SQL unchanged.
-pub(crate) fn deposit_lane_gate(conn: &Connection) -> String {
-    let table_exists = |name: &str| -> bool {
+///
+/// FAIL-CLOSED (tier-4 fold MINOR-1): the sqlite_master probes PROPAGATE
+/// errors — a probe failure makes this fn return `Err`, which every caller
+/// forwards, so a broken probe can no longer be read as "tables absent"
+/// (the old `.unwrap_or(false)` silently fail-OPENED, skipping the gate).
+/// The ONLY inert path is the probe succeeding with both tables absent.
+pub(crate) fn deposit_lane_gate(conn: &Connection) -> rusqlite::Result<String> {
+    let table_exists = |name: &str| -> rusqlite::Result<bool> {
         conn.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
             [name],
             |r| r.get::<_, i64>(0),
         )
         .map(|n| n > 0)
-        .unwrap_or(false)
     };
-    if !(table_exists("librarian_evidence") && table_exists("curated_proposal_sources")) {
-        return String::new();
+    if !(table_exists("librarian_evidence")? && table_exists("curated_proposal_sources")?) {
+        return Ok(String::new());
     }
-    DEPOSIT_LANE_GATE_BODY.to_string()
+    Ok(DEPOSIT_LANE_GATE_BODY.to_string())
 }
 
 const DEPOSIT_LANE_GATE_BODY: &str = "
@@ -215,14 +220,14 @@ mod deposit_gate_tests {
     fn deposit_gate_matches_safe_path() {
         assert_eq!(AGENTS_DEPOSIT_PREFIX, "immutable-source-files/agents/");
         let conn = Connection::open_in_memory().unwrap();
-        let gated = super::deposit_lane_gate(gate_db(&conn));
+        let gated = super::deposit_lane_gate(gate_db(&conn)).unwrap();
         assert!(
             gated.contains(AGENTS_DEPOSIT_PREFIX),
             "DEPOSIT_LANE_GATE must embed the safe_path deposit prefix"
         );
         let bare = Connection::open_in_memory().unwrap();
         assert!(
-            super::deposit_lane_gate(&bare).is_empty(),
+            super::deposit_lane_gate(&bare).unwrap().is_empty(),
             "legacy brain without the evidence tables must get the pre-gate SQL"
         );
     }
@@ -295,7 +300,7 @@ mod deposit_gate_tests {
             }
             let sql = format!(
                 "SELECT COUNT(*) FROM documents d WHERE d.id = :doc_id {}",
-                super::deposit_lane_gate(conn)
+                super::deposit_lane_gate(conn).unwrap()
             );
             for (i, p) in paths.iter().enumerate() {
                 // Expected: the gate keeps every non-deposit path, and keeps
@@ -346,7 +351,7 @@ pub fn semantic_search(
             <= ct_folder_age_days(d.path)
          )
          {}",
-            deposit_lane_gate(conn)
+            deposit_lane_gate(conn)?
         );
         conn.prepare(&sql)?
     };
@@ -418,7 +423,7 @@ pub fn related_chunks(
                 <= ct_folder_age_days(d.path)
              )
              {}",
-                deposit_lane_gate(conn)
+                deposit_lane_gate(conn)?
             );
             conn.prepare(&sql)?
         };
@@ -464,7 +469,7 @@ pub fn related_chunks(
             <= ct_folder_age_days(d.path)
          )
          {}",
-            deposit_lane_gate(conn)
+            deposit_lane_gate(conn)?
         );
         conn.prepare(&sql)?
     };

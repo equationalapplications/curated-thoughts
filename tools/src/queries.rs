@@ -78,7 +78,8 @@ pub const RECALL_CHUNKS_AST_FILTER: &str = " AND c.strategy LIKE 'ast%'";
 /// The recall-chunk SQL base with the shared deposit-lane gate (spec §5.8)
 /// interpolated. Single source for BOTH crates: this bridges to the app
 /// crate's `recall_chunks_sql_base`, so the gate text exists exactly once.
-pub fn recall_chunks_sql_base(conn: &rusqlite::Connection) -> String {
+/// Errors PROPAGATE (tier-4 fold MINOR-1, fail-closed gate probe).
+pub fn recall_chunks_sql_base(conn: &rusqlite::Connection) -> Result<String> {
     tauri_app_lib::tool_dispatch::recall_chunks_sql_base(conn)
 }
 
@@ -377,7 +378,7 @@ pub fn recall_chunks(
     // sidecar bin sites; this library entry point needs it too for the
     // shared-query gate to hold).
     tauri_app_lib::register_ct_functions(conn);
-    let mut sql = recall_chunks_sql_base(conn);
+    let mut sql = recall_chunks_sql_base(conn)?;
     if ast_only {
         sql.push_str(RECALL_CHUNKS_AST_FILTER);
     }
@@ -868,9 +869,13 @@ pub fn wiki_rows(conn: &Connection, mode: WikiRowsMode) -> Result<Vec<serde_json
         (false, false) => "NULL, NULL,",
     };
     let superseded_guard = if has_superseded_shape {
-        "e.superseded_by IS NOT NULL AND (e.superseded_at IS NULL OR e.superseded_at <= :now)"
+        // Tier-4 fold MINOR-2: DERIVED from the shared superseded arm
+        // clause (`SUPERSEDED_ARM_CLAUSE`, the exact text the arms
+        // interpolate) via `superseded_in_effect_sql` — never a hand-typed
+        // copy (#378 class).
+        tauri_app_lib::wisdom_match::superseded_in_effect_sql()
     } else {
-        "0"
+        "0".to_string()
     };
     let sql_uses_now = arms.needs_now || has_superseded_shape;
     let mut stmt = conn.prepare(&format!(
@@ -1884,12 +1889,14 @@ mod tests {
         // valid WHERE clause without overlap. The exact strings are part of
         // the contract with the MCP sidecar.
         let conn = gated_scratch_conn();
-        assert!(recall_chunks_sql_base(&conn).contains("WHERE d.status = 'indexed'"));
+        assert!(recall_chunks_sql_base(&conn)
+            .expect("recall base sql")
+            .contains("WHERE d.status = 'indexed'"));
         assert!(RECALL_CHUNKS_AST_FILTER.starts_with(" AND "));
         assert!(!RECALL_CHUNKS_AST_FILTER.contains("indexed"));
         let joined = format!(
             "{}{RECALL_CHUNKS_AST_FILTER}",
-            recall_chunks_sql_base(&conn)
+            recall_chunks_sql_base(&conn).expect("recall base sql")
         );
         // 4 WHEREs since Task 8: the base WHERE plus the two age-fragment
         // subqueries, plus the deposit gate's evidence-join subquery
@@ -1916,12 +1923,43 @@ mod tests {
         // arms mandatory, `outcome = 'indexed'` only. The exact text is
         // part of the verbatim-twin contract with src-tauri's copy.
         let conn = gated_scratch_conn();
-        assert!(recall_chunks_sql_base(&conn).contains("ct_folder_age_days(d.path) IS NULL"));
-        assert!(recall_chunks_sql_base(&conn).contains(
+        assert!(recall_chunks_sql_base(&conn)
+            .expect("recall base sql")
+            .contains("ct_folder_age_days(d.path) IS NULL"));
+        assert!(recall_chunks_sql_base(&conn).expect("recall base sql").contains(
             "(SELECT MIN(ir.run_at) FROM ingest_runs ir\n        WHERE ir.doc_id = c.doc_id AND ir.outcome = 'indexed') IS NULL"
         ));
-        assert!(recall_chunks_sql_base(&conn).contains("<= ct_folder_age_days(d.path)"));
-        assert!(recall_chunks_sql_base(&conn).contains("unixepoch()"));
+        assert!(recall_chunks_sql_base(&conn)
+            .expect("recall base sql")
+            .contains("<= ct_folder_age_days(d.path)"));
+        assert!(recall_chunks_sql_base(&conn)
+            .expect("recall base sql")
+            .contains("unixepoch()"));
+    }
+
+    /// Tier-4 fold MINOR-2 parity pin: the non-live label guard is the
+    /// DERIVED negation of the SHARED superseded arm clause — the same
+    /// source the arms interpolate — so the superseded/expired split can
+    /// never drift from the arm (#378 class). Pins the exact 3VL text
+    /// (including the NULL-`superseded_at` IS NULL OR-arm) against the
+    /// shared clause's disjuncts.
+    #[test]
+    fn superseded_guard_is_derived_negation_of_shared_arm_clause() {
+        use tauri_app_lib::wisdom_match::SUPERSEDED_ARM_CLAUSE;
+        let guard = tauri_app_lib::wisdom_match::superseded_in_effect_sql();
+        // Negation of each shared disjunct, joined by AND:
+        assert_eq!(
+            guard,
+            "e.superseded_by IS NOT NULL AND (e.superseded_at IS NULL OR e.superseded_at <= :now)"
+        );
+        // The guard mentions every column the shared arm clause does (same
+        // source), and binds the same `:now`.
+        for token in ["superseded_by", "superseded_at", ":now"] {
+            assert!(
+                guard.contains(token) && SUPERSEDED_ARM_CLAUSE.contains(token),
+                "guard/shared-arm token mismatch: {token}"
+            );
+        }
     }
 
     #[test]

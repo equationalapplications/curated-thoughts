@@ -61,8 +61,8 @@ fn recall_chunks_ast_only_and_resolve_symbol_case_insensitive() {
 #[test]
 fn recall_chunks_sql_base_fragment_is_identical_in_both_crates() {
     let conn = tauri_app_lib::db::connection::open_in_memory().unwrap();
-    let tools_copy = curated_thoughts_tools::queries::recall_chunks_sql_base(&conn);
-    let tauri_copy = tauri_app_lib::tool_dispatch::recall_chunks_sql_base(&conn);
+    let tools_copy = curated_thoughts_tools::queries::recall_chunks_sql_base(&conn).expect("recall base sql");
+    let tauri_copy = tauri_app_lib::tool_dispatch::recall_chunks_sql_base(&conn).expect("recall base sql");
     assert_eq!(
         tools_copy, tauri_copy,
         "the verbatim twins drifted — fix the src-tauri copy, not the test"

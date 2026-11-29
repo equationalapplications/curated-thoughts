@@ -744,7 +744,7 @@ fn recall_chunks_sql_base_carries_the_deposit_gate() {
     let conn = tauri_app_lib::db::connection::open_in_memory().unwrap();
     let sql = format!(
         "{} AND 1=0",
-        curated_thoughts_tools::queries::recall_chunks_sql_base(&conn)
+        curated_thoughts_tools::queries::recall_chunks_sql_base(&conn).expect("recall base sql")
     );
     tauri_app_lib::register_ct_functions(&conn);
     assert_eq!(conn.prepare(&sql).unwrap().parameter_count(), 0);

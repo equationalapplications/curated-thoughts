@@ -238,7 +238,7 @@ impl VaultMcpServer {
         // separate embeddings table.
         let code_sql = format!(
             "{}{RECALL_CHUNKS_AST_FILTER}",
-            recall_chunks_sql_base(&conn)
+            recall_chunks_sql_base(&conn).map_err(rmcp_internal)?
         );
         tauri_app_lib::register_ct_functions(&conn);
         let code_chunks = fetch_ranked(&conn, &code_sql, limit_code)?;
@@ -341,7 +341,7 @@ impl VaultMcpServer {
         tauri_app_lib::register_ct_functions(&conn);
         let mut sql = format!(
             "{}{RECALL_CHUNKS_AST_FILTER}",
-            recall_chunks_sql_base(&conn)
+            recall_chunks_sql_base(&conn).map_err(rmcp_internal)?
         );
 
         if let Some(ref sym) = symbol {

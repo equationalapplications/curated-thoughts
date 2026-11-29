@@ -1147,8 +1147,10 @@ mod tests {
         },
     ];
 
-    /// An arm token under the segment naming rule: any `_`-segment of the
-    /// `{placeholder}` name starts or ends with `arm`.
+    /// An arm token under the segment naming rule: some `_`-segment of the
+    /// `{placeholder}` name EXACTLY equals `arm` or `arms` (tier-4 fold
+    /// NIT-2 — prefix/suffix matching also caught `{alarm}`, `{farm}`;
+    /// exact segment equality cannot).
     fn arm_token_in(text: &str) -> Option<String> {
         let bytes = text.as_bytes();
         let mut i = 0;
@@ -1161,7 +1163,7 @@ mod tests {
                 let name = &text[i + 1..i + 1 + end];
                 if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
                     for seg in name.split('_') {
-                        if seg.starts_with("arm") || seg.ends_with("arm") {
+                        if seg == "arm" || seg == "arms" {
                             return Some(name.to_string());
                         }
                     }
@@ -1452,6 +1454,35 @@ mod tests {
              the arm or re-rule with the owner.",
             failures.join("\n  ")
         );
+    }
+
+    #[test]
+    fn qg1_segment_rule_exact_arm_arms_segments_only() {
+        // Tier-4 fold NIT-2 fixture: a placeholder is an arm token only
+        // when a `_`-segment EXACTLY equals `arm`/`arms`. `{alarm}` /
+        // `{farm}` (which end with "arm" as a whole or via prefix/suffix
+        // matching) are NOT tokens; the validated exact-segment shapes
+        // still are.
+        let not_tokens = ["{alarm}", "{farm}", "{arming}", "{disarm}", "{armada_x}"];
+        for name in not_tokens {
+            assert!(
+                arm_token_in(&format!("SELECT 1 -- {name}")).is_none(),
+                "{name} must NOT be an arm token under the exact-segment rule"
+            );
+        }
+        for name in [
+            "{arm}",
+            "{arms}",
+            "{arm_s}",
+            "{forgotten_arm}",
+            "{outer_arm}",
+            "{temporal_arms}",
+        ] {
+            assert!(
+                arm_token_in(&format!("SELECT 1 -- {name}")).is_some(),
+                "{name} must remain an arm token under the exact-segment rule"
+            );
+        }
     }
 
     #[test]

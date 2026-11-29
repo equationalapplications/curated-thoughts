@@ -392,15 +392,17 @@ const RECALL_CHUNKS_SQL_BODY: &str = "
 /// The recall-chunk SQL base with the shared deposit-lane gate (spec §5.8,
 /// Q-D5) interpolated. Single source for BOTH crates: the tools sidecar
 /// bridges to this fn, so the gate text exists exactly once.
-pub fn recall_chunks_sql_base(conn: &rusqlite::Connection) -> String {
+pub fn recall_chunks_sql_base(conn: &rusqlite::Connection) -> anyhow::Result<String> {
     // Shape-adaptive deposit gate (CodeRabbit round-1 Major fold): the gate
     // interpolates ONLY when the brain carries BOTH evidence tables; a
     // legacy read-only brain (plain open, no migration) gets the pre-gate
-    // chunk SQL unchanged. See `search::deposit_lane_gate`.
-    format!(
+    // chunk SQL unchanged. See `search::deposit_lane_gate`. Errors
+    // PROPAGATE (tier-4 fold MINOR-1): a failed gate probe is `Err`,
+    // never a silently ungated SQL base.
+    Ok(format!(
         "{RECALL_CHUNKS_SQL_BODY}{}",
-        crate::search::deposit_lane_gate(conn)
-    )
+        crate::search::deposit_lane_gate(conn)?
+    ))
 }
 
 pub(crate) const RECALL_CHUNKS_AST_FILTER: &str = " AND c.strategy LIKE 'ast%'";
@@ -728,7 +730,7 @@ pub async fn dispatch_curated_recall_context(
             crate::register_ct_functions(&conn_guard);
             format!(
                 "{}{RECALL_CHUNKS_AST_FILTER}",
-                recall_chunks_sql_base(&conn_guard)
+                recall_chunks_sql_base(&conn_guard)?
             )
         };
         let code_chunks = code_rows_to_json(fetch_ranked_chunks(
@@ -900,9 +902,9 @@ pub async fn dispatch_curated_search_code(
         let conn_guard = lock_conn(&conn)?;
         crate::register_ct_functions(&conn_guard);
         let sql = format!(
-                "{}{RECALL_CHUNKS_AST_FILTER}",
-                recall_chunks_sql_base(&conn_guard)
-            );
+            "{}{RECALL_CHUNKS_AST_FILTER}",
+            recall_chunks_sql_base(&conn_guard)?
+        );
 
         if let Some(ref sym) = p.symbol {
             let with_symbol = format!("{sql} AND c.symbol_name LIKE '%' || ?1 || '%'");
@@ -3445,11 +3447,11 @@ mod recall_deposit_gate_tests {
     }
 
     /// Run the twin recall SQL (base + AST filter) and return the doc paths.
-    fn twin_sql_paths(conn: &rusqlite::Connection) -> Vec<String> {
+    fn twin_sql_paths(conn: &rusqlite::Connection) -> anyhow::Result<Vec<String>> {
         crate::register_ct_functions(conn);
         let sql = format!(
             "{}{RECALL_CHUNKS_AST_FILTER}",
-            recall_chunks_sql_base(conn)
+            recall_chunks_sql_base(conn)?
         );
         let mut stmt = conn.prepare(&sql).expect("prepare twin sql");
         let mut rows = stmt.query([]).expect("query twin sql");
@@ -3458,7 +3460,7 @@ mod recall_deposit_gate_tests {
             let p: String = row.get(3).expect("path col");
             paths.push(p);
         }
-        paths
+        Ok(paths)
     }
 
     #[test]
@@ -3472,7 +3474,7 @@ mod recall_deposit_gate_tests {
             "ast_symbol_rust",
         );
 
-        let paths = twin_sql_paths(&conn);
+        let paths = twin_sql_paths(&conn).expect("twin sql");
         assert!(
             !paths
                 .iter()
@@ -3485,7 +3487,7 @@ mod recall_deposit_gate_tests {
         );
 
         seed_live_evidence(&conn, doc_id);
-        let paths = twin_sql_paths(&conn);
+        let paths = twin_sql_paths(&conn).expect("twin sql");
         assert!(
             paths
                 .iter()
@@ -3511,7 +3513,7 @@ mod recall_deposit_gate_tests {
         )
         .expect("archive fact");
 
-        let paths = twin_sql_paths(&conn);
+        let paths = twin_sql_paths(&conn).expect("twin sql");
         assert!(
             !paths
                 .iter()
