@@ -1190,4 +1190,18 @@ mod tests {
             "kind: outside the deposit tree must not type a fact"
         );
     }
+
+    /// (d) A BOM-prefixed, whitespace-padded kind value on a DEPOSIT path
+    /// still yields the trimmed value — pins the shared trim convention.
+    #[test]
+    fn deposit_kind_trims_bom_and_whitespace_on_deposit_path() {
+        assert_eq!(
+            super::deposit_kind_from_content(
+                "immutable-source-files/agents/agent-a/rule.md",
+                "\u{feff}---\nkind:  trap \n---\nbody"
+            ),
+            Some("trap".to_string()),
+            "BOM and surrounding whitespace must be trimmed from the kind value"
+        );
+    }
 }
