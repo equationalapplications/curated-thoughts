@@ -740,6 +740,7 @@ fn build_system_prompt(
     edge_vocabulary_by_target: &BTreeMap<String, Vec<String>>,
     node_vocabulary: &[&str],
     areas_by_hub: &AreasVocab,
+    guidance: Option<&str>,
 ) -> String {
     let mut prompt = String::from(match mode {
         SynthesisMode::Summarize => SYNTHESIS_SYSTEM_PROMPT_BASE_SUMMARIZE,
@@ -805,6 +806,19 @@ fn build_system_prompt(
         for (hub, names) in areas_by_hub {
             prompt.push_str(&format!("\nFor {hub}: areas = {}.", names.join(", ")));
         }
+    }
+    // Task 6 (spec §C, Q1): brain guidance, Synthesize mode ONLY. Summarize
+    // never receives the section, even when guidance is present. The text is
+    // emitted VERBATIM (no `{{...}}` expansion, no truncation — the cap was
+    // enforced at resolution in the ingest policy); the empty-after-trim gate
+    // only decides presence, it does not alter the bytes.
+    if matches!(mode, SynthesisMode::Synthesize)
+        && guidance.is_some_and(|g| !g.trim().is_empty())
+    {
+        prompt.push_str(&format!(
+            "\n\n--- Brain guidance ---\n{}\n--- End brain guidance ---",
+            guidance.unwrap_or_default()
+        ));
     }
     prompt
 }
@@ -1719,7 +1733,24 @@ pub(crate) fn run_synthesis_areas_with_completer(
     } else {
         BTreeMap::new()
     };
-    let system = build_system_prompt(mode, &vocab, &vocab_by_target, &node_vocab, &areas_by_hub);
+    // Task 6 (spec §C): resolve the Librarian guidance ONCE per document via
+    // the Task 5 policy route — the same cached `IngestPolicy` the tier gate
+    // uses, so the configured vault root makes absolute `source_path` values
+    // resolve. No guidance (empty-after-trim, tie refusal, cap refusal, no
+    // config) degrades to today's prompt, byte-identical.
+    let guidance_resolution = crate::config::ingest_policy_for_db(conn.path())
+        .guidance_for(source_path, vault_root);
+    for d in &guidance_resolution.diagnostics {
+        eprintln!("[librarian] guidance resolution for {source_path}: {} {}", d.code, d.message);
+    }
+    let system = build_system_prompt(
+        mode,
+        &vocab,
+        &vocab_by_target,
+        &node_vocab,
+        &areas_by_hub,
+        guidance_resolution.guidance.as_deref(),
+    );
     let user = format!("Document to analyze:\n\n{truncated}");
 
     let raw = match call_llm_with_retry(completer, &system, &user) {
@@ -3869,6 +3900,7 @@ mod tests {
             &BTreeMap::new(),
             &[],
             &BTreeMap::new(),
+            None,
         );
         assert!(
             prompt.contains("depends_on") && prompt.contains("owned_by"),
@@ -3882,7 +3914,7 @@ mod tests {
 
     #[test]
     fn system_prompt_without_vocabulary_is_unchanged_shape() {
-        let prompt = build_system_prompt(SynthesisMode::Synthesize, &[], &BTreeMap::new(), &[], &BTreeMap::new());
+        let prompt = build_system_prompt(SynthesisMode::Synthesize, &[], &BTreeMap::new(), &[], &BTreeMap::new(), None);
         assert!(
             !prompt.contains("ONLY the following edge_type"),
             "an empty vocabulary must not emit a closed-vocabulary clause"
@@ -5126,6 +5158,7 @@ mod tests {
             &BTreeMap::new(),
             &[],
             &areas_by_hub,
+            None,
         );
         assert!(
             prompt.to_lowercase().contains("only through the fact"),
@@ -5136,6 +5169,151 @@ mod tests {
                 .to_lowercase()
                 .contains("attaches through the thing it concerns"),
             "§11.1 attach sentence missing:\n{prompt}"
+        );
+    }
+
+    /// Task 6 (spec §C, test-plan 7): the marked brain-guidance section
+    /// appears EXACTLY once, AFTER the vocabulary/areas clauses, in
+    /// Synthesize mode only.
+    #[test]
+    fn brain_guidance_section_appears_once_after_vocabulary_clauses() {
+        let areas_by_hub: AreasVocab =
+            [("ent-hub".to_string(), vec!["deploy".to_string()])].into_iter().collect();
+        let prompt = build_system_prompt(
+            SynthesisMode::Synthesize,
+            &["depends_on", "owned_by"],
+            &BTreeMap::new(),
+            &["rule"],
+            &areas_by_hub,
+            Some("Answer like a curator."),
+        );
+        assert_eq!(prompt.matches("--- Brain guidance ---").count(), 1,
+            "section open marker must appear exactly once:\n{prompt}");
+        assert_eq!(prompt.matches("--- End brain guidance ---").count(), 1,
+            "section close marker must appear exactly once:\n{prompt}");
+        assert!(
+            prompt.contains("Use ONLY the following edge_type values")
+                && prompt.contains("exactly as written: rule")
+                && prompt.contains("For ent-hub: areas = deploy."),
+            "vocabulary and areas clauses must still be present:\n{prompt}"
+        );
+        let vocab_idx = prompt.find("Use ONLY the following edge_type values").unwrap();
+        let areas_idx = prompt.find("For ent-hub: areas = deploy.").unwrap();
+        let open_idx = prompt.find("--- Brain guidance ---").unwrap();
+        assert!(
+            vocab_idx < open_idx && areas_idx < open_idx,
+            "the guidance section must come after the vocabulary and areas clauses"
+        );
+        assert!(
+            prompt.strip_suffix("--- End brain guidance ---").is_some(),
+            "the section must be the last thing in the prompt:\n{prompt}"
+        );
+    }
+
+    /// Q1: Summarize NEVER receives the section, even with guidance present.
+    #[test]
+    fn summarize_mode_never_receives_brain_guidance() {
+        for empty in [None, Some(""), Some("   ")] {
+            let prompt = build_system_prompt(
+                SynthesisMode::Summarize,
+                &[],
+                &BTreeMap::new(),
+                &[],
+                &BTreeMap::new(),
+                empty,
+            );
+            assert!(
+                !prompt.contains("Brain guidance"),
+                "Summarize must never carry the section (guidance {empty:?}):\n{prompt}"
+            );
+        }
+    }
+
+    /// test-plan 7: `{{...}}` passes through verbatim — no placeholder
+    /// expansion, no formatting.
+    #[test]
+    fn brain_guidance_passes_through_verbatim_placeholders() {
+        let guidance = "Watch for {{project}} traps; keep {{area}} untouched.";
+        let prompt = build_system_prompt(
+            SynthesisMode::Synthesize,
+            &[],
+            &BTreeMap::new(),
+            &[],
+            &BTreeMap::new(),
+            Some(guidance),
+        );
+        assert!(
+            prompt.contains(guidance),
+            "guidance bytes must appear verbatim:\n{prompt}"
+        );
+    }
+
+    /// test-plan 5: with None (or empty-after-trim) guidance the prompt is
+    /// byte-identical to the pre-change function — pinned against Task 4's
+    /// frozen golden + the two rule lines (never regenerated).
+    #[test]
+    fn brain_guidance_none_is_byte_identical_to_pre_change_prompt() {
+        let args = (
+            SynthesisMode::Synthesize,
+            Vec::<&str>::new(),
+            BTreeMap::<String, Vec<String>>::new(),
+            Vec::<&str>::new(),
+            BTreeMap::<String, Vec<String>>::new(),
+        );
+        for guidance in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                build_system_prompt(args.0, &args.1, &args.2, &args.3, &args.4, guidance),
+                format!("{}{}", GOLDEN_PRE_RULE_SYNTHESIZE, rule_suffix()),
+                "no-guidance SYNTHESIZE prompt must be byte-identical (guidance {guidance:?})"
+            );
+            assert_eq!(
+                build_system_prompt(SynthesisMode::Summarize, &args.1, &args.2, &args.3, &args.4, guidance),
+                format!("{}{}", GOLDEN_PRE_RULE_SUMMARIZE, rule_suffix()),
+                "no-guidance SUMMARIZE prompt must be byte-identical (guidance {guidance:?})"
+            );
+        }
+    }
+
+    /// test-plan 7's last clause: the guidance text must NEVER enter the
+    /// grounding/evidence corpus — it lives only inside the marked section
+    /// of the system prompt; the assembled chunk context is untouched.
+    #[test]
+    fn brain_guidance_never_enters_the_grounding_corpus() {
+        let conn = open_in_memory().unwrap();
+        let (_doc_id, chunk_id) = seed_doc_and_chunk(
+            &conn,
+            "/vault/documents/note.md",
+            "Alpha project details here",
+        );
+        let chunks = vec![ChunkRow {
+            id: chunk_id,
+            entity_id: "tier_working::abc".into(),
+            text: "Alpha project details here".into(),
+            symbol_name: None,
+            start_line: 1,
+            end_line: 3,
+            tier: "user_doc".into(),
+            path: "/vault/documents/note.md".into(),
+        }];
+        let numbered = load_numbered_chunks(&conn, &chunks).unwrap();
+        let corpus = assemble_numbered_context(&chunks, &numbered);
+        let guidance = "CORPUSCANARY guidance text";
+        let system = build_system_prompt(
+            SynthesisMode::Synthesize,
+            &[],
+            &BTreeMap::new(),
+            &[],
+            &BTreeMap::new(),
+            Some(guidance),
+        );
+        assert_eq!(
+            system.matches(guidance).count(),
+            1,
+            "guidance may appear exactly once (inside the marked section):\n{system}"
+        );
+        assert!(
+            !corpus.contains(guidance),
+            "the grounding corpus must never carry the guidance text:\n{corpus}"
         );
     }
 
