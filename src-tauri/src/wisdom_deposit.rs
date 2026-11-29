@@ -198,10 +198,9 @@ fn render_deposit_file(
     // Frontmatter rides FIRST (D4): the deposit file itself is the
     // authoritative carrier, downstream copies inherit it. NO attribution,
     // NO hub and NO kind → no frontmatter at all, byte-identical to the
-    // pre-attribution
-    // render (pinned by test). When present, the kind line comes FIRST,
-    // attribution lines next and
-    // `hub:` is LAST in the ONE leading block (§6.8.4: both Librarian legs
+    // pre-attribution render (pinned by test). When present, the kind line
+    // comes FIRST, attribution lines next and `hub:` is LAST in the ONE
+    // leading block (§6.8.4: both Librarian legs
     // read the hub through the file). The speaker is line-flattened so a
     // newline cannot forge frontmatter lines; `source` is regex-validated at
     // argument validation; the hub id is the resolver's survivor output.
@@ -2688,6 +2687,30 @@ mod tests {
         );
     }
 
+    /// kind + attribution + hub together: kind FIRST, attribution next,
+    /// hub LAST, ONE leading block (§6.8.4).
+    #[test]
+    fn kind_attribution_hub_golden_ordering() {
+        let a = DepositAttribution {
+            speaker: "kurt".into(),
+            kind: AttributionKind::RestatedAtDirection,
+            source: "discord:123".into(),
+        };
+        let md = render_deposit_file(
+            "Test title",
+            "Beta is written in Rust.",
+            &[],
+            Some(&a),
+            Some("hub-a"),
+            Some("rule"),
+        );
+        assert_eq!(
+            md,
+            "---\nkind: rule\nattributed_speaker: kurt\nattribution_kind: restated_at_direction\nattribution_source: discord:123\nhub: hub-a\n---\n# Test title\n\nBeta is written in Rust.\n",
+            "kind first, attribution next, hub LAST in one leading block"
+        );
+    }
+
     // ------------------------------------------------------------------
     // Task 1 (deposit-kind-guidance spec §A): deposit carries `kind`.
     // ------------------------------------------------------------------
@@ -2735,7 +2758,11 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert!(err.to_string().contains("kind"), "got: {err}");
+            assert!(
+                err.to_string().contains("invalid kind")
+                    && err.to_string().contains("book"),
+                "got: {err}"
+            );
             let refused_path = dir.join("immutable-source-files/agents/bad-kind.md");
             assert!(
                 !refused_path.exists(),
