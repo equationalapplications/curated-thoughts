@@ -577,7 +577,7 @@ fn load_candidate_entities(
     // (`?N` via params_from_iter), so a named `:now` here would hit the
     // named-param index trap (Task 5 lesson). The sanctioned literal-now form
     // `arms_with_now_literal` folds the clock once instead — the same uniform
-    // treatment as TraversalGate and the recall query — leaving the
+    // treatment as TraversalGate — leaving the
     // positional binds unchanged. Clock source: `wisdom_deposit::now_ms()`.
     let now_ms = crate::wisdom_deposit::now_ms();
     let temporal_arms = crate::wisdom_match::arms_with_now_literal(
