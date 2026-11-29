@@ -244,7 +244,7 @@ The guard must fail when a production SQL literal reads `llm_wiki_entries` with 
 
 A timing check: `semantic_search` p95 on a scratch brain with 10,000 facts and many chunks must not regress beyond the threshold the owner sets in Q-D7. The run uses real embeddings on a scratch brain, never the live brain.
 
-**Measured (Task 9, 2026-11-29).** Harness `tools/src/bin/semantic_search_bench.rs` (`4bf242a5`); one shared scratch brain (2,000 docs / 500 deposit-lane / 20,000 chunks × 2560-dim qwen3-embedding-4b via OpenRouter, 500 facts, live evidence join populated); fresh-process runs, 3 discarded warmups + 40 rounds, i5-3320M. BEFORE `9fd72467` p95 342.562 ms; AFTER `4bf242a5` p95 399.417 ms. Verdict and waiver: section 8, Q-D7 ruling.
+**Measured (Task 9, 2026-11-29).** Harness `tools/src/bin/semantic_search_bench.rs` (`4bf242a5`); one shared scratch brain (2,000 docs / 500 deposit-lane / 20,000 chunks × 2560-dim qwen3-embedding-4b via OpenRouter, 500 facts, live evidence join populated); fresh-process runs, 3 discarded warmups + 40 rounds, i5-3320M. BEFORE `9fd72467` p95 342.562 ms; AFTER `4bf242a5` p95 399.417 ms. Verdict and waiver: section 8, Q-D7 ruling. Reviewer precision note (Task 9 review, APPROVE-WITH-FOLDS): median ratio 1.109x (370.337/333.850); the p95 tail is driven by 3 AFTER outliers; floor-to-floor bulk shift ~36 ms — the two round distributions do not overlap, so the systemic gate shift is real while the recorded 1.166x p95 ratio stays conservative.
 
 ## 7. INTENT alignment
 
