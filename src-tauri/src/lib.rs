@@ -3018,8 +3018,7 @@ fn trim_vector_removal_backlog(conn: &rusqlite::Connection) -> Result<BacklogOut
     // above runs outside the transaction; the marker read, both boundary
     // probes, and the DELETE all share this one transaction — stricter than
     // the engine, which reads the marker outside its trim transaction.
-    let deleted =
-        trim_pending_overflow(&tx, MAX_PENDING_LEDGER_ROWS, TRIM_CHUNK_ROWS)?;
+    let deleted = trim_pending_overflow(&tx, MAX_PENDING_LEDGER_ROWS, TRIM_CHUNK_ROWS)?;
     tx.commit().map_err(|e| e.to_string())?;
     match deleted {
         0 => Ok(BacklogOutcome::Noop),
@@ -6078,11 +6077,9 @@ mod maintenance_command_tests {
     }
 
     fn total_count(conn: &Connection) -> i64 {
-        conn.query_row(
-            "SELECT COUNT(*) FROM llm_wiki_vector_removals",
-            [],
-            |r| r.get(0),
-        )
+        conn.query_row("SELECT COUNT(*) FROM llm_wiki_vector_removals", [], |r| {
+            r.get(0)
+        })
         .unwrap()
     }
 
@@ -6222,8 +6219,7 @@ mod maintenance_command_tests {
         set_external_index_marker(&conn, "1");
         insert_pending_ledger_rows_prefix(&conn, "innerpin", 10_501);
         let tx = conn.unchecked_transaction().unwrap();
-        let deleted =
-            trim_pending_overflow(&tx, MAX_PENDING_LEDGER_ROWS, TRIM_CHUNK_ROWS).unwrap();
+        let deleted = trim_pending_overflow(&tx, MAX_PENDING_LEDGER_ROWS, TRIM_CHUNK_ROWS).unwrap();
         tx.commit().unwrap();
         assert_eq!(deleted, 0, "NOT EXISTS guard must block every deletion");
         assert_eq!(total_count(&conn), 10_501, "table unchanged");
