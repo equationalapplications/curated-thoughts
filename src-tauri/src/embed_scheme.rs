@@ -15,8 +15,8 @@
 //! query embedded under another (Task 2/3 wire the filters; this module owns
 //! the vocabulary and the byte-exact instruction).
 
-use anyhow::{anyhow, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use anyhow::{Result, anyhow};
+use rusqlite::{Connection, OptionalExtension, params};
 
 /// The E5/MTEB query instruction, byte-exact as the spec pins it. `\n` is a
 /// real newline, there is NO space after `Query:`, and application is direct
@@ -1050,25 +1050,101 @@ mod tests {
     }
 
     const READ_SURFACE_PINS: &[Pin] = &[
-        Pin { file: "db/connections.rs", needle: "SELECT e.id, e.name, e.entity_type FROM live_entities e", fn_hint: "get_entity_connections" },
-        Pin { file: "db/entities.rs", needle: "SELECT e.entity_id, COUNT(*) FROM llm_wiki_entries e WHERE e.deleted_at IS NULL", fn_hint: "batched_cluster_counts" },
-        Pin { file: "db/entities.rs", needle: "SELECT id, title, body, tags, confidence, source_type", fn_hint: "load_facts" },
-        Pin { file: "librarian/synthesis.rs", needle: "SELECT e.id, e.body FROM llm_wiki_entries e WHERE e.entity_id IN", fn_hint: "load_candidate_entities" },
-        Pin { file: "tool_dispatch.rs", needle: "SELECT e.id, e.entity_id, e.title, e.body, e.source_ref, e.confidence, e.source_type, e.okf_verified", fn_hint: "rank_wiki_entries_at" },
-        Pin { file: "tool_dispatch.rs", needle: "e.entity_id = ?1 OR e.id = ?1", fn_hint: "dispatch_curated_get_wiki_entry_at" },
-        Pin { file: "tool_dispatch.rs", needle: "e.tags LIKE '%' || ?1 || '%'", fn_hint: "dispatch_curated_get_wiki_entry_at" },
-        Pin { file: "wiki_graph.rs", needle: "SELECT e.id, e.entity_id, e.title, e.embedding_blob", fn_hint: "wiki_search_in_scheme_at" },
-        Pin { file: "wiki_graph.rs", needle: "SELECT e.id, e.title, e.entity_id FROM llm_wiki_entries e WHERE e.id = ?1", fn_hint: "load_live_entry" },
-        Pin { file: "wiki_graph.rs", needle: "e.edge_type, t.id, t.title", fn_hint: "fetch_outbound_neighbors" },
-        Pin { file: "wiki_graph.rs", needle: "e.edge_type, s.id, s.title", fn_hint: "fetch_inbound_neighbors" },
-        Pin { file: "wiki_graph.rs", needle: "SELECT 1 FROM llm_wiki_entries e WHERE e.id = ?1", fn_hint: "live_entry_exists" },
-        Pin { file: "wisdom_brief.rs", needle: "SELECT e.id, e.entity_id, e.title, e.body, e.source_ref, e.confidence, {st}", fn_hint: "build_brief_in" },
-        Pin { file: "wisdom_brief.rs", needle: "SELECT e.id, e.title, e.body, e.area FROM llm_wiki_entries", fn_hint: "build_brief_in" },
-        Pin { file: "wisdom_match.rs", needle: "SELECT e.title, e.body, e.source_type, {kind_col}", fn_hint: "load_item" },
-        Pin { file: "tools/queries.rs", needle: "SELECT e.id, e.entity_id, e.title, e.body, e.source_ref, e.confidence, e.updated_at, {source_type}", fn_hint: "rank_wiki_entries_at" },
-        Pin { file: "tools/queries.rs", needle: "e.deleted_at IS NULL AND e.entity_id = ?1", fn_hint: "wiki_entry_sql_at" },
-        Pin { file: "tools/queries.rs", needle: "e.tags LIKE '%' || ?1 || '%'", fn_hint: "wiki_entry_sql_at" },
-        Pin { file: "tools/queries.rs", needle: "SELECT e.id, e.entity_id, e.title, e.body, e.confidence, e.updated_at, {extra_cols}", fn_hint: "wiki_rows" },
+        Pin {
+            file: "db/connections.rs",
+            needle: "SELECT e.id, e.name, e.entity_type FROM live_entities e",
+            fn_hint: "get_entity_connections",
+        },
+        Pin {
+            file: "db/entities.rs",
+            needle: "SELECT e.entity_id, COUNT(*) FROM llm_wiki_entries e WHERE e.deleted_at IS NULL",
+            fn_hint: "batched_cluster_counts",
+        },
+        Pin {
+            file: "db/entities.rs",
+            needle: "SELECT id, title, body, tags, confidence, source_type",
+            fn_hint: "load_facts",
+        },
+        Pin {
+            file: "librarian/synthesis.rs",
+            needle: "SELECT e.id, e.body FROM llm_wiki_entries e WHERE e.entity_id IN",
+            fn_hint: "load_candidate_entities",
+        },
+        Pin {
+            file: "tool_dispatch.rs",
+            needle: "SELECT e.id, e.entity_id, e.title, e.body, e.source_ref, e.confidence, e.source_type, e.okf_verified",
+            fn_hint: "rank_wiki_entries_at",
+        },
+        Pin {
+            file: "tool_dispatch.rs",
+            needle: "e.entity_id = ?1 OR e.id = ?1",
+            fn_hint: "dispatch_curated_get_wiki_entry_at",
+        },
+        Pin {
+            file: "tool_dispatch.rs",
+            needle: "e.tags LIKE '%' || ?1 || '%'",
+            fn_hint: "dispatch_curated_get_wiki_entry_at",
+        },
+        Pin {
+            file: "wiki_graph.rs",
+            needle: "SELECT e.id, e.entity_id, e.title, e.embedding_blob",
+            fn_hint: "wiki_search_in_scheme_at",
+        },
+        Pin {
+            file: "wiki_graph.rs",
+            needle: "SELECT e.id, e.title, e.entity_id FROM llm_wiki_entries e WHERE e.id = ?1",
+            fn_hint: "load_live_entry",
+        },
+        Pin {
+            file: "wiki_graph.rs",
+            needle: "e.edge_type, t.id, t.title",
+            fn_hint: "fetch_outbound_neighbors",
+        },
+        Pin {
+            file: "wiki_graph.rs",
+            needle: "e.edge_type, s.id, s.title",
+            fn_hint: "fetch_inbound_neighbors",
+        },
+        Pin {
+            file: "wiki_graph.rs",
+            needle: "SELECT 1 FROM llm_wiki_entries e WHERE e.id = ?1",
+            fn_hint: "live_entry_exists",
+        },
+        Pin {
+            file: "wisdom_brief.rs",
+            needle: "SELECT e.id, e.entity_id, e.title, e.body, e.source_ref, e.confidence, {st}",
+            fn_hint: "build_brief_in",
+        },
+        Pin {
+            file: "wisdom_brief.rs",
+            needle: "SELECT e.id, e.title, e.body, e.area FROM llm_wiki_entries",
+            fn_hint: "build_brief_in",
+        },
+        Pin {
+            file: "wisdom_match.rs",
+            needle: "SELECT e.title, e.body, e.source_type, {kind_col}",
+            fn_hint: "load_item",
+        },
+        Pin {
+            file: "tools/queries.rs",
+            needle: "SELECT e.id, e.entity_id, e.title, e.body, e.source_ref, e.confidence, e.updated_at, {source_type}",
+            fn_hint: "rank_wiki_entries_at",
+        },
+        Pin {
+            file: "tools/queries.rs",
+            needle: "e.deleted_at IS NULL AND e.entity_id = ?1",
+            fn_hint: "wiki_entry_sql_at",
+        },
+        Pin {
+            file: "tools/queries.rs",
+            needle: "e.tags LIKE '%' || ?1 || '%'",
+            fn_hint: "wiki_entry_sql_at",
+        },
+        Pin {
+            file: "tools/queries.rs",
+            needle: "SELECT e.id, e.entity_id, e.title, e.body, e.confidence, e.updated_at, {extra_cols}",
+            fn_hint: "wiki_rows",
+        },
     ];
 
     /// An arm token under the segment naming rule: any `_`-segment of the
@@ -1165,6 +1241,70 @@ mod tests {
         out
     }
 
+    /// The receiver ident of a `push_str(` call on this line, if any:
+    /// `sql.push_str(...)` → `Some("sql")`.
+    fn push_str_ident(line: &str) -> Option<String> {
+        let idx = line.find(".push_str(")?;
+        let name: String = line[..idx]
+            .chars()
+            .rev()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if name.is_empty() { None } else { Some(name) }
+    }
+
+    /// The builder ident of the statement whose anchor literal starts on
+    /// `anchor_line`: the receiver of an `<ident>.push_str(` call on or up to
+    /// 3 lines above the anchor, else the `let <ident>` binding the anchor
+    /// is an argument of (also up to 3 lines above).
+    fn statement_ident(src_lines: &[&str], anchor_line: usize) -> Option<String> {
+        let start = anchor_line.saturating_sub(3).max(1);
+        let window = &src_lines[start - 1..anchor_line.min(src_lines.len())];
+        window
+            .iter()
+            .rev()
+            .find_map(|l| push_str_ident(l))
+            .or_else(|| {
+                window.iter().rev().find_map(|l| {
+                    let t = l.trim_start();
+                    let rest = t.strip_prefix("let ")?;
+                    let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    if name.is_empty() { None } else { Some(name) }
+                })
+            })
+    }
+
+    /// Fold n1 companion check: a pin's needle must match EXACTLY ONE
+    /// literal in its file (the guard anchors on the FIRST match, so a
+    /// second literal sharing the needle would go unguarded silently).
+    fn needle_uniqueness_failures(files: &[(String, String)]) -> Vec<String> {
+        let mut failures = Vec::new();
+        for pin in READ_SURFACE_PINS {
+            let Some((_, content)) = files.iter().find(|(rel, _)| rel == pin.file) else {
+                continue; // FILE MISSING is already reported by the main guard
+            };
+            let test_line = test_module_line(content);
+            let hits = string_literals(content)
+                .into_iter()
+                .filter(|l| l.line < test_line && l.text.contains(pin.needle))
+                .count();
+            if hits > 1 {
+                failures.push(format!(
+                    "{} ({}): needle matches {} literals — AMBIGUOUS ANCHOR (the guard checks only the first); rename one literal or re-needle the pin",
+                    pin.file, pin.fn_hint, hits
+                ));
+            }
+        }
+        failures
+    }
+
     /// Run the allowlist guard over `(rel path, source)` pairs. Returns one
     /// failure line per pin that disappeared or lost its arm token.
     /// NOTE: this read-surface guard lives in `embed_scheme.rs` only to
@@ -1211,6 +1351,13 @@ mod tests {
             // below; every SQL statement in this crate is otherwise a
             // single literal (see `string_literals`).
             let src_lines: Vec<&str> = content.lines().collect();
+            // The statement's builder ident: `<ident>` if the anchor sits in
+            // (or just under) a `let <ident> =` binding or an `<ident>.push_str(`
+            // call. Continuations are credited only when they are arguments of
+            // a `push_str` on THAT ident (fold n1 — the old text-based check
+            // credited any literal near any `push_str(`, even one writing a
+            // different buffer).
+            let stmt_ident = statement_ident(&src_lines, anchor.line);
             let mut window_lits = vec![anchor.clone()];
             for lit in lits
                 .iter()
@@ -1218,12 +1365,23 @@ mod tests {
                 .skip(1)
                 .take_while(|l| l.line <= e)
             {
-                // A continuation literal sits inside (or within a few lines
-                // of) a `push_str(` call for this same statement.
+                // A continuation literal is an argument of the NEAREST
+                // `<ident>.push_str(` call at or above its own line (within
+                // 3 lines). The anchor's own line is EXCLUDED from the
+                // look-back so a decoy literal that merely follows the
+                // anchor's call (an `eprintln!`, another buffer's
+                // `push_str`) is not credited with the anchor's ident.
                 let start = lit.line.saturating_sub(3).max(1);
-                let is_push_str_cont = src_lines[start - 1..lit.line.min(src_lines.len())]
+                let nearest = src_lines[start - 1..lit.line.min(src_lines.len())]
                     .iter()
-                    .any(|l| l.contains("push_str("));
+                    .enumerate()
+                    .rev()
+                    .filter(|(i, _)| start + i != anchor.line)
+                    .find_map(|(_, l)| push_str_ident(l));
+                let is_push_str_cont = matches!(
+                    (&stmt_ident, &nearest),
+                    (Some(stmt), Some(recv)) if stmt == recv
+                );
                 if !is_push_str_cont {
                     break;
                 }
@@ -1265,7 +1423,11 @@ mod tests {
     #[test]
     fn qg1_allowlist_every_pinned_read_surface_statement_is_found_and_armed() {
         let files = both_crates_sources();
-        let failures = allowlist_guard_failures(&files);
+        let mut failures = allowlist_guard_failures(&files);
+        // Fold n1: an ambiguous needle silently leaves the second matching
+        // statement unguarded (the anchor is the first literal with the
+        // needle). Every pin must match exactly one literal per file.
+        failures.extend(needle_uniqueness_failures(&files));
         assert!(
             failures.is_empty(),
             "Q-G1 allowlist guard tripped at:\n  {}\n\
@@ -1336,7 +1498,8 @@ mod tests {
         let arm_loss = failures.iter().find(|f| f.contains("LOST ITS ARM TOKEN"));
         assert!(
             arm_loss.is_some_and(|f| {
-                f.contains("dispatch_curated_get_wiki_entry_at") && f.contains(&format!("at line {b_line}"))
+                f.contains("dispatch_curated_get_wiki_entry_at")
+                    && f.contains(&format!("at line {b_line}"))
             }),
             "guard did not catch the ONE statement that lost its arm (sibling arm and decoy placeholder must not satisfy it): {failures:?}"
         );
@@ -1378,6 +1541,100 @@ mod tests {
                 f.contains("wiki_entry_sql_at") && f.contains(&format!("at line {b_line}"))
             }),
             "guard did not catch the statement that lost deleted_at IS NULL (sibling predicate must not satisfy it): {failures:?}"
+        );
+    }
+
+    #[test]
+    fn qg1_guard_ignores_decoy_placeholders_after_a_push_str_anchor() {
+        // RED-honesty fixture (fold n1, test-local only): the anchor is
+        // built with `sql.push_str(...)` and carries NO arm token. Right
+        // after it sit TWO decoys carrying `{forgotten_arm}` — an
+        // `eprintln!` and a push_str on a DIFFERENT buffer (`log`). The old
+        // text-based continuation check credited either; the guard must
+        // report the statement as having LOST ITS ARM TOKEN.
+        let fixture = r#"
+            fn rank_wiki_entries_at() -> String {
+                let mut sql = String::new();
+                sql.push_str("SELECT e.id, e.entity_id, e.title, e.body, e.source_ref, e.confidence, e.source_type, e.okf_verified FROM llm_wiki_entries e WHERE e.deleted_at IS NULL");
+                let mut log = String::new();
+                log.push_str("arm sweep: {forgotten_arm}");
+                eprintln!("{log}");
+                sql
+            }
+        "#;
+        let files = vec![("tool_dispatch.rs".to_string(), fixture.to_string())];
+        let failures = allowlist_guard_failures(&files);
+        assert!(
+            failures
+                .iter()
+                .any(|f| f.contains("LOST ITS ARM TOKEN") && f.contains("rank_wiki_entries_at")),
+            "guard was satisfied by a decoy {{forgotten_arm}} on a different buffer/format call: {failures:?}"
+        );
+    }
+
+    #[test]
+    fn qg1_guard_credits_a_genuine_same_ident_push_str_continuation() {
+        // RED-honesty teeth (fold n1, test-local only): the anchor literal
+        // has no arm, but its OWN continuation on the SAME `sql` buffer
+        // genuinely carries `{forgotten_arm}` — while a decoy push_str on a
+        // different buffer (`log`) sits in between. The guard must credit
+        // the same-ident continuation (no arm-loss failure for this fn).
+        let fixture = r#"
+            fn rank_wiki_entries_at() -> String {
+                let mut sql = String::new();
+                sql.push_str("SELECT e.id, e.entity_id, e.title, e.body, e.source_ref, e.confidence, e.source_type, e.okf_verified FROM llm_wiki_entries e WHERE e.deleted_at IS NULL");
+                sql.push_str(" AND e.entity_id{forgotten_arm}");
+                let mut log = String::new();
+                log.push_str("arm sweep: {decoy_not_an_arm_token}");
+                eprintln!("{log}");
+                sql
+            }
+        "#;
+        let files = vec![("tool_dispatch.rs".to_string(), fixture.to_string())];
+        let failures = allowlist_guard_failures(&files);
+        assert!(
+            failures
+                .iter()
+                .all(|f| !(f.contains("LOST ITS ARM TOKEN") && f.contains("rank_wiki_entries_at"))),
+            "guard did not credit the anchor's own same-ident push_str continuation: {failures:?}"
+        );
+    }
+
+    #[test]
+    fn qg1_guard_reports_an_ambiguous_needle_matching_two_literals() {
+        // RED-honesty fixture (fold n1 needle-uniqueness, test-local only):
+        // the same needle appears in TWO literals of one file. The guard
+        // anchors on the first, so the second statement would go unguarded
+        // — the uniqueness check must report the ambiguity.
+        let stmt = "SELECT e.id, e.name, e.entity_type FROM live_entities e";
+        let fixture = format!(
+            r#"
+            fn get_entity_connections() -> String {{
+                format!("{stmt} JOIN llm_wiki_entries t WHERE t.deleted_at IS NULL{{arm}}")
+            }}
+
+            fn get_entity_connections_copy() -> String {{
+                format!("{stmt} JOIN llm_wiki_entries t WHERE x = ?1")
+            }}
+        "#
+        );
+        let files = vec![("db/connections.rs".to_string(), fixture)];
+        let failures = needle_uniqueness_failures(&files);
+        assert!(
+            failures
+                .iter()
+                .any(|f| f.contains("AMBIGUOUS ANCHOR") && f.contains("matches 2 literals")),
+            "guard did not report the duplicated needle: {failures:?}"
+        );
+    }
+
+    #[test]
+    fn qg1_no_pin_needle_matches_more_than_one_literal_in_its_file() {
+        let failures = needle_uniqueness_failures(&both_crates_sources());
+        assert!(
+            failures.is_empty(),
+            "ambiguous pin needles (the guard checks only the FIRST matching literal):\n  {}",
+            failures.join("\n  ")
         );
     }
 
