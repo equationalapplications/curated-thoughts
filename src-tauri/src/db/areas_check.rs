@@ -149,7 +149,7 @@ pub fn areas_check_walk_capped(
     // matched set is exactly the walked files.
     let mut dead_patterns = Vec::new();
     let mut pattern_matched = vec![false; pattern_sets.len()];
-    for (_, rel, _) in &rel_paths {
+    for (_, rel) in &rel_paths {
         for (i, (_, _, set)) in pattern_sets.iter().enumerate() {
             if set.is_match(rel) {
                 pattern_matched[i] = true;
