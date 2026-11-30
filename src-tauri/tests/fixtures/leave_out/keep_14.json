@@ -1,7 +1,9 @@
 {
   "class": "keep",
   "key_phrases": [
-    "editing guidance alone",
-    "triggers no re-ingest"
+    "exactly one drift report",
+    "never enters either hash collector",
+    "one drift report",
+    "hash collector"
   ]
 }

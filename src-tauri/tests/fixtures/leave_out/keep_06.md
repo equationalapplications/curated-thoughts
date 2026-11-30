@@ -1,3 +1,3 @@
-# Conventional commits
+# Merge commits ignored by release scoring
 
-Every commit subject in this repo follows the conventional-commits pattern of a type in parentheses-free prefix form such as feat, fix or test, a scope in parentheses, and a lowercase summary after the colon.
+The release automation ignores merge commits when scoring conventional commit subjects, so a merge can never trigger a version bump or a tag on its own.

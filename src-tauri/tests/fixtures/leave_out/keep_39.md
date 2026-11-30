@@ -1,3 +1,3 @@
-# Delta against ledger baseline
+# Delta counted per result line
 
-Gate counts are judged against the ledger's recorded baseline plus the task's own delta, not against absolute numbers, so a suite that grew by five tests reads five more passes without being a regression.
+A gate delta is counted per result line rather than per test binary, so a lib suite that prints two result lines contributes two deltas against the ledger baseline.

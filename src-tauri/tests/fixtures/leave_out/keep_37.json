@@ -1,7 +1,9 @@
 {
   "class": "keep",
   "key_phrases": [
-    "byte-identity test suite",
-    "legacy deposit output is unchanged"
+    "golden files checked into the tools crate",
+    "caught by review before any gate runs",
+    "golden files",
+    "checked-in goldens"
   ]
 }

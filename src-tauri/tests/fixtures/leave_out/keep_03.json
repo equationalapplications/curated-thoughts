@@ -1,7 +1,9 @@
 {
   "class": "keep",
   "key_phrases": [
-    "at least 30 GB are free",
-    "grows past 20 GB"
+    "grows past 24 gb",
+    "prunes stale incremental artifacts",
+    "24 gb",
+    "stale incremental artifacts"
   ]
 }

@@ -1,3 +1,3 @@
-# attribution_kind is different
+# Confusion history
 
-The attribution_kind frontmatter key records who said something and has no relationship to the deposit kind key that classifies what the statement is; docs must keep the two distinct for readers.
+Mixing up the attribution frontmatter key with the deposit kind key was the single most common documentation review comment in this lane, which is why every docs task must keep the two names visually distinct.

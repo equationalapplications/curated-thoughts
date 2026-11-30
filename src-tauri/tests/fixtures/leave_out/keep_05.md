@@ -1,3 +1,3 @@
-# Push form
+# Readback into the report
 
-Push feature work with an explicit refform, git push origin HEAD followed by the lane branch name, and never use --force. After pushing, read the remote branch tip back with a short rev-parse to confirm what landed.
+After every push the implementer pastes the origin readback hash into the ship section of the fold report, so the reviewer can diff the recorded SHA against the local HEAD without running git.

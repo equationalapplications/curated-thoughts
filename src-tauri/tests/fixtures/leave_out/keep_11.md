@@ -1,3 +1,3 @@
-# okf_type column pre-exists
+# No standalone kind index
 
-The okf_type column already exists on the wiki entries table, so stamping deposit kinds onto facts requires no database migration and no schema change anywhere in the lane.
+The kind column carries no index of its own; typed recall filters on the vocabulary after the row is read, because the four-slug check is cheaper than maintaining a second index on the entries table.

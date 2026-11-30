@@ -1,3 +1,3 @@
-# Guidance is synthesize-only
+# Guidance line count logging
 
-Resolved librarian guidance reaches only Synthesize-mode prompts. Summarize mode emits prose summaries, takes no facts, and never receives a guidance section.
+The resolved guidance line count is written to the synthesis debug log but never appears in any user-facing report or settings surface, keeping the log useful without widening the public output contract.

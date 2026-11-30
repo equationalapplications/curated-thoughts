@@ -1,3 +1,3 @@
-# Shared cargo target dir
+# Warm gate timing
 
-On this workstation every cargo command must run with CARGO_TARGET_DIR pointed at the .cargo-shared-target folder inside the repository root, otherwise the build recompiles the whole dependency graph from scratch and wastes twenty minutes.
+When the shared target directory survived from a previous session, the operator budgets gate windows from a warm figure of under seven minutes for a full src-tauri lib gate, and never from a cold rebuild estimate.

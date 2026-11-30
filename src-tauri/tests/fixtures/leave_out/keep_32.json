@@ -1,7 +1,9 @@
 {
   "class": "keep",
   "key_phrases": [
-    "strict privacy mode",
-    "fails closed"
+    "cuts the embedding provider's remote fallback",
+    "without printing a warning line",
+    "remote fallback",
+    "warning line"
   ]
 }

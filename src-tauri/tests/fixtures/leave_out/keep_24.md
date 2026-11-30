@@ -1,3 +1,3 @@
-# Leave-outs must cite
+# Citation path style
 
-Every leave-out benchmark fixture must name the record it restates inside its own text, because the model sees only document chunks and otherwise cannot know a better record holds the content.
+Leave-out citations name the record by its repo-relative path wrapped in backticks rather than by document title, so the pointer reads unambiguously even when two records share a title.

@@ -1,3 +1,3 @@
-# Walker skips brain state
+# Hidden folders at the vault root
 
-The vault walker and file watcher never descend into a dot-brain directory, so runtime state such as ingest error logs and proposal staging never re-enters the pipeline as source material.
+The walker skips the dot-brain directory but does watch other hidden folders at the vault root, so a dot-folder added at the top level would be ingested as source material.

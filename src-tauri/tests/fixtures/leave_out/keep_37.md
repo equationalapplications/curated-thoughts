@@ -1,3 +1,3 @@
-# Byte-identity gate after tasks
+# Byte gate inputs are checked-in goldens
 
-After every task the byte-identity test suite runs to prove legacy deposit output is unchanged; a task that alters rendered deposit bytes for legacy inputs fails this gate.
+The byte-identity suite compares golden files checked into the tools crate rather than snapshots generated at run time, so a golden drift is caught by review before any gate runs.

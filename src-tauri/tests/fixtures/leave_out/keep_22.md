@@ -1,3 +1,3 @@
-# Pinned benchmark model
+# Seeded scratch brain per arm
 
-The leave-out benchmark gate is pinned to the model id zai-org/GLM-5.3-Flash served through the external ZAI generation profile, an owner-approved choice recorded before any run.
+The benchmark recreates its scratch brain from one seeded template before each arm runs, so all three arms start from identical state and arm-to-arm differences trace to the prompt alone.

@@ -1,3 +1,3 @@
-# Scratch brain only
+# Scratch brain naming and lifetime
 
-Any risky experiment that exercises ingest or synthesis must run against a throwaway brain created in a temporary directory; the operator's live brain is never a test target.
+Throwaway benchmark brains on this host are created under /tmp with a ct-bench- prefix and deleted inside the same session, never left behind for the next day's post-session sweep.

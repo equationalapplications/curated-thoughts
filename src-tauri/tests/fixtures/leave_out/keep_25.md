@@ -1,3 +1,3 @@
-# Watermark stops re-ingest
+# Duplicate detection counts rows
 
-Ingesting the same deposit a second time adds zero rows because the document watermark still matches, not because identifiers repeat; fact identifiers are random on every run.
+The re-ingest duplicate check counts rows rather than fact texts, so two distinct deposits that happen to yield identical fact strings still create what the check sees as separate rows.

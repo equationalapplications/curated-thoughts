@@ -1,3 +1,3 @@
-# Recall floor 38 of 40
+# Matched noise allowances
 
-The live keep-recall floor for the leave-out benchmark is 38 of 40 fixtures, meaning the always-on rule may cost at most two needed facts out of forty, about five percent.
+The recall floor's two-fixture allowance and the restatement ceiling were tuned together, so both sides of the gate tolerate the same amount of extraction noise rather than one side dominating.

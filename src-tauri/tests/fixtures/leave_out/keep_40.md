@@ -1,3 +1,3 @@
-# Two spaces of separation in vault layout
+# Top-level deposit convention
 
-A vault from the older documents-era layout is migrated to the immutable-source-files layout on first run, and wiki notes have always lived as real markdown files under the wiki folder.
+Deposits land as loose files directly inside the agents deposit folder, one file per deposit, and subfolders there are reserved for the sidecar's own staging rather than agent output.

@@ -1,7 +1,9 @@
 {
   "class": "keep",
   "key_phrases": [
-    "longest matching prefix",
-    "single newline"
+    "compares normalized path separators",
+    "trailing slash left in a configured folder key",
+    "trailing slash",
+    "normalized path separators"
   ]
 }

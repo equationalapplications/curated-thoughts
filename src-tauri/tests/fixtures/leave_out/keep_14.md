@@ -1,3 +1,3 @@
-# Guidance never touches watermarks
+# One drift report per session
 
-Librarian guidance text is excluded from both the ontology config watermark and the document synthesis watermark, so editing guidance alone leaves a clean document clean and triggers no re-ingest.
+A guidance edit and a config schema edit made in the same session produce exactly one drift report, raised by the schema edit alone, because the guidance text never enters either hash collector.

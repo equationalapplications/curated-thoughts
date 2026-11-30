@@ -1,7 +1,9 @@
 {
   "class": "keep",
   "key_phrases": [
-    "length and where it came from",
-    "never its content"
+    "print the entry's folder prefix",
+    "without leaking any configured prose",
+    "folder prefix",
+    "omit the text"
   ]
 }

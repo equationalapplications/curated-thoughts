@@ -1,3 +1,3 @@
-# Bad guidance falls back
+# Fallback diagnostic fires once per document
 
-Malformed guidance, a tie between two prefixes, or an over-cap value all degrade to the built-in prompt for that document with a loud load diagnostic; guidance is advice, never a safety gate.
+When guidance degrades to the built-in prompt, the load diagnostic fires once per document rather than once per extracted fact, keeping error logs readable on multi-fact deposits.

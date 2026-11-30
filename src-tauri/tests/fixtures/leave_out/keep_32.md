@@ -1,3 +1,3 @@
-# Strict privacy blocks external calls
+# Privacy blocks the embedding fallback too
 
-In strict privacy mode all external generation is cut off: the external provider arm reads the raw configured mode and fails closed, so a configured but blocked provider behaves as unconfigured.
+Strict privacy mode also cuts the embedding provider's remote fallback, so a brain configured for remote embeddings degrades to the local model without printing a warning line.

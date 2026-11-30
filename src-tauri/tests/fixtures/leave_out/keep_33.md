@@ -1,3 +1,3 @@
-# App binary doubles as MCP server
+# MCP surface over stdio only in scripts
 
-The desktop app's Rust binary is also the full MCP server; the model context protocol surface is derived from the same tool structs the command line exposes.
+Scripted sidecar clients reach the MCP surface over stdio, while the desktop UI talks to the same tool structs in-process, so the protocol handler has exactly two transports and no socket.

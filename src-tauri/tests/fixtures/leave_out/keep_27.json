@@ -1,7 +1,9 @@
 {
   "class": "keep",
   "key_phrases": [
-    "CURATED_BRAIN_DIR environment variable",
-    "configs and databases follow it"
+    "requires a desktop app restart",
+    "caches the resolved paths",
+    "app restart",
+    "caches the resolved paths"
   ]
 }

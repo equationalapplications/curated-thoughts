@@ -1,3 +1,3 @@
-# Deposit folder is the write door
+# Sibling folder refusal
 
-The app's write tools may create files only inside the wiki folder and the agents deposit folder; every other location in the immutable source vault is read-only to the app.
+A deposit whose path names a sibling of the wiki folder inside the vault is refused by the same write gate as a root-level write, so the allowed set stays exactly the wiki folder plus the deposit folder.

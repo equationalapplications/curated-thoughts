@@ -1,7 +1,9 @@
 {
   "class": "keep",
   "key_phrases": [
-    "only through the config writer abstraction",
-    "never by editing"
+    "bumps a small counter stored inside the file",
+    "how many times it was rewritten",
+    "write counter",
+    "corrupted config"
   ]
 }

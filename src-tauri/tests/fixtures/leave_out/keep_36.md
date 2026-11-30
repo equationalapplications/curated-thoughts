@@ -1,3 +1,3 @@
-# Heavy-build wrapper
+# Per-task wrapper log names
 
-Full test-suite chains on this machine go through the heavy-build wrapper script in the hermes bin directory, which serializes gate runs behind a lock instead of letting lanes collide.
+Every wrapper invocation names its log file after the task that launched it, and two tasks sharing one log name is treated as a setup mistake to fix before the chain starts.

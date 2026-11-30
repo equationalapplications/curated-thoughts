@@ -1,3 +1,3 @@
-# Report lives in the SDD dir
+# Report updated per gate run
 
-Per-task implementation reports are written inside the gitignored SDD directory under dot-superpowers, pushed to the remote only after all gates are green, and updated incrementally while work proceeds.
+The SDD report is updated after each gate run instead of batched at the end, so a crashed session still leaves the partial gate state readable for the next implementer.

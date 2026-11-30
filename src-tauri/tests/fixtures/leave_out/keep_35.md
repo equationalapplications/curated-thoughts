@@ -1,3 +1,3 @@
-# Diagnostics carry no guidance text
+# Diagnostics keep the prefix
 
-Guidance-related diagnostics report the entry's length and where it came from, never its content, keeping secrets out of logs on the same principle as the settings surface.
+Guidance diagnostics print the entry's folder prefix even though they omit the text, which is enough to locate the offending value in a large config without leaking any configured prose.

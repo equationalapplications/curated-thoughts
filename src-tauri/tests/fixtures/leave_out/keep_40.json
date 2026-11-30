@@ -1,7 +1,9 @@
 {
   "class": "keep",
   "key_phrases": [
-    "migrated to the immutable-source-files layout",
-    "real markdown files under the wiki folder"
+    "one file per deposit",
+    "reserved for the sidecar's own staging",
+    "one file per deposit",
+    "sidecar's own staging"
   ]
 }

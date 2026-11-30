@@ -1,3 +1,3 @@
-# Chunks-only beside strong guidance
+# Tiering is not a retrieval blackout
 
-When a brain carries strong librarian guidance over code or spec folders, pair it with a chunks-only tier on those folders so the librarian ingests raw chunks there instead of duplicating the record into facts.
+A chunks-only tier on a folder does not block its files from serving as evidence chunks in review proposals, so tiering narrows what becomes facts without cutting retrieval.

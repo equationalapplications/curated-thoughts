@@ -1,7 +1,9 @@
 {
   "class": "keep",
   "key_phrases": [
-    "exactly four slug values",
-    "leaves the fact untyped"
+    "trims surrounding whitespace",
+    "before the vocabulary check",
+    "surrounding whitespace",
+    "vocabulary check"
   ]
 }

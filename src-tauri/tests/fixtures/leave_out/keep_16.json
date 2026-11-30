@@ -1,7 +1,9 @@
 {
   "class": "keep",
   "key_phrases": [
-    "only Synthesize-mode prompts",
-    "never receives a guidance section"
+    "resolved guidance line count",
+    "synthesis debug log",
+    "line count",
+    "debug log"
   ]
 }

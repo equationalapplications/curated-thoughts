@@ -1,3 +1,3 @@
-# Settings json never echoes text
+# Settings ordering
 
-The json output of ct librarian set prints each guidance entry's length, source and hash. It never prints the guidance text itself, because diagnostics and settings surfaces must not leak configured prose.
+The settings output lists per-folder guidance entries alphabetically by folder prefix and prints the default entry last, giving diff-stable output across runs.

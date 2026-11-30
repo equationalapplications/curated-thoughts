@@ -1,7 +1,9 @@
 {
   "class": "keep",
   "key_phrases": [
-    "validates every value",
-    "byte-identical to before the attempt"
+    "commits the config write before printing its summary",
+    "appearance of a summary line",
+    "before printing its summary",
+    "summary line"
   ]
 }

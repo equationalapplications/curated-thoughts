@@ -1,7 +1,9 @@
 {
   "class": "keep",
   "key_phrases": [
-    "gitignored SDD directory",
-    "pushed to the remote only after all gates are green"
+    "after each gate run",
+    "partial gate state readable",
+    "each gate run",
+    "crashed session"
   ]
 }

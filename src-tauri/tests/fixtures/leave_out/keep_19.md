@@ -1,3 +1,3 @@
-# Set validates before writing
+# Set writes before summarizing
 
-The ct librarian set command validates every value before touching disk, and any refusal leaves the brain config file byte-identical to before the attempt.
+ct librarian set commits the config write before printing its summary, so the appearance of a summary line already implies the write succeeded and no follow-up check is documented.

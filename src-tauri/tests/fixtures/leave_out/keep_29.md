@@ -1,3 +1,3 @@
-# Review gate is human
+# Approval provenance differs by surface
 
-Librarian wiki proposals reach the long-term wiki only through human verification: they land in the review queue and only an explicit approval in the Review desk commits them.
+Approvals made in the review desk record the approver's account name in the proposal history, while command-line approvals record only a timestamp, so audit detail depends on which surface was used.

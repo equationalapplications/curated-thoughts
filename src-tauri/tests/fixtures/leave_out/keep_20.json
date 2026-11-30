@@ -1,7 +1,9 @@
 {
   "class": "keep",
   "key_phrases": [
-    "length, source and hash",
-    "must not leak configured prose"
+    "alphabetically by folder prefix",
+    "prints the default entry last",
+    "alphabetically",
+    "default entry last"
   ]
 }

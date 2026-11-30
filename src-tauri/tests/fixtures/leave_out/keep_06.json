@@ -1,7 +1,9 @@
 {
   "class": "keep",
   "key_phrases": [
-    "conventional-commits pattern",
-    "lowercase summary after the colon"
+    "ignores merge commits when scoring",
+    "never trigger a version bump",
+    "merge commits",
+    "version bump"
   ]
 }

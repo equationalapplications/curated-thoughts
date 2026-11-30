@@ -1,7 +1,9 @@
 {
   "class": "keep",
   "key_phrases": [
-    "document watermark still matches",
-    "identifiers are random on every run"
+    "counts rows rather than fact texts",
+    "separate rows",
+    "counts rows",
+    "fact texts"
   ]
 }

@@ -1,7 +1,9 @@
 {
   "class": "keep",
   "key_phrases": [
-    "heavy-build wrapper script",
-    "serializes gate runs behind a lock"
+    "names its log file after the task",
+    "sharing one log name",
+    "log file",
+    "one log name"
   ]
 }

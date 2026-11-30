@@ -1,7 +1,9 @@
 {
   "class": "keep",
   "key_phrases": [
-    "name the record it restates",
-    "model sees only document chunks"
+    "repo-relative path wrapped in backticks",
+    "even when two records share a title",
+    "repo-relative path",
+    "in backticks"
   ]
 }

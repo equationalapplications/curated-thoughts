@@ -1,3 +1,3 @@
-# Config writes are mediated
+# Config write counter
 
-Brain configuration is written only through the config writer abstraction, never by editing the config file as raw JSON, so validation, salvage and schema ordering all stay in one code path.
+Every successful config write bumps a small counter stored inside the file itself, kept purely for support diagnostics so a corrupted config can reveal how many times it was rewritten.

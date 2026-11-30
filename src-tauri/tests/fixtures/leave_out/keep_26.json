@@ -1,7 +1,9 @@
 {
   "class": "keep",
   "key_phrases": [
-    "derives from the file bytes",
-    "identifiers play no part"
+    "never reads the prompt text",
+    "after payload validation",
+    "different prompt versions",
+    "never reads the prompt"
   ]
 }

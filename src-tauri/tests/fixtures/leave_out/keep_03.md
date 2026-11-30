@@ -1,3 +1,3 @@
-# Disk pre-flight
+# Target size pruning
 
-Check that at least 30 GB are free before launching a heavy cargo chain; the shared target directory grows past 20 GB during a full test suite and an exhausted disk shows up as an linker Bus error rather than a clean ENOSPC message.
+When the shared target directory grows past 24 GB the operator prunes stale incremental artifacts before the next full chain instead of waiting for the disk to fill and stop the gates.

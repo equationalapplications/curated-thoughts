@@ -1,7 +1,9 @@
 {
   "class": "keep",
   "key_phrases": [
-    "only through human verification",
-    "only an explicit approval"
+    "record the approver's account name",
+    "record only a timestamp",
+    "account name",
+    "only a timestamp"
   ]
 }

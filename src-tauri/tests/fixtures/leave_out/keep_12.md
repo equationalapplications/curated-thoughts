@@ -1,3 +1,3 @@
-# Updates preserve kinds
+# Kind repair intake
 
-When the librarian proposes a fact_update against a typed statement, the update keeps the statement's existing kind. Repairing a lost kind is deferred to a later lane and never happens implicitly.
+Kind repair proposals queued for the later lane will land in the ordinary review queue rather than a separate kind desk, reusing the existing approve path unchanged.

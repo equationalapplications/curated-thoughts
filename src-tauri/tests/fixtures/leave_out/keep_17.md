@@ -1,3 +1,3 @@
-# Deepest folder guidance wins
+# Trailing slash tolerance
 
-Folder-scoped librarian guidance resolves by longest matching prefix, with the folder text appended after the default text separated by a single newline so the deepest, most specific instruction lands last.
+The deepest-prefix resolver compares normalized path separators, so a trailing slash left in a configured folder key does not lose the match against deposit paths that omit it.
