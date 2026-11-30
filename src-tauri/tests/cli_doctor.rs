@@ -211,10 +211,12 @@ fn doctor_stub_run_prints_no_floor_warning() {
 }
 
 /// An instr1-active brain must be tested against the scheme-suffixed key
-/// ONLY: the raw floor row does not calibrate instr1, so the warning carries
-/// the `:instr1` key (spec §8.1 step 3).
+/// ONLY, so the warning carries the `:instr1` key (spec §8.1 step 3).
+/// (No raw floor row is seeded: with today's table no base key has a raw
+/// row without its `:instr1` row — the raw-row-present variant becomes
+/// exercisable when Task 6 lands the local raw row.)
 #[test]
-fn doctor_instr1_active_brain_with_only_raw_floor_warns_with_instr1_key() {
+fn doctor_instr1_active_brain_warns_with_instr1_key() {
     let temp = TempDir::new().unwrap();
     fs::write(
         temp.path().join("config.json"),

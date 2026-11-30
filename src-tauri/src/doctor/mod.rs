@@ -161,13 +161,17 @@ pub fn run_doctor_to(out: &mut dyn Write) -> Result<u32> {
             .embed_profile
             .clone()
             .unwrap_or_else(crate::embedder::EmbedProfile::default);
-        // Read-only scheme read; `brain.db` absent is tolerated (already
-        // warned above). An in-memory fallback keeps the check running with
-        // `read_scheme_for_reader`'s fail-closed `raw` degradation (§8.1
-        // step 3: no readable scheme ⇒ raw-key fallback) instead of skipping.
-        let conn = crate::retrieval::open_brain_readonly(&paths.db_path)
-            .or_else(|_| rusqlite::Connection::open_in_memory());
-        if let Ok(conn) = conn {
+        // Read-only scheme read; T1.5 r1 MINOR fold: the in-memory fallback
+        // applies ONLY when brain.db is absent (§8.1 step 3 raw fallback).
+        // When the DB exists but cannot be opened, SKIP the check — an
+        // in-memory connection would resolve raw and print the wrong
+        // (scheme-less) key for an instr1-active brain.
+        let conn = if paths.db_path.exists() {
+            crate::retrieval::open_brain_readonly(&paths.db_path).ok()
+        } else {
+            rusqlite::Connection::open_in_memory().ok()
+        };
+        if let Some(conn) = conn {
             if let crate::wisdom_match::WisdomFloorState::Uncalibrated { gate_key } =
                 crate::wisdom_match::wisdom_floor_state(&profile, None, &conn)
             {

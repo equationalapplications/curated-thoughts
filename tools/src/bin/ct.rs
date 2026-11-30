@@ -1172,7 +1172,15 @@ fn status(json_mode: bool) -> Result<i32> {
     // wisdom_floor state (spec §8.4): the SAME Task 1 helper the doctor uses,
     // fed the read-only connection so the scheme resolution is fail-closed
     // (unreadable scheme meta degrades inside the helper — no extra fallback).
-    let profile = tauri_app_lib::retrieval::load_embed_profile(&brain.paths.config_path)?;
+    // T1.5 r1 MAJOR fold: `ct status` is a diagnostic — a malformed
+    // config.json must degrade to the default profile (uncalibrated), never
+    // hard-fail the command (the doctor surfaces malformed config on its own
+    // exit path).
+    let profile = tauri_app_lib::retrieval::load_embed_profile(&brain.paths.config_path)
+        .unwrap_or_else(|_| {
+            eprintln!("warning: embed profile unreadable; assuming default profile");
+            tauri_app_lib::embedder::EmbedProfile::default()
+        });
     let stub = std::env::var("CURATED_EMBED_STUB").ok();
     let floor_str = match tauri_app_lib::wisdom_match::wisdom_floor_state(
         &profile,

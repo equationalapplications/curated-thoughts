@@ -283,7 +283,20 @@ pub fn wisdom_floor_state(
     stub: Option<&str>,
     conn: &Connection,
 ) -> WisdomFloorState {
-    let scheme = crate::embed_scheme::read_scheme_for_reader(conn).unwrap_or(Scheme::Raw);
+    // T1.5 r1 MINOR fold: `Err` here is the FAIL-CLOSED arm (unknown stored
+    // scheme value or unreadable table) — recall refuses in that state, so
+    // the helper must never report `Calibrated` off the raw key's floor row
+    // (external qwen has one). Raw key is the fallback only for the
+    // no-readable-scheme cases, which `read_scheme_for_reader` already maps
+    // to `Ok(Scheme::Raw)` (absent brain.db, pre-V27 shape).
+    let scheme = match crate::embed_scheme::read_scheme_for_reader(conn) {
+        Ok(s) => s,
+        Err(_) => {
+            return WisdomFloorState::Uncalibrated {
+                gate_key: gate_model_key(profile, stub),
+            }
+        }
+    };
     let key = gate_model_key_for_scheme(profile, stub, scheme);
     if gate_floor(&key).is_some() {
         WisdomFloorState::Calibrated
@@ -2985,8 +2998,11 @@ mod tests {
             model: "Nomic-Embed-Code".into(),
         };
         // CRITICAL: the scheme-suffixed key is the ONLY key tested — a raw
-        // floor row (none exists here, and `gate_floor` is None for the raw
-        // local key) must never satisfy an instr1-active reader.
+        // floor row must never satisfy an instr1-active reader. (With
+        // today's table no base key has a raw row without its `:instr1`
+        // row, so the raw-row-present variant of this pin becomes
+        // exercisable only once Task 6 lands the local raw row; the exact
+        // `gate_key` assert here still catches a raw-first lookup bug.)
         assert_eq!(
             wisdom_floor_state(&profile, None, &conn),
             WisdomFloorState::Uncalibrated {

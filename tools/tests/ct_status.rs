@@ -126,6 +126,44 @@ fn status_json_reports_wisdom_floor_calibrated_with_stub_floors() {
     );
 }
 
+/// T1.5 r1 MAJOR regression: a malformed config.json must NOT hard-fail
+/// `ct status` — it degrades to the default embed profile (stderr note) and
+/// still exits 0 with `wisdom_floor` present (spec §8.4 degrade-don't-fail).
+#[test]
+fn status_json_survives_malformed_config_with_wisdom_floor() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().to_str().unwrap().to_string();
+    seed_db(tmp.path());
+    std::fs::write(
+        tmp.path().join("config.json"),
+        "{\"vault_path\":\"~/vault\",\"generation\":{,}}", // malformed JSON
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_ct"))
+        .env("CURATED_BRAIN_DIR", &dir)
+        .env_remove("CURATED_BRAIN_DB")
+        .env_remove("CURATED_BRAIN_CONFIG")
+        .env_remove("CURATED_EMBED_STUB")
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "ct status must degrade, not fail, on malformed config: {} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("embed profile unreadable"),
+        "expected the degrade note on stderr, got: {stderr}"
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["wisdom_floor"], "uncalibrated");
+}
+
 /// Text mode prints the same state as JSON, one `wisdom_floor` line.
 #[test]
 fn status_text_prints_wisdom_floor_state() {
