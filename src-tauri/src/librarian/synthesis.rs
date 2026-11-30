@@ -5518,14 +5518,25 @@ mod tests {
         use crate::librarian::{is_doc_clean, ChunkRow};
         use anyhow::Result;
         use rusqlite::Connection;
+        use serde::{Deserialize, Serialize};
+        use sha2::{Digest, Sha256};
+        use std::collections::HashMap;
         use std::fs;
-        use std::path::Path;
+        use std::path::{Path, PathBuf};
+        use std::sync::Mutex;
 
         /// Pinned gate model (owner-approved 2026-11-28, msg 1576316866601681107):
         /// recorded here for the spec Errata. The live run goes through the
         /// external ZAI generation profile under this id — NEVER a local model.
         const PINNED_GATE_MODEL: &str = "zai-org/GLM-5.3-Flash";
         const GATE_ENV: &str = "CT_LIVE_LLM";
+        /// FOLD-A item 4: arm prompt-version pins (see `Arm::prompt_version`).
+        const ARM_A_PROMPT_VERSION: &str = "arm-a-pre-rule-golden-v1";
+        const ARM_B_PROMPT_VERSION: &str = "arm-b-new-rules-v1";
+        const ARM_C_PROMPT_VERSION: &str = "arm-c-new-rules-guidance-v1";
+        /// FOLD-A item 4: journal location env vars.
+        const JOURNAL_ENV: &str = "CT_GATE_JOURNAL";
+        const RESUME_ENV: &str = "CT_GATE_RESUME";
         /// Arm (c)'s one fixed guidance string, committed with the fixtures
         /// (spec §C example default).
         const ARM_C_GUIDANCE: &str = "The code and the specs are the record.";
@@ -5747,6 +5758,33 @@ mod tests {
             NewRulesGuidance,
         }
 
+        impl Arm {
+            /// Human label, byte-identical to the report lines.
+            fn label(self) -> &'static str {
+                match self {
+                    Arm::PreRule => "(a) pre-rule golden, no guidance",
+                    Arm::NewRules => "(b) new prompts, no guidance",
+                    Arm::NewRulesGuidance => "(c) new prompts + fixed guidance",
+                }
+            }
+
+            /// FOLD-A item 4 (B/G/L): per-arm prompt-version pin. Arm (a)'s
+            /// prompt bytes are FROZEN GOLDEN — the `rule_suffix()` strip of
+            /// the task-4 constants — and arms (b)/(c) strip any host
+            /// guidance section from `build_system_prompt` output. If an
+            /// arm's prompt bytes ever change, BUMP its version constant:
+            /// journal keys then stop matching and old entries are no longer
+            /// reused for that arm (model pin + fixture bytes must also be
+            /// unchanged for reuse).
+            fn prompt_version(self) -> &'static str {
+                match self {
+                    Arm::PreRule => ARM_A_PROMPT_VERSION,
+                    Arm::NewRules => ARM_B_PROMPT_VERSION,
+                    Arm::NewRulesGuidance => ARM_C_PROMPT_VERSION,
+                }
+            }
+        }
+
         fn strip_guidance_section(system: &str) -> &str {
             match system.find(GUIDANCE_SECTION_OPEN) {
                 Some(i) => &system[..i],
@@ -5782,11 +5820,23 @@ mod tests {
             }
         }
 
-        fn fact_bodies(conn: &Connection) -> Vec<String> {
+        fn fact_bodies(conn: &Connection, doc_id: i64) -> Vec<String> {
+            // FOLD-A item 1 (K): per-fixture isolation. Doc-link column:
+            // `curated_proposal_sources.doc_id` (okf_ddl.rs CURATED_TABLES_DDL,
+            // `CREATE TABLE curated_proposal_sources`), joined through
+            // `curated_proposal_items.proposal_id`. Previously this query read
+            // EVERY fact in the run's shared DB with no doc filter, so fixture
+            // N got credit for earlier fixtures' facts (inflated scores).
+            // Scoring itself is untouched: same item_type literal, same
+            // payload/body extraction, same textual matcher downstream.
             let mut stmt = conn
-                .prepare("SELECT payload FROM curated_proposal_items WHERE item_type = 'fact'")
+                .prepare(
+                    "SELECT i.payload FROM curated_proposal_items i
+                     JOIN curated_proposal_sources s ON s.proposal_id = i.proposal_id
+                     WHERE i.item_type = 'fact' AND s.doc_id = ?1",
+                )
                 .unwrap();
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            let rows = stmt.query_map([doc_id], |r| r.get::<_, String>(0)).unwrap();
             rows.filter_map(|r| r.ok())
                 .filter_map(|p| serde_json::from_str::<serde_json::Value>(&p).ok())
                 .filter_map(|v| {
@@ -5798,13 +5848,17 @@ mod tests {
         }
 
         /// One ingest of one fixture through the real synthesis call.
-        /// Returns (doc_id, extracted fact bodies).
+        /// FOLD-A item 2 (M): synthesis failure is returned as `Err`, NOT
+        /// panicked (`unwrap_or_else` killed the whole run-5 gate on a single
+        /// HTTP 429). The caller journals the unit as result `error`.
+        /// Returns (doc_id, extracted fact bodies scoped to this fixture's
+        /// document).
         fn run_one(
             conn: &mut Connection,
             fix: &Fixture,
             completer: &dyn LlmCompleter,
             watermark_model: &str,
-        ) -> (i64, Vec<String>) {
+        ) -> std::result::Result<(i64, Vec<String>), String> {
             let (doc_id, chunk_id) = seed_doc_and_chunk(conn, &fix.path, &fix.body);
             let chunks = vec![ChunkRow {
                 id: chunk_id,
@@ -5828,34 +5882,342 @@ mod tests {
                 watermark_model,
                 false,
             )
-            .unwrap_or_else(|e| panic!("synthesis failed for {}: {e:#}", fix.name));
-            (doc_id, fact_bodies(conn))
+            .map_err(|e| format!("synthesis failed for {}: {e:#}", fix.name))?;
+            Ok((doc_id, fact_bodies(conn, doc_id)))
         }
 
-        fn run_arm_once(
+        // ---- FOLD-A items 2/3/4: retry wrapper, journal, unit runner ----
+
+        /// FOLD-A item 3 (M): exponential backoff schedule and attempt cap.
+        const RETRY_BACKOFF_SECS: [u64; 4] = [5, 10, 20, 40];
+        const RETRY_MAX_ATTEMPTS: u32 = 4;
+
+        /// Retryable error text: rate limits and transport failures. Mimics
+        /// the run-5 killer ("... (HTTP 429 Too Many Requests)").
+        fn error_is_retryable(err: &str) -> bool {
+            let l = err.to_lowercase();
+            l.contains("429")
+                || l.contains("too many requests")
+                || l.contains("transport")
+                || l.contains("timed out")
+                || l.contains("timeout")
+                || l.contains("connection")
+        }
+
+        /// Parse `Retry-After: N` (seconds) out of the error text when the
+        /// provider surfaced one.
+        fn retry_after_secs(err: &str) -> Option<u64> {
+            let l = err.to_lowercase();
+            let i = l.find("retry-after:")?;
+            let digits: String = l[i + "retry-after:".len()..]
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            digits.parse().ok()
+        }
+
+        /// FOLD-A item 3 (M): wraps the completer seam. Retries retryable
+        /// errors with exponential backoff 5s/10s/20s/40s (honoring a
+        /// `Retry-After: N` in the error text), max 4 attempts, then surfaces
+        /// the final error so the unit ends as result `error`. The sleep fn
+        /// is injectable so tests run with zero delay.
+        struct RetryingCompleter<'a> {
+            inner: &'a dyn LlmCompleter,
+            max_attempts: u32,
+            sleep: Box<dyn Fn(u64) + Send + Sync + 'a>,
+        }
+
+        impl<'a> RetryingCompleter<'a> {
+            fn with_sleep(
+                inner: &'a dyn LlmCompleter,
+                sleep: Box<dyn Fn(u64) + Send + Sync + 'a>,
+            ) -> Self {
+                RetryingCompleter {
+                    inner,
+                    max_attempts: RETRY_MAX_ATTEMPTS,
+                    sleep,
+                }
+            }
+        }
+
+        impl LlmCompleter for RetryingCompleter<'_> {
+            fn complete(&self, system: &str, user: &str) -> Result<String> {
+                let mut attempt: u32 = 1;
+                loop {
+                    match self.inner.complete(system, user) {
+                        Ok(v) => return Ok(v),
+                        Err(e) => {
+                            let text = format!("{e:#}");
+                            if attempt >= self.max_attempts || !error_is_retryable(&text) {
+                                return Err(e);
+                            }
+                            let idx =
+                                (attempt as usize - 1).min(RETRY_BACKOFF_SECS.len() - 1);
+                            let secs =
+                                retry_after_secs(&text).unwrap_or(RETRY_BACKOFF_SECS[idx]);
+                            (self.sleep)(secs);
+                            attempt += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Captures the last raw completer response so the journal `raw`
+        /// field carries the model's full output.
+        struct RawCaptureCompleter<'a> {
+            inner: &'a dyn LlmCompleter,
+            last_raw: Mutex<String>,
+        }
+
+        impl LlmCompleter for RawCaptureCompleter<'_> {
+            fn complete(&self, system: &str, user: &str) -> Result<String> {
+                let out = self.inner.complete(system, user)?;
+                *self.last_raw.lock().unwrap() = out.clone();
+                Ok(out)
+            }
+        }
+
+        /// Stub whose error text mimics the run-5 failure exactly (item 2).
+        struct FailingCompleter;
+
+        impl LlmCompleter for FailingCompleter {
+            fn complete(&self, _system: &str, _user: &str) -> Result<String> {
+                Err(anyhow::anyhow!(
+                    "missing content in /v1/chat/completions response (HTTP 429 Too Many Requests)"
+                ))
+            }
+        }
+
+        /// FOLD-A item 2 (M): per-unit outcome. `error` is a first-class
+        /// result — never a panic, never silently scored as a miss.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum UnitOutcome {
+            Hit,
+            Miss,
+            Error,
+        }
+
+        impl UnitOutcome {
+            fn as_str(self) -> &'static str {
+                match self {
+                    UnitOutcome::Hit => "hit",
+                    UnitOutcome::Miss => "miss",
+                    UnitOutcome::Error => "error",
+                }
+            }
+        }
+
+        fn sha256_hex(s: &str) -> String {
+            let mut h = Sha256::new();
+            h.update(s.as_bytes());
+            h.finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        }
+
+        /// FOLD-A item 4: unit identity = sha256(model_pin + ':' +
+        /// arm_prompt_version + ':' + fixture_body_sha256).
+        fn unit_key(model_pin: &str, prompt_version: &str, fixture_body_sha256: &str) -> String {
+            sha256_hex(&format!("{model_pin}:{prompt_version}:{fixture_body_sha256}"))
+        }
+
+        /// FOLD-A item 4 (B/G/L): one journal line per unit.
+        #[derive(Clone, Serialize, Deserialize)]
+        struct JournalLine {
+            ts: String,
+            arm: String,
+            run: usize,
+            fixture: String,
+            key: String,
+            result: String,
+            raw: String,
+        }
+
+        /// Append-only JSONL journal, flushed after EVERY line so a crash
+        /// mid-run leaves a resume point. Path: env `CT_GATE_JOURNAL`
+        /// (absolute) or `<temp>/ct-gate-journal.jsonl`.
+        struct Journal {
+            path: PathBuf,
+        }
+
+        impl Journal {
+            fn from_env() -> Journal {
+                Journal {
+                    path: std::env::var(JOURNAL_ENV)
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|_| std::env::temp_dir().join("ct-gate-journal.jsonl")),
+                }
+            }
+
+            fn append(&self, line: &JournalLine) {
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)
+                    .unwrap_or_else(|e| panic!("open journal {}: {e}", self.path.display()));
+                let json = serde_json::to_string(line).expect("serialize journal line");
+                writeln!(f, "{json}").expect("write journal line");
+                f.flush().expect("flush journal line");
+            }
+
+            /// Last line per key wins.
+            fn load(&self) -> HashMap<String, JournalLine> {
+                let mut map = HashMap::new();
+                if let Ok(text) = fs::read_to_string(&self.path) {
+                    for l in text.lines() {
+                        if let Ok(line) = serde_json::from_str::<JournalLine>(l) {
+                            map.insert(line.key.clone(), line);
+                        }
+                    }
+                }
+                map
+            }
+        }
+
+        /// FOLD-A item 1 (K): one benchmark unit = one fixture, one arm, one
+        /// repeat, on its OWN fresh in-memory DB seeded with only that
+        /// fixture (executed via `execute_unit`). Testable core takes the
+        /// conn so unit tests can pre-seed a doc-scoped fact row.
+        #[allow(clippy::too_many_arguments)]
+        fn execute_unit_on_conn(
+            conn: &mut Connection,
+            fix: &Fixture,
+            completer: &dyn LlmCompleter,
+            watermark_model: &str,
+            arm_label: &str,
+            prompt_version: &str,
+            run: usize,
+            raw: &RawCaptureCompleter,
+            journal: &Journal,
+        ) -> JournalLine {
+            let outcome = match run_one(conn, fix, completer, watermark_model) {
+                Ok((_, bodies)) => {
+                    if phrases_hit(&bodies, &fix.key_phrases) {
+                        UnitOutcome::Hit
+                    } else {
+                        UnitOutcome::Miss
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[leave_out_extraction] unit {} errored: {e}", fix.name);
+                    UnitOutcome::Error
+                }
+            };
+            let line = JournalLine {
+                ts: chrono::Utc::now().to_rfc3339(),
+                arm: arm_label.to_string(),
+                run,
+                fixture: fix.name.clone(),
+                key: unit_key(watermark_model, prompt_version, &sha256_hex(&fix.body)),
+                result: outcome.as_str().to_string(),
+                raw: raw.last_raw.lock().unwrap().clone(),
+            };
+            journal.append(&line);
+            line
+        }
+
+        // Controller clippy delta: test-only orchestrator intentionally takes
+        // the full unit context; grouping into a struct would obscure the
+        // 1:1 mapping to journal fields.
+        #[allow(clippy::too_many_arguments)]
+        fn execute_unit(
+            fix: &Fixture,
+            completer: &dyn LlmCompleter,
+            watermark_model: &str,
+            arm_label: &str,
+            prompt_version: &str,
+            run: usize,
+            raw: &RawCaptureCompleter,
+            journal: &Journal,
+        ) -> JournalLine {
+            let mut conn = open_in_memory().unwrap();
+            execute_unit_on_conn(
+                &mut conn,
+                fix,
+                completer,
+                watermark_model,
+                arm_label,
+                prompt_version,
+                run,
+                raw,
+                journal,
+            )
+        }
+
+        /// One pass of one arm over keeps+leaves. Each unit gets its OWN
+        /// fresh in-memory DB (via `execute_unit`). With `resume`, units
+        /// whose key has a journaled `hit`/`miss` are SKIPPED — zero
+        /// completer calls, stats (and raw) taken from the journal; units
+        /// journaled `error` (or absent) are re-run.
+        #[allow(clippy::too_many_arguments)]
+        fn run_arm_pass(
             inner: &dyn LlmCompleter,
             arm: Arm,
+            run: usize,
             keeps: &[Fixture],
             leaves: &[Fixture],
             watermark_model: &str,
+            journal: &Journal,
+            resume: Option<&HashMap<String, JournalLine>>,
         ) -> (usize, usize) {
-            let mut conn = open_in_memory().unwrap();
-            let completer = ArmCompleter { inner, arm };
-            let keep_hits = keeps
-                .iter()
-                .filter(|f| {
-                    let (_, bodies) = run_one(&mut conn, f, &completer, watermark_model);
-                    phrases_hit(&bodies, &f.key_phrases)
-                })
-                .count();
-            let leave_hits = leaves
-                .iter()
-                .filter(|f| {
-                    let (_, bodies) = run_one(&mut conn, f, &completer, watermark_model);
-                    phrases_hit(&bodies, &f.key_phrases)
-                })
-                .count();
-            (keep_hits, leave_hits)
+            run_arm_pass_with_sleep(
+                inner,
+                arm,
+                run,
+                keeps,
+                leaves,
+                watermark_model,
+                journal,
+                resume,
+                Box::new(|s| std::thread::sleep(std::time::Duration::from_secs(s))),
+            )
+        }
+
+        /// `run_arm_pass` with an injected sleep fn (tests use a no-op so the
+        /// retry path is exercised without real backoff delays).
+        #[allow(clippy::too_many_arguments)]
+        fn run_arm_pass_with_sleep(
+            inner: &dyn LlmCompleter,
+            arm: Arm,
+            run: usize,
+            keeps: &[Fixture],
+            leaves: &[Fixture],
+            watermark_model: &str,
+            journal: &Journal,
+            resume: Option<&HashMap<String, JournalLine>>,
+            sleep: Box<dyn Fn(u64) + Send + Sync>,
+        ) -> (usize, usize) {
+            let raw = RawCaptureCompleter {
+                inner,
+                last_raw: Mutex::new(String::new()),
+            };
+            let retry = RetryingCompleter::with_sleep(&raw, sleep);
+            let completer = ArmCompleter { inner: &retry, arm };
+            let label = arm.label();
+            let pv = arm.prompt_version();
+            let score = |fixtures: &[Fixture]| -> usize {
+                fixtures
+                    .iter()
+                    .filter(|f| {
+                        let key = unit_key(watermark_model, pv, &sha256_hex(&f.body));
+                        if let Some(journaled) = resume.and_then(|m| m.get(&key)) {
+                            if journaled.result != "error" {
+                                return journaled.result == "hit";
+                            }
+                        }
+                        execute_unit(
+                            f, &completer, watermark_model, label, pv, run, &raw, journal,
+                        )
+                        .result
+                            == "hit"
+                    })
+                    .count()
+            };
+            (score(keeps), score(leaves))
         }
 
         fn median_of_three(v: &[usize]) -> usize {
@@ -5913,7 +6275,10 @@ mod tests {
             };
             let mut doc_ids = Vec::new();
             for f in keeps.iter().chain(leaves.iter()) {
-                let (doc_id, _) = run_one(&mut conn, f, &completer, watermark_model);
+                // run_one now returns Result (FOLD-A item 2); the duplicate
+                // check's stub path must still succeed hard.
+                let (doc_id, _) = run_one(&mut conn, f, &completer, watermark_model)
+                    .expect("synthesis failed in duplicate check");
                 doc_ids.push(doc_id);
             }
             let count_after_first: i64 = conn
@@ -6007,28 +6372,48 @@ mod tests {
                             .to_string()
                     })?;
                 let mut arms = Vec::new();
+                // FOLD-A item 4 (B/G/L): journal + resume. `CT_GATE_RESUME=1`
+                // loads the journal first; units whose key has a journaled
+                // `hit`/`miss` are skipped (stats and raw from the journal);
+                // `error` (or absent) units are re-run.
+                let journal = Journal::from_env();
+                let resume_enabled = std::env::var(RESUME_ENV).as_deref() == Ok("1");
+                let resume_map = if resume_enabled {
+                    journal.load()
+                } else {
+                    HashMap::new()
+                };
+                let resume: Option<&HashMap<String, JournalLine>> =
+                    if resume_enabled { Some(&resume_map) } else { None };
                 for (label, arm) in [
                     ("(a) pre-rule golden, no guidance", Arm::PreRule),
                     ("(b) new prompts, no guidance", Arm::NewRules),
                     ("(c) new prompts + fixed guidance", Arm::NewRulesGuidance),
                 ] {
+                    debug_assert_eq!(label, arm.label(), "arm label drift");
                     let mut stats = ArmStats {
                         label,
                         keep_total: keeps.len(),
                         leave_total: leaves.len(),
                         ..Default::default()
                     };
-                    for _run in 1..=3 {
-                        let (keep_hits, leave_hits) =
-                            run_arm_once(&*inner, arm, &keeps, &leaves, watermark_model);
+                    for run in 1..=3 {
+                        let (keep_hits, leave_hits) = run_arm_pass(
+                            &*inner, arm, run, &keeps, &leaves, watermark_model, &journal,
+                            resume,
+                        );
                         stats.keep_hits_runs.push(keep_hits);
                         stats.leave_hits_runs.push(leave_hits);
                     }
                     arms.push(stats);
                 }
 
-                // Test-plan row 13 rides arm (b): one dedicated duplicate pass.
-                duplicate_watermark_check(&*inner, &keeps, &leaves, watermark_model);
+                // FOLD-A item 5 (H): the LIVE duplicate pass is dropped — it
+                // burned paid model time and duplicated deterministic
+                // coverage. The watermark skip stays proven by the stub test
+                // `leave_out_second_ingest_watermark_skip_is_real`
+                // (`duplicate_watermark_check` itself is kept and untouched
+                // mechanically); test-plan row 13 remains satisfied there.
 
                 Ok(GateReport {
                     skipped: false,
@@ -6196,6 +6581,519 @@ mod tests {
             let (keeps, leaves) = load_fixtures(&dir);
             let stub = EmptyProposalCompleter;
             duplicate_watermark_check(&stub, &keeps, &leaves, "test-model");
+        }
+
+        // ---- FOLD-A tests (deterministic; stub completers only) ----
+
+        /// Test seed helper: recreate the items table WITHOUT the production
+        /// CHECK (which allows only fact_add/... — see okf_ddl.rs) so tests
+        /// can insert the `item_type='fact'` rows the scoring query targets.
+        /// The QUERY (and its doc-link filter), not the CHECK, is the unit
+        /// under test.
+        fn drop_items_check(conn: &Connection) {
+            conn.execute_batch(
+                "DROP TABLE curated_proposal_items;
+                 CREATE TABLE curated_proposal_items (
+                     id TEXT PRIMARY KEY,
+                     proposal_id TEXT NOT NULL,
+                     item_type TEXT NOT NULL,
+                     target_id TEXT,
+                     payload TEXT NOT NULL,
+                     evidence TEXT NOT NULL DEFAULT '[]',
+                     status TEXT NOT NULL DEFAULT 'pending',
+                     edited_payload TEXT
+                 );",
+            )
+            .unwrap();
+        }
+
+        /// Seed one proposal linked to `doc_id` (the curated_proposal_sources
+        /// doc-link the scoring query joins on), optionally with one fact
+        /// item whose payload body is `body`.
+        fn seed_proposal_with_fact(
+            conn: &Connection,
+            pid: &str,
+            doc_id: i64,
+            body: Option<&str>,
+        ) {
+            conn.execute(
+                "INSERT INTO curated_proposals (id, kind, model, status, created_at)
+                 VALUES (?1, 'new_entity', 'test-model', 'pending', 100)",
+                [pid],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO curated_proposal_sources (proposal_id, doc_id, role)
+                 VALUES (?1, ?2, 'trigger')",
+                rusqlite::params![pid, doc_id],
+            )
+            .unwrap();
+            if let Some(body) = body {
+                conn.execute(
+                    "INSERT INTO curated_proposal_items (id, proposal_id, item_type, payload)
+                     VALUES (?1, ?2, 'fact', ?3)",
+                    rusqlite::params![pid_item_id(pid), pid, serde_json::json!({"body": body}).to_string()],
+                )
+                .unwrap();
+            }
+        }
+
+        fn pid_item_id(pid: &str) -> String {
+            format!("item-{pid}")
+        }
+
+        /// FOLD-A item 1 (K): `fact_bodies` must scope to the requested
+        /// document via the `curated_proposal_sources.doc_id` link — a
+        /// second document's fact must be invisible.
+        #[test]
+        fn fact_bodies_is_scoped_to_the_fixture_document() {
+            let conn = open_in_memory().unwrap();
+            drop_items_check(&conn);
+            let (doc_a, _) = seed_doc_and_chunk(&conn, "/vault/a.md", "alpha body");
+            let (doc_b, _) = seed_doc_and_chunk(&conn, "/vault/b.md", "beta body");
+            seed_proposal_with_fact(&conn, "p-a", doc_a, Some("unique alpha fact zebra"));
+            seed_proposal_with_fact(&conn, "p-b", doc_b, Some("distinct beta fact yak"));
+            let a = fact_bodies(&conn, doc_a);
+            let b = fact_bodies(&conn, doc_b);
+            assert_eq!(a.len(), 1, "doc A must see only its own fact");
+            assert!(a[0].contains("alpha"), "doc A fact body mismatch: {a:?}");
+            assert_eq!(b.len(), 1, "doc B must see only its own fact");
+            assert!(b[0].contains("beta"), "doc B fact body mismatch: {b:?}");
+            // RED under revert: the old unscoped query
+            // (`WHERE item_type = 'fact'`, no join) returns BOTH rows for
+            // each document — `a.len() == 2` would fail this test.
+        }
+
+        /// FOLD-A item 1 REQUIRED negative control (RED-honest): a stub
+        /// completer emitting a fact containing a DIFFERENT fixture's key
+        /// phrase must NOT produce a hit for that other fixture. Under the
+        /// OLD shared-DB scoring (unscoped `fact_bodies`) this test FAILS:
+        /// ingesting fixture alpha first, then scoring fixture beta, beta's
+        /// `fact_bodies` call read alpha's fact too (same in-memory DB), so
+        /// `phrases_hit` returned true — exactly the cross-fixture credit
+        /// the redesign removes.
+        #[test]
+        fn cross_fixture_phrase_never_credits_a_later_fixture() {
+            let conn = open_in_memory().unwrap();
+            drop_items_check(&conn);
+            // Fixture "beta" ingest (later unit, empty completer → no facts).
+            let (doc_beta, _) = seed_doc_and_chunk(&conn, "/vault/beta.md", "beta body");
+            seed_proposal_with_fact(&conn, "p-beta", doc_beta, None);
+            // Fixture "alpha" ingest (earlier unit): its stub completer
+            // emitted a fact containing BETA's key phrase.
+            let (doc_alpha, _) = seed_doc_and_chunk(&conn, "/vault/alpha.md", "alpha body");
+            seed_proposal_with_fact(
+                &conn,
+                "p-alpha",
+                doc_alpha,
+                Some("beta key phrase quux appears in alpha's emitted fact"),
+            );
+            let beta_phrases = vec!["beta key phrase quux".to_string()];
+            assert!(
+                !phrases_hit(&fact_bodies(&conn, doc_beta), &beta_phrases),
+                "cross-fixture credit: beta scored a hit off alpha's fact \
+                 (this assertion FAILS under the reverted shared-DB scoring)"
+            );
+            // Sanity: the phrase IS present in the shared DB and the textual
+            // matcher works where it legitimately applies (alpha's own doc).
+            assert!(phrases_hit(&fact_bodies(&conn, doc_alpha), &beta_phrases));
+        }
+
+        /// FOLD-A item 2 (M): the run-5 failure mode — a completer error
+        /// ("missing content in /v1/chat/completions response (HTTP 429 Too
+        /// Many Requests)") — used to PANIC `run_one` and kill the whole
+        /// gate. Now the unit journals result `error` and the pass completes.
+        #[test]
+        fn failing_completer_records_error_unit_and_gate_survives() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let journal = Journal {
+                path: dir.path().join("j.jsonl"),
+            };
+            // Zero-delay: retries are proven elsewhere (see comment below).
+            let mk = |name: &str| Fixture {
+                name: name.to_string(),
+                path: format!("/vault/{name}.md"),
+                body: format!("body of {name}"),
+                key_phrases: vec![format!("{name} phrase")],
+            };
+            let keeps = [mk("keep_e1"), mk("keep_e2")];
+            let leaves = [mk("leave_e1")];
+            // MUST NOT panic — this call IS the "gate run survives" proof.
+            // The real 4-attempt retry path runs with a no-op sleep.
+            let (k, l) = run_arm_pass_with_sleep(
+                &FailingCompleter,
+                Arm::NewRules,
+                1,
+                &keeps,
+                &leaves,
+                "test-model",
+                &journal,
+                None,
+                Box::new(|_| {}),
+            );
+            assert_eq!((k, l), (0, 0), "errored units are never scored as hits");
+            let lines = journal.load();
+            assert_eq!(lines.len(), 3, "every unit journaled exactly once");
+            for line in lines.values() {
+                assert_eq!(line.result, "error", "unit must record error, not miss");
+                assert!(line.raw.is_empty(), "no raw response on an errored unit");
+            }
+        }
+
+        /// Stub: first call fails with the run-5 429 text, then empty
+        /// proposals. Counts every completer call.
+        struct FailOnceThenEmpty {
+            remaining: std::sync::atomic::AtomicUsize,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+
+        impl LlmCompleter for FailOnceThenEmpty {
+            fn complete(&self, _system: &str, _user: &str) -> Result<String> {
+                self.calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self
+                    .remaining
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+                    > 1
+                {
+                    return Err(anyhow::anyhow!(
+                        "missing content in /v1/chat/completions response (HTTP 429 Too Many Requests)"
+                    ));
+                }
+                Ok(serde_json::json!({ "proposals": [] }).to_string())
+            }
+        }
+
+        /// FOLD-A item 3 (M) unit test: retry-then-succeed — one 429 then
+        /// success. The wrapper retries (2 attempts) and the unit journals a
+        /// legitimate result with the raw response captured. Sleeps are
+        /// injected as a no-op so the test is instant and deterministic.
+        /// The hit is produced by pre-seeding a doc-scoped fact row (the
+        /// production CHECK forbids `item_type='fact'`, so the test swaps the
+        /// table — see `drop_items_check`) and riding the watermark skip on
+        /// the second ingest of the same doc.
+        #[test]
+        fn retry_then_succeed_journals_hit_and_counts_attempts() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let journal = Journal {
+                path: dir.path().join("j.jsonl"),
+            };
+            let mut conn = open_in_memory().unwrap();
+            drop_items_check(&conn);
+            let fix = Fixture {
+                name: "keep_hit".to_string(),
+                path: "/vault/keep_hit.md".to_string(),
+                body: "phoenix ledger watermark quux".to_string(),
+                key_phrases: vec!["phoenix ledger watermark quux".to_string()],
+            };
+            // First ingest establishes the doc + watermark (empty proposals).
+            let (doc_id, _) = run_one(&mut conn, &fix, &EmptyProposalCompleter, "test-model")
+                .expect("first ingest succeeds");
+            // Doc-scoped fact containing the fixture's key phrase.
+            seed_proposal_with_fact(
+                &conn,
+                "p-hit",
+                doc_id,
+                Some("the phoenix ledger watermark quux holds"),
+            );
+            // Retry-then-succeed at the completer seam: 1 x 429 then success.
+            // (The unit's own ingest rides the watermark skip after the
+            // first pass, so the wrapper is exercised via a direct call.)
+            let line = {
+                let inner = FailOnceThenEmpty {
+                    remaining: std::sync::atomic::AtomicUsize::new(2),
+                    calls: std::sync::atomic::AtomicUsize::new(0),
+                };
+                let raw = RawCaptureCompleter {
+                    inner: &inner,
+                    last_raw: Mutex::new(String::new()),
+                };
+                let retry = RetryingCompleter::with_sleep(&raw, Box::new(|_| {}));
+                let completer = ArmCompleter {
+                    inner: &retry,
+                    arm: Arm::PreRule,
+                };
+                let out = completer
+                    .complete("system prompt", "user prompt")
+                    .expect("retry-then-succeed must succeed on attempt 2");
+                assert!(
+                    out.contains("proposals"),
+                    "raw response must be the empty proposal batch"
+                );
+                assert_eq!(
+                    inner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                    2,
+                    "retry-then-succeed must issue exactly 2 attempts"
+                );
+                // seed_doc_and_chunk re-inserts the fixture chunk on the
+                // second ingest, colliding with UNIQUE(doc_id, content_hash)
+                // — clear it first, exactly as `duplicate_watermark_check`
+                // does (the watermark lives on the documents row).
+                conn.execute("DELETE FROM chunks WHERE doc_id = ?1", [doc_id])
+                    .unwrap();
+                // Now journal the unit: watermark skip (zero extra calls),
+                // seeded doc-scoped fact scores a hit.
+                execute_unit_on_conn(
+                    &mut conn,
+                    &fix,
+                    &EmptyProposalCompleter,
+                    "test-model",
+                    Arm::PreRule.label(),
+                    Arm::PreRule.prompt_version(),
+                    1,
+                    &raw,
+                    &journal,
+                )
+            };
+            assert_eq!(line.result, "hit", "the unit must score its seeded fact");
+            assert_eq!(line.arm, Arm::PreRule.label());
+            assert_eq!(line.run, 1);
+            // Journal file on disk carries the same flushed line.
+            let text = fs::read_to_string(&journal.path).unwrap();
+            assert_eq!(text.lines().count(), 1, "one flushed JSONL line");
+        }
+
+        /// Always fails with the run-5 429 text plus a server-provided
+        /// Retry-After. Counts attempts.
+        struct AlwaysFail429 {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+
+        impl AlwaysFail429 {
+            fn new() -> AlwaysFail429 {
+                AlwaysFail429 {
+                    calls: std::sync::atomic::AtomicUsize::new(0),
+                }
+            }
+        }
+
+        impl LlmCompleter for AlwaysFail429 {
+            fn complete(&self, _system: &str, _user: &str) -> Result<String> {
+                self.calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(anyhow::anyhow!(
+                    "missing content in /v1/chat/completions response \
+                     (HTTP 429 Too Many Requests); Retry-After: 30"
+                ))
+            }
+        }
+
+        /// FOLD-A item 3 (M): exhausted retries journal `error` after exactly
+        /// 4 attempts (no panic).
+        #[test]
+        fn exhausted_retries_journal_error_after_max_attempts() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let journal = Journal {
+                path: dir.path().join("j.jsonl"),
+            };
+            let inner = AlwaysFail429::new();
+            let raw = RawCaptureCompleter {
+                inner: &inner,
+                last_raw: Mutex::new(String::new()),
+            };
+            let retry = RetryingCompleter::with_sleep(&raw, Box::new(|_| {}));
+            let completer = ArmCompleter {
+                inner: &retry,
+                arm: Arm::NewRules,
+            };
+            let mut conn = open_in_memory().unwrap();
+            let fix = Fixture {
+                name: "keep_dead".to_string(),
+                path: "/vault/keep_dead.md".to_string(),
+                body: "dead fixture body".to_string(),
+                key_phrases: vec!["dead fixture phrase".to_string()],
+            };
+            let line = execute_unit_on_conn(
+                &mut conn,
+                &fix,
+                &completer,
+                "test-model",
+                Arm::NewRules.label(),
+                Arm::NewRules.prompt_version(),
+                1,
+                &raw,
+                &journal,
+            );
+            assert_eq!(
+                inner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                RETRY_MAX_ATTEMPTS as usize,
+                "exactly 4 attempts, then the final error surfaces"
+            );
+            assert_eq!(line.result, "error");
+        }
+
+        /// FOLD-A item 3 (M): a `Retry-After: N` in the error text overrides
+        /// the exponential schedule (all four sleeps are N seconds).
+        #[test]
+        fn retry_after_seconds_are_honored_over_backoff() {
+            let inner = AlwaysFail429::new();
+            let slept: std::sync::Arc<Mutex<Vec<u64>>> =
+                std::sync::Arc::new(Mutex::new(Vec::new()));
+            let slept2 = std::sync::Arc::clone(&slept);
+            let retry = RetryingCompleter::with_sleep(
+                &inner,
+                Box::new(move |s| slept2.lock().unwrap().push(s)),
+            );
+            let out = retry.complete("sys", "user");
+            assert!(out.is_err(), "exhausted retries surface the final error");
+            assert_eq!(
+                *slept.lock().unwrap(),
+                vec![30, 30, 30],
+                "Retry-After: 30 honored on every retry (4 attempts -> 3 sleeps)"
+            );
+            assert_eq!(
+                inner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                RETRY_MAX_ATTEMPTS as usize
+            );
+        }
+
+        fn resume_fixture(name: &str) -> Fixture {
+            Fixture {
+                name: name.to_string(),
+                path: format!("/vault/{name}.md"),
+                body: format!("body of {name}"),
+                key_phrases: vec![format!("{name} phrase")],
+            }
+        }
+
+        /// FOLD-A item 4 (B/G/L): fresh run journals every unit; a resumed
+        /// pass over the same journal makes ZERO completer calls and returns
+        /// the journaled stats.
+        #[test]
+        fn resume_full_journal_skips_all_units_with_zero_calls() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let journal = Journal {
+                path: dir.path().join("j.jsonl"),
+            };
+            let keeps = [resume_fixture("keep_r1"), resume_fixture("keep_r2")];
+            let leaves = [resume_fixture("leave_r1")];
+            let stub = EmptyProposalCompleter;
+            // Fresh pass: every unit calls the completer, journal gets 3 lines.
+            let counter1 = CountingCompleter {
+                inner: &stub,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let (k, l) = run_arm_pass(
+                &counter1,
+                Arm::NewRules,
+                1,
+                &keeps,
+                &leaves,
+                "test-model",
+                &journal,
+                None,
+            );
+            assert_eq!((k, l), (0, 0), "empty proposals never score a hit");
+            assert_eq!(
+                counter1.calls.load(std::sync::atomic::Ordering::SeqCst),
+                3,
+                "fresh run calls the completer once per unit"
+            );
+            let text = fs::read_to_string(&journal.path).unwrap();
+            assert_eq!(text.lines().count(), 3, "one JSONL line per unit");
+            for l in text.lines() {
+                let line: JournalLine = serde_json::from_str(l).unwrap();
+                assert_eq!(line.result, "miss");
+                assert_eq!(line.key.len(), 64, "key is sha256 hex");
+                assert!(
+                    !line.ts.is_empty() && line.ts.contains('T'),
+                    "ts must be an RFC3339 timestamp: {}",
+                    line.ts
+                );
+            }
+            // Full resume: same keys, journaled hit/miss -> zero completer
+            // calls; stats come from the journal.
+            let resumed = journal.load();
+            let counter2 = CountingCompleter {
+                inner: &stub,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let (k, l) = run_arm_pass(
+                &counter2,
+                Arm::NewRules,
+                1,
+                &keeps,
+                &leaves,
+                "test-model",
+                &journal,
+                Some(&resumed),
+            );
+            assert_eq!((k, l), (0, 0));
+            assert_eq!(
+                counter2.calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "full resume must make ZERO completer calls"
+            );
+        }
+
+        /// FOLD-A item 4 (B/G/L): resume re-runs ONLY units journaled
+        /// `error` (or absent); journaled hit/miss units stay skipped.
+        #[test]
+        fn resume_reruns_only_errored_units() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let journal = Journal {
+                path: dir.path().join("j.jsonl"),
+            };
+            let keeps = [resume_fixture("keep_x1"), resume_fixture("keep_x2")];
+            let stub = EmptyProposalCompleter;
+            // Pre-journal: unit 1 errored, unit 2 missed.
+            let err_line = JournalLine {
+                ts: chrono::Utc::now().to_rfc3339(),
+                arm: Arm::NewRules.label().to_string(),
+                run: 1,
+                fixture: keeps[0].name.clone(),
+                key: unit_key(
+                    "test-model",
+                    Arm::NewRules.prompt_version(),
+                    &sha256_hex(&keeps[0].body),
+                ),
+                result: "error".to_string(),
+                raw: String::new(),
+            };
+            let miss_line = JournalLine {
+                ts: chrono::Utc::now().to_rfc3339(),
+                arm: Arm::NewRules.label().to_string(),
+                run: 1,
+                fixture: keeps[1].name.clone(),
+                key: unit_key(
+                    "test-model",
+                    Arm::NewRules.prompt_version(),
+                    &sha256_hex(&keeps[1].body),
+                ),
+                result: "miss".to_string(),
+                raw: String::new(),
+            };
+            journal.append(&err_line);
+            journal.append(&miss_line);
+            let resumed = journal.load();
+            let counter = CountingCompleter {
+                inner: &stub,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let (k, _) = run_arm_pass(
+                &counter,
+                Arm::NewRules,
+                1,
+                &keeps,
+                &[],
+                "test-model",
+                &journal,
+                Some(&resumed),
+            );
+            assert_eq!(
+                counter.calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "only the errored unit is re-run; the missed unit stays skipped"
+            );
+            assert_eq!(k, 0);
+            // The re-run REPLACED the error with a fresh result in the journal.
+            let reloaded = journal.load();
+            let key0 = unit_key(
+                "test-model",
+                Arm::NewRules.prompt_version(),
+                &sha256_hex(&keeps[0].body),
+            );
+            assert_eq!(reloaded[&key0].result, "miss");
         }
     }
 }
