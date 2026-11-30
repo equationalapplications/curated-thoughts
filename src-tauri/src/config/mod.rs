@@ -1410,6 +1410,14 @@ impl serde::Serialize for WisdomConfig {
 /// diagnostics line naming both ids.
 const WISDOM_DUP_DROP_PREFIX: &str = "wisdom block dropped: duplicate areas-file directory";
 
+/// The complete set of MODELED `wisdom` keys — the single source of truth
+/// shared by the `Serialize` impl (which emits exactly these) and
+/// `write()`'s modeled-keys-never-merge skip list. The exactness test
+/// (`wisdom_serialize_yields_exactly_known_keys`) pins the `Serialize`
+/// impl to this list in BOTH directions; adding a modeled field without
+/// updating this const fails that test.
+const KNOWN_WISDOM_KEYS: [&str; 2] = ["areas_paths", "org_entity_id"];
+
 /// The duplicate-areas-directory diagnostic with its directory removed
 /// (`<prefix> (ids: a, b)`), for surfaces that never print a path
 /// (`ct wisdom brief`, spec 2026-11-28-wisdom-brief 3.2). Any other
@@ -2984,8 +2992,9 @@ impl BrainConfig {
         // form → the typed key is ABSENT from the serialized object, so
         // letting the on-disk key through `or_insert` would RESURRECT a
         // value the writer deliberately cleared — hence the skip list: a
-        // cleared `org_entity_id` must actually come off disk.
-        const KNOWN_WISDOM_KEYS: [&str; 2] = ["areas_paths", "org_entity_id"];
+        // cleared `org_entity_id` must actually come off disk. `KNOWN_WISDOM_KEYS`
+        // (module-level, single source of truth shared with the `Serialize`
+        // impl — see the exactness test below) is the modeled-key list.
         if self.raw_wisdom.is_none() {
             if let Some(ref wisdom) = self.wisdom {
                 let mut wisdom_value = serde_json::to_value(wisdom)?;
@@ -5228,6 +5237,69 @@ mod tests {
             serde_json::json!({ "a": 1 }),
             "unknown nested wisdom key survives the write"
         );
+    }
+
+    /// Minor 1 (fold 3): single source of truth for the modeled wisdom
+    /// keys — `serde_json::to_value` of a FULLY populated `WisdomConfig`
+    /// must yield EXACTLY `KNOWN_WISDOM_KEYS`: no missing key, no extra
+    /// key. Pins the `Serialize` impl to the same const `write()` skips
+    /// on, so a modeled field added without updating the const fails here.
+    #[test]
+    fn wisdom_serialize_yields_exactly_known_keys() {
+        let cfg = WisdomConfig {
+            areas_paths: vec![(
+                "hub-a".to_string(),
+                std::path::PathBuf::from("/tmp/repo-a/.ct-areas.yaml"),
+            )],
+            org_entity_id: Some("org-1".to_string()),
+        };
+        let v = serde_json::to_value(&cfg).expect("serialize");
+        let obj = v.as_object().expect("wisdom serializes as an object");
+        let mut got: Vec<&str> = obj.keys().map(String::as_str).collect();
+        got.sort_unstable();
+        let mut want = KNOWN_WISDOM_KEYS.to_vec();
+        want.sort_unstable();
+        assert_eq!(got, want, "serialized keys must equal KNOWN_WISDOM_KEYS");
+    }
+
+    /// Minor 3 (fold 3): typed-wins regression. The on-disk wisdom block
+    /// carries `org_entity_id = "old"` while the typed loaded form says
+    /// `Some("new")`; after `write()` + reload the on-disk value must be
+    /// `"new"` — the modeled key never merges from disk (the direction the
+    /// modeled-keys skip-list comment promises).
+    #[test]
+    fn wisdom_typed_org_entity_id_wins_over_disk_on_write() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = BrainPaths {
+            brain_dir: tmp.path().to_path_buf(),
+            config_path: tmp.path().join("config.json"),
+            db_path: tmp.path().join("brain.db"),
+        };
+        std::fs::write(
+            &paths.config_path,
+            r#"{"vault_path":"/tmp/v","generation":{"provider":"ollama"},"wisdom":{"areas_paths":{"hub-a":"/repo/a/.ct-areas.yaml"},"org_entity_id":"old"}}"#,
+        )
+        .unwrap();
+        let mut cfg = BrainConfig::load(&paths).unwrap();
+        assert_eq!(
+            cfg.wisdom.as_ref().unwrap().org_entity_id.as_deref(),
+            Some("old")
+        );
+
+        // The typed form was updated (by the writer) to `new`; disk still
+        // says `old` until the write.
+        cfg.wisdom.as_mut().unwrap().org_entity_id = Some("new".to_string());
+        cfg.write(&paths).unwrap();
+
+        let after = BrainConfig::load(&paths).unwrap();
+        assert_eq!(
+            after.wisdom.as_ref().unwrap().org_entity_id.as_deref(),
+            Some("new"),
+            "typed value must win over the on-disk value"
+        );
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&paths.config_path).unwrap()).unwrap();
+        assert_eq!(raw["wisdom"]["org_entity_id"], serde_json::json!("new"));
     }
 
     // ---- librarian_guidance: config + resolution + cap + watermark

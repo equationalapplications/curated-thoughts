@@ -425,11 +425,11 @@ pub fn areas_set(
         // disk). Fold 2 (m-b): the candidate is the instance ALREADY built
         // and validated above — rebuilt-with-push removed.
         let mut candidate = brain_cfg.clone();
-        candidate.wisdom = candidate_wisdom.take();
-        debug_assert!(
-            candidate.wisdom.is_some(),
-            "registration_due implies a validated candidate"
-        );
+        // Minor 2 (fold 3): a REAL guard, not a debug_assert — release
+        // builds must never write a `None` wisdom on an unexpected path.
+        candidate.wisdom = candidate_wisdom.take().ok_or_else(|| anyhow!(
+            "internal: registration candidate missing"
+        ))?;
         candidate.write(paths).map_err(|e| anyhow!(
             "set partially applied: areas file written to {}, but the \
              wisdom.areas_paths registration write failed: {e} — the areas file is \
@@ -1247,6 +1247,64 @@ mod tests {
         let ap = on_disk["wisdom"]["areas_paths"].as_object().unwrap();
         assert_eq!(ap.len(), 2, "both original entries survive: {ap:?}");
         assert!(ap.contains_key("ent-a") && ap.contains_key("ent-b"));
+    }
+
+    /// Minor 4 (fold 3): regression for the m-a unification — a degraded
+    /// wisdom load (duplicate-parent block) + `set` with NO explicit path
+    /// must surface the degraded refusal (the loader diagnostic), NOT the
+    /// generic "not registered … no path" hint. The guard no longer keys
+    /// on the explicit path: BOTH callers get the same honest refusal.
+    #[test]
+    fn degraded_wisdom_no_path_surfaces_degraded_refusal() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = BrainPaths {
+            brain_dir: dir.path().join("brain"),
+            config_path: dir.path().join("config.json"),
+            db_path: dir.path().join("brain.db"),
+        };
+        let shared = dir.path().join("repoA");
+        let wisdom = serde_json::json!({
+            "wisdom": {
+                "areas_paths": {
+                    "ent-a": shared.join("a.yaml").to_string_lossy(),
+                    "ent-b": shared.join("b.yaml").to_string_lossy(),
+                }
+            }
+        });
+        std::fs::write(&paths.config_path, serde_json::to_string_pretty(&wisdom).unwrap())
+            .unwrap();
+
+        let report = BrainConfig::load_lenient(&paths).unwrap();
+        let mut bc = report.config;
+        assert!(bc.raw_wisdom.is_some(), "degraded load → raw_wisdom marker set");
+
+        let err = format!(
+            "{}",
+            areas_set(
+                &conn, &mut bc, &paths,
+                AreasSetRequest {
+                    hub: "ent-hub",
+                    candidate_yaml: VALID_YAML,
+                    explicit_path: None,
+                    yes: true,
+                    force: false,
+                }
+            )
+            .unwrap_err()
+        );
+        assert!(
+            err.contains("the on-disk wisdom block is degraded"),
+            "no-path caller must hit the degraded guard: {err}"
+        );
+        assert!(
+            err.contains("duplicate areas-file directory"),
+            "refusal must surface the loader diagnostic: {err}"
+        );
+        assert!(
+            !err.contains("no path"),
+            "the generic unregistered/no-path hint must NOT surface: {err}"
+        );
     }
 
     /// M1 (fold): registering a hub whose file's PARENT duplicates an
