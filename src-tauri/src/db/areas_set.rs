@@ -217,6 +217,23 @@ mod tests {
         assert!(err.contains("Deploy") && err.contains("deploy"), "{err}");
     }
 
+    /// Delta-minor-1 guard (§6.5: NOCASE folds ASCII letters ONLY): two
+    /// names differing by NON-ASCII case (`Ärea`/`ärea`) do NOT collide —
+    /// the fold is `to_ascii_lowercase`, so this pair stays two distinct
+    /// areas. Pins the M1 fix against a quiet revert to Unicode
+    /// `to_lowercase` (which WOULD refuse here).
+    #[test]
+    fn non_ascii_case_pair_does_not_collide() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_with_hub(dir.path(), VALID_YAML);
+        seed_entity(&conn, "ent-hub");
+        let candidate =
+            "areas:\n  Ärea:\n    - \"src/**\"\n  ärea:\n    - \"lib/**\"\n";
+        let v = areas_set_validate_conn(&conn, &cfg, "ent-hub", candidate);
+        assert!(v.is_ok(), "{v:?}");
+    }
+
     /// Test 4: an invalid glob pattern refuses.
     #[test]
     fn invalid_glob_pattern_refuses() {
@@ -294,6 +311,9 @@ mod tests {
 
     /// Test 7c: a configured key whose entity row is missing refuses with
     /// the reworded unresolvable text (guards the wording against drift).
+    /// The `survivor … not live` wording comes from the reused liveness
+    /// helper, not this module — that coupling is INTENTIONAL (the guard
+    /// exists to catch wording drift at the user-facing seam).
     #[test]
     fn missing_hub_entity_refuses_unresolvable() {
         let conn = open_in_memory().unwrap();
