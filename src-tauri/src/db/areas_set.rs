@@ -427,9 +427,11 @@ pub fn areas_set(
         let mut candidate = brain_cfg.clone();
         // Minor 2 (fold 3): a REAL guard, not a debug_assert — release
         // builds must never write a `None` wisdom on an unexpected path.
-        candidate.wisdom = candidate_wisdom.take().ok_or_else(|| anyhow!(
+        // Controller compile fix: the guard unwraps to `WisdomConfig`; the
+        // field is `Option<WisdomConfig>` — re-wrap in `Some`.
+        candidate.wisdom = Some(candidate_wisdom.take().ok_or_else(|| anyhow!(
             "internal: registration candidate missing"
-        ))?;
+        ))?);
         candidate.write(paths).map_err(|e| anyhow!(
             "set partially applied: areas file written to {}, but the \
              wisdom.areas_paths registration write failed: {e} — the areas file is \
