@@ -500,9 +500,10 @@ INTENT.md stays unchanged.
 None yet for calibration numbers (Task 6's campaign records them here).
 Implementation-phase amendments (T3 Opus r1 folds, 2026-11-29, head `5263f25d`):
 
-**E1. Task 6 deliverable split (owner ruling recorded).** §2 req 6, §11 and
-§12 say the calibration campaign lands in this PR. The owner ruled otherwise
-on 2026-11-28 (msg 1576316866601681107, recorded in the plan and the SDD
+**E1. Task 6 deliverable split (owner ruling recorded).** §2 req 1 (a
+calibrated local row exists) and §2 req 6 (the calibration run) are unmet by
+this PR: §2/§11/§12 originally placed the campaign in this PR, but the owner
+ruled on 2026-11-28 (msg 1576316866601681107, recorded in the plan and the SDD
 ledger): the calibration CAMPAIGN (plan Task 6) is PARKED until the owner
 provides a sanctioned GPU host, and lands as a FOLLOW-UP PR against this same
 spec, run verbatim from the plan text on the sanctioned host with the OD-2
@@ -525,8 +526,14 @@ its raw row (external qwen). The doctor prints a DISTINCT fail-closed line
 (`WARNING: embed scheme state unreadable — automatic fact delivery (wisdom
 match) will abstain. Check llm_wiki_meta.wisdom_active_scheme.`) rather than
 the §8.2 key-naming text. `ct status` maps the arm to `wisdom_floor:
-"uncalibrated"` — §8.4's two JSON values are unchanged. The §8.2
-"must print exactly" clause applies to the Uncalibrated arm only.
+"uncalibrated" — §8.4's two JSON values are unchanged. The §8.2
+"must print exactly" clause applies to the Uncalibrated arm only. T4 Fable
+m3 adds a THIRD, distinct line for the case where `brain.db` exists but
+cannot be OPENED (permissions/lock): `WARNING: brain.db could not be opened
+— automatic fact delivery (wisdom match) will abstain.` — the scheme meta is
+not the problem there, so naming it would misdirect. The open-failure skip
+branch is untested by design (open-time errors are hard to fixture
+portably); the corrupt-file variant of the state IS tested.
 
 **E3. Profile source parity note (§8.4).** Doctor and `ct status` share the
 floor-state helper, but take the embed profile from their established config
@@ -538,12 +545,85 @@ stderr note when the config is unreadable. Parity is at the floor-state
 resolution, not the config loader; on a malformed config the two surfaces
 can differ (doctor exits, status degrades).
 
-**E4. Stub-handling parity note.** The doctor suppresses the entire floor
-check whenever `CURATED_EMBED_STUB` is set (§8.1 step 4); `ct status` passes
-the stub through the helper, so a stub value with no floor row reports
-`uncalibrated`. Both match their spec sentences; parity holds for the
-documented stub (`constant8`, floor rows under both schemes).
+**E4. Stub-handling note (amended by T4 Fable m2).** Originally the doctor
+suppressed the entire floor check whenever `CURATED_EMBED_STUB` was set
+(spec §8.1 step 4), while `ct status` passed the stub through. Folded for
+parity: BOTH callers now pass the stub through the helper. The documented
+stub (`constant8`) is calibrated under both schemes → silent; a STRAY stub
+value uses real embeddings, abstains at recall, and now warns with its
+`stub:<value>` key instead of the doctor going quiet. Spec §8.1 step 4's
+"CURATED_EMBED_STUB is unset" trigger clause is superseded by this Errata.
+Recorded separately: `get_embed_profile` prints a one-line stderr note when
+`embed_profile` is absent (`vault/config.rs`), so `ct status` emits that
+line on every default install — new-but-benign diagnostic output (T4 m4).
 
 **E5. Cite drift (cosmetic).** §4.4's `ollama.rs:216-220` is `:219-224` at
 plan-time; §1.2's `embed_scheme.rs:124-127` is `:126-127` inside
-`read_scheme` at `:118`. Locate by symbol; line numbers drift.
+`read_scheme` at `:118`. Locate by symbol; line numbers drift. T4 Fable adds:
+this PR's own helper insertion shifted `wisdom_match.rs` cites by ~+42 —
+§1's `:580-583`→`:622-625`, `:2931`→`:2973`, `:2905`→`:2947`, §7's
+`:1090-1092`→`:1132`; §10 pointer at §1.2's end reads "section 8", the test
+plan is section 10. Body cites were verified at spec time and are left
+as-written; locate by symbol.
+
+**E6. DURABLE HOME FOR TASK 6 (the follow-up PR runs from THIS entry —
+`plan.md` and `LEDGER.md` are deleted by this PR's cleanup commit).**
+Owner ruling 2026-11-28 (msg 1576316866601681107): the calibration CAMPAIGN
+is PARKED until the owner provides a sanctioned GPU host (no Ollama on any
+of his machines); it lands as ONE follow-up PR against this spec, one commit
+with the rows it justifies. Procedure (verbatim from plan Task 6):
+- Preconditions: owner-designated host, Ollama running with `nomic-embed-code`
+  pulled (OD-1: this model only); `df -h` ≥ 30G;
+  `cargo build --release --manifest-path tools/Cargo.toml --bin calibrate_wisdom_gate`.
+- Run (spec §4.2 verbatim): one run per scheme — `--scheme raw --freeze
+  src-tauri/tests/fixtures/wisdom_gate_bench/local_nomic-embed-code` and
+  `--scheme instr1 --freeze .../local_nomic-embed-code_instr1` (names forced
+  by `freeze_dir_for`; any other name fails
+  `every_non_stub_floor_key_has_a_freeze_dir` in CI).
+- Read the sweep table BEFORE the row (§4.2 steps 4–6): row uses the
+  tool-printed `floor_key_for` key from stderr, never `expected.json`'s
+  `model_key`.
+- OD-2 stop rule (binding): chosen floor must meet FP ≤ 0.05 AND hit@2 ≥ 0.44
+  raw / 0.57 instr1. EITHER scheme short (partial pass is a stop) → STOP,
+  post BOTH full sweep tables (0.20–0.90) to the owner, add NO row without
+  written approval, record the ruling in this Errata next to the numbers.
+- Land in the single commit: (a) one `WISDOM_GATE_FLOORS` row per passing
+  scheme with dated hit@2/FP/record-path comment (qwen3-row pattern);
+  (b) flip `gate_keys`' `gate_floor("local:nomic-embed-code")` None-assert to
+  the calibrated value + the §10 item 1 calibrated-value exact-key asserts;
+  (c) two freeze-replay fns in `wisdom_gate_bench.rs` (§10 items 8–9);
+  (d) benchmark records `docs/benchmarks/<run-date>-wisdom-gate-local-nomic-embed-code.md`
+  + `-instr1` twin with the five §4.4 sections (instr1 = Qwen3
+  QUERY_INSTRUCTION_PREFIX on both sides; Ollama re-aggregates per-subchunk);
+  (e) measured numbers in this Errata.
+- **MUTATION-PIN OBLIGATION (T3 delta MAJOR fold — binding):** until the raw
+  row lands, the instr1 pin tests CANNOT observe a raw-first fallback
+  mutation (no base key has a raw row without its `:instr1` row). When the
+  raw row lands, this PR MUST add the raw-row-present variant of the instr1
+  pin (spec §10 item 5: instr1-active brain, raw row present, no instr1 row →
+  `Uncalibrated { "local:nomic-embed-code:instr1" }`), flipping the existing
+  tests into true mutation pins.
+- **Doctor/status flip check (amended per E7):** after the rows land, the
+  default-profile no-warning / `calibrated` cases go green for brains whose
+  read scheme has rows. The "warning must still fire for the OD-4 fresh-brain
+  state" check in plan Task 6 is UNSATISFIABLE with the current helper once
+  the raw row exists — see E7; it is deferred to the owner ruling there.
+- Other STOP conditions: fixtures changed since calibration (replay sha256
+  assert); scope creep into two-stage/activity keys (§4.3 DEFERRED) or the
+  OD-3 mixed-model mechanism (§7.3, no code). Gates: calibration runs + full
+  recipe sweep with `--features slow-tests`.
+
+**E7. OWNER QUESTION — OD-4 warning vs. the future raw row (referred to
+#414; T4 Fable M1).** §8's OD-4 guarantee ("it will warn correctly until
+activation happens") holds only while NO raw floor row exists. Once E6 lands
+`local:nomic-embed-code`, a fresh default install (reads `raw`, rows stamped
+`instr1`) resolves its read-scheme key to the calibrated raw row → doctor
+SILENT, `ct status` `calibrated`, recall returns nothing: the lane's own
+silent-abstention defect, reintroduced for §1.2's primary population. The
+helper cannot distinguish "raw-reading brain with raw rows" from
+"raw-reading brain whose rows are all instr1" — that needs brain-content
+inspection (e.g. `embed_scheme` row census), a distinct helper state. Owner
+to rule: (a) accept and amend the §8 guarantee text accordingly (OD-4 owner
+action = run `activate_instr1`), or (b) direct the distinct-state design
+(referred implementation home: #414). The §8 sentence stands as-written until
+this ruling; the E6 flip-check defers to it.

@@ -3006,7 +3006,7 @@ mod tests {
         // mutation (an OR-fallback would still land here); it becomes a
         // true mutation pin when Task 6's follow-up PR lands the local
         // raw row — that PR MUST add the raw-row-present variant
-        // (spec §10 item 5; Errata E2 + Task 6 LEDGER obligation).
+        // (spec §10 item 5; Errata E6 mutation-pin obligation).
         assert_eq!(
             wisdom_floor_state(&profile, None, &conn),
             WisdomFloorState::Uncalibrated {

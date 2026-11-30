@@ -28,6 +28,9 @@ where
     std::env::set_var("CURATED_BRAIN_DIR", brain_dir);
     let cfg = brain_dir.join("config.json");
     std::env::set_var("CURATED_BRAIN_CONFIG", &cfg);
+    // T4 Fable m6: clear the stub BEFORE the closure — a developer shell
+    // that exports CURATED_EMBED_STUB must not flip the warning tests.
+    std::env::remove_var("CURATED_EMBED_STUB");
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
     std::env::remove_var("CURATED_BRAIN_DIR");
@@ -188,8 +191,10 @@ fn doctor_no_embed_profile_key_resolves_to_default_and_warns() {
     });
 }
 
-/// Stub runs print nothing (spec §8.1 step 4): `CURATED_EMBED_STUB` has its
-/// own test floors, so the doctor must stay silent about calibration.
+/// Stub runs print nothing for the DOCUMENTED stub (spec §8.1 step 4 as
+/// amended by Errata E4): `constant8` is calibrated under both schemes, so
+/// the passed-through stub resolves `Calibrated` and stays silent. A stray
+/// stub value would now warn with its stub key (doctor/status parity).
 #[test]
 fn doctor_stub_run_prints_no_floor_warning() {
     let temp = TempDir::new().unwrap();
@@ -259,6 +264,12 @@ fn doctor_floor_warning_carries_no_credential_material() {
         std::env::set_var("GENERATION_API_KEY", "super-secret-generation-99");
         let (exit_code, out) = doctor_report();
         assert_eq!(exit_code, 0);
+        // T4 Fable m8: pin that the warning DID print — this test would
+        // otherwise pass vacuously if the warning ever vanished.
+        assert!(
+            out.contains("no calibrated wisdom floor"),
+            "expected the floor warning to print, got:\n{out}"
+        );
         assert!(!out.contains("sk-test-secret-embed-42"));
         assert!(!out.contains("super-secret-generation-99"));
     });

@@ -164,6 +164,44 @@ fn status_json_survives_malformed_config_with_wisdom_floor() {
     assert_eq!(v["wisdom_floor"], "uncalibrated");
 }
 
+/// T4 Fable m5: the `SchemeUnreadable` fail-closed arm must collapse to
+/// `wisdom_floor: "uncalibrated"` in `ct status --json` (Errata E2's
+/// two-value rule), on a V27-shaped brain whose stored scheme is unknown.
+#[test]
+fn status_json_maps_scheme_unreadable_to_uncalibrated() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().to_str().unwrap().to_string();
+    seed_db(tmp.path());
+    // Upgrade the fixture to V27 shape + an UNKNOWN stored scheme value:
+    // the `embed_scheme` column makes reader_scheme honor the meta row, and
+    // the unknown value makes it fail closed (Err -> SchemeUnreadable).
+    let conn = rusqlite::Connection::open(tmp.path().join("brain.db")).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE llm_wiki_entries ADD COLUMN embed_scheme TEXT;
+         CREATE TABLE llm_wiki_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO llm_wiki_meta (key, value) VALUES ('wisdom_active_scheme', 'bogus');",
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_ct"))
+        .env("CURATED_BRAIN_DIR", &dir)
+        .env_remove("CURATED_BRAIN_DB")
+        .env_remove("CURATED_BRAIN_CONFIG")
+        .env_remove("CURATED_EMBED_STUB")
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "ct status must not fail on an unreadable scheme: {} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["wisdom_floor"], "uncalibrated");
+}
+
 /// Text mode prints the same state as JSON, one `wisdom_floor` line.
 #[test]
 fn status_text_prints_wisdom_floor_state() {
