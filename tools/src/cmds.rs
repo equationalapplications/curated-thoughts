@@ -2685,16 +2685,32 @@ pub fn wisdom_areas_rename_cmd(hub: &str, old: &str, new: &str, yes: bool) -> Re
 /// validation, existence branching, atomic write, and decision-5
 /// registration. `--json` prints the preview/summary via `print_json`.
 /// Errors exit nonzero (refuse, never degrade).
-pub fn wisdom_areas_set_cmd(
-    hub: &str,
-    stdin: bool,
-    areas: &[String],
-    patterns: &[String],
-    force: bool,
-    yes: bool,
-    json: bool,
-    file: Option<&str>,
-) -> Result<i32> {
+///
+/// Clippy `too_many_arguments` (fold, controller): the CLI surface carries
+/// 8 knobs, so they travel as one struct — built at the `ct.rs` match arm,
+/// destructured here so the body reads exactly as before.
+pub struct AreasSetCli<'a> {
+    pub hub: &'a str,
+    pub stdin: bool,
+    pub areas: &'a [String],
+    pub patterns: &'a [String],
+    pub force: bool,
+    pub yes: bool,
+    pub json: bool,
+    pub file: Option<&'a str>,
+}
+
+pub fn wisdom_areas_set_cmd(cli: AreasSetCli<'_>) -> Result<i32> {
+    let AreasSetCli {
+        hub,
+        stdin,
+        areas,
+        patterns,
+        force,
+        yes,
+        json,
+        file,
+    } = cli;
     use tauri_app_lib::config::BrainConfig;
     use tauri_app_lib::db::areas_set::{areas_set, AreasSetOutcome, AreasSetRequest};
 

@@ -1080,7 +1080,16 @@ fn run(cmd: Cmd) -> Result<i32> {
                     json,
                     file,
                 } => curated_thoughts_tools::cmds::wisdom_areas_set_cmd(
-                    &hub, stdin, &area, &pattern, force, yes, json, file.as_deref(),
+                    curated_thoughts_tools::cmds::AreasSetCli {
+                        hub: &hub,
+                        stdin,
+                        areas: &area,
+                        patterns: &pattern,
+                        force,
+                        yes,
+                        json,
+                        file: file.as_deref(),
+                    },
                 ),
             },
         },

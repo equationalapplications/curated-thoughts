@@ -138,7 +138,7 @@ fn fixture_target() -> (PathBuf, PathBuf) {
         .as_str()
         .expect("ent-hub registered")
         .to_string();
-    (PathBuf::from(p), PathBuf::from(p))
+    (PathBuf::from(p.clone()), PathBuf::from(p))
 }
 
 // ---- spec §9 ct_areas_set 2: unknown hub ----
