@@ -1,4 +1,5 @@
 pub mod areas_rename;
+pub mod areas_set;
 pub mod breaker;
 pub mod bundle_apply;
 pub mod bundle_io;
