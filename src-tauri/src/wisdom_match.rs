@@ -265,6 +265,33 @@ pub fn gate_model_key_for_scheme(
     floor_key_for(&gate_model_key(profile, stub), scheme)
 }
 
+/// Floor state for the active read scheme: [`Calibrated`] when
+/// [`gate_floor`] has a row for the scheme-suffixed gate key, else
+/// [`Uncalibrated`] carrying that exact key (spec §8.4 — one shared helper
+/// for `--doctor` and `ct status`). The scheme-suffixed key is the ONLY key
+/// tested: an instr1-active brain with only a raw floor row reports
+/// uncalibrated, never raw-calibrated. No I/O beyond `conn`; no credential
+/// material in the returned key (`gate_model_key` never includes `api_key`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WisdomFloorState {
+    Calibrated,
+    Uncalibrated { gate_key: String },
+}
+
+pub fn wisdom_floor_state(
+    profile: &EmbedProfile,
+    stub: Option<&str>,
+    conn: &Connection,
+) -> WisdomFloorState {
+    let scheme = crate::embed_scheme::read_scheme_for_reader(conn).unwrap_or(Scheme::Raw);
+    let key = gate_model_key_for_scheme(profile, stub, scheme);
+    if gate_floor(&key).is_some() {
+        WisdomFloorState::Calibrated
+    } else {
+        WisdomFloorState::Uncalibrated { gate_key: key }
+    }
+}
+
 /// True for an id usable with `--exclude`: `^[A-Za-z0-9._:-]{1,128}$`.
 pub fn valid_fact_id(id: &str) -> bool {
     !id.is_empty()
@@ -2929,6 +2956,68 @@ mod tests {
         assert_eq!(gate_floor("stub:constant8"), Some(0.5));
         assert_eq!(gate_floor("external:qwen/qwen3-embedding-4b"), Some(0.70));
         assert_eq!(gate_floor("local:nomic-embed-code"), None);
+    }
+
+    #[test]
+    fn wisdom_floor_state_reports_uncalibrated_raw_key_on_fresh_db() {
+        let conn = open_in_memory().unwrap();
+        let profile = EmbedProfile::Local {
+            model: "Nomic-Embed-Code".into(),
+        };
+        assert_eq!(
+            wisdom_floor_state(&profile, None, &conn),
+            WisdomFloorState::Uncalibrated {
+                gate_key: "local:nomic-embed-code".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn wisdom_floor_state_uses_scheme_suffixed_key_when_instr1_active() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_meta SET value = 'instr1' \
+             WHERE key = 'wisdom_active_scheme'",
+            [],
+        )
+        .unwrap();
+        let profile = EmbedProfile::Local {
+            model: "Nomic-Embed-Code".into(),
+        };
+        // CRITICAL: the scheme-suffixed key is the ONLY key tested — a raw
+        // floor row (none exists here, and `gate_floor` is None for the raw
+        // local key) must never satisfy an instr1-active reader.
+        assert_eq!(
+            wisdom_floor_state(&profile, None, &conn),
+            WisdomFloorState::Uncalibrated {
+                gate_key: "local:nomic-embed-code:instr1".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn wisdom_floor_state_reports_calibrated_external() {
+        let conn = open_in_memory().unwrap();
+        let ext = EmbedProfile::External {
+            profile: ExternalEmbedProfile {
+                base_url: "https://x".into(),
+                model: "qwen/qwen3-embedding-4b".into(),
+                api_key: None,
+            },
+        };
+        assert_eq!(wisdom_floor_state(&ext, None, &conn), WisdomFloorState::Calibrated);
+    }
+
+    #[test]
+    fn wisdom_floor_state_reports_calibrated_stub() {
+        let conn = open_in_memory().unwrap();
+        let profile = EmbedProfile::Local {
+            model: "Nomic-Embed-Code".into(),
+        };
+        assert_eq!(
+            wisdom_floor_state(&profile, Some("constant8"), &conn),
+            WisdomFloorState::Calibrated
+        );
     }
 
     #[test]
