@@ -255,10 +255,13 @@ pub fn areas_set(
     // round-tripping the captured raw block through `WisdomConfig::from_value`
     // — the ingest precedent: "the guard here is the backstop", callers
     // check the flag first; `write()`'s leave-untouched guard is second).
-    // Degraded ⇒ `wisdom` is `None`, so only the (None, Some) registration
-    // arm is reachable — the check keys on the explicit path, and the
-    // unregistered-no-path refusal below still covers the rest.
-    if brain_cfg.raw_wisdom.is_some() && explicit_path.is_some() {
+    // Degraded ⇒ `wisdom` is `None`. Fold 2 (m-a): the guard no longer keys
+    // on the explicit path — BOTH callers get the same honest refusal. A
+    // no-path caller with degraded wisdom would otherwise sail past this
+    // guard, fail the (None, None) unregistered refusal (or worse, a
+    // mis-keyed arm) with a message that hides the real problem: the
+    // on-disk wisdom block is broken.
+    if brain_cfg.raw_wisdom.is_some() {
         let reason = brain_cfg
             .raw_wisdom
             .as_ref()
@@ -291,6 +294,12 @@ pub fn areas_set(
         .iter()
         .find(|(id, _)| id == hub_id)
         .map(|(_, p)| p.clone());
+    // m-b (fold 2): the decision-5 candidate `WisdomConfig`, built and
+    // round-trip-validated ONCE in the (None, Some) arm above and carried —
+    // the SAME instance — into the registration write, so validated config
+    // == written config. `None` on every other branch (registration_due
+    // is then false and this stays unused).
+    let mut candidate_wisdom: Option<WisdomConfig> = None;
     let (target, registration_due) = match (configured, explicit_path) {
         (Some(configured), Some(explicit)) => {
             // m1 (task-3 fold): compare the absolute-NORMALIZED forms, not
@@ -315,18 +324,22 @@ pub fn areas_set(
                     explicit.display()
                 );
             }
-            // M1 (task-3 fold): never write a config the next load REJECTS —
-            // build the candidate (existing entries + this one) and round-trip
-            // it through `WisdomConfig::from_value` before writing. A
-            // duplicate normalized parent would otherwise pass the
-            // `is_absolute` check and fail closed on the next load
-            // (`WISDOM_DUP_DROP_PREFIX`) → every hub UNSCOPED.
+            // M1 (task-3 fold) + m-b (fold 2): never write a config the next
+            // load REJECTS — build the candidate (existing entries + this
+            // one) and round-trip it through `WisdomConfig::from_value`
+            // before writing. A duplicate normalized parent would otherwise
+            // pass the `is_absolute` check and fail closed on the next load
+            // (`WISDOM_DUP_DROP_PREFIX`) → every hub UNSCOPED. The SAME
+            // instance is carried into the registration write below
+            // (validated config == written config; no rebuild to drift).
             let mut candidate = brain_cfg.wisdom.clone().unwrap_or_default();
             candidate
                 .areas_paths
                 .push((hub_id.to_string(), explicit.to_path_buf()));
             if let Err(e) = WisdomConfig::from_value(
-                &serde_json::to_value(&candidate).expect("WisdomConfig serializes"),
+                // m-c (fold 2): `?` on the anyhow path — a serialization
+                // failure of a typed struct is an error, not a panic.
+                &serde_json::to_value(&candidate)?,
             ) {
                 bail!(
                     "set refused: registering `{hub_id}` at {} would make the wisdom \
@@ -334,6 +347,7 @@ pub fn areas_set(
                     explicit.display()
                 );
             }
+            candidate_wisdom = Some(candidate);
             (explicit.to_path_buf(), true)
         }
         (None, None) => bail!(
@@ -405,13 +419,17 @@ pub fn areas_set(
     // no config write (handled by `registration_due == false` above).
     let mut registered_path = false;
     if registration_due {
-        // m2 (task-3 fold): operate on a CLONE — a failed config write must
-        // not leave the in-memory `brain_cfg.wisdom` mutated (the caller's
-        // handle would then disagree with what is actually on disk).
-        let mut w = brain_cfg.wisdom.clone().unwrap_or_default();
-        w.areas_paths.push((hub_id.to_string(), target.clone()));
+        // m2 (task-3 fold): operate on a candidate CLONE — a failed config
+        // write must not leave the in-memory `brain_cfg.wisdom` mutated
+        // (the caller's handle would then disagree with what is actually on
+        // disk). Fold 2 (m-b): the candidate is the instance ALREADY built
+        // and validated above — rebuilt-with-push removed.
         let mut candidate = brain_cfg.clone();
-        candidate.wisdom = Some(w);
+        candidate.wisdom = candidate_wisdom.take();
+        debug_assert!(
+            candidate.wisdom.is_some(),
+            "registration_due implies a validated candidate"
+        );
         candidate.write(paths).map_err(|e| anyhow!(
             "set partially applied: areas file written to {}, but the \
              wisdom.areas_paths registration write failed: {e} — the areas file is \

@@ -2978,8 +2978,14 @@ impl BrainConfig {
         // precedent — typed mutations are refused upstream by the writers;
         // the guard here is the backstop); otherwise UNKNOWN keys nested in
         // the on-disk `wisdom` block survive the round-trip via the
-        // `confirmations` `entry().or_insert` merge (the modeled
-        // `areas_paths` / `org_entity_id` win).
+        // `entry().or_insert` merge below — MODELED keys never merge.
+        // Modeled wins BOTH ways (task-3 fold 2, M2): present in the typed
+        // form → typed wins (or_insert is a no-op); `None` in the typed
+        // form → the typed key is ABSENT from the serialized object, so
+        // letting the on-disk key through `or_insert` would RESURRECT a
+        // value the writer deliberately cleared — hence the skip list: a
+        // cleared `org_entity_id` must actually come off disk.
+        const KNOWN_WISDOM_KEYS: [&str; 2] = ["areas_paths", "org_entity_id"];
         if self.raw_wisdom.is_none() {
             if let Some(ref wisdom) = self.wisdom {
                 let mut wisdom_value = serde_json::to_value(wisdom)?;
@@ -2988,6 +2994,12 @@ impl BrainConfig {
                     obj.get("wisdom").and_then(|v| v.as_object()),
                 ) {
                     for (k, v) in on_disk_obj {
+                        if KNOWN_WISDOM_KEYS.contains(&k.as_str()) {
+                            // Modeled key: the typed form wins BOTH ways —
+                            // present → typed value stands; absent → the
+                            // on-disk value is DROPPED, not resurrected.
+                            continue;
+                        }
                         w_obj.entry(k.clone()).or_insert(v.clone());
                     }
                 }
@@ -5160,6 +5172,62 @@ mod tests {
             .expect("from_value must accept our own output")
             .expect("non-empty areas_paths yields Some");
         assert_eq!(back, cfg);
+    }
+
+    /// M2 (fold 2): clearing `org_entity_id` in the typed config must
+    /// actually clear it ON DISK — the modeled-keys-never-merge invariant.
+    /// Modeled wins BOTH ways: present in typed form → typed wins; `None`
+    /// in typed form → the on-disk value is DROPPED, not resurrected by the
+    /// unknown-key merge. An unknown nested key still survives (the other
+    /// side of the invariant).
+    #[test]
+    fn wisdom_org_entity_id_clear_survives_write_without_resurrection() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = BrainPaths {
+            brain_dir: tmp.path().to_path_buf(),
+            config_path: tmp.path().join("config.json"),
+            db_path: tmp.path().join("brain.db"),
+        };
+        std::fs::write(
+            &paths.config_path,
+            r#"{"vault_path":"/tmp/v","generation":{"provider":"ollama"},"wisdom":{"areas_paths":{"hub-a":"/repo/a/.ct-areas.yaml"},"org_entity_id":"org-1","some_future_key":{"a":1}}}"#,
+        )
+        .unwrap();
+        let mut cfg = BrainConfig::load(&paths).unwrap();
+        assert_eq!(
+            cfg.wisdom.as_ref().unwrap().org_entity_id.as_deref(),
+            Some("org-1")
+        );
+
+        // The writer clears the org id and reports success.
+        cfg.wisdom.as_mut().unwrap().org_entity_id = None;
+        cfg.write(&paths).unwrap();
+
+        // Reload: the old org id must NOT have been resurrected by the
+        // merge, and an unknown nested key must still have survived.
+        let after = BrainConfig::load(&paths).unwrap();
+        let w = after.wisdom.as_ref().expect("wisdom still present");
+        assert!(
+            w.org_entity_id.is_none(),
+            "cleared org_entity_id must stay cleared on disk"
+        );
+        assert_eq!(w.areas_paths.as_slice(), &[(
+            "hub-a".to_string(),
+            std::path::PathBuf::from("/repo/a/.ct-areas.yaml")
+        )]);
+
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&paths.config_path).unwrap()).unwrap();
+        assert!(
+            raw["wisdom"].get("org_entity_id").is_none(),
+            "no org_entity_id key on disk: {}",
+            raw["wisdom"]
+        );
+        assert_eq!(
+            raw["wisdom"]["some_future_key"],
+            serde_json::json!({ "a": 1 }),
+            "unknown nested wisdom key survives the write"
+        );
     }
 
     // ---- librarian_guidance: config + resolution + cap + watermark
