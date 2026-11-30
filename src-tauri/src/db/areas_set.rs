@@ -15,7 +15,8 @@ use anyhow::{anyhow, bail, Result};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::config::hub_resolver::{configured_survivors, detect_collision, live_survivor, parse_areas_file};
-use crate::config::WisdomConfig;
+use crate::config::{BrainConfig, WisdomConfig};
+use crate::retrieval::BrainPaths;
 
 /// What one validated candidate would set (validation output only —
 /// the write/preview fields come with task 3).
@@ -127,6 +128,322 @@ pub fn areas_set_validate_conn(
         areas_path: areas_path.clone(),
         areas: file.areas,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Task 3 (spec §4.3.3–4.3.7, §12.5): preview, atomic write, `--force`
+// branching, decision-5 registration. LIB-SIDE ONLY — clap wiring, `tools/`
+// dispatch, and the real overlap walk are Task 4/5.
+// ---------------------------------------------------------------------------
+
+/// One area's preview line: name + pattern count (§4.3 step 6).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AreasSetAreaPreview {
+    pub name: String,
+    pub pattern_count: usize,
+}
+
+/// The decision-5 registration preview: `wisdom.areas_paths[<hub>] =
+/// <abs path>` would be recorded through `BrainConfig::write` on `--yes`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AreasSetRegistrationPreview {
+    pub hub: String,
+    pub path: std::path::PathBuf,
+}
+
+/// The dry-run preview (§4.3 step 6): data only — a dry run writes NOTHING
+/// (no areas file, no config.json, no db). `Serialize` for Task 4's `--json`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AreasSetPreview {
+    pub hub: String,
+    pub target_path: std::path::PathBuf,
+    pub areas: Vec<AreasSetAreaPreview>,
+    pub would_overwrite: bool,
+    pub registration: Option<AreasSetRegistrationPreview>,
+    /// One line per detected overlap (§4.3 step-2 tail). Overlap is LEGAL.
+    pub overlap_warnings: Vec<String>,
+}
+
+/// The execute summary (§4.3 step 3): names the hub, the file path, and the
+/// area count. `Serialize` for Task 4's `--json`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AreasSetSummary {
+    pub hub: String,
+    pub path: std::path::PathBuf,
+    pub area_count: usize,
+    /// True when the decision-5 registration write actually happened.
+    pub registered_path: bool,
+    pub overlap_warnings: Vec<String>,
+}
+
+impl AreasSetSummary {
+    /// The ONE summary line (§4.3 step 3): hub, file path, area count.
+    pub fn summary_line(&self) -> String {
+        format!(
+            "set {} area(s) for hub `{}` at {}",
+            self.area_count,
+            self.hub,
+            self.path.display()
+        )
+    }
+}
+
+/// The outcome: a dry run previews (writes nothing); `--yes` executes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AreasSetOutcome {
+    Preview(AreasSetPreview),
+    Executed(AreasSetSummary),
+}
+
+/// The `set` request parameters (Task 4's clap surface maps 1:1 onto these):
+/// `hub` + already-validated-input `candidate_yaml` (stdin bytes verbatim or
+/// the canonical inline render — the split is Task 4's CLI surface), the
+/// `--file <abs-path>` equivalent, and the `--yes`/`--force` switches.
+pub struct AreasSetRequest<'a> {
+    pub hub: &'a str,
+    pub candidate_yaml: &'a str,
+    pub explicit_path: Option<&'a std::path::Path>,
+    pub yes: bool,
+    pub force: bool,
+}
+
+/// The full `set` flow over an ALREADY-VALIDATED-INPUT contract: the caller
+/// passes the raw candidate text (stdin bytes verbatim, or the canonical
+/// inline render — the stdin-vs-inline split is Task 4's CLI surface); this
+/// fn validates it, branches on FILE EXISTENCE (`Path::exists`, §6.3 —
+/// `load_areas_file`'s "areas file not found" is NOT the signal), and on
+/// `--yes`/`--force`:
+///
+/// - dry run (default, `yes = false`): returns [`AreasSetOutcome::Preview`]
+///   and writes NOTHING.
+/// - `--yes` + new file: writes the candidate bytes VERBATIM (comments
+///   survive, §4.3 step 7) via write-to-temp + rename.
+/// - `--yes` + existing file without `force`: refuses — never merge,
+///   never edit in place (Decision 2).
+/// - `--yes --force`: replaces the WHOLE file; an atomic-write failure
+///   leaves the old file intact.
+///
+/// Decision 5 (option (i), SETTLED): when `explicit_path` (the `--file
+/// <abs-path>` parameter) names an UNREGISTERED hub, the execute path
+/// records `wisdom.areas_paths[<hub>] = <abs path>` through
+/// [`BrainConfig::write`]; a dry run only previews it. Key already exists
+/// AND matches → no config write. Unregistered hub with NO path parameter
+/// → refuse (never infer a path).
+///
+/// Writes NO brain state: no db write, no audit row (spec §7) — the
+/// connection stays read-only (collision/dead-hub guards only).
+pub fn areas_set(
+    conn: &Connection,
+    brain_cfg: &mut BrainConfig,
+    paths: &BrainPaths,
+    req: AreasSetRequest<'_>,
+) -> Result<AreasSetOutcome> {
+    let AreasSetRequest {
+        hub: hub_id,
+        candidate_yaml,
+        explicit_path,
+        yes,
+        force,
+    } = req;
+    // §4.3.1 guards, same posture as `areas_set_validate_conn`: ONE
+    // `configured_survivors` walk for the §3.3 fail-closed collision check,
+    // then chain walk + liveness for THIS hub. Read-only db use only (§7).
+    let wisdom = brain_cfg.wisdom.clone().unwrap_or_default();
+    let survivors = configured_survivors(conn, &wisdom);
+    if let Some(reason) = detect_collision(&survivors) {
+        bail!("set refused: configured hubs collide: {reason}");
+    }
+    live_survivor(conn, hub_id)
+        .map_err(|reason| anyhow!("set refused: hub {hub_id} unresolvable: {reason}"))?;
+
+    // Target-path resolution + the decision-5 branch (§4.3.7, Decision 5 =
+    // option (i)): the configured key wins; an explicit path (`--file
+    // <abs-path>`) registers an UNREGISTERED hub; a registered hub is never
+    // re-pointed; no path + unregistered refuses (never infer).
+    let configured = wisdom
+        .areas_paths
+        .iter()
+        .find(|(id, _)| id == hub_id)
+        .map(|(_, p)| p.clone());
+    let (target, registration_due) = match (configured, explicit_path) {
+        (Some(configured), Some(explicit)) => {
+            if configured != explicit {
+                bail!(
+                    "set refused: wisdom.areas_paths[{hub_id}] is {}; refusing to re-point \
+                     it to {} — edit the configuration instead (set never re-points a \
+                     registered hub)",
+                    configured.display(),
+                    explicit.display()
+                );
+            }
+            (configured, false)
+        }
+        (Some(configured), None) => (configured, false),
+        (None, Some(explicit)) => {
+            if !explicit.is_absolute() {
+                bail!(
+                    "set refused: --file path must be absolute; got {}",
+                    explicit.display()
+                );
+            }
+            (explicit.to_path_buf(), true)
+        }
+        (None, None) => bail!(
+            "set refused: hub `{hub_id}` is not registered in wisdom.areas_paths and no \
+             --file <abs-path> was provided — set never infers a path"
+        ),
+    };
+
+    // §4.3.2 (validation order step 2): validate the FULL candidate BEFORE
+    // anything is written — same parse + §6.5 case-dup guard as validation.
+    let file = parse_areas_file(candidate_yaml).map_err(|e| {
+        anyhow!("set refused: candidate areas file is invalid: {e}")
+    })?;
+    refuse_case_only_duplicates(&file.areas)?;
+
+    // §4.3 step-2 tail: overlap warnings — overlap is LEGAL, one warning
+    // line per detection. Task-3 pure form over the parsed patterns; the
+    // real §5.1a checkout walk lands with Task 5.
+    let overlap_warnings = overlap_warnings(&file.areas);
+
+    // §6.3: existence branching tests FILE EXISTENCE first — `Path::exists`
+    // on the target; `load_areas_file`'s "areas file not found" is NOT the
+    // signal.
+    let exists = target.exists();
+
+    // §4.3 step 6: dry-run default — preview data only, writes NOTHING.
+    if !yes {
+        return Ok(AreasSetOutcome::Preview(AreasSetPreview {
+            hub: hub_id.to_string(),
+            target_path: target.clone(),
+            areas: file
+                .areas
+                .iter()
+                .map(|(name, patterns)| AreasSetAreaPreview {
+                    name: name.clone(),
+                    pattern_count: patterns.len(),
+                })
+                .collect(),
+            would_overwrite: exists,
+            registration: registration_due.then(|| AreasSetRegistrationPreview {
+                hub: hub_id.to_string(),
+                path: target.clone(),
+            }),
+            overlap_warnings,
+        }));
+    }
+
+    // §4.3 steps 3–5: execute. Existing file without `--force` refuses
+    // (Decision 2: never merge, never in-place); otherwise the whole file
+    // is replaced with the candidate bytes VERBATIM (step 7 — comments
+    // survive, no re-render) via write-to-temp + rename.
+    if exists && !force {
+        bail!(
+            "set refused: {} already exists — pass --force to replace the whole file \
+             (never merge)",
+            target.display()
+        );
+    }
+    atomic_write(&target, candidate_yaml.as_bytes())?;
+
+    // Decision-5 registration (option (i)): record the unregistered hub's
+    // path through `BrainConfig::write`. Key already exists AND matches →
+    // no config write (handled by `registration_due == false` above).
+    let mut registered_path = false;
+    if registration_due {
+        let mut w = brain_cfg.wisdom.clone().unwrap_or_default();
+        w.areas_paths.push((hub_id.to_string(), target.clone()));
+        brain_cfg.wisdom = Some(w);
+        brain_cfg.write(paths).map_err(|e| anyhow!(
+            "set partially applied: areas file written to {}, but the \
+             wisdom.areas_paths registration write failed: {e} — the areas file is \
+             NOT rolled back",
+            target.display()
+        ))?;
+        registered_path = true;
+    }
+
+    Ok(AreasSetOutcome::Executed(AreasSetSummary {
+        hub: hub_id.to_string(),
+        path: target,
+        area_count: file.areas.len(),
+        registered_path,
+        overlap_warnings,
+    }))
+}
+
+/// §6.5 NOCASE collision guard (same rule as `areas_set_validate_conn`,
+/// factored for the set flow): two names differing only by ASCII case
+/// collide in the NOCASE union — refuse loudly; the file defines the
+/// spelling.
+fn refuse_case_only_duplicates(areas: &[(String, Vec<String>)]) -> Result<()> {
+    let mut seen: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
+    for (name, _) in areas {
+        // ASCII-only: SQLite NOCASE folds ASCII letters only (§6.5;
+        // `classify.rs` precedent).
+        let lower = name.to_ascii_lowercase();
+        if let Some(prev) = seen.get(&lower) {
+            // Defensive: serde_yaml already rejects duplicate keys, so an
+            // exact (identical-spelling) repeat can never reach here.
+            if *prev != name.as_str() {
+                bail!(
+                    "set refused: case-only near-duplicate area names `{prev}` and \
+                     `{name}` collide in the NOCASE union; the file defines the spelling"
+                );
+            }
+        }
+        seen.insert(lower, name);
+    }
+    Ok(())
+}
+
+/// §4.3 step-2 tail: one warning line per overlap — a pattern string shared
+/// by two different areas (first match in file order still wins). Task-3
+/// pure form over the parsed file's patterns; the real checkout walk (§5.1a
+/// form) lands with Task 5. Dedup via `BTreeSet` so repeated identical
+/// patterns still yield ONE line per (area-a, area-b, pattern).
+fn overlap_warnings(areas: &[(String, Vec<String>)]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, (a, pa)) in areas.iter().enumerate() {
+        for (b, pb) in areas.iter().skip(i + 1) {
+            for pat in pa {
+                if pb.contains(pat) && seen.insert((a.clone(), b.clone(), pat.clone())) {
+                    out.push(format!(
+                        "warning: pattern `{pat}` is matched by both areas `{a}` and \
+                         `{b}` — first match in file order wins (overlap is legal)"
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// §4.3 step 5: never in-place — write-to-temp + rename into place. A temp
+/// write failure (e.g. unwritable directory) leaves the OLD file intact;
+/// a rename failure removes the temp sibling and also leaves the old file
+/// intact. fs writes go ONLY to the target file + its temp sibling.
+fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let tmp = dir.join(format!(
+        "{}.ct-set-tmp-{}",
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "areas".to_string()),
+        std::process::id()
+    ));
+    std::fs::write(&tmp, bytes)
+        .map_err(|e| anyhow!("set refused: cannot write temp sibling {}: {e}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(anyhow!(
+            "set refused: atomic rename into {} failed: {e} — the previous file is \
+             untouched",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -344,5 +661,412 @@ mod tests {
             areas_set_validate(&db_path, &cfg, "ent-hub", VALID_YAML).unwrap_err()
         );
         assert!(err.contains("run ingest first"), "{err}");
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 3 (RED-first): preview, atomic write, --force, decision-5
+    // registration — the 9 plan-pinned unit tests.
+    // -----------------------------------------------------------------------
+
+    use crate::retrieval::BrainPaths;
+
+    /// Brain-config fixture: `entries` become `wisdom.areas_paths` in a real
+    /// `config.json` written through `BrainConfig::write` (round-trip, so the
+    /// bytes snapshot is meaningful). The areas files themselves are NOT
+    /// created — FILE EXISTENCE is the branch signal (§6.3).
+    fn brain_fixture(
+        dir: &std::path::Path,
+        entries: Vec<(String, std::path::PathBuf)>,
+    ) -> (BrainPaths, BrainConfig) {
+        let mut bc = BrainConfig::default();
+        if !entries.is_empty() {
+            bc.wisdom = Some(WisdomConfig {
+                areas_paths: entries,
+                org_entity_id: None,
+            });
+        }
+        let paths = BrainPaths {
+            brain_dir: dir.join("brain"),
+            config_path: dir.join("config.json"),
+            db_path: dir.join("brain.db"),
+        };
+        bc.write(&paths).unwrap();
+        (paths, bc)
+    }
+
+    /// Test 1 (§4.3 step 6): dry-run preview output correct AND writes
+    /// nothing — target absent, `config.json` bytes unchanged.
+    #[test]
+    fn dry_run_preview_writes_nothing() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("checkout/.ct-areas.yaml");
+        let (paths, mut bc) =
+            brain_fixture(dir.path(), vec![("ent-hub".to_string(), target.clone())]);
+        seed_entity(&conn, "ent-hub");
+        let before = std::fs::read(&paths.config_path).unwrap();
+
+        let out = areas_set(
+            &conn, &mut bc, &paths,
+            AreasSetRequest {
+                hub: "ent-hub",
+                candidate_yaml: VALID_YAML,
+                explicit_path: None,
+                yes: false,
+                force: false,
+            }
+        )
+            .unwrap();
+        let AreasSetOutcome::Preview(p) = out else {
+            panic!("expected Preview, got {out:?}");
+        };
+        assert_eq!(p.hub, "ent-hub");
+        assert_eq!(p.target_path, target);
+        assert_eq!(
+            p.areas,
+            vec![
+                AreasSetAreaPreview { name: "old".to_string(), pattern_count: 1 },
+                AreasSetAreaPreview { name: "new".to_string(), pattern_count: 1 },
+            ]
+        );
+        assert!(!p.would_overwrite);
+        assert!(p.registration.is_none(), "registered hub → no registration due");
+        assert!(p.overlap_warnings.is_empty(), "{:?}", p.overlap_warnings);
+
+        assert!(!target.exists(), "dry run must not write the areas file");
+        assert_eq!(
+            std::fs::read(&paths.config_path).unwrap(),
+            before,
+            "dry run must not touch config.json"
+        );
+    }
+
+    /// Test 2 (§4.3 step 3): `--yes` on a new file writes parseable bytes
+    /// verbatim + the summary struct fields.
+    #[test]
+    fn yes_new_file_writes_bytes_and_summary() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("checkout/.ct-areas.yaml");
+        let (paths, mut bc) =
+            brain_fixture(dir.path(), vec![("ent-hub".to_string(), target.clone())]);
+        seed_entity(&conn, "ent-hub");
+
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let out = areas_set(
+            &conn, &mut bc, &paths,
+            AreasSetRequest {
+                hub: "ent-hub",
+                candidate_yaml: VALID_YAML,
+                explicit_path: None,
+                yes: true,
+                force: false,
+            }
+        )
+            .unwrap();
+        let AreasSetOutcome::Executed(s) = out else {
+            panic!("expected Executed, got {out:?}");
+        };
+        assert_eq!(s.hub, "ent-hub");
+        assert_eq!(s.path, target);
+        assert_eq!(s.area_count, 2);
+        assert!(!s.registered_path, "hub already registered → no registration");
+        assert!(s.overlap_warnings.is_empty());
+        let line = s.summary_line();
+        assert!(line.contains("ent-hub") && line.contains("2 area(s)"), "{line}");
+
+        let bytes = std::fs::read(&target).unwrap();
+        assert_eq!(bytes, VALID_YAML.as_bytes(), "candidate bytes written VERBATIM");
+        parse_areas_file(&String::from_utf8(bytes).unwrap()).unwrap();
+    }
+
+    /// Test 3 (§4.3 step 5 + step 7): `--yes --force` replaces the WHOLE
+    /// file bytes verbatim — a comment in the candidate survives (no
+    /// re-render). Also pins the overlap warning (§4.3 step-2 tail): the
+    /// duplicated pattern across two areas yields ONE warning line, not an
+    /// error.
+    #[test]
+    fn yes_force_replaces_verbatim_preserving_comment() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("checkout/.ct-areas.yaml");
+        let (paths, mut bc) =
+            brain_fixture(dir.path(), vec![("ent-hub".to_string(), target.clone())]);
+        seed_entity(&conn, "ent-hub");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "areas:\n  old:\n    - \"**\"\n").unwrap();
+
+        let candidate = "# replaced — comments survive\nareas:\n  deploy:\n    - \"src/**\"\n  lib:\n    - \"src/**\"\n";
+        let out = areas_set(
+            &conn, &mut bc, &paths,
+            AreasSetRequest {
+                hub: "ent-hub",
+                candidate_yaml: candidate,
+                explicit_path: None,
+                yes: true,
+                force: true,
+            }
+        )
+            .unwrap();
+        let AreasSetOutcome::Executed(s) = out else {
+            panic!("expected Executed, got {out:?}");
+        };
+        let bytes = std::fs::read(&target).unwrap();
+        assert_eq!(bytes, candidate.as_bytes(), "whole-file replace, bytes verbatim");
+        assert!(
+            String::from_utf8(bytes).unwrap().contains("# replaced — comments survive"),
+            "comment must survive"
+        );
+        assert_eq!(s.overlap_warnings.len(), 1, "{:?}", s.overlap_warnings);
+        let w = &s.overlap_warnings[0];
+        assert!(w.contains("deploy") && w.contains("lib") && w.contains("src/**"), "{w}");
+    }
+
+    /// Test 4 (§4.3 step 4 / Decision 2): existing file without `--force`
+    /// refuses — never merge — and nothing is written.
+    #[test]
+    fn existing_without_force_refuses_nothing_written() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("checkout/.ct-areas.yaml");
+        let (paths, mut bc) =
+            brain_fixture(dir.path(), vec![("ent-hub".to_string(), target.clone())]);
+        seed_entity(&conn, "ent-hub");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let old = "areas:\n  old:\n    - \"**\"\n";
+        std::fs::write(&target, old).unwrap();
+
+        let err = format!(
+            "{}",
+            areas_set(
+            &conn, &mut bc, &paths,
+            AreasSetRequest {
+                hub: "ent-hub",
+                candidate_yaml: VALID_YAML,
+                explicit_path: None,
+                yes: true,
+                force: false,
+            }
+        )
+                .unwrap_err()
+        );
+        assert!(err.contains("set refused"), "{err}");
+        assert!(err.contains("--force"), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), old.as_bytes(), "old bytes intact");
+    }
+
+    /// Test 5 (§4.3 step 5): an atomic-write failure (unwritable temp
+    /// target: read-only parent dir) leaves the OLD file intact.
+    #[test]
+    fn atomic_write_failure_leaves_old_file_intact() {
+        use std::os::unix::fs::PermissionsExt;
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let target = checkout.join(".ct-areas.yaml");
+        let (paths, mut bc) =
+            brain_fixture(dir.path(), vec![("ent-hub".to_string(), target.clone())]);
+        seed_entity(&conn, "ent-hub");
+        let old = "areas:\n  old:\n    - \"**\"\n";
+        std::fs::write(&target, old).unwrap();
+
+        std::fs::set_permissions(&checkout, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = areas_set(
+            &conn, &mut bc, &paths,
+            AreasSetRequest {
+                hub: "ent-hub",
+                candidate_yaml: VALID_YAML,
+                explicit_path: None,
+                yes: true,
+                force: true,
+            }
+        );
+        std::fs::set_permissions(&checkout, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = format!("{}", result.unwrap_err());
+        assert!(!err.is_empty(), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), old.as_bytes(), "old bytes must survive");
+    }
+
+    /// Test 6 (Decision 5): an unregistered hub WITHOUT the path parameter
+    /// refuses — `set` never infers a path.
+    #[test]
+    fn unregistered_hub_without_path_refuses() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other/.ct-areas.yaml");
+        let (paths, mut bc) =
+            brain_fixture(dir.path(), vec![("ent-other".to_string(), other)]);
+        seed_entity(&conn, "ent-hub");
+        seed_entity(&conn, "ent-other");
+
+        let err = format!(
+            "{}",
+            areas_set(
+            &conn, &mut bc, &paths,
+            AreasSetRequest {
+                hub: "ent-hub",
+                candidate_yaml: VALID_YAML,
+                explicit_path: None,
+                yes: false,
+                force: false,
+            }
+        )
+                .unwrap_err()
+        );
+        assert!(err.contains("set refused"), "{err}");
+        assert!(err.contains("--file") && err.contains("never infer"), "{err}");
+    }
+
+    /// Test 7 (Decision 5, option (i)): the `--file`-equivalent parameter
+    /// registers `wisdom.areas_paths[<hub>]` through `BrainConfig::write`
+    /// ONLY on execute; the dry run previews the registration and leaves
+    /// `config.json` bytes untouched.
+    #[test]
+    fn explicit_path_registers_only_on_execute() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other/.ct-areas.yaml");
+        let (paths, mut bc) =
+            brain_fixture(dir.path(), vec![("ent-other".to_string(), other)]);
+        seed_entity(&conn, "ent-hub");
+        seed_entity(&conn, "ent-other");
+        let explicit = dir.path().join("newrepo/.ct-areas.yaml");
+        std::fs::create_dir_all(explicit.parent().unwrap()).unwrap();
+        let before = std::fs::read(&paths.config_path).unwrap();
+
+        let out = areas_set(
+            &conn, &mut bc, &paths,
+            AreasSetRequest {
+                hub: "ent-hub",
+                candidate_yaml: VALID_YAML,
+                explicit_path: Some(&explicit),
+                yes: false,
+                force: false,
+            }
+        )
+        .unwrap();
+        let AreasSetOutcome::Preview(p) = out else {
+            panic!("expected Preview, got {out:?}");
+        };
+        assert_eq!(p.target_path, explicit);
+        assert!(!p.would_overwrite);
+        assert_eq!(
+            p.registration,
+            Some(AreasSetRegistrationPreview {
+                hub: "ent-hub".to_string(),
+                path: explicit.clone(),
+            }),
+            "registration must be PREVIEWED"
+        );
+        assert_eq!(
+            std::fs::read(&paths.config_path).unwrap(),
+            before,
+            "dry run must not touch config.json"
+        );
+
+        let out = areas_set(
+            &conn, &mut bc, &paths,
+            AreasSetRequest {
+                hub: "ent-hub",
+                candidate_yaml: VALID_YAML,
+                explicit_path: Some(&explicit),
+                yes: true,
+                force: false,
+            }
+        )
+        .unwrap();
+        let AreasSetOutcome::Executed(s) = out else {
+            panic!("expected Executed, got {out:?}");
+        };
+        assert!(s.registered_path, "execute must register");
+        assert!(explicit.exists(), "areas file written");
+        let cfg_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&paths.config_path).unwrap()).unwrap();
+        assert_eq!(
+            cfg_json["wisdom"]["areas_paths"]["ent-hub"],
+            serde_json::Value::String(explicit.to_string_lossy().into_owned()),
+            "decision-5 registration recorded"
+        );
+    }
+
+    /// Test 8 (Decision 5): the key already exists AND matches → NO config
+    /// write (`config.json` bytes unchanged), while the areas file itself
+    /// is written.
+    #[test]
+    fn key_already_matches_no_config_write() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("checkout/.ct-areas.yaml");
+        let (paths, mut bc) =
+            brain_fixture(dir.path(), vec![("ent-hub".to_string(), target.clone())]);
+        seed_entity(&conn, "ent-hub");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let before = std::fs::read(&paths.config_path).unwrap();
+
+        let out = areas_set(
+            &conn, &mut bc, &paths,
+            AreasSetRequest {
+                hub: "ent-hub",
+                candidate_yaml: VALID_YAML,
+                explicit_path: Some(&target),
+                yes: true,
+                force: false,
+            }
+        )
+        .unwrap();
+        let AreasSetOutcome::Executed(s) = out else {
+            panic!("expected Executed, got {out:?}");
+        };
+        assert!(!s.registered_path, "key already matches → no config write");
+        assert!(target.exists(), "areas file still written");
+        assert_eq!(
+            std::fs::read(&paths.config_path).unwrap(),
+            before,
+            "config.json bytes must be unchanged"
+        );
+    }
+
+    /// Test 9 (plan CONTROLLER RESOLUTION 3, partial success): a config
+    /// write failure after the areas-file write surfaces the config error
+    /// honestly; the areas file stays written (NOT rolled back).
+    #[test]
+    fn config_write_failure_reports_partial_success() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = BrainPaths {
+            brain_dir: dir.path().join("brain"),
+            config_path: dir.path().join("config.json"),
+            db_path: dir.path().join("brain.db"),
+        };
+        std::fs::write(&paths.config_path, "{ not json").unwrap(); // malformed → write must fail
+        let mut bc = BrainConfig::default();
+        seed_entity(&conn, "ent-hub");
+        let explicit = dir.path().join("newrepo/.ct-areas.yaml");
+        std::fs::create_dir_all(explicit.parent().unwrap()).unwrap();
+
+        let err = format!(
+            "{}",
+            areas_set(
+            &conn, &mut bc, &paths,
+            AreasSetRequest {
+                hub: "ent-hub",
+                candidate_yaml: VALID_YAML,
+                explicit_path: Some(&explicit),
+                yes: true,
+                force: false,
+            }
+        )
+            .unwrap_err()
+        );
+        assert!(err.contains("partially applied"), "{err}");
+        assert!(
+            err.contains("malformed config.json") || err.contains("registration write failed"),
+            "config error surfaced honestly: {err}"
+        );
+        assert!(
+            explicit.exists(),
+            "areas file must remain written (partial success, no rollback)"
+        );
     }
 }

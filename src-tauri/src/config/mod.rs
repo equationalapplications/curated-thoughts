@@ -2950,6 +2950,16 @@ impl BrainConfig {
             serde_json::to_value(&self.trusted_links)?,
         );
 
+        // Decision-5 carrier (wisdom-areas lane 4, task 3): persist the typed
+        // wisdom block when present, via the ordered-map `WisdomConfig`
+        // `Serialize` impl (the round-trip form `from_value` parses). `None`
+        // leaves the ON-DISK `wisdom` value in `root` untouched — the
+        // `skip_serializing_if` posture on the field: pre-wisdom configs
+        // stay byte-shaped through a write.
+        if let Some(ref wisdom) = self.wisdom {
+            obj.insert("wisdom".to_string(), serde_json::to_value(wisdom)?);
+        }
+
         // Merge preserved top-level keys back in.
         if let Some(ref preserved) = self.preserved_keys {
             if let Some(preserved_obj) = preserved.as_object() {
