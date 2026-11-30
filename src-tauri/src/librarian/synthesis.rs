@@ -5532,6 +5532,41 @@ mod tests {
         /// Keep-recall floor (Q7).
         const KEEP_FLOOR: usize = 38;
 
+        /// Scratch brain for every brain-path resolution in this harness
+        /// (issue-#178 tripwire, live-run log 2026-11-29): the auto-approve
+        /// path reaches `resolve_brain_paths()`, which previously resolved
+        /// the LIVE `~/.brain/config.json` and tripped the guard. The
+        /// scratch tempdir carries a `config.json` (same shape the
+        /// ingest-policy and embed-profile readers expect); `temp_env::with_vars`
+        /// scopes `CURATED_BRAIN_DIR` to `f` and restores it afterwards.
+        /// The guard stays armed: `CT_ALLOW_LIVE_BRAIN` is never set here.
+        fn with_scratch_brain<T>(f: impl FnOnce() -> T) -> T {
+            let brain = tempfile::TempDir::new().unwrap();
+            let brain_str = brain.path().to_string_lossy().into_owned();
+            let config =
+                r#"{"vault_path":"/v","privacy":{"mode":"connected","chosen":true}}"#;
+            std::fs::write(brain.path().join("config.json"), config)
+                .expect("write scratch brain config.json");
+            temp_env::with_vars(
+                [
+                    ("CURATED_BRAIN_DIR", Some(brain_str.as_str())),
+                    ("CURATED_BRAIN_CONFIG", None::<&str>),
+                    ("CURATED_BRAIN_DB", None::<&str>),
+                ],
+                || {
+                    // Routing proof: inside `f`, resolution must land on the
+                    // scratch config — never the live one.
+                    let paths = crate::retrieval::resolve_brain_paths();
+                    assert_eq!(
+                        paths.config_path,
+                        brain.path().join("config.json"),
+                        "harness must resolve the scratch brain config via CURATED_BRAIN_DIR"
+                    );
+                    f()
+                },
+            )
+        }
+
         #[derive(serde::Deserialize)]
         struct Sidecar {
             #[serde(default)]
@@ -5877,33 +5912,38 @@ mod tests {
             let (keeps, leaves) = load_fixtures(&dir);
             let watermark_model = PINNED_GATE_MODEL;
 
-            let mut arms = Vec::new();
-            for (label, arm) in [
-                ("(a) pre-rule golden, no guidance", Arm::PreRule),
-                ("(b) new prompts, no guidance", Arm::NewRules),
-                ("(c) new prompts + fixed guidance", Arm::NewRulesGuidance),
-            ] {
-                let mut stats = ArmStats {
-                    label,
-                    keep_total: keeps.len(),
-                    leave_total: leaves.len(),
-                    ..Default::default()
-                };
-                for _run in 1..=3 {
-                    let (keep_hits, leave_hits) =
-                        run_arm_once(&*inner, arm, &keeps, &leaves, watermark_model);
-                    stats.keep_hits_runs.push(keep_hits);
-                    stats.leave_hits_runs.push(leave_hits);
+            // Every brain-path resolution below (auto-approve embed profile,
+            // deposit tier on disk) must land in the scratch brain, not the
+            // live `~/.brain` (issue-#178 tripwire).
+            with_scratch_brain(|| -> Result<GateReport, String> {
+                let mut arms = Vec::new();
+                for (label, arm) in [
+                    ("(a) pre-rule golden, no guidance", Arm::PreRule),
+                    ("(b) new prompts, no guidance", Arm::NewRules),
+                    ("(c) new prompts + fixed guidance", Arm::NewRulesGuidance),
+                ] {
+                    let mut stats = ArmStats {
+                        label,
+                        keep_total: keeps.len(),
+                        leave_total: leaves.len(),
+                        ..Default::default()
+                    };
+                    for _run in 1..=3 {
+                        let (keep_hits, leave_hits) =
+                            run_arm_once(&*inner, arm, &keeps, &leaves, watermark_model);
+                        stats.keep_hits_runs.push(keep_hits);
+                        stats.leave_hits_runs.push(leave_hits);
+                    }
+                    arms.push(stats);
                 }
-                arms.push(stats);
-            }
 
-            // Test-plan row 13 rides arm (b): one dedicated duplicate pass.
-            duplicate_watermark_check(&*inner, &keeps, &leaves, watermark_model);
+                // Test-plan row 13 rides arm (b): one dedicated duplicate pass.
+                duplicate_watermark_check(&*inner, &keeps, &leaves, watermark_model);
 
-            Ok(GateReport {
-                skipped: false,
-                arms,
+                Ok(GateReport {
+                    skipped: false,
+                    arms,
+                })
             })
         }
 
