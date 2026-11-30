@@ -5675,6 +5675,120 @@ mod tests {
         );
     }
 
+    /// m-C (cycle 2): the PRODUCTION kind-derivation caller. Spec test 2
+    /// derives the kind ITSELF and passes it into
+    /// `run_synthesis_areas_with_completer`; production derives it INSIDE
+    /// `generate_summary_inner` (librarian/mod.rs:346-348) from the REAL
+    /// file bytes at `source_path` and threads it to the synthesis call at
+    /// librarian/mod.rs:442. This test drives that caller directly:
+    /// `generate_summary_with` with a mock completer over a REAL temp file
+    /// under an `immutable-source-files/agents/` path (so the disk read AND
+    /// `is_deposit_path` both hit) and the same T3-1b fixtures (seeded
+    /// doc/chunk/entity, `"evidence": ["C1"]`, auto-approve commit).
+    /// REGRESSION GUARANTEE: passing `None` at librarian/mod.rs:442 (kind
+    /// lost between derivation and the synthesis call) leaves `okf_type`
+    /// NULL and this test FAILS. The :459 arm (no completer) is the live
+    /// provider path — not drivable without a provider — but both arms
+    /// receive the SAME derived `deposit_kind` variable, so the derivation
+    /// this test pins is the one production feeds to both.
+    #[test]
+    fn generate_summary_with_derives_kind_from_real_deposit_bytes() {
+        let brain_tmp = tempfile::TempDir::new().unwrap();
+        let brain = brain_tmp.path().to_string_lossy().into_owned();
+        // Issue #178 guard: the run must not resolve the live ~/.brain or
+        // an inherited config.
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+            ],
+            || {
+                // The deposit as it exists ON DISK — production reads the
+                // bytes itself (m5-lite single read); no kind is passed in.
+                let vault_tmp = tempfile::TempDir::new().unwrap();
+                let agents_dir = vault_tmp
+                    .path()
+                    .join("immutable-source-files")
+                    .join("agents");
+                std::fs::create_dir_all(&agents_dir).unwrap();
+                let typed_path = agents_dir.join("gamma-call.md");
+                std::fs::write(
+                    &typed_path,
+                    "---\nkind: trap\ntitle: Gamma\n---\nGamma deploy notes for the runbook\n",
+                )
+                .unwrap();
+                let typed_path_str = typed_path.to_string_lossy().into_owned();
+                assert_eq!(
+                    crate::librarian::deposit_kind_from_content(
+                        &typed_path_str,
+                        &std::fs::read_to_string(&typed_path).unwrap(),
+                    )
+                    .as_deref(),
+                    Some("trap"),
+                    "fixture sanity: the on-disk bytes derive kind: trap"
+                );
+
+                let mut conn = open_in_memory().unwrap();
+                // Production resolves (mode, auto_approve) from folder_rules
+                // over the ancestors of the ABSOLUTE source path
+                // (`get_folder_mode`; in-memory conns skip relativization).
+                conn.execute(
+                    "INSERT INTO folder_rules (folder_path, librarian_mode, auto_approve) \
+                     VALUES (?1, 'synthesize', 1)",
+                    params![agents_dir.to_string_lossy()],
+                )
+                .unwrap();
+
+                let (doc_id, chunk_id) =
+                    seed_doc_and_chunk(&conn, &typed_path_str, "Gamma deploy notes for the runbook");
+                seed_entity_with_fact(&conn, "ent-gamma", "Gamma", "fact-g1");
+                let json = serde_json::json!({
+                    "proposals": [{
+                        "target": { "existing_id": "ent-gamma" },
+                        "reasoning": "Because",
+                        "facts": [{
+                            "op": "add",
+                            "body": "Caller-derived trap fact.",
+                            "tags": [],
+                            "evidence": ["C1"]
+                        }],
+                        "edges": [],
+                        "tasks": []
+                    }]
+                })
+                .to_string();
+                let mock = MockCompleter::new(vec![json]);
+
+                // THE production entry point — NOT run_synthesis_areas_….
+                // The kind must be derived from the file bytes inside.
+                crate::librarian::generate_summary_with(
+                    &mut conn,
+                    &typed_path_str,
+                    "test-model",
+                    false,
+                    &mock,
+                )
+                .unwrap();
+
+                let okf: Option<String> = conn
+                    .query_row(
+                        "SELECT okf_type FROM llm_wiki_entries WHERE body = 'Caller-derived trap fact.'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    okf.as_deref(),
+                    Some("trap"),
+                    "the PRODUCTION kind derivation (generate_summary_inner) must \
+                     bind okf_type from the real file bytes; got {okf:?} — a None \
+                     passed at librarian/mod.rs:442 lands exactly here"
+                );
+            },
+        );
+    }
+
     /// Spec test-plan 14 (Cross-machine kind parity): the SAME `kind: rule`
     /// deposit ingested through two INDEPENDENT ingest passes on two separate
     /// on-disk brains (two machines; NOT a network mock) produces the SAME

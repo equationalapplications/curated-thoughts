@@ -953,6 +953,35 @@ pub fn librarian_set_run(
         });
     }
 
+    // n-1 (cycle-2): warning parity. The NO-manifest-rows warning is
+    // computed BEFORE the plan-only early return so BOTH surfaces carry it:
+    // the plan JSON gets the same `"warning"` key (null when none) and the
+    // human plan path eprints it, exactly like the applied path. The
+    // computation is a read-only DB open (row count only); the write-side
+    // config mutation stays below the plan return so a plan still writes
+    // nothing.
+    use tauri_app_lib::ontology_config::{OntologyConfigBlock, OntologySelection};
+    let mut schema_warning: Option<String> = None;
+    let mut schema_parsed: Option<OntologySelection> = None;
+    if let Some(selection) = &schema {
+        let parsed: OntologySelection = serde_json::from_value(serde_json::json!(selection))
+            .unwrap_or_else(|e| unreachable!("--schema validated above: {e}"));
+        let brain = crate::write::resolve()?;
+        let conn = crate::write::open_rw(&brain)?;
+        // Same migration-free-open caveat as ontology_set_run: a one-shot
+        // CLI entry point may be the first thing to open a bumped schema.
+        tauri_app_lib::db::connection::migrate_open_db(&conn, brain.paths.db_path.parent())?;
+        if tauri_app_lib::db::ontology_set::manifest_row_count(&conn)? == 0 {
+            let warning = "this brain has NO manifest rows — the gate SKIPs until \
+                 the wiki engine seeds `tier_fact` (open the app once; CT cannot \
+                 create it, §1.6); the write below is recorded but gates nothing yet"
+                .to_string();
+            eprintln!("warning: {warning}");
+            schema_warning = Some(warning);
+        }
+        schema_parsed = Some(parsed);
+    }
+
     if !yes {
         if json {
             println!(
@@ -966,6 +995,7 @@ pub fn librarian_set_run(
                         .map(|(k, t)| (k.clone(), serde_json::to_value(t).unwrap()))
                         .collect::<serde_json::Map<String, serde_json::Value>>(),
                     "schema": schema,
+                    "warning": &schema_warning,
                 }))?
             );
         } else {
@@ -985,7 +1015,8 @@ pub fn librarian_set_run(
             if let Some(s) = &schema {
                 println!(
                     "plan: schema {s} — writes top-level ontology.schema (enters \
-                     the ontology drift watermark; spec §D)"
+                     the ontology drift watermark unless `ingest.ontology_default` \
+                     is set; spec §D)"
                 );
             }
             println!("plan only — pass --yes to write");
@@ -1013,24 +1044,12 @@ pub fn librarian_set_run(
     // deliberate change instead of preserved over it by the write guard.
     // `schema` was validated to the four real `OntologySelection` values
     // above; NO-manifest-rows warning fires like `ontology_set_run`.
-    let mut schema_warning: Option<String> = None;
-    if let Some(selection) = &schema {
-        use tauri_app_lib::ontology_config::{OntologyConfigBlock, OntologySelection};
-        let parsed: OntologySelection = serde_json::from_value(serde_json::json!(selection))
-            .unwrap_or_else(|e| unreachable!("--schema validated above: {e}"));
-        let brain = crate::write::resolve()?;
-        let conn = crate::write::open_rw(&brain)?;
-        // Same migration-free-open caveat as ontology_set_run: a one-shot
-        // CLI entry point may be the first thing to open a bumped schema.
-        tauri_app_lib::db::connection::migrate_open_db(&conn, brain.paths.db_path.parent())?;
-        if tauri_app_lib::db::ontology_set::manifest_row_count(&conn)? == 0 {
-            let warning = "this brain has NO manifest rows — the gate SKIPs until \
-                 the wiki engine seeds `tier_fact` (open the app once; CT cannot \
-                 create it, §1.6); the write below is recorded but gates nothing yet"
-                .to_string();
-            eprintln!("warning: {warning}");
-            schema_warning = Some(warning);
-        }
+    // The warning + manifest read for the deliberate schema change were
+    // hoisted ABOVE the plan-only return (n-1 parity); only the write-side
+    // in-memory mirror of `replace_ontology`'s degrade-clearing steps
+    // happens here — after the plan path has already returned, so a plan
+    // still writes nothing.
+    if let Some(parsed) = schema_parsed {
         cfg.raw_ontology = None;
         if let Some(pk) = cfg.preserved_keys.as_mut() {
             if let Some(map) = pk.as_object_mut() {
@@ -1110,7 +1129,8 @@ pub fn librarian_set_run(
         if let Some(s) = &schema {
             println!(
                 "wrote: schema {s} — top-level ontology.schema (enters the \
-                 ontology drift watermark; spec §D)"
+                 ontology drift watermark unless `ingest.ontology_default` is \
+                 set; spec §D)"
             );
         }
     }

@@ -521,6 +521,116 @@ fn schema_with_json_prints_only_the_object() {
     });
 }
 
+/// m-B (cycle 2): BOTH schema messages — the plan surface (no `--yes`) and
+/// the applied surface (`--yes`) — must state the watermark CONDITION: the
+/// write enters the ontology drift watermark UNLESS
+/// `ingest.ontology_default` is set (`ontology_config_watermark_hash`
+/// ignores `schema` when that config key exists). The unconditional
+/// "enters the ontology drift watermark" wording was false for brains with
+/// `ontology_default` configured.
+#[test]
+fn schema_messages_name_the_watermark_condition() {
+    // Plan surface (no --yes).
+    with_brain(|dir| {
+        let out = run_ct(dir, &["librarian", "set", "--schema", "emergent"]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout
+                .contains("enters the ontology drift watermark unless `ingest.ontology_default` is set"),
+            "plan surface must state the watermark condition: {stdout}"
+        );
+        assert!(
+            !stdout.contains("enters the ontology drift watermark;"),
+            "the old unconditional wording must be gone: {stdout}"
+        );
+    });
+    // Applied surface (--yes).
+    with_brain(|dir| {
+        let out = run_ct(dir, &["librarian", "set", "--schema", "emergent", "--yes"]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout
+                .contains("enters the ontology drift watermark unless `ingest.ontology_default` is set"),
+            "applied surface must state the watermark condition: {stdout}"
+        );
+        assert!(
+            !stdout.contains("enters the ontology drift watermark;"),
+            "the old unconditional wording must be gone: {stdout}"
+        );
+    });
+}
+
+/// n-1 (cycle 2): warning parity on the PLAN path. The plan JSON carries
+/// the same `"warning"` key as the applied JSON — null when there is no
+/// warning — and the NO-manifest-rows warning fires on the plan surface
+/// (stderr + JSON value) exactly like on the applied surface. RED before
+/// the fix: the plan JSON had no `"warning"` key at all and the plan path
+/// returned before the manifest check, so a `--schema` plan on an empty
+/// brain printed no warning.
+#[test]
+fn plan_path_json_carries_warning_key_parity() {
+    // No --schema: the key exists and is null (parity with the applied
+    // JSON, which always carries the key).
+    with_brain(|dir| {
+        let out = run_ct(dir, &["librarian", "set", "--guidance", "x", "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v = parse_stdout_object(&out);
+        assert_eq!(v["applied"], false, "{v}");
+        assert!(
+            v.get("warning").is_some(),
+            "plan JSON must always carry the warning key: {v}"
+        );
+        assert!(v["warning"].is_null(), "no schema ⇒ null warning: {v}");
+    });
+    // --schema plan on an empty-manifest brain: the warning fires on BOTH
+    // surfaces (stderr line + non-null JSON value), and nothing is written.
+    with_brain(|dir| {
+        let before = config_bytes(dir);
+        let out = run_ct(dir, &["librarian", "set", "--schema", "emergent", "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("NO manifest rows"),
+            "plan path must emit the NO-manifest-rows warning: {err}"
+        );
+        let v = parse_stdout_object(&out);
+        assert_eq!(v["applied"], false, "{v}");
+        assert_eq!(v["schema"], "emergent", "{v}");
+        let warning = v["warning"].as_str().expect("warning must be a string");
+        assert!(
+            warning.contains("NO manifest rows"),
+            "plan JSON warning must carry the NO-manifest-rows text: {v}"
+        );
+        assert_eq!(
+            config_bytes(dir),
+            before,
+            "a plan must still write nothing (n-1 must not widen the plan contract)"
+        );
+    });
+}
+
 /// m-1 fold: a TIED config (two `folder_ontology` keys normalizing to one
 /// prefix) refuses with exit code 1, byte-unchanged config, and stderr that
 /// names the tie — the tie half of `ontology_degraded_or_tied`.

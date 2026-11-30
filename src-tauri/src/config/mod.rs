@@ -372,13 +372,17 @@ pub struct LibrarianGuidance {
     pub folders: std::collections::HashMap<String, String>,
     /// Q3 (spec 2026-11-28-deposit-kind-guidance :143): keys whose value was
     /// MALFORMED at load and was dropped by salvage — `"default"`,
-    /// `"folders"`, or the offending raw folder key. Set ONLY by the salvage
-    /// path; empty for every valid config (so on-disk JSON round-trips
-    /// byte-unchanged). [`IngestConfig::guidance_for_path`] refuses ALL
-    /// guidance when non-empty: the built-in prompt applies (guidance is
-    /// advice, not a gate; never half-applied — same refuse-all contract as
-    /// the Q4 cap).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// `"folders"`, or the offending raw folder key. In-memory ONLY
+    /// (`#[serde(skip)]`, cycle-2 m-A: a user hand-writing this key must
+    /// never activate the refuse-ALL refusal — it surfaces as a plain
+    /// `guidance_unknown_key` diagnostic via the m2 scan). Set ONLY by the
+    /// salvage path; empty for every valid config. Salvage also sets
+    /// `raw_ingest`, so the byte-unchanged on-disk round-trip still holds
+    /// through `raw_ingest` without serializing this field.
+    /// [`IngestConfig::guidance_for_path`] refuses ALL guidance when
+    /// non-empty: the built-in prompt applies (guidance is advice, not a
+    /// gate; never half-applied — same refuse-all contract as the Q4 cap).
+    #[serde(skip)]
     pub malformed_keys: Vec<String>,
 }
 
@@ -5475,6 +5479,69 @@ mod tests {
             r.guidance.as_deref(),
             Some("keep\nouter"),
             "valid default/folders siblings must still apply"
+        );
+        assert!(r.diagnostics.is_empty());
+    }
+
+    /// m-A (cycle 2): `malformed_keys` is in-memory salvage state
+    /// (`#[serde(skip)]`). A user who hand-writes `"malformed_keys"` into
+    /// `librarian_guidance` must NOT activate the refuse-ALL refusal — the
+    /// guidance applies normally and the unknown key surfaces ONLY as the
+    /// m2 `guidance_unknown_key` diagnostic. RED before the fix: serde
+    /// `default` deserialized the hand-written list, so
+    /// `guidance_for_path` refused ALL guidance.
+    #[test]
+    fn hand_written_malformed_keys_never_activates_refusal() {
+        let text = brain_config_json(
+            r#"{"librarian_guidance":{"default":"keep","folders":{"a":"outer"},"malformed_keys":["y"]}}"#,
+        );
+        let report = BrainConfig::load_lenient_from_str(&text).unwrap();
+        let g = report
+            .config
+            .ingest
+            .librarian_guidance
+            .as_ref()
+            .expect("the guidance block must parse cleanly");
+        assert!(
+            g.malformed_keys.is_empty(),
+            "serde(skip) must leave the in-memory field empty: {:?}",
+            g.malformed_keys
+        );
+        assert_eq!(g.default.as_deref(), Some("keep"));
+        assert_eq!(g.folders.get("a").map(String::as_str), Some("outer"));
+        // The hand-written key is NOT silently lost (m2 parity): exactly one
+        // unknown-sub-key diagnostic names it.
+        let hits: Vec<_> = report
+            .diagnostics
+            .iter()
+            .filter(|m| m.contains(GUIDANCE_UNKNOWN_KEY_CODE))
+            .collect();
+        assert_eq!(
+            hits.len(),
+            1,
+            "expected exactly ONE guidance_unknown_key diagnostic; got {:?}",
+            report.diagnostics
+        );
+        assert!(
+            hits[0].contains("\"malformed_keys\""),
+            "must name the unknown sub-key: {}",
+            hits[0]
+        );
+        // Guidance applies normally — NO guidance_malformed refusal.
+        let r = report.config.ingest.guidance_for_path("a/doc.md", None);
+        assert_eq!(
+            r.guidance.as_deref(),
+            Some("keep\nouter"),
+            "a hand-written malformed_keys key must NOT refuse guidance; got {:?} / {:?}",
+            r.guidance,
+            r.diagnostics
+        );
+        assert!(
+            !r.diagnostics
+                .iter()
+                .any(|d| d.code == GUIDANCE_MALFORMED_CODE),
+            "no guidance_malformed diagnostic may fire: {:?}",
+            r.diagnostics
         );
         assert!(r.diagnostics.is_empty());
     }
