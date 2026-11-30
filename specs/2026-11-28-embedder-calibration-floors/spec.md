@@ -56,11 +56,14 @@ Only the manual `activate_instr1` CLI command flips the active scheme.
 Consequence: on a fresh default install the gate reads under `raw` and finds zero
 `raw` rows. Recall returns nothing even after a raw floor lands. The key the gate
 actually resolves on a fresh default install is `local:nomic-embed-code` (the
-read-scheme raw key) — this is the key the doctor/status warning names in E2's
+read-scheme raw key) — the state the shared helper reports is E2's
 `Uncalibrated { gate_key }`, and it stays Uncalibrated until the raw row lands.
-`local:nomic-embed-code:instr1` becomes the operative key only after
-`activate_instr1` flips the read scheme; the guarantee tension once the raw row
-lands is E7.
+The DOCTOR warning is the surface that names the key (§8.2); `ct status` reports
+only the `uncalibrated` label in its text row and `wisdom_floor` JSON field
+(§8.4), and the raw row in §12's floor table is the documented operator
+reference for the key itself. `local:nomic-embed-code:instr1` becomes the
+operative key only after `activate_instr1` flips the read scheme; the guarantee
+tension once the raw row lands is E7.
 
 **The `local:nomic-embed-code:instr1` floor is the primary deliverable of this
 lane.** The `raw` floor is secondary: it serves brains whose operator has not yet
@@ -652,3 +655,10 @@ on a fresh install (the key the doctor/status warning names), with
 (3) E6 raw-row landing vs E7 — ADOPTED as an explicit binding gate: the E7
 owner ruling precedes the raw-row commit (the E7 GATE bullet in E6); E6's
 existing flip-check deferral is unchanged.
+(4) Incremental re-review of `091ac3c7` (2026-11-30 13:40Z, review
+`6113175048`) raised one Minor: this E8 fold (2) claimed the doctor AND status
+warning name the key — only the doctor does (`doctor/mod.rs:183` prints
+`{gate_key}`; `ct.rs:1205/1224` emit only the label). ADOPTED: the §1 sentence
+now attributes key-naming to the doctor warning alone, states `ct status`
+reports only the `uncalibrated` label, and points operators to §12's floor
+table for the key itself.
