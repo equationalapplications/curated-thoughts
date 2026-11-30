@@ -43,9 +43,11 @@ fn with_brain<F: FnOnce(&std::path::Path)>(f: F) {
 }
 
 fn parse_stdout_object(out: &Output) -> serde_json::Value {
-    let text = String::from_utf8_lossy(&out.stdout);
-    let start = text.find('{').expect("stdout must carry a JSON object");
-    serde_json::from_str(text[start..].trim()).expect("valid JSON object on stdout")
+    // Parse the WHOLE trimmed stdout (M-1 fold): any human text ahead of the
+    // object breaks the `--json` machine surface and must fail here, not be
+    // silently skipped.
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    serde_json::from_str(&text).expect("stdout must be exactly one JSON object")
 }
 
 fn config_bytes(dir: &std::path::Path) -> Vec<u8> {
@@ -320,9 +322,32 @@ fn json_never_leaks_guidance_text() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(!stdout.contains(text), "stdout leaked text: {stdout}");
         assert!(!stderr.contains(text), "stderr leaked text: {stderr}");
-        let v: serde_json::Value =
-            serde_json::from_str(stdout[stdout.find('{').unwrap()..].trim()).unwrap();
-        assert_eq!(v["guidance"][0]["length"], text.chars().count(), "{v}");
+        // n-1 fold: a non-BMP character pins the UTF-16 unit (Q4) — the
+        // emoji counts as 2 units, not 1 char.
+        let emoji_text = format!("{text} \u{1F9EA}");
+        assert_eq!(
+            emoji_text.chars().count(),
+            emoji_text.encode_utf16().count() - 1,
+            "fixture sanity: the emoji must actually change the two counts"
+        );
+        let out = run_ct(
+            dir,
+            &["librarian", "set", "--guidance", &emoji_text, "--yes", "--json"],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let v: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert_eq!(
+            v["guidance"][0]["length"],
+            emoji_text.encode_utf16().count(),
+            "length is UTF-16 units, not chars: {v}"
+        );
+        assert_eq!(v["guidance"][0]["hash"], sha256_hex(&emoji_text), "{v}");
     });
 }
 
@@ -371,5 +396,153 @@ fn schema_routes_through_ontology_set_run() {
 
         let out = run_ct(dir, &["librarian", "set", "--schema", "bogus", "--yes"]);
         assert_ne!(out.status.code(), Some(0), "invalid schema must refuse");
+    });
+}
+
+/// M-1 fold: `--schema` + `--json` + `--yes` prints ONLY the JSON object on
+/// stdout — no human text from the ontology-set path may precede it (the
+/// whole trimmed stdout must parse as one object).
+#[test]
+fn schema_with_json_prints_only_the_object() {
+    with_brain(|dir| {
+        let out = run_ct(
+            dir,
+            &["librarian", "set", "--schema", "strict", "--json", "--yes"],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let v: serde_json::Value =
+            serde_json::from_str(&stdout).expect("stdout must be exactly one JSON object");
+        assert_eq!(v["config_written"], true, "{v}");
+        assert_eq!(v["schema"], "strict", "{v}");
+        let cfg = cfg_json(dir);
+        assert_eq!(cfg["ingest"]["ontology_default"], "strict", "{cfg}");
+    });
+}
+
+/// m-1 fold: a TIED config (two `folder_ontology` keys normalizing to one
+/// prefix) refuses with exit code 1, byte-unchanged config, and stderr that
+/// names the tie — the tie half of `ontology_degraded_or_tied`.
+#[test]
+fn tied_config_refuses_and_names_the_tie() {
+    with_brain(|dir| {
+        std::fs::write(
+            dir.join("config.json"),
+            br#"{"ingest":{"folder_ontology":{"notes":"strict","notes/":"off"}}}"#,
+        )
+        .unwrap();
+        let before = config_bytes(dir);
+        let out = run_ct(
+            dir,
+            &["librarian", "set", "--guidance", "some text", "--yes"],
+        );
+        assert_eq!(out.status.code(), Some(1));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("same-normalized-key"), "{err}");
+        assert!(err.contains("notes"), "{err}");
+        assert_eq!(
+            config_bytes(dir),
+            before,
+            "a tied-config refusal must leave config.json byte-unchanged"
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
+    });
+}
+
+/// m-3 ruling: `--clear` WITHOUT `--dir` removes ALL librarian guidance
+/// (default AND every folder entry) and the plan/output says so explicitly
+/// (`target: "all"` + "removed all librarian guidance"); `--clear --dir`
+/// removes only that folder's entry.
+#[test]
+fn clear_scopes_all_vs_one_folder_with_explicit_output() {
+    with_brain(|dir| {
+        let out = run_ct(dir, &["librarian", "set", "--guidance", "base", "--yes"]);
+        assert_eq!(out.status.code(), Some(0));
+        let out = run_ct(
+            dir,
+            &["librarian", "set", "--guidance", "folder text", "--dir", "notes", "--yes"],
+        );
+        assert_eq!(out.status.code(), Some(0));
+
+        // Scoped clear: only the folder entry goes.
+        let out = run_ct(dir, &["librarian", "set", "--clear", "--dir", "notes", "--yes"]);
+        assert_eq!(out.status.code(), Some(0));
+        let cfg = cfg_json(dir);
+        assert_eq!(cfg["ingest"]["librarian_guidance"]["default"], "base", "{cfg}");
+        assert!(
+            cfg["ingest"]["librarian_guidance"]["folders"].get("notes").is_none(),
+            "{cfg}"
+        );
+
+        // Whole clear: everything goes, and the output says "all".
+        let out = run_ct(dir, &["librarian", "set", "--clear", "--yes", "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v = parse_stdout_object(&out);
+        assert_eq!(v["guidance"][0]["target"], "all", "{v}");
+        assert_eq!(v["guidance"][0]["source"], "cleared", "{v}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains("removed all"),
+            "--json stdout stays machine-clean: {stdout}"
+        );
+        let out = run_ct(dir, &["librarian", "set", "--clear", "--yes"]);
+        assert_eq!(out.status.code(), Some(0));
+        let human = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            human.contains("removed all librarian guidance"),
+            "whole clear must say so explicitly: {human}"
+        );
+        let cfg = cfg_json(dir);
+        assert!(
+            cfg["ingest"].get("librarian_guidance").is_none()
+                || cfg["ingest"]["librarian_guidance"].is_null(),
+            "whole clear must drop the key: {cfg}"
+        );
+    });
+}
+
+/// m-2 fold: setting a NEW default must check it against every EXISTING
+/// folder value's assembled length — a long default is refused instead of
+/// silently pushing existing folders over the cap.
+#[test]
+fn new_default_assembled_cap_refuses_against_existing_folders() {
+    with_brain(|dir| {
+        // LIBRARIAN_GUIDANCE_MAX_UTF16_UNITS is 2000; a 1900-unit folder
+        // value leaves only 99 for `default + newline`.
+        let long = "x".repeat(1900);
+        let out = run_ct(
+            dir,
+            &["librarian", "set", "--guidance", &long, "--dir", "notes", "--yes"],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let before = config_bytes(dir);
+        let out = run_ct(
+            dir,
+            &["librarian", "set", "--guidance", &"y".repeat(150), "--yes"],
+        );
+        assert_ne!(out.status.code(), Some(0), "assembled over cap must refuse");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("assemble to"), "{err}");
+        assert!(err.contains("2000"), "{err}");
+        assert_eq!(
+            config_bytes(dir),
+            before,
+            "refusal must leave config.json byte-unchanged"
+        );
     });
 }

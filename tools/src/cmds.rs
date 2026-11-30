@@ -580,28 +580,23 @@ fn validated_folder_key(prefix: &str) -> Result<String> {
     Ok(normalize_key(prefix))
 }
 
-/// Write the config-side mode target: `None` → `ingest.ontology_default`,
+/// Shared IN-MEMORY mutation step (M-2 fold): the ONE code path that edits a
+/// `BrainConfig`'s ontology mode target — `None` → `ingest.ontology_default`,
 /// `Some(key)` → the `ingest.folder_ontology` map (spec §2.11). `key` is
 /// already normalized ([`validated_folder_key`]); any existing key that
 /// normalizes to the same prefix is REPLACED, never left beside it — two
-/// such keys are a tie the heal pass and this command refuse to interpret.
+/// such keys are a tie the heal pass refuses to interpret.
 ///
-/// Loads with [`BrainConfig::load`] (not `load_lenient`): its fallback keeps
-/// generation/embedding/privacy blocks this binary cannot parse verbatim
-/// through the write, where `load_lenient` would reset them to defaults.
-fn write_config_mode(
-    paths: &retrieval::BrainPaths,
+/// It performs NO I/O: both [`ontology_set_run`] (via
+/// [`write_config_mode`]) and `librarian_set_run --schema` call this, then
+/// each does exactly ONE [`BrainConfig::write`] — a combined invocation can
+/// never leave a half-applied config behind.
+fn apply_config_mode(
+    cfg: &mut tauri_app_lib::config::BrainConfig,
     key: Option<&str>,
     mode: tauri_app_lib::config::OntologyMode,
-) -> Result<()> {
-    use tauri_app_lib::config::{normalize_key, BrainConfig};
-    let mut cfg = if paths.config_path.exists() {
-        BrainConfig::load(paths).map_err(|e| {
-            anyhow::anyhow!("load brain config {}: {e}", paths.config_path.display())
-        })?
-    } else {
-        BrainConfig::default()
-    };
+) {
+    use tauri_app_lib::config::normalize_key;
     match key {
         Some(key) => {
             cfg.ingest
@@ -611,6 +606,26 @@ fn write_config_mode(
         }
         None => cfg.ingest.ontology_default = Some(mode),
     }
+}
+
+/// Load → [`apply_config_mode`] → ONE write. Loads with
+/// [`BrainConfig::load`] (not `load_lenient`): its fallback keeps
+/// generation/embedding/privacy blocks this binary cannot parse verbatim
+/// through the write, where `load_lenient` would reset them to defaults.
+fn write_config_mode(
+    paths: &retrieval::BrainPaths,
+    key: Option<&str>,
+    mode: tauri_app_lib::config::OntologyMode,
+) -> Result<()> {
+    use tauri_app_lib::config::BrainConfig;
+    let mut cfg = if paths.config_path.exists() {
+        BrainConfig::load(paths).map_err(|e| {
+            anyhow::anyhow!("load brain config {}: {e}", paths.config_path.display())
+        })?
+    } else {
+        BrainConfig::default()
+    };
+    apply_config_mode(&mut cfg, key, mode);
     cfg.write(paths)?;
     Ok(())
 }
@@ -694,7 +709,7 @@ pub fn librarian_set_run(
     }
     let schema = match schema {
         None => None,
-        Some("off") | Some("strict") => Some(schema.unwrap().to_string()),
+        Some(s @ ("off" | "strict")) => Some(s.to_string()),
         Some(other) => bail!("--schema must be `off` or `strict`, got {other:?}"),
     };
     let dir_key = dir.map(validated_folder_key).transpose()?;
@@ -837,6 +852,30 @@ pub fn librarian_set_run(
                     return Ok(1);
                 }
             }
+        } else {
+            // Symmetric check (m-2 fold): a NEW default must also fit with
+            // every EXISTING folder value, or resolution time would refuse
+            // what write time accepted.
+            if let Some(g) = cfg.ingest.librarian_guidance.as_ref() {
+                for (k, value) in &g.folders {
+                    let Some(value) = Some(value.trim()).filter(|t| !t.is_empty()) else {
+                        continue;
+                    };
+                    let assembled = units(text) + 1 + units(value);
+                    if assembled > LIBRARIAN_GUIDANCE_MAX_UTF16_UNITS {
+                        eprintln!(
+                            "refusing: default ({units_d} units) + folder {k:?} value \
+                             ({units_f} units) assemble to {assembled} UTF-16 units, \
+                             over the {}-unit cap (code {GUIDANCE_TOO_LONG_CODE}); \
+                             nothing was written",
+                            LIBRARIAN_GUIDANCE_MAX_UTF16_UNITS,
+                            units_d = units(text),
+                            units_f = units(value),
+                        );
+                        return Ok(1);
+                    }
+                }
+            }
         }
     }
 
@@ -858,10 +897,13 @@ pub fn librarian_set_run(
     }
     if clear {
         entries.push(GuidanceEntryOut {
+            // m-3 ruling: `--clear` WITHOUT `--dir` removes ALL librarian
+            // guidance (default AND every folder entry) and says so; with
+            // `--dir` it removes only that folder's entry.
             target: dir_key
                 .as_deref()
                 .map(|k| format!("folders:{k}"))
-                .unwrap_or_else(|| "default".to_string()),
+                .unwrap_or_else(|| "all".to_string()),
             source: "cleared".to_string(),
             length: 0,
             hash: None,
@@ -885,10 +927,14 @@ pub fn librarian_set_run(
             );
         } else {
             for e in &entries {
-                println!(
-                    "plan: guidance {} — {} units (source {})",
-                    e.target, e.length, e.source
-                );
+                if e.source == "cleared" && e.target == "all" {
+                    println!("plan: removed all librarian guidance");
+                } else {
+                    println!(
+                        "plan: guidance {} — {} units (source {})",
+                        e.target, e.length, e.source
+                    );
+                }
             }
             for (k, t) in &tier_pairs {
                 println!("plan: tier {k} = {t:?}");
@@ -902,23 +948,19 @@ pub fn librarian_set_run(
     }
 
     // `--schema` routes through the SAME code path as `ct ontology set`
-    // (spec §D: two writers cannot drift). Its internal validation and
-    // degraded refusal already ran here, so it writes after every value
-    // above validated clean. The config is RELOADED afterwards so this
-    // command's single `BrainConfig::write` never clobbers the schema
-    // write with a stale in-memory copy.
+    // (spec §D: two writers cannot drift): the shared in-memory
+    // [`apply_config_mode`] mutation, folded into THIS command's single
+    // `BrainConfig::write` below (M-2 fold). No second write, no reload —
+    // and no `ontology_set_run` stdout on this command's `--json` surface
+    // (M-1 fold: stdout carries ONLY the JSON object when `--json` is set).
+    // Its validation (schema value, degraded/tied refusal) already ran above.
     if let Some(selection) = &schema {
-        let code = ontology_set_run(Some(selection), None, None, None)?;
-        if code != 0 {
-            return Ok(code);
-        }
-        cfg = if paths.config_path.exists() {
-            BrainConfig::load(&paths).map_err(|e| {
-                anyhow::anyhow!("load brain config {}: {e}", paths.config_path.display())
-            })?
-        } else {
-            BrainConfig::default()
+        let mode = match selection.as_str() {
+            "off" => tauri_app_lib::config::OntologyMode::Off,
+            "strict" => tauri_app_lib::config::OntologyMode::Strict,
+            other => unreachable!("--schema validated to off|strict above: {other}"),
         };
+        apply_config_mode(&mut cfg, None, mode);
     }
 
     // Apply guidance/tier edits and write ONCE via BrainConfig::write.
@@ -973,10 +1015,14 @@ pub fn librarian_set_run(
         );
     } else {
         for e in &entries {
-            println!(
-                "wrote: guidance {} — {} units (source {})",
-                e.target, e.length, e.source
-            );
+            if e.source == "cleared" && e.target == "all" {
+                println!("wrote: removed all librarian guidance");
+            } else {
+                println!(
+                    "wrote: guidance {} — {} units (source {})",
+                    e.target, e.length, e.source
+                );
+            }
         }
         for (k, t) in &tier_pairs {
             println!("wrote: tier {k} = {t:?}");
