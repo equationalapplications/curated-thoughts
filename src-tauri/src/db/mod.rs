@@ -1,3 +1,4 @@
+pub mod areas_check;
 pub mod areas_rename;
 pub mod areas_set;
 pub mod breaker;
