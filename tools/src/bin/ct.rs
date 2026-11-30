@@ -1169,6 +1169,19 @@ fn status(json_mode: bool) -> Result<i32> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .ok();
+    // wisdom_floor state (spec §8.4): the SAME Task 1 helper the doctor uses,
+    // fed the read-only connection so the scheme resolution is fail-closed
+    // (unreadable scheme meta degrades inside the helper — no extra fallback).
+    let profile = tauri_app_lib::retrieval::load_embed_profile(&brain.paths.config_path)?;
+    let stub = std::env::var("CURATED_EMBED_STUB").ok();
+    let floor_str = match tauri_app_lib::wisdom_match::wisdom_floor_state(
+        &profile,
+        stub.as_deref(),
+        &conn,
+    ) {
+        tauri_app_lib::wisdom_match::WisdomFloorState::Calibrated => "calibrated",
+        tauri_app_lib::wisdom_match::WisdomFloorState::Uncalibrated { .. } => "uncalibrated",
+    };
 
     if json_mode {
         print_json(&json!({
@@ -1178,6 +1191,7 @@ fn status(json_mode: bool) -> Result<i32> {
             "proposals_pending": proposals_pending,
             "db_path": brain.paths.db_path.display().to_string(),
             "schema_version": schema_version,
+            "wisdom_floor": floor_str,
             "last_ingest_run": last_ingest_run
                 .map(|(id, doc_id, outcome)| json!({
                     "id": id, "doc_id": doc_id, "outcome": outcome
@@ -1196,6 +1210,7 @@ fn status(json_mode: bool) -> Result<i32> {
                 .unwrap_or_else(|| "-".into())
         );
         println!("{:<20}{}", "db_path", brain.paths.db_path.display());
+        println!("{:<20}{}", "wisdom_floor", floor_str);
         println!(
             "{:<20}{}",
             "last_ingest_run",

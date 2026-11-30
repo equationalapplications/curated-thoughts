@@ -60,6 +60,105 @@ fn status_json_exits_zero_and_prints_expected_keys() {
     assert_eq!(v["schema_version"], 10);
 }
 
+// RED (spec §10 item 6, written BEFORE the `ct status` implementation):
+// these asserts fail until `status()` carries `wisdom_floor`.
+
+/// Default profile (no embed_profile key, no scheme meta): the gate key
+/// `local:nomic-embed-code` has no floor row yet, so `ct status --json`
+/// must report `wisdom_floor: "uncalibrated"`.
+#[test]
+fn status_json_reports_wisdom_floor_uncalibrated_by_default() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().to_str().unwrap().to_string();
+    seed_db(tmp.path());
+
+    let out = Command::new(env!("CARGO_BIN_EXE_ct"))
+        .env("CURATED_BRAIN_DIR", &dir)
+        .env_remove("CURATED_BRAIN_DB")
+        .env_remove("CURATED_BRAIN_CONFIG")
+        .env_remove("CURATED_EMBED_STUB")
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "ct status --json failed: {} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v["wisdom_floor"], "uncalibrated",
+        "expected uncalibrated wisdom_floor under the default profile"
+    );
+}
+
+/// With `CURATED_EMBED_STUB=constant8` the gate key becomes
+/// `stub:constant8`, which the stub floors calibrate — the same helper
+/// semantics the doctor uses. Seeded via the stub floors, NOT by editing
+/// `WISDOM_GATE_FLOORS`.
+#[test]
+fn status_json_reports_wisdom_floor_calibrated_with_stub_floors() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().to_str().unwrap().to_string();
+    seed_db(tmp.path());
+
+    let out = Command::new(env!("CARGO_BIN_EXE_ct"))
+        .env("CURATED_BRAIN_DIR", &dir)
+        .env_remove("CURATED_BRAIN_DB")
+        .env_remove("CURATED_BRAIN_CONFIG")
+        .env("CURATED_EMBED_STUB", "constant8")
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "ct status --json failed: {} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v["wisdom_floor"], "calibrated",
+        "expected calibrated wisdom_floor with the stub floors"
+    );
+}
+
+/// Text mode prints the same state as JSON, one `wisdom_floor` line.
+#[test]
+fn status_text_prints_wisdom_floor_state() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().to_str().unwrap().to_string();
+    seed_db(tmp.path());
+
+    let out = Command::new(env!("CARGO_BIN_EXE_ct"))
+        .env("CURATED_BRAIN_DIR", &dir)
+        .env_remove("CURATED_BRAIN_DB")
+        .env_remove("CURATED_BRAIN_CONFIG")
+        .env_remove("CURATED_EMBED_STUB")
+        .args(["status"])
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "ct status failed: {} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("wisdom_floor"),
+        "text mode missing wisdom_floor line: {stdout}"
+    );
+    assert!(
+        stdout.contains("uncalibrated"),
+        "text mode missing uncalibrated state: {stdout}"
+    );
+}
+
 #[test]
 fn unknown_subcommand_exits_one() {
     let tmp = TempDir::new().unwrap();
