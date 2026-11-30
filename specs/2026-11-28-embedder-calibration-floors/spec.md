@@ -1,6 +1,8 @@
 # Local embedder calibration floors (CT #356, lane 3)
 
-**Status:** Reviewed (rev 2 — owner-approved 2026-11-28 with explicit rulings OD-1..OD-4; rulings recorded verbatim in PR #408 comment)
+**Status:** Implemented (code tasks 1–5; calibration campaign = follow-up PR
+per Errata E1) — rev 2, owner-approved 2026-11-28 with explicit rulings
+OD-1..OD-4; rulings recorded verbatim in PR #408 comment and §9
 
 **Authority:** INTENT.md rule 7 and "How changes are made" step 4. Owner ruling
 2026-11-26 (issue #356 comment) settles the approach. This spec does not reopen it.

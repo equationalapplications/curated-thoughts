@@ -3000,11 +3000,13 @@ mod tests {
             model: "Nomic-Embed-Code".into(),
         };
         // The scheme-suffixed key is the ONLY key tested — a raw
-        // floor row must never satisfy an instr1-active reader. (With
+        // floor row must never satisfy an instr1-active reader. With
         // today's table no base key has a raw row without its `:instr1`
-        // row, so the raw-row-present variant of this pin becomes
-        // exercisable only once Task 6 lands the local raw row; the exact
-        // `gate_key` assert here still catches a raw-first lookup bug.)
+        // row, so this pin does NOT yet catch a raw-first fallback
+        // mutation (an OR-fallback would still land here); it becomes a
+        // true mutation pin when Task 6's follow-up PR lands the local
+        // raw row — that PR MUST add the raw-row-present variant
+        // (spec §10 item 5; Errata E2 + Task 6 LEDGER obligation).
         assert_eq!(
             wisdom_floor_state(&profile, None, &conn),
             WisdomFloorState::Uncalibrated {

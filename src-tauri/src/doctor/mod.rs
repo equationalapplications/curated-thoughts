@@ -191,6 +191,14 @@ pub fn run_doctor_to(out: &mut dyn Write) -> Result<u32> {
                 }
                 crate::wisdom_match::WisdomFloorState::Calibrated => {}
             }
+        } else if paths.db_path.exists() {
+            // brain.db exists but cannot be opened (permissions, lock): the
+            // lane's whole defect is SILENT abstention, so this path must not
+            // be silent either (T3 delta MINOR fold). Same fail-closed text.
+            writeln!(
+                out,
+                "WARNING: embed scheme state unreadable — automatic fact delivery (wisdom match) will abstain. Check llm_wiki_meta.wisdom_active_scheme."
+            )?;
         }
     }
 
