@@ -629,11 +629,13 @@ pub fn configured_survivors_checked(
 mod visibility_touch_tests {
     use super::*;
 
-    /// Task 1 compile-touch: proves `checkout_root` is visible crate-wide
-    /// (pub(crate)) for the upcoming `wisdom areas` commands. No behavior.
+    /// Task 1 smoke check on `checkout_root`'s existing contract (parent dir
+    /// of the areas file; `Path::parent` is lexical). Cross-module proof of
+    /// the new `pub(crate)` visibility on both this fn and `match_area`
+    /// lands with Task 2's `db/areas_check.rs` tests (plan Task 1 note).
     #[test]
-    fn checkout_root_is_crate_visible() {
-        let root = checkout_root(Path::new("/tmp/repo/.ct/areas.toml"));
-        assert_eq!(root, PathBuf::from("/tmp/repo/.ct"));
+    fn checkout_root_returns_parent_dir_of_areas_file() {
+        let root = checkout_root(Path::new("repo/.ct/areas.toml"));
+        assert_eq!(root, PathBuf::from("repo/.ct"));
     }
 }
