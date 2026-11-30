@@ -2671,6 +2671,176 @@ pub fn wisdom_areas_rename_cmd(hub: &str, old: &str, new: &str, yes: bool) -> Re
     Ok(0)
 }
 
+// ---------------------------------------------------------------------------
+// Task 4 (spec 2026-11-28-wisdom-areas-cli §4): `ct wisdom areas set`
+// ---------------------------------------------------------------------------
+
+/// `ct wisdom areas set --hub <id> (--stdin | --area <n> --pattern <glob>…)
+/// [--force] [--yes] [--json] [--file <abs-path>]`.
+///
+/// Thin shell in the `wisdom_areas_rename_cmd` pattern: open the brain db
+/// READ-ONLY (set writes NO brain state — the db serves the collision /
+/// dead-hub guards only; set never migrates), load the brain config, and hand
+/// everything to `tauri_app_lib::db::areas_set::areas_set`, which owns the
+/// validation, existence branching, atomic write, and decision-5
+/// registration. `--json` prints the preview/summary via `print_json`.
+/// Errors exit nonzero (refuse, never degrade).
+pub fn wisdom_areas_set_cmd(
+    hub: &str,
+    stdin: bool,
+    areas: &[String],
+    patterns: &[String],
+    force: bool,
+    yes: bool,
+    json: bool,
+    file: Option<&str>,
+) -> Result<i32> {
+    use tauri_app_lib::config::BrainConfig;
+    use tauri_app_lib::db::areas_set::{areas_set, AreasSetOutcome, AreasSetRequest};
+
+    // Inline input render: each `--pattern` binds to the most recent
+    // `--area`; a `--pattern` before any `--area` is a usage error. The
+    // candidate renders canonically in file order (first-match-wins order
+    // is the typed order).
+    let candidate_yaml = if stdin {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)
+            .map_err(|e| anyhow::anyhow!("read --stdin: {e}"))?;
+        s
+    } else {
+        if areas.is_empty() {
+            anyhow::bail!("set refused: provide --stdin or at least one --area/--pattern pair");
+        }
+        // Each `--pattern` binds to the most recent `--area` — the clap
+        // vectors arrive positionally, so patterns[i] belongs to area[i]; a
+        // pattern without its area is a usage error.
+        if patterns.len() != areas.len() {
+            anyhow::bail!(
+                "set refused: {} --area entr(ies) but {} --pattern(s) — each --pattern binds to the most recent --area",
+                areas.len(),
+                patterns.len()
+            );
+        }
+        // Canonical inline render in file order (first-match-wins order is
+        // the typed order).
+        let mut rendered = String::from("areas:\n");
+        for (i, name) in areas.iter().enumerate() {
+            rendered.push_str(&format!("  {name}:\n"));
+            rendered.push_str(&format!("    - \"{}\"\n", patterns[i]));
+        }
+        rendered
+    };
+
+    let paths = tauri_app_lib::retrieval::resolve_brain_paths();
+    if !paths.db_path.exists() {
+        anyhow::bail!(
+            "brain.db not found at {} — run ingest first",
+            paths.db_path.display()
+        );
+    }
+    // Set writes NO brain state and NEVER migrates: read-only open, always.
+    let conn = rusqlite::Connection::open_with_flags(
+        &paths.db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| anyhow::anyhow!("open {}: {e}", paths.db_path.display()))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+
+    let mut cfg = BrainConfig::load(&paths).map_err(|e| {
+        anyhow::anyhow!("load brain config {}: {e}", paths.config_path.display())
+    })?;
+
+    // Contract-test guard (spec §9 set-11): refuse a target whose parent
+    // directory is missing, NAMING the directory — the engine's atomic-write
+    // io error does not carry the path, so the shell surfaces it here before
+    // the engine runs (same refusal semantics, better text).
+    if let Some(file_path) = file {
+        let p = std::path::Path::new(file_path);
+        if p.is_absolute() {
+            if let Some(parent) = p.parent() {
+                if !parent.exists() {
+                    anyhow::bail!(
+                        "set refused: parent directory {} does not exist",
+                        parent.display()
+                    );
+                }
+            }
+        }
+    } else if let Some((_, configured)) = cfg
+        .wisdom
+        .as_ref()
+        .and_then(|w| w.areas_paths.iter().find(|(id, _)| id == hub))
+    {
+        if let Some(parent) = configured.parent() {
+            if !parent.exists() {
+                anyhow::bail!(
+                    "set refused: parent directory {} does not exist",
+                    parent.display()
+                );
+            }
+        }
+    }
+
+    let outcome = areas_set(
+        &conn,
+        &mut cfg,
+        &paths,
+        AreasSetRequest {
+            hub,
+            candidate_yaml: &candidate_yaml,
+            explicit_path: file.map(std::path::Path::new),
+            yes,
+            force,
+        },
+    )?;
+
+    if json {
+        match &outcome {
+            AreasSetOutcome::Preview(p) => crate::paths::print_json(p),
+            AreasSetOutcome::Executed(s) => crate::paths::print_json(s),
+        }
+        return Ok(0);
+    }
+    match &outcome {
+        AreasSetOutcome::Preview(p) => {
+            println!(
+                "dry-run: hub {} -> {} ({} area(s){}); pass --yes to write",
+                p.hub,
+                p.target_path.display(),
+                p.areas.len(),
+                if p.would_overwrite {
+                    ", would overwrite"
+                } else {
+                    ""
+                }
+            );
+            for a in &p.areas {
+                println!("  {} ({} pattern(s))", a.name, a.pattern_count);
+            }
+            if let Some(r) = &p.registration {
+                println!(
+                    "  would register wisdom.areas_paths[{}] = {}",
+                    r.hub,
+                    r.path.display()
+                );
+            }
+        }
+        AreasSetOutcome::Executed(s) => {
+            println!("{}", s.summary_line());
+            if s.registered_path {
+                println!("registered wisdom.areas_paths[{}]", s.hub);
+            }
+        }
+    }
+    for w in match &outcome {
+        AreasSetOutcome::Preview(p) => &p.overlap_warnings,
+        AreasSetOutcome::Executed(s) => &s.overlap_warnings,
+    } {
+        println!("{w}");
+    }
+    Ok(0)
+}
+
 #[cfg(test)]
 use tempfile::TempDir;
 

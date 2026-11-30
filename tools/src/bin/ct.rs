@@ -569,6 +569,40 @@ enum AreasCmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Set the hub's areas file (spec 2026-11-28-wisdom-areas-cli §4):
+    /// validate the candidate, then write it — dry-run preview by default,
+    /// `--yes` executes, `--force` replaces an existing file (never merge).
+    Set {
+        /// The hub's entity id, named DIRECTLY by its configured
+        /// `wisdom.areas_paths` key (no path resolution on a write).
+        #[arg(long)]
+        hub: String,
+        /// Read the candidate areas YAML from stdin (bytes written VERBATIM
+        /// after validation — comments survive).
+        #[arg(long, conflicts_with_all = ["area", "pattern"])]
+        stdin: bool,
+        /// Inline input: repeatable area name. Each `--pattern` binds to the
+        /// most recent `--area`.
+        #[arg(long)]
+        area: Vec<String>,
+        /// Inline input: pattern for the most recent `--area`.
+        #[arg(long)]
+        pattern: Vec<String>,
+        /// Replace an EXISTING areas file (whole-file replace, never merge).
+        #[arg(long)]
+        force: bool,
+        /// Execute the write. Without it: validated preview, writes NOTHING.
+        #[arg(long)]
+        yes: bool,
+        /// Print the preview/result as one JSON object.
+        #[arg(long)]
+        json: bool,
+        /// Register an UNREGISTERED hub at this ABSOLUTE path
+        /// (decision 5): `wisdom.areas_paths[<hub>] = <path>` is written on
+        /// `--yes`; a registered hub is never re-pointed.
+        #[arg(long = "file")]
+        file: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1032,9 +1066,23 @@ fn run(cmd: Cmd) -> Result<i32> {
                 }
                 SchemeCmd::Activate { target } => cli_common::wisdom_scheme_activate_cmd(&target),
             },
-            WisdomCmd::Areas {
-                cmd: AreasCmd::Rename { hub, old, new, yes },
-            } => curated_thoughts_tools::cmds::wisdom_areas_rename_cmd(&hub, &old, &new, yes),
+            WisdomCmd::Areas { cmd } => match cmd {
+                AreasCmd::Rename { hub, old, new, yes } => {
+                    curated_thoughts_tools::cmds::wisdom_areas_rename_cmd(&hub, &old, &new, yes)
+                }
+                AreasCmd::Set {
+                    hub,
+                    stdin,
+                    area,
+                    pattern,
+                    force,
+                    yes,
+                    json,
+                    file,
+                } => curated_thoughts_tools::cmds::wisdom_areas_set_cmd(
+                    &hub, stdin, &area, &pattern, force, yes, json, file.as_deref(),
+                ),
+            },
         },
         Cmd::Drift { json } => curated_thoughts_tools::drift::drift_cmd(json),
         Cmd::Reindex { cmd } => match cmd {

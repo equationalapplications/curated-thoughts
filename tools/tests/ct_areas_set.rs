@@ -1,0 +1,583 @@
+//! `ct wisdom areas set` contract tests (spec 2026-11-28-wisdom-areas-cli
+//! §4, §9 ct_areas_set cases 1–13 + the three `--file` registration
+//! contracts).
+//!
+//! Lib-side unit tests (duplicate-YAML-key pin, engine preview/atomic write,
+//! registration through `BrainConfig::write`) live in
+//! `src-tauri/src/db/areas_set.rs`'s `mod tests` (Tasks 2–3) — this file pins
+//! the CLI surface: flag wiring, the `--stdin` / `--area` clap conflict,
+//! dry-run DEFAULT, `--yes`/`--force`, and refusal error text.
+
+mod common;
+
+use common::{brain_db, run_ct, run_ct_with_env, with_seeded_brain};
+use rusqlite::params;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+fn stderr(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stderr).to_string()
+}
+
+fn stdout(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+/// Run the built `ct` binary with `input` piped to stdin (for `--stdin`).
+fn run_ct_stdin(args: &[&str], input: &str) -> Output {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ct"))
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn ct");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin piped")
+        .write_all(input.as_bytes())
+        .expect("write stdin");
+    child.wait_with_output().expect("ct finishes")
+}
+
+/// Fixture: config.json carries `wisdom.areas_paths` mapping `ent-hub` to a
+/// NOT-YET-EXISTING areas file under a real checkout dir, and the brain holds
+/// live entity `ent-hub`. Returns the tempdir that owns the checkout dir
+/// (keep alive for the test body) plus the target areas path.
+fn fixture_config_with_hub() -> (TempDir, PathBuf) {
+    let dir = TempDir::new().unwrap();
+    let checkout = dir.path().join("checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    let areas_path = checkout.join(".ct-areas.yaml");
+    let config = serde_json::json!({
+        "vault_path": null,
+        "wisdom": {
+            "areas_paths": { "ent-hub": areas_path.display().to_string() }
+        }
+    });
+    let brain_dir = std::env::var("CURATED_BRAIN_DIR").expect("with_seeded_brain sets it");
+    std::fs::write(
+        PathBuf::from(&brain_dir).join("config.json"),
+        config.to_string(),
+    )
+    .unwrap();
+
+    {
+        let conn = brain_db();
+        conn.execute(
+            "INSERT INTO curated_entities (id, name, entity_type, summary, created_at, updated_at)
+             VALUES ('ent-hub', 'ent-hub', 'concept', 'summary', 100, 100)",
+            [],
+        )
+        .unwrap();
+    }
+    (dir, areas_path)
+}
+
+/// Insert a second LIVE hub entity (for the `--file` registration cases —
+/// unregistered in `wisdom.areas_paths`).
+fn seed_live_entity(id: &str) {
+    brain_db()
+        .execute(
+            "INSERT INTO curated_entities (id, name, entity_type, summary, created_at, updated_at)
+             VALUES (?1, ?1, 'concept', 'summary', 100, 100)",
+            params![id],
+        )
+        .unwrap();
+}
+
+fn config_json() -> serde_json::Value {
+    let brain_dir = std::env::var("CURATED_BRAIN_DIR").expect("with_seeded_brain sets it");
+    let raw = std::fs::read_to_string(PathBuf::from(&brain_dir).join("config.json")).unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+const VALID_YAML: &str = "areas:\n  deploy:\n    - \"src/**\"\n  docs:\n    - \"docs/**\"\n";
+
+// ---- spec §9 ct_areas_set 1: happy `--stdin --yes` on a new file ----
+
+/// `set --stdin --yes` on a hub whose key is configured but whose file does
+/// not exist yet writes the file; the bytes parse through
+/// `parse_areas_file`; the summary line prints (§9 set-1).
+#[test]
+fn happy_stdin_yes_writes_file_and_summarizes() {
+    with_seeded_brain(|| {
+        let _guard = fixture_config_with_hub();
+        let out = run_ct_stdin(
+            &[
+                "wisdom",
+                "areas",
+                "set",
+                "--hub",
+                "ent-hub",
+                "--stdin",
+                "--yes",
+            ],
+            VALID_YAML,
+        );
+        assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        let so = stdout(&out);
+        assert!(so.contains("set 2 area(s)"), "stdout={so}");
+        assert!(so.contains("ent-hub"), "summary names the hub: {so}");
+
+        let (_, areas_path) = fixture_target();
+        let bytes = std::fs::read_to_string(&areas_path).expect("file written");
+        let parsed = tauri_app_lib::config::hub_resolver::parse_areas_file(&bytes)
+            .expect("written bytes parse");
+        assert_eq!(parsed.areas.len(), 2);
+        assert_eq!(parsed.areas[0].0, "deploy");
+    });
+}
+
+/// Re-read the target path from the ambient config.json (the fixture wrote
+/// it; this keeps the assertions in sync with what `ct` actually saw).
+fn fixture_target() -> (PathBuf, PathBuf) {
+    let cfg = config_json();
+    let p = cfg["wisdom"]["areas_paths"]["ent-hub"]
+        .as_str()
+        .expect("ent-hub registered")
+        .to_string();
+    (PathBuf::from(p), PathBuf::from(p))
+}
+
+// ---- spec §9 ct_areas_set 2: unknown hub ----
+
+/// Unknown `--hub` id: nonzero exit, stderr lists ALL configured keys.
+#[test]
+fn unknown_hub_refusal_lists_configured_keys() {
+    with_seeded_brain(|| {
+        let _guard = fixture_config_with_hub();
+        let out = run_ct_stdin(
+            &[
+                "wisdom",
+                "areas",
+                "set",
+                "--hub",
+                "ent-nope",
+                "--stdin",
+                "--yes",
+            ],
+            VALID_YAML,
+        );
+        assert_ne!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        let err = stderr(&out);
+        assert!(err.contains("set refused"), "stderr={err}");
+        assert!(err.contains("ent-hub"), "must list configured keys: {err}");
+    });
+}
+
+// ---- spec §9 ct_areas_set 3: unconfigured wisdom.areas_paths ----
+
+/// No `wisdom.areas_paths` in config.json: the rename refusal text form
+/// (`... is not configured ...`), nonzero exit.
+#[test]
+fn unconfigured_areas_paths_refuses() {
+    with_seeded_brain(|| {
+        let brain_dir = std::env::var("CURATED_BRAIN_DIR").unwrap();
+        std::fs::write(
+            PathBuf::from(&brain_dir).join("config.json"),
+            serde_json::json!({ "vault_path": null }).to_string(),
+        )
+        .unwrap();
+        let out = run_ct_stdin(
+            &[
+                "wisdom",
+                "areas",
+                "set",
+                "--hub",
+                "ent-hub",
+                "--stdin",
+                "--yes",
+            ],
+            VALID_YAML,
+        );
+        assert_ne!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains("wisdom.areas_paths is not configured"),
+            "stderr={err}"
+        );
+    });
+}
+
+// ---- spec §9 ct_areas_set 4: existing file without --force ----
+
+/// Existing file + `--yes` without `--force`: refuse, and the file's bytes
+/// are untouched (never merge, Decision 2).
+#[test]
+fn existing_file_without_force_writes_nothing() {
+    with_seeded_brain(|| {
+        let (_guard, areas_path) = fixture_config_with_hub();
+        let original = "areas:\n  deploy:\n    - \"**\"\n";
+        std::fs::write(&areas_path, original).unwrap();
+
+        let out = run_ct_stdin(
+            &[
+                "wisdom",
+                "areas",
+                "set",
+                "--hub",
+                "ent-hub",
+                "--stdin",
+                "--yes",
+            ],
+            VALID_YAML,
+        );
+        assert_ne!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        let err = stderr(&out);
+        assert!(err.contains("--force"), "stderr={err}");
+        assert_eq!(
+            std::fs::read_to_string(&areas_path).unwrap(),
+            original,
+            "nothing written"
+        );
+    });
+}
+
+// ---- spec §9 ct_areas_set 5: `--force --yes` verbatim replace ----
+
+/// `--force --yes` replaces the WHOLE file with the stdin bytes VERBATIM —
+/// developer comments survive (no re-render).
+#[test]
+fn force_yes_replaces_verbatim_preserving_comments() {
+    with_seeded_brain(|| {
+        let (_guard, areas_path) = fixture_config_with_hub();
+        std::fs::write(&areas_path, "areas:\n  deploy:\n    - \"**\"\n").unwrap();
+
+        let candidate = "# my curated areas\nareas:\n  deploy:\n    - \"src/**\"\n";
+        let out = run_ct_stdin(
+            &[
+                "wisdom",
+                "areas",
+                "set",
+                "--hub",
+                "ent-hub",
+                "--stdin",
+                "--force",
+                "--yes",
+            ],
+            candidate,
+        );
+        assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        assert_eq!(
+            std::fs::read_to_string(&areas_path).unwrap(),
+            candidate,
+            "bytes replaced verbatim — comment preserved"
+        );
+    });
+}
+
+// ---- spec §9 ct_areas_set 6: duplicate area names ----
+
+/// Duplicate area names in the `--stdin` input: refused by
+/// `parse_areas_file` (serde_yaml DuplicateKeyError), nothing written. The
+/// duplicate-key UNIT pin lives in the engine (`areas_set.rs` mod tests,
+/// Task 2) — this is the CLI-surface contract.
+#[test]
+fn duplicate_area_names_refuse_and_write_nothing() {
+    with_seeded_brain(|| {
+        let (_guard, areas_path) = fixture_config_with_hub();
+        let dup = "areas:\n  deploy:\n    - \"src/**\"\n  deploy:\n    - \"docs/**\"\n";
+        let out = run_ct_stdin(
+            &[
+                "wisdom",
+                "areas",
+                "set",
+                "--hub",
+                "ent-hub",
+                "--stdin",
+                "--yes",
+            ],
+            dup,
+        );
+        assert_ne!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        let err = stderr(&out);
+        assert!(err.contains("set refused"), "stderr={err}");
+        assert!(
+            !areas_path.exists(),
+            "refused before any write: no file created"
+        );
+    });
+}
+
+// ---- spec §9 ct_areas_set 7: case-only near-duplicate ----
+
+/// Case-only near-duplicate names (`Deploy` + `deploy`): refuse loudly
+/// (§6.5 NOCASE union); nothing written.
+#[test]
+fn case_only_near_duplicate_refuses() {
+    with_seeded_brain(|| {
+        let (_guard, areas_path) = fixture_config_with_hub();
+        let near_dup = "areas:\n  Deploy:\n    - \"src/**\"\n  deploy:\n    - \"docs/**\"\n";
+        let out = run_ct_stdin(
+            &[
+                "wisdom",
+                "areas",
+                "set",
+                "--hub",
+                "ent-hub",
+                "--stdin",
+                "--yes",
+            ],
+            near_dup,
+        );
+        assert_ne!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        let err = stderr(&out);
+        assert!(err.contains("case-only near-duplicate"), "stderr={err}");
+        assert!(!areas_path.exists(), "nothing written");
+    });
+}
+
+// ---- spec §9 ct_areas_set 8: invalid glob ----
+
+/// Invalid glob pattern: refused by the parser, nothing written.
+#[test]
+fn invalid_glob_refuses() {
+    with_seeded_brain(|| {
+        let (_guard, areas_path) = fixture_config_with_hub();
+        let bad = "areas:\n  deploy:\n    - \"src/[**\"\n";
+        let out = run_ct_stdin(
+            &[
+                "wisdom",
+                "areas",
+                "set",
+                "--hub",
+                "ent-hub",
+                "--stdin",
+                "--yes",
+            ],
+            bad,
+        );
+        assert_ne!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        assert!(stderr(&out).contains("set refused"), "stderr={}", stderr(&out));
+        assert!(!areas_path.exists(), "nothing written");
+    });
+}
+
+// ---- spec §9 ct_areas_set 9: dry-run default ----
+
+/// Dry-run DEFAULT: `set --stdin` (no `--yes`) validates and previews; the
+/// file does not exist afterward.
+#[test]
+fn dry_run_default_validates_and_writes_nothing() {
+    with_seeded_brain(|| {
+        let (_guard, areas_path) = fixture_config_with_hub();
+        let out = run_ct_stdin(
+            &["wisdom", "areas", "set", "--hub", "ent-hub", "--stdin"],
+            VALID_YAML,
+        );
+        assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        let so = stdout(&out);
+        assert!(so.contains("dry-run"), "stdout={so}");
+        assert!(so.contains("deploy") && so.contains("docs"), "preview lists areas: {so}");
+        assert!(!areas_path.exists(), "dry run writes NOTHING");
+    });
+}
+
+// ---- spec §9 ct_areas_set 10: --stdin + --area mutual exclusion ----
+
+/// `--stdin` together with inline `--area`: clap-level mutual-exclusion
+/// usage error (nonzero, before any command logic runs).
+#[test]
+fn stdin_and_area_are_mutually_exclusive() {
+    with_seeded_brain(|| {
+        let _guard = fixture_config_with_hub();
+        let out = run_ct(&[
+            "wisdom",
+            "areas",
+            "set",
+            "--hub",
+            "ent-hub",
+            "--stdin",
+            "--area",
+            "deploy",
+            "--pattern",
+            "src/**",
+        ]);
+        assert_ne!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains("cannot be used with") || err.contains("conflict"),
+            "clap conflict error: {err}"
+        );
+    });
+}
+
+// ---- spec §9 ct_areas_set 11: missing parent directory ----
+
+/// A configured path whose parent directory is missing: refuse naming the
+/// missing directory; nothing written.
+#[test]
+fn missing_parent_directory_refuses_naming_the_directory() {
+    with_seeded_brain(|| {
+        let brain_dir = std::env::var("CURATED_BRAIN_DIR").unwrap();
+        let missing_root = PathBuf::from(&brain_dir).join("no-such-dir");
+        let areas_path = missing_root.join(".ct-areas.yaml");
+        std::fs::write(
+            PathBuf::from(&brain_dir).join("config.json"),
+            serde_json::json!({
+                "vault_path": null,
+                "wisdom": {
+                    "areas_paths": { "ent-hub": areas_path.display().to_string() }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let out = run_ct_stdin(
+            &[
+                "wisdom",
+                "areas",
+                "set",
+                "--hub",
+                "ent-hub",
+                "--stdin",
+                "--yes",
+            ],
+            VALID_YAML,
+        );
+        assert_ne!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains(missing_root.to_str().unwrap()),
+            "refusal names the missing directory: {err}"
+        );
+        assert!(!areas_path.exists(), "nothing written");
+    });
+}
+
+// ---- spec §9 ct_areas_set 12: missing brain.db ----
+
+/// Missing `brain.db`: the "run ingest first" refusal form (§6.8).
+#[test]
+fn missing_brain_db_refuses_with_run_ingest_first() {
+    let empty = TempDir::new().unwrap();
+    let out = run_ct_with_env(
+        &[
+            "wisdom",
+            "areas",
+            "set",
+            "--hub",
+            "ent-hub",
+            "--stdin",
+            "--yes",
+        ],
+        [("CURATED_BRAIN_DIR", empty.path().to_str().unwrap())],
+    );
+    assert_ne!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("run ingest first"), "stderr={err}");
+}
+
+// ---- spec §9 ct_areas_set 13 ----
+// Case 13 (the duplicate-YAML-key `parse_areas_file` unit pin) lives in the
+// engine's `mod tests` (`src-tauri/src/db/areas_set.rs`, Task 2) — linked,
+// not duplicated here (per the plan's test-split rule).
+
+// ---- `--file` registration contracts (decision 5, spec §4.3.7) ----
+
+/// Unregistered hub + `--file <abs-path>` + `--yes`: writes the areas file
+/// AND records `wisdom.areas_paths[<hub>]` in config.json.
+#[test]
+fn file_registration_yes_writes_config_key() {
+    with_seeded_brain(|| {
+        let _guard = fixture_config_with_hub();
+        seed_live_entity("ent-reg");
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join(".ct-areas.yaml");
+        let out = run_ct_stdin(
+            &[
+                "wisdom",
+                "areas",
+                "set",
+                "--hub",
+                "ent-reg",
+                "--stdin",
+                "--yes",
+                "--file",
+                target.to_str().unwrap(),
+            ],
+            VALID_YAML,
+        );
+        assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        assert!(target.exists(), "areas file written");
+        let cfg = config_json();
+        assert_eq!(
+            cfg["wisdom"]["areas_paths"]["ent-reg"],
+            serde_json::json!(target.display().to_string()),
+            "config key registered"
+        );
+        assert!(stdout(&out).contains("registered"), "stdout={}", stdout(&out));
+    });
+}
+
+/// Unregistered hub + `--file` WITHOUT `--yes`: dry-run preview (including
+/// the registration preview); config.json's bytes are untouched and no file
+/// is written.
+#[test]
+fn file_registration_dry_run_writes_no_config() {
+    with_seeded_brain(|| {
+        let _guard = fixture_config_with_hub();
+        seed_live_entity("ent-reg");
+        let brain_dir = std::env::var("CURATED_BRAIN_DIR").unwrap();
+        let config_path = PathBuf::from(&brain_dir).join("config.json");
+        let before = std::fs::read(&config_path).unwrap();
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join(".ct-areas.yaml");
+        let out = run_ct_stdin(
+            &[
+                "wisdom",
+                "areas",
+                "set",
+                "--hub",
+                "ent-reg",
+                "--stdin",
+                "--file",
+                target.to_str().unwrap(),
+            ],
+            VALID_YAML,
+        );
+        assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        let so = stdout(&out);
+        assert!(so.contains("dry-run"), "stdout={so}");
+        assert!(
+            so.contains("would register"),
+            "registration is previewed: {so}"
+        );
+        assert_eq!(
+            std::fs::read(&config_path).unwrap(),
+            before,
+            "config.json untouched"
+        );
+        assert!(!target.exists(), "no areas file written");
+    });
+}
+
+/// Unregistered hub with NO `--file`: refuse — set never infers a path
+/// (decision 5).
+#[test]
+fn unregistered_hub_without_file_refuses() {
+    with_seeded_brain(|| {
+        let _guard = fixture_config_with_hub();
+        seed_live_entity("ent-reg");
+        let out = run_ct_stdin(
+            &[
+                "wisdom",
+                "areas",
+                "set",
+                "--hub",
+                "ent-reg",
+                "--stdin",
+                "--yes",
+            ],
+            VALID_YAML,
+        );
+        assert_ne!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains("never infers a path"),
+            "stderr={err}"
+        );
+    });
+}
