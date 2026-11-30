@@ -54,8 +54,13 @@ filters candidates by the read scheme (`src-tauri/src/embed_scheme.rs:212-217`).
 Only the manual `activate_instr1` CLI command flips the active scheme.
 
 Consequence: on a fresh default install the gate reads under `raw` and finds zero
-`raw` rows. Recall returns nothing even after a raw floor lands. The operative
-floor key for a fresh default install is therefore `local:nomic-embed-code:instr1`.
+`raw` rows. Recall returns nothing even after a raw floor lands. The key the gate
+actually resolves on a fresh default install is `local:nomic-embed-code` (the
+read-scheme raw key) — this is the key the doctor/status warning names in E2's
+`Uncalibrated { gate_key }`, and it stays Uncalibrated until the raw row lands.
+`local:nomic-embed-code:instr1` becomes the operative key only after
+`activate_instr1` flips the read scheme; the guarantee tension once the raw row
+lands is E7.
 
 **The `local:nomic-embed-code:instr1` floor is the primary deliverable of this
 lane.** The `raw` floor is secondary: it serves brains whose operator has not yet
@@ -587,6 +592,13 @@ with the rows it justifies. Procedure (verbatim from plan Task 6):
   raw / 0.57 instr1. EITHER scheme short (partial pass is a stop) → STOP,
   post BOTH full sweep tables (0.20–0.90) to the owner, add NO row without
   written approval, record the ruling in this Errata next to the numbers.
+- **E7 GATE on the raw row (binding, post-ready CodeRabbit fold 2026-11-30,
+  see E8):** the raw row does NOT land while E7 is unresolved. The owner ruling
+  on E7 (recorded in this Errata next to the numbers, or in E7) precedes the
+  follow-up commit. If ruling (a) — accept + amend §8 — the amended §8 text
+  lands in the same commit; if ruling (b) — distinct-state design — the design
+  lands per the ruling, before or with the row. Landing the raw row first would
+  reintroduce the §1.2 silent-abstention defect for fresh brains.
 - Land in the single commit: (a) one `WISDOM_GATE_FLOORS` row per passing
   scheme with dated hit@2/FP/record-path comment (qwen3-row pattern);
   (b) flip `gate_keys`' `gate_floor("local:nomic-embed-code")` None-assert to
@@ -627,3 +639,16 @@ to rule: (a) accept and amend the §8 guarantee text accordingly (OD-4 owner
 action = run `activate_instr1`), or (b) direct the distinct-state design
 (referred implementation home: #414). The §8 sentence stands as-written until
 this ruling; the E6 flip-check defers to it.
+
+**E8. Post-ready CodeRabbit folds (2026-11-30, review `6112136153`, against
+cleanup head `50868370`).** The post-ready-flip incremental review raised three
+findings, adjudicated as follows. (1) Status "Implemented (code tasks 1–5)"
+while the campaign is outstanding — NOT adopted: the owner's 2026-11-28 split
+ruling (E1, msg `1576316866601681107`) IS the workflow amendment permitting the
+split, and E1's "Status may read" sentence governs. (2) §1 operative-key naming
+— ADOPTED: §1 now names `local:nomic-embed-code` as the key the gate resolves
+on a fresh install (the key the doctor/status warning names), with
+`local:nomic-embed-code:instr1` operative only after `activate_instr1`.
+(3) E6 raw-row landing vs E7 — ADOPTED as an explicit binding gate: the E7
+owner ruling precedes the raw-row commit (the E7 GATE bullet in E6); E6's
+existing flip-check deferral is unchanged.
