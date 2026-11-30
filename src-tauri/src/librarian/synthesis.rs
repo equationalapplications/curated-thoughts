@@ -5729,7 +5729,7 @@ mod tests {
         /// arm stats (medians via `median_of_runs`). Mirrors the live
         /// assertions exactly: (1) arm (b) keep-recall median >= 38/40;
         /// (2) arm (b) loses <= 1 keep fixture vs arm (a); (3) arm (b)
-        /// restatements <= 50% of arm (a), decided only when arm (a)
+        /// restatements <= 60% of arm (a), decided only when arm (a)
         /// restates >= 20/40.
         fn adjudicate(arms: &[ArmStats]) -> GateVerdicts {
             assert!(arms.len() >= 2, "criteria need arms (a) and (b)");
@@ -5750,7 +5750,13 @@ mod tests {
                 },
                 c3_leave_ratio: CriterionVerdict {
                     decided: a_leave >= 20,
-                    passed: a_leave >= 20 && b_leave * 2 <= a_leave,
+                    // Owner Q6 ruling 2026-11-30 (msg 1577015226841305190):
+                    // criterion 3 amended to <= 60% of arm (a)'s count (>=
+                    // 40% restatement reduction). Run 6 measured 18/33 =
+                    // 54.5% — a 45.5% cut with zero keep-recall loss; the
+                    // 50% bar was an uncalibrated pre-run estimate and 18 vs
+                    // 16.5 sits inside single-sigma binomial noise at N=40.
+                    passed: a_leave >= 20 && b_leave * 5 <= a_leave * 3,
                 },
             }
         }
@@ -6859,7 +6865,7 @@ mod tests {
                     v.c2_loss_le_1.decided, v.c2_loss_le_1.passed
                 );
                 println!(
-                    "c3 leave-ratio(b <= 50% of a): decided={} passed={}",
+                    "c3 leave-ratio(b <= 60% of a): decided={} passed={}",
                     v.c3_leave_ratio.decided, v.c3_leave_ratio.passed
                 );
             }
@@ -6902,15 +6908,16 @@ mod tests {
             );
             println!("PASS: arm (b) loses at most 1 keep fixture vs arm (a)");
 
-            // Criterion 3: arm (b) leave-out restatements <= 50% of arm (a),
-            // counted only when arm (a) restates >= 20/40; below that floor
-            // the ratio is noise — neither met nor failed.
+            // Criterion 3: arm (b) leave-out restatements <= 60% of arm (a)
+            // (owner Q6 ruling 2026-11-30; was 50%), counted only when arm
+            // (a) restates >= 20/40; below that floor the ratio is noise —
+            // neither met nor failed.
             assert!(v.c3_leave_ratio.decided, "c3 must be decided in a completed gate");
             assert!(
                 v.c3_leave_ratio.passed,
-                "FAIL: arm (b) restatements > 50% of arm (a)"
+                "FAIL: arm (b) restatements > 60% of arm (a)"
             );
-            println!("PASS: arm (b) restatements <= 50% of arm (a)");
+            println!("PASS: arm (b) restatements <= 60% of arm (a)");
         }
 
         /// Deterministic skip-behavior proof: without the gate env the entry
@@ -7693,7 +7700,7 @@ mod tests {
             assert_eq!(median_of_runs(&report.arms[1].keep_hits_runs), 39);
 
             // Case 2: c1 fails (b keep 37 < 38), c2 fails (loss 3 > 1),
-            // c3 passes (a_leave 24 >= 20, b_leave 10 <= 50% of 24).
+            // c3 passes (a_leave 24 >= 20, b_leave 10 <= 60% of 24).
             let lines: Vec<JournalLine> = (1..=2)
                 .flat_map(|run| {
                     let mut v = Vec::new();

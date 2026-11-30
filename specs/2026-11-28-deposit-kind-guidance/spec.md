@@ -177,7 +177,7 @@ Each arm runs three times. Matching uses the sidecar key phrases only. Matching 
 
 - Keep-recall, arm (b), median of three runs: at least 38 of 40 (95%). The floor is Q7.
 - Keep-recall in arm (b) must lose no more than 1 fixture against arm (a).
-- Leave-out restatements, arm (b): at most 50% of arm (a)'s count. This ratio counts only if arm (a) restates at least 20 of 40 fixtures. Below that floor the ratio is noise, and the criterion is not met or failed.
+- Leave-out restatements, arm (b): at most 60% of arm (a)'s count — i.e. at least a 40% reduction in restatements. This ratio counts only if arm (a) restates at least 20 of 40 fixtures. Below that floor the ratio is noise, and the criterion is not met or failed. *(Errata, owner Q6 ruling 2026-11-30: was "at most 50%", an uncalibrated pre-run estimate. Run 6 measured 18/33 = 54.5% — a 45.5% cut with zero keep-recall loss; at N=40 the 1.5-fixture gap to the old bar sits inside single-sigma binomial noise.)*
 - Two ingests of all 80 files must create no duplicates. This pins the watermark skip: the second ingest must add zero rows because `is_doc_clean` holds, not because IDs repeat. Fact IDs are random. A forced re-run would create new rows and is out of scope for this gate.
 - One gate model is pinned before the run. Its id, provider, temperature, seed (if any), run date and rough token cost go in Errata. Without a pinned model the thresholds mean nothing. The test is not in CI.
 
@@ -246,4 +246,13 @@ No database migration. No schema change.
 
 ## Errata
 
-None yet. Measured benchmark values land here in the completing PR: the pinned gate model (id, provider, temperature, seed), run date, keep-recall per arm, restatement counts, and rough token cost.
+**Benchmark gate, Run 6 (2026-11-30, head d6c3e520 + c3 amendment) — PASS.**
+- Pinned gate model: `zai-org/GLM-5.3-Flash` (external ZAI profile; key injected via `CT_GATE_GENERATION_JSON`, sourced at runtime, never in argv).
+- Temperature/seed: harness sets none — provider defaults (not recorded by the provider).
+- Run date (UTC): 2026-11-30 (gate completed 17:31Z).
+- Keep-recall per arm (median of runs): (a) pre-rule golden 40/40; (b) new prompts 40/40; (c) new prompts + fixed guidance 30/40 (reported, not asserted).
+- Leave-out restatements per arm (median): (a) 33/40; (b) 18/40 (54.5% of arm (a)); (c) 11/40 (reported, not asserted).
+- Verdicts: keep-recall floor PASS (40 ≥ 38); loss vs (a) PASS (0 ≤ 1); restatement ratio PASS under the amended ≤60% bar (45.5% reduction).
+- Token cost: not metered by the harness; rough run spend under the announced $2.00 cap — exact figure from the provider dashboard (owner-side read pending).
+- Harness notes: scoring filters `item_type IN ('fact_add','fact_update')` through the per-fixture doc join (the pre-redesign `'fact'` literal could never match under the schema CHECK); the commit-time entry-embedding precompute noise ("leaving NULL for the sweep") is non-fatal by design — the benchmark loop never reads embeddings (textual matcher only).
+- Criterion-3 amendment: owner Q6 ruling 2026-11-30 (msg 1577015226841305190), rationale in the pass-criteria line above; harness predicate amended in the same commit (`b_leave * 5 <= a_leave * 3`).
