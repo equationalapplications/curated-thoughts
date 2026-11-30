@@ -108,8 +108,10 @@ pub fn areas_set_validate_conn(
     // spelling.
     let mut seen: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
     for (name, _) in &file.areas {
-        let lower = name.to_lowercase();
+        let lower = name.to_ascii_lowercase(); // ASCII-only: SQLite NOCASE folds ASCII letters only (§6.5; `classify.rs` precedent)
         if let Some(prev) = seen.get(&lower) {
+            // Defensive: serde_yaml already rejects duplicate keys, so an
+            // exact (identical-spelling) repeat can never reach here.
             if *prev != name.as_str() {
                 bail!(
                     "set refused: case-only near-duplicate area names `{prev}` and \
@@ -182,6 +184,20 @@ mod tests {
     fn duplicate_yaml_key_errors_in_parse_areas_file() {
         let dup = "areas:\n  deploy:\n    - \"src/**\"\n  deploy:\n    - \"lib/**\"\n";
         assert!(parse_areas_file(dup).is_err(), "serde_yaml must refuse duplicate keys");
+        // set-13 through the full `set` path too: the wrapper refusal text
+        // carries the parse error (spec §4.3.2 step 2).
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_with_hub(dir.path(), VALID_YAML);
+        seed_entity(&conn, "ent-hub");
+        let err = format!(
+            "{}",
+            areas_set_validate_conn(&conn, &cfg, "ent-hub", dup).unwrap_err()
+        );
+        assert!(
+            err.contains("set refused: candidate areas file is invalid:"),
+            "{err}"
+        );
     }
 
     /// Test 3 (spec §6.5): case-only near-duplicate names refuse loudly.
@@ -251,7 +267,52 @@ mod tests {
         assert!(err.contains("not configured"), "{err}");
     }
 
-    /// Test 7 (spec §9 test 12): missing `brain.db` refuses with the
+    /// Test 7b (spec §3.3): two configured keys resolving to the same
+    /// survivor refuse the whole set (fail-closed collision).
+    #[test]
+    fn same_survivor_collision_refuses() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = cfg_with_hub(dir.path(), VALID_YAML);
+        cfg.areas_paths.push((
+            "ent-second".to_string(),
+            cfg.areas_paths[0].1.clone(), // SAME areas file
+        ));
+        seed_entity(&conn, "ent-hub");
+        seed_entity(&conn, "ent-second");
+        conn.execute(
+            "INSERT INTO entity_redirects (entity_id, merged_into, created_at) VALUES ('ent-second', 'ent-hub', 1)",
+            [],
+        )
+        .unwrap();
+        let err = format!(
+            "{}",
+            areas_set_validate_conn(&conn, &cfg, "ent-hub", VALID_YAML).unwrap_err()
+        );
+        assert!(err.contains("set refused: configured hubs collide"), "{err}");
+    }
+
+    /// Test 7c: a configured key whose entity row is missing refuses with
+    /// the reworded unresolvable text (guards the wording against drift).
+    #[test]
+    fn missing_hub_entity_refuses_unresolvable() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_with_hub(dir.path(), VALID_YAML);
+        // NOTE: no seed_entity for "ent-hub" — the row is missing.
+        let err = format!(
+            "{}",
+            areas_set_validate_conn(&conn, &cfg, "ent-hub", VALID_YAML).unwrap_err()
+        );
+        assert!(
+            err.contains(
+                "set refused: hub ent-hub unresolvable: survivor ent-hub not live"
+            ),
+            "{err}"
+        );
+    }
+
+    /// Test 8 (spec §9 test 12): missing `brain.db` refuses with the
     /// "run ingest first" form — the ENTRY fn that resolves the db path.
     #[test]
     fn missing_brain_db_refuses_with_run_ingest_first() {
