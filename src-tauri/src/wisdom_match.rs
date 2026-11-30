@@ -276,6 +276,12 @@ pub fn gate_model_key_for_scheme(
 pub enum WisdomFloorState {
     Calibrated,
     Uncalibrated { gate_key: String },
+    /// Fail-closed: the brain's scheme state could not be resolved (unknown
+    /// stored `wisdom_active_scheme` value or unreadable table). Recall
+    /// refuses in this state, so it must never report `Calibrated`; the
+    /// warning surfaces the unreadable state instead of a possibly-wrong
+    /// gate key (T1.5 r1 delta MINOR fold).
+    SchemeUnreadable,
 }
 
 pub fn wisdom_floor_state(
@@ -291,11 +297,7 @@ pub fn wisdom_floor_state(
     // to `Ok(Scheme::Raw)` (absent brain.db, pre-V27 shape).
     let scheme = match crate::embed_scheme::read_scheme_for_reader(conn) {
         Ok(s) => s,
-        Err(_) => {
-            return WisdomFloorState::Uncalibrated {
-                gate_key: gate_model_key(profile, stub),
-            }
-        }
+        Err(_) => return WisdomFloorState::SchemeUnreadable,
     };
     let key = gate_model_key_for_scheme(profile, stub, scheme);
     if gate_floor(&key).is_some() {
@@ -2997,7 +2999,7 @@ mod tests {
         let profile = EmbedProfile::Local {
             model: "Nomic-Embed-Code".into(),
         };
-        // CRITICAL: the scheme-suffixed key is the ONLY key tested — a raw
+        // The scheme-suffixed key is the ONLY key tested — a raw
         // floor row must never satisfy an instr1-active reader. (With
         // today's table no base key has a raw row without its `:instr1`
         // row, so the raw-row-present variant of this pin becomes
@@ -3033,6 +3035,27 @@ mod tests {
         assert_eq!(
             wisdom_floor_state(&profile, Some("constant8"), &conn),
             WisdomFloorState::Calibrated
+        );
+    }
+
+    #[test]
+    fn wisdom_floor_state_reports_scheme_unreadable_on_unknown_stored_scheme() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_meta SET value = 'bogus' \
+             WHERE key = 'wisdom_active_scheme'",
+            [],
+        )
+        .unwrap();
+        let profile = EmbedProfile::Local {
+            model: "Nomic-Embed-Code".into(),
+        };
+        // Fail-closed: recall refuses on an unknown stored scheme, so the
+        // helper must return SchemeUnreadable — never Calibrated off the
+        // raw key's floor row, never a misleading gate key.
+        assert_eq!(
+            wisdom_floor_state(&profile, None, &conn),
+            WisdomFloorState::SchemeUnreadable
         );
     }
 

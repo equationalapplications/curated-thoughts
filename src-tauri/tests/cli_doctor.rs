@@ -263,3 +263,64 @@ fn doctor_floor_warning_carries_no_credential_material() {
         assert!(!out.contains("super-secret-generation-99"));
     });
 }
+
+/// Fail-closed scheme state (unknown stored `wisdom_active_scheme`): the
+/// doctor must print the DISTINCT scheme-unreadable warning — never name a
+/// gate key that could be calibrated under its raw row (T1.5 r1 delta fold).
+#[test]
+fn doctor_unknown_stored_scheme_prints_scheme_unreadable_warning() {
+    let temp = TempDir::new().unwrap();
+    fs::write(
+        temp.path().join("config.json"),
+        r#"{"vault_path":"~/vault","generation":{"model":"gpt4"},"embedding":{},"privacy":{}}"#,
+    )
+    .unwrap();
+    // V27-shaped brain.db holding an unknown scheme value (fail-closed arm
+    // of `resolve_reader_scheme`).
+    let conn = rusqlite::Connection::open(temp.path().join("brain.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE llm_wiki_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO llm_wiki_meta (key, value) VALUES ('wisdom_active_scheme', 'bogus');
+         CREATE TABLE llm_wiki_entries (id INTEGER PRIMARY KEY, embed_scheme TEXT);",
+    )
+    .unwrap();
+
+    with_temp_brain_dir(&temp, || {
+        let (exit_code, out) = doctor_report();
+        assert_eq!(exit_code, 0);
+        assert!(
+            out.contains("embed scheme state unreadable"),
+            "expected the scheme-unreadable warning, got:\n{out}"
+        );
+        assert!(
+            !out.contains("has no calibrated wisdom floor"),
+            "must not print the key-naming warning for an unreadable scheme, got:\n{out}"
+        );
+    });
+}
+
+/// brain.db exists but cannot be opened: the check is SKIPPED (no crash, no
+/// key-naming warning — an in-memory fallback would resolve raw and could
+/// print the wrong scheme-less key; T1.5 r1 MINOR-3 fold).
+#[test]
+fn doctor_unopenable_brain_db_skips_floor_check() {
+    let temp = TempDir::new().unwrap();
+    fs::write(
+        temp.path().join("config.json"),
+        r#"{"vault_path":"~/vault","generation":{"model":"gpt4"},"embedding":{},"privacy":{}}"#,
+    )
+    .unwrap();
+    let db = temp.path().join("brain.db");
+    std::fs::write(&db, b"not a database").unwrap();
+
+    // Make the file unopenable without relying on running as a privileged
+    // user: a corrupt non-SQLite file makes open_brain_readonly fail too.
+    with_temp_brain_dir(&temp, || {
+        let (exit_code, out) = doctor_report();
+        assert_eq!(exit_code, 0, "an unopenable brain.db must not fail the doctor");
+        assert!(
+            !out.contains("no calibrated wisdom floor"),
+            "unopenable brain.db must skip the check (no raw-key warning), got:\n{out}"
+        );
+    });
+}

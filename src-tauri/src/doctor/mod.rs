@@ -172,13 +172,24 @@ pub fn run_doctor_to(out: &mut dyn Write) -> Result<u32> {
             rusqlite::Connection::open_in_memory().ok()
         };
         if let Some(conn) = conn {
-            if let crate::wisdom_match::WisdomFloorState::Uncalibrated { gate_key } =
-                crate::wisdom_match::wisdom_floor_state(&profile, None, &conn)
-            {
-                writeln!(
-                    out,
-                    "WARNING: embed model \"{gate_key}\" has no calibrated wisdom floor — automatic fact delivery (wisdom match) will abstain. See docs/benchmarks/ for calibrated models."
-                )?;
+            match crate::wisdom_match::wisdom_floor_state(&profile, None, &conn) {
+                crate::wisdom_match::WisdomFloorState::Uncalibrated { gate_key } => {
+                    writeln!(
+                        out,
+                        "WARNING: embed model \"{gate_key}\" has no calibrated wisdom floor — automatic fact delivery (wisdom match) will abstain. See docs/benchmarks/ for calibrated models."
+                    )?;
+                }
+                crate::wisdom_match::WisdomFloorState::SchemeUnreadable => {
+                    // Distinct fail-closed text (T1.5 r1 delta fold): the
+                    // scheme state itself is unreadable, so naming a gate key
+                    // here could print a key that IS calibrated under its raw
+                    // row — misleading. The abstention fact is what matters.
+                    writeln!(
+                        out,
+                        "WARNING: embed scheme state unreadable — automatic fact delivery (wisdom match) will abstain. Check llm_wiki_meta.wisdom_active_scheme."
+                    )?;
+                }
+                crate::wisdom_match::WisdomFloorState::Calibrated => {}
             }
         }
     }

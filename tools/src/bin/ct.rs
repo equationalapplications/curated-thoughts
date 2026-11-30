@@ -1188,6 +1188,9 @@ fn status(json_mode: bool) -> Result<i32> {
         &conn,
     ) {
         tauri_app_lib::wisdom_match::WisdomFloorState::Calibrated => "calibrated",
+        // SchemeUnreadable is the fail-closed arm: report the abstaining
+        // state, keep the JSON field two-valued per spec §8.4.
+        tauri_app_lib::wisdom_match::WisdomFloorState::SchemeUnreadable => "uncalibrated",
         tauri_app_lib::wisdom_match::WisdomFloorState::Uncalibrated { .. } => "uncalibrated",
     };
 
