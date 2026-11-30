@@ -15,7 +15,7 @@ use anyhow::{anyhow, bail, Result};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::config::hub_resolver::{configured_survivors, detect_collision, live_survivor, parse_areas_file};
-use crate::config::{BrainConfig, WisdomConfig};
+use crate::config::{absolute_normalized, BrainConfig, WisdomConfig};
 use crate::retrieval::BrainPaths;
 
 /// What one validated candidate would set (validation output only —
@@ -161,6 +161,8 @@ pub struct AreasSetPreview {
     pub would_overwrite: bool,
     pub registration: Option<AreasSetRegistrationPreview>,
     /// One line per detected overlap (§4.3 step-2 tail). Overlap is LEGAL.
+    /// Detection here means EXACT pattern-string equality only (m7, task-3
+    /// fold); the real §5.1a checkout-walk overlap detection is Task 5 scope.
     pub overlap_warnings: Vec<String>,
 }
 
@@ -245,6 +247,30 @@ pub fn areas_set(
         yes,
         force,
     } = req;
+    // B1 (task-3 fold): a DEGRADED wisdom load (`raw_wisdom` set — the
+    // loader refused the on-disk block, e.g. duplicate checkout-root) means
+    // `write()` would replace the whole on-disk `wisdom` object and
+    // permanently delete every other registration. Registration and re-point
+    // therefore REFUSE with the loader's diagnostic (re-derived by
+    // round-tripping the captured raw block through `WisdomConfig::from_value`
+    // — the ingest precedent: "the guard here is the backstop", callers
+    // check the flag first; `write()`'s leave-untouched guard is second).
+    // Degraded ⇒ `wisdom` is `None`, so only the (None, Some) registration
+    // arm is reachable — the check keys on the explicit path, and the
+    // unregistered-no-path refusal below still covers the rest.
+    if brain_cfg.raw_wisdom.is_some() && explicit_path.is_some() {
+        let reason = brain_cfg
+            .raw_wisdom
+            .as_ref()
+            .and_then(|raw| WisdomConfig::from_value(raw).err())
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "wisdom block unusable".to_string());
+        bail!(
+            "set refused: the on-disk wisdom block is degraded and was left \
+             UNSCOPED: {reason} — fix config.json by hand; set never writes \
+             over a degraded wisdom block"
+        );
+    }
     // §4.3.1 guards, same posture as `areas_set_validate_conn`: ONE
     // `configured_survivors` walk for the §3.3 fail-closed collision check,
     // then chain walk + liveness for THIS hub. Read-only db use only (§7).
@@ -267,7 +293,10 @@ pub fn areas_set(
         .map(|(_, p)| p.clone());
     let (target, registration_due) = match (configured, explicit_path) {
         (Some(configured), Some(explicit)) => {
-            if configured != explicit {
+            // m1 (task-3 fold): compare the absolute-NORMALIZED forms, not
+            // raw `PathBuf` equality — `./x/.ct-areas.yaml` and `x/.ct-areas.yaml`
+            // are the same registration (the load-time comparison form, §3.3).
+            if absolute_normalized(&configured) != absolute_normalized(explicit) {
                 bail!(
                     "set refused: wisdom.areas_paths[{hub_id}] is {}; refusing to re-point \
                      it to {} — edit the configuration instead (set never re-points a \
@@ -283,6 +312,25 @@ pub fn areas_set(
             if !explicit.is_absolute() {
                 bail!(
                     "set refused: --file path must be absolute; got {}",
+                    explicit.display()
+                );
+            }
+            // M1 (task-3 fold): never write a config the next load REJECTS —
+            // build the candidate (existing entries + this one) and round-trip
+            // it through `WisdomConfig::from_value` before writing. A
+            // duplicate normalized parent would otherwise pass the
+            // `is_absolute` check and fail closed on the next load
+            // (`WISDOM_DUP_DROP_PREFIX`) → every hub UNSCOPED.
+            let mut candidate = brain_cfg.wisdom.clone().unwrap_or_default();
+            candidate
+                .areas_paths
+                .push((hub_id.to_string(), explicit.to_path_buf()));
+            if let Err(e) = WisdomConfig::from_value(
+                &serde_json::to_value(&candidate).expect("WisdomConfig serializes"),
+            ) {
+                bail!(
+                    "set refused: registering `{hub_id}` at {} would make the wisdom \
+                     block fail closed on the next load: {e}",
                     explicit.display()
                 );
             }
@@ -337,6 +385,12 @@ pub fn areas_set(
     // (Decision 2: never merge, never in-place); otherwise the whole file
     // is replaced with the candidate bytes VERBATIM (step 7 — comments
     // survive, no re-render) via write-to-temp + rename.
+    // m3 (task-3 fold): known TOCTOU gap — the `exists` check above and the
+    // rename inside `atomic_write` are not atomic together: a concurrent
+    // writer can create or remove the target between the check and the
+    // rename (POSIX rename replaces unconditionally, so the check gates the
+    // refusal UX, not data loss). Closing the gap needs
+    // renameat2/RENAME_NOREPLACE — out of scope for this fold (controller).
     if exists && !force {
         bail!(
             "set refused: {} already exists — pass --force to replace the whole file \
@@ -351,15 +405,20 @@ pub fn areas_set(
     // no config write (handled by `registration_due == false` above).
     let mut registered_path = false;
     if registration_due {
+        // m2 (task-3 fold): operate on a CLONE — a failed config write must
+        // not leave the in-memory `brain_cfg.wisdom` mutated (the caller's
+        // handle would then disagree with what is actually on disk).
         let mut w = brain_cfg.wisdom.clone().unwrap_or_default();
         w.areas_paths.push((hub_id.to_string(), target.clone()));
-        brain_cfg.wisdom = Some(w);
-        brain_cfg.write(paths).map_err(|e| anyhow!(
+        let mut candidate = brain_cfg.clone();
+        candidate.wisdom = Some(w);
+        candidate.write(paths).map_err(|e| anyhow!(
             "set partially applied: areas file written to {}, but the \
              wisdom.areas_paths registration write failed: {e} — the areas file is \
              NOT rolled back",
             target.display()
         ))?;
+        brain_cfg.wisdom = candidate.wisdom;
         registered_path = true;
     }
 
@@ -425,16 +484,30 @@ fn overlap_warnings(areas: &[(String, Vec<String>)]) -> Vec<String> {
 /// a rename failure removes the temp sibling and also leaves the old file
 /// intact. fs writes go ONLY to the target file + its temp sibling.
 fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    // m4 (task-3 fold): UUID nonce in the temp name, matching
+    // `BrainConfig::write` (~:2573) — two concurrent `set` runs in one
+    // process (same pid) must not clobber each other's temp sibling.
     let tmp = dir.join(format!(
-        "{}.ct-set-tmp-{}",
+        "{}.ct-set-tmp-{}-{}",
         path.file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "areas".to_string()),
-        std::process::id()
+        std::process::id(),
+        uuid::Uuid::new_v4()
     ));
-    std::fs::write(&tmp, bytes)
-        .map_err(|e| anyhow!("set refused: cannot write temp sibling {}: {e}", tmp.display()))?;
+    // m4 (task-3 fold): sync_data BEFORE the rename — the rename alone does
+    // not flush file contents, so a crash right after rename could leave a
+    // truncated target (the `BrainConfig::write` shape).
+    {
+        let mut file = std::fs::File::create(&tmp)
+            .map_err(|e| anyhow!("set refused: cannot write temp sibling {}: {e}", tmp.display()))?;
+        file.write_all(bytes)
+            .map_err(|e| anyhow!("set refused: cannot write temp sibling {}: {e}", tmp.display()))?;
+        file.sync_data()
+            .map_err(|e| anyhow!("set refused: cannot sync temp sibling {}: {e}", tmp.display()))?;
+    }
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(anyhow!(
@@ -872,6 +945,15 @@ mod tests {
         std::fs::write(&target, old).unwrap();
 
         std::fs::set_permissions(&checkout, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // m5 (task-3 fold): root (CAP_DAC_OVERRIDE) ignores the read-only
+        // mode — skip rather than panic in CI-root containers, detected by an
+        // EFFECTIVE probe (a write succeeds despite 0o555), not euid.
+        let probe = checkout.join(".ct-write-probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            std::fs::set_permissions(&checkout, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
         let result = areas_set(
             &conn, &mut bc, &paths,
             AreasSetRequest {
@@ -1060,13 +1142,198 @@ mod tests {
             .unwrap_err()
         );
         assert!(err.contains("partially applied"), "{err}");
+        // m6 (task-3 fold): assert on the UNDERLYING error text alone — the
+        // `|| err.contains("registration write failed")` alternative always
+        // matched the wrapper text, so it proved nothing.
         assert!(
-            err.contains("malformed config.json") || err.contains("registration write failed"),
+            err.contains("malformed config.json"),
             "config error surfaced honestly: {err}"
         );
         assert!(
             explicit.exists(),
             "areas file must remain written (partial success, no rollback)"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Task-3 fold (B1/M1/M2) regression tests.
+    // -----------------------------------------------------------------------
+
+    /// B1 (fold): a config whose `wisdom` block trips `WISDOM_DUP_DROP_PREFIX`
+    /// (two entries sharing a parent dir) loads DEGRADED (`raw_wisdom` set,
+    /// `wisdom` None); `set <id> --file <yaml> --yes` refuses, the on-disk
+    /// `wisdom` object stays byte-unchanged, and a reload still sees BOTH
+    /// original entries.
+    #[test]
+    fn degraded_wisdom_registration_refuses_and_leaves_config_untouched() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = BrainPaths {
+            brain_dir: dir.path().join("brain"),
+            config_path: dir.path().join("config.json"),
+            db_path: dir.path().join("brain.db"),
+        };
+        let shared = dir.path().join("repoA");
+        let wisdom = serde_json::json!({
+            "wisdom": {
+                "areas_paths": {
+                    "ent-a": shared.join("a.yaml").to_string_lossy(),
+                    "ent-b": shared.join("b.yaml").to_string_lossy(),
+                }
+            }
+        });
+        std::fs::write(&paths.config_path, serde_json::to_string_pretty(&wisdom).unwrap())
+            .unwrap();
+        let before = std::fs::read(&paths.config_path).unwrap();
+
+        let report = BrainConfig::load_lenient(&paths).unwrap();
+        let mut bc = report.config;
+        assert!(bc.wisdom.is_none(), "degraded load → wisdom None");
+        assert!(bc.raw_wisdom.is_some(), "degraded load → raw_wisdom marker set");
+        seed_entity(&conn, "ent-hub");
+        let explicit = dir.path().join("newrepo/.ct-areas.yaml");
+        std::fs::create_dir_all(explicit.parent().unwrap()).unwrap();
+
+        let err = format!(
+            "{}",
+            areas_set(
+                &conn, &mut bc, &paths,
+                AreasSetRequest {
+                    hub: "ent-hub",
+                    candidate_yaml: VALID_YAML,
+                    explicit_path: Some(&explicit),
+                    yes: true,
+                    force: false,
+                }
+            )
+            .unwrap_err()
+        );
+        assert!(err.contains("set refused"), "{err}");
+        assert!(
+            err.contains("duplicate areas-file directory"),
+            "refusal must surface the loader diagnostic: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&paths.config_path).unwrap(),
+            before,
+            "on-disk wisdom object byte-unchanged"
+        );
+        assert!(!explicit.exists(), "refusal happens BEFORE the areas-file write");
+
+        // Reload: both original entries still on disk, still degraded.
+        let again = BrainConfig::load_lenient(&paths).unwrap();
+        assert!(again.config.wisdom.is_none());
+        assert!(again.config.raw_wisdom.is_some());
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&paths.config_path).unwrap()).unwrap();
+        let ap = on_disk["wisdom"]["areas_paths"].as_object().unwrap();
+        assert_eq!(ap.len(), 2, "both original entries survive: {ap:?}");
+        assert!(ap.contains_key("ent-a") && ap.contains_key("ent-b"));
+    }
+
+    /// M1 (fold): registering a hub whose file's PARENT duplicates an
+    /// existing entry's parent refuses (the next load would fail closed →
+    /// every hub UNSCOPED) and the config file is unchanged.
+    #[test]
+    fn duplicate_parent_registration_refuses_config_unchanged() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("repoA");
+        std::fs::create_dir_all(&shared).unwrap();
+        let existing = shared.join(".ct-areas.yaml");
+        let (paths, mut bc) =
+            brain_fixture(dir.path(), vec![("ent-other".to_string(), existing)]);
+        seed_entity(&conn, "ent-hub");
+        seed_entity(&conn, "ent-other");
+        let explicit = shared.join("other.yaml"); // SAME parent as ent-other
+        let before = std::fs::read(&paths.config_path).unwrap();
+
+        let err = format!(
+            "{}",
+            areas_set(
+                &conn, &mut bc, &paths,
+                AreasSetRequest {
+                    hub: "ent-hub",
+                    candidate_yaml: VALID_YAML,
+                    explicit_path: Some(&explicit),
+                    yes: true,
+                    force: false,
+                }
+            )
+            .unwrap_err()
+        );
+        assert!(err.contains("set refused"), "{err}");
+        assert!(
+            err.contains("fail closed"),
+            "refusal names the next-load failure: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&paths.config_path).unwrap(),
+            before,
+            "config file unchanged"
+        );
+        assert!(!explicit.exists(), "nothing written");
+    }
+
+    /// M2 (fold): an unknown key hand-added inside `wisdom`
+    /// (`wisdom.some_future_key`) survives a decision-5 registration write —
+    /// typed `areas_paths` is preserved, unknown nested keys merge back.
+    #[test]
+    fn wisdom_unknown_nested_key_survives_registration() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = BrainPaths {
+            brain_dir: dir.path().join("brain"),
+            config_path: dir.path().join("config.json"),
+            db_path: dir.path().join("brain.db"),
+        };
+        let other = dir.path().join("other/.ct-areas.yaml");
+        let cfg = serde_json::json!({
+            "wisdom": {
+                "areas_paths": { "ent-other": other.to_string_lossy() },
+                "some_future_key": { "a": 1 },
+            }
+        });
+        std::fs::write(&paths.config_path, serde_json::to_string_pretty(&cfg).unwrap())
+            .unwrap();
+        let bc = BrainConfig::load_lenient(&paths).unwrap().config;
+        assert!(bc.wisdom.is_some());
+        seed_entity(&conn, "ent-hub");
+        seed_entity(&conn, "ent-other");
+        let explicit = dir.path().join("newrepo/.ct-areas.yaml");
+        std::fs::create_dir_all(explicit.parent().unwrap()).unwrap();
+
+        let out = areas_set(
+            &conn, &mut bc.clone(), &paths,
+            AreasSetRequest {
+                hub: "ent-hub",
+                candidate_yaml: VALID_YAML,
+                explicit_path: Some(&explicit),
+                yes: true,
+                force: false,
+            }
+        )
+        .unwrap();
+        let AreasSetOutcome::Executed(s) = out else {
+            panic!("expected Executed, got {out:?}");
+        };
+        assert!(s.registered_path);
+
+        let after: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&paths.config_path).unwrap()).unwrap();
+        assert_eq!(
+            after["wisdom"]["some_future_key"],
+            serde_json::json!({ "a": 1 }),
+            "unknown nested wisdom key survives"
+        );
+        assert_eq!(
+            after["wisdom"]["areas_paths"]["ent-hub"],
+            serde_json::Value::String(explicit.to_string_lossy().into_owned()),
+            "decision-5 registration recorded"
+        );
+        assert!(
+            after["wisdom"]["areas_paths"].get("ent-other").is_some(),
+            "original entry preserved"
         );
     }
 }

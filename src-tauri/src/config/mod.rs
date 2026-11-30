@@ -1439,7 +1439,7 @@ const WISDOM_REL_DROP_PREFIX: &str = "wisdom block dropped: relative areas-file 
 /// (spec §3.3); symlink-level equality is enforced at RESOLUTION time
 /// (Task 3) — a load-time `fs::canonicalize` would re-target the check
 /// behind the user's back and is deliberately NOT used here.
-fn absolute_normalized(path: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn absolute_normalized(path: &std::path::Path) -> std::path::PathBuf {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut out = std::path::PathBuf::new();
     for comp in abs.components() {
@@ -1693,6 +1693,17 @@ pub struct BrainConfig {
     /// silently discarded.
     #[serde(skip)]
     pub raw_ingest: Option<serde_json::Value>,
+    /// VERBATIM on-disk `wisdom` block marker, set ONLY when the load was
+    /// degraded (`WisdomConfig::from_value` rejected the block — duplicate
+    /// checkout-root prefix, relative path, non-object). While set, `write()`
+    /// LEAVES THE ON-DISK `wisdom` VALUE UNTOUCHED (the `raw_ingest`
+    /// precedent): re-emitting a typed default would replace the user's
+    /// whole `wisdom` object and permanently delete every other
+    /// registration. ALL wisdom-mutating writers (`areas_set` registration /
+    /// re-point) must REFUSE while this is set — the guard in `write()` is
+    /// the backstop, and callers check the flag first.
+    #[serde(skip)]
+    pub raw_wisdom: Option<serde_json::Value>,
     /// VERBATIM on-disk `ontology` block marker, set when the ontology block
     /// failed to parse. While set, `write()` leaves the on-disk `ontology`
     /// value untouched — otherwise any unrelated writer overwrites the bad
@@ -2148,6 +2159,12 @@ impl BrainConfig {
                 Ok(c) => report.config.wisdom = c,
                 Err(e) => {
                     let msg = format!("{e}");
+                    // B1 (task-3 fold): capture the VERBATIM on-disk value so
+                    // `write()` leaves the degraded block untouched and
+                    // wisdom-mutating writers (`areas_set` registration /
+                    // re-point) refuse — the `raw_ingest` precedent. A
+                    // non-degraded load leaves it `None`.
+                    report.config.raw_wisdom = Some(w.clone());
                     if msg.starts_with(WISDOM_DUP_DROP_PREFIX) {
                         report.diagnostics.push(msg);
                     } else {
@@ -2955,9 +2972,27 @@ impl BrainConfig {
         // `Serialize` impl (the round-trip form `from_value` parses). `None`
         // leaves the ON-DISK `wisdom` value in `root` untouched — the
         // `skip_serializing_if` posture on the field: pre-wisdom configs
-        // stay byte-shaped through a write.
-        if let Some(ref wisdom) = self.wisdom {
-            obj.insert("wisdom".to_string(), serde_json::to_value(wisdom)?);
+        // stay byte-shaped through a write. TWO guards (B1/M2, task-3
+        // fold): when the load was degraded (`raw_wisdom` set) the on-disk
+        // `wisdom` value is left untouched ENTIRELY (the `raw_ingest`
+        // precedent — typed mutations are refused upstream by the writers;
+        // the guard here is the backstop); otherwise UNKNOWN keys nested in
+        // the on-disk `wisdom` block survive the round-trip via the
+        // `confirmations` `entry().or_insert` merge (the modeled
+        // `areas_paths` / `org_entity_id` win).
+        if self.raw_wisdom.is_none() {
+            if let Some(ref wisdom) = self.wisdom {
+                let mut wisdom_value = serde_json::to_value(wisdom)?;
+                if let (Some(w_obj), Some(on_disk_obj)) = (
+                    wisdom_value.as_object_mut(),
+                    obj.get("wisdom").and_then(|v| v.as_object()),
+                ) {
+                    for (k, v) in on_disk_obj {
+                        w_obj.entry(k.clone()).or_insert(v.clone());
+                    }
+                }
+                obj.insert("wisdom".to_string(), wisdom_value);
+            }
         }
 
         // Merge preserved top-level keys back in.
