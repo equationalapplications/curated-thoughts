@@ -3062,6 +3062,78 @@ mod tests {
         );
     }
 
+    // ---- Task 4 pins (spec §3, §7, §10 items 1, 3, 4) ----
+
+    /// §10 item 1 (raw-lookup half): the not-yet-calibrated local keys must
+    /// return `None` from the raw lookup — including the `:latest` tag form
+    /// and the bare alias, plus an upper-case variant (`gate_model_key`
+    /// lowercases upstream, so case never reaches `gate_floor` from config).
+    #[test]
+    fn gate_floor_uncalibrated_local_keys_return_none() {
+        assert_eq!(gate_floor("local:nomic-embed-code:latest"), None);
+        assert_eq!(gate_floor("local:nomic-embed"), None);
+        assert_eq!(gate_floor("LOCAL:NOMIC-EMBED-CODE"), None);
+    }
+
+    /// §10 item 2 (key-shape half): the scheme-aware key builder maps the
+    /// local nomic profile to the bare key under `raw` and the `:instr1`
+    /// suffixed key under `instr1` — exactly these strings, no tag, no stub.
+    #[test]
+    fn gate_model_key_for_scheme_local_nomic_exact_keys() {
+        let local = EmbedProfile::Local {
+            model: "Nomic-Embed-Code".into(),
+        };
+        assert_eq!(
+            gate_model_key_for_scheme(&local, None, Scheme::Raw),
+            "local:nomic-embed-code"
+        );
+        assert_eq!(
+            gate_model_key_for_scheme(&local, None, Scheme::Instr1),
+            "local:nomic-embed-code:instr1"
+        );
+    }
+
+    /// §10 item 3: the explicit-scheme funnel (`wisdom_match_with_floor`)
+    /// must apply the scheme filter itself — a dual-stamped brain (both
+    /// `raw` and `instr1` rows) surfaces only the read scheme's rows under
+    /// each scheme, identical vectors on both sides (the filter, not the
+    /// score, decides).
+    #[test]
+    fn wisdom_match_with_floor_filters_dual_stamped_rows_by_scheme() {
+        let conn = open_in_memory().unwrap();
+        seed(&conn, "raw_row", "ent", &Q);
+        seed(&conn, "instr_row", "ent", &Q);
+        conn.execute(
+            "UPDATE llm_wiki_entries SET embed_scheme = 'instr1' WHERE id = 'instr_row'",
+            [],
+        )
+        .unwrap();
+        let exclude: Vec<String> = vec![];
+        let raw = wisdom_match_with_floor(
+            &conn, &Q, KEY, Scheme::Raw, Some(0.1), 5, &exclude, NOW,
+        )
+        .unwrap();
+        assert_eq!(ids(&raw.entries), vec!["raw_row"]);
+        let instr = wisdom_match_with_floor(
+            &conn, &Q, KEY, Scheme::Instr1, Some(0.1), 5, &exclude, NOW,
+        )
+        .unwrap();
+        assert_eq!(ids(&instr.entries), vec!["instr_row"]);
+    }
+
+    /// §10 item 4: within one batch, a row whose blob length differs from
+    /// the query vector's length produces no entry while a same-dimension
+    /// row in the same call still surfaces (extends the minimal
+    /// `dimension_mismatch_skipped` pin to the mixed-dimension case).
+    #[test]
+    fn dimension_mismatch_row_dropped_but_matching_row_kept() {
+        let conn = open_in_memory().unwrap();
+        seed(&conn, "two_d", "ent", &Q);
+        seed(&conn, "three_d", "ent", &[1.0, 0.0, 0.0]);
+        let m = run(&conn, Some(0.1), 5, &[]);
+        assert_eq!(ids(&m.entries), vec!["two_d"]);
+    }
+
     #[test]
     fn fact_ids_and_truncation() {
         assert!(valid_fact_id("fact_0123456789abcdef01234567"));
