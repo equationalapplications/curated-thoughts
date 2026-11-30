@@ -299,28 +299,33 @@ fn doctor_unknown_stored_scheme_prints_scheme_unreadable_warning() {
     });
 }
 
-/// brain.db exists but cannot be opened: the check is SKIPPED (no crash, no
-/// key-naming warning — an in-memory fallback would resolve raw and could
-/// print the wrong scheme-less key; T1.5 r1 MINOR-3 fold).
+/// brain.db exists but is corrupt ("not a database"): SQLite opens lazily,
+/// so the open succeeds and the failure lands at `PRAGMA table_info` inside
+/// `read_scheme` — the fail-closed arm, NOT the skip arm. The doctor must
+/// print the scheme-unreadable warning (never a gate key) and still exit 0
+/// (T1.5 r1 MINOR-3 fold, corrected by T3 Opus m1: this does not exercise
+/// the `open_brain_readonly`-fails skip branch; that path — open-time
+/// errors such as permissions — remains untested by design here).
 #[test]
-fn doctor_unopenable_brain_db_skips_floor_check() {
+fn doctor_corrupt_brain_db_prints_scheme_unreadable_warning() {
     let temp = TempDir::new().unwrap();
     fs::write(
         temp.path().join("config.json"),
         r#"{"vault_path":"~/vault","generation":{"model":"gpt4"},"embedding":{},"privacy":{}}"#,
     )
     .unwrap();
-    let db = temp.path().join("brain.db");
-    std::fs::write(&db, b"not a database").unwrap();
+    std::fs::write(temp.path().join("brain.db"), b"not a database").unwrap();
 
-    // Make the file unopenable without relying on running as a privileged
-    // user: a corrupt non-SQLite file makes open_brain_readonly fail too.
     with_temp_brain_dir(&temp, || {
         let (exit_code, out) = doctor_report();
-        assert_eq!(exit_code, 0, "an unopenable brain.db must not fail the doctor");
+        assert_eq!(exit_code, 0, "a corrupt brain.db must not fail the doctor");
         assert!(
-            !out.contains("no calibrated wisdom floor"),
-            "unopenable brain.db must skip the check (no raw-key warning), got:\n{out}"
+            out.contains("embed scheme state unreadable"),
+            "corrupt brain.db resolves fail-closed to the scheme-unreadable warning, got:\n{out}"
+        );
+        assert!(
+            !out.contains("has no calibrated wisdom floor"),
+            "must not print the key-naming warning for an unreadable scheme, got:\n{out}"
         );
     });
 }

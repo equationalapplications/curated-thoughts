@@ -414,7 +414,9 @@ check reads the same config source that the brain uses
   warn correctly until activation happens.
 
 AGENTS.md says to stop and ask when the spec does not answer a question. These four
-decisions block the `Reviewed` status.
+decisions blocked the `Reviewed` status; all four were settled by the owner on
+2026-11-28 (rulings recorded verbatim in the PR #408 comment; OD-4 referred to
+follow-up issue #414; OD-2's campaign park recorded in Errata E1).
 
 ## 10. Test plan
 
@@ -493,4 +495,53 @@ INTENT.md stays unchanged.
 
 ## Errata
 
-None yet. The implementation PR records the measured calibration numbers here.
+None yet for calibration numbers (Task 6's campaign records them here).
+Implementation-phase amendments (T3 Opus r1 folds, 2026-11-29, head `5263f25d`):
+
+**E1. Task 6 deliverable split (owner ruling recorded).** §2 req 6, §11 and
+§12 say the calibration campaign lands in this PR. The owner ruled otherwise
+on 2026-11-28 (msg 1576316866601681107, recorded in the plan and the SDD
+ledger): the calibration CAMPAIGN (plan Task 6) is PARKED until the owner
+provides a sanctioned GPU host, and lands as a FOLLOW-UP PR against this same
+spec, run verbatim from the plan text on the sanctioned host with the OD-2
+stop rule binding (FP ≤ 0.05 AND hit@2 ≥ 0.44 raw / 0.57 instr1; miss → STOP,
+post both full sweep tables, no row without written approval). This PR
+ships code Tasks 1–5 and stays the spec's authority; the follow-up PR owns
+the §12 floor rows, freeze fixtures, `wisdom_gate_bench.rs` replay tests and
+benchmark records. §11's "implementation PR must run the calibration"
+sentence is superseded by this Errata. Status may read `Implemented
+(code tasks 1–5)` while the campaign is outstanding; §2 req 6 (a calibrated
+local row exists) remains unmet until the follow-up PR.
+
+**E2. `WisdomFloorState::SchemeUnreadable` (§8.1 step 3, §8.2 addendum).**
+The T1.5 r1 delta review surfaced a third scheme case beyond §8.1's two: a
+V27-shaped brain whose stored `wisdom_active_scheme` value is UNKNOWN (or an
+unreadable table at read time). Recall fails closed there, so the shared
+helper returns a new `SchemeUnreadable` arm instead of resolving a key —
+naming a gate key in that state could print a key that IS calibrated under
+its raw row (external qwen). The doctor prints a DISTINCT fail-closed line
+(`WARNING: embed scheme state unreadable — automatic fact delivery (wisdom
+match) will abstain. Check llm_wiki_meta.wisdom_active_scheme.`) rather than
+the §8.2 key-naming text. `ct status` maps the arm to `wisdom_floor:
+"uncalibrated"` — §8.4's two JSON values are unchanged. The §8.2
+"must print exactly" clause applies to the Uncalibrated arm only.
+
+**E3. Profile source parity note (§8.4).** Doctor and `ct status` share the
+floor-state helper, but take the embed profile from their established config
+paths: the doctor from `BrainConfig::load_lenient` (exits 1/2 on malformed
+config before the check), `ct status` from `retrieval::load_embed_profile` →
+`VaultConfig::get_embed_profile` — the same loader the CLI recall path uses
+(`tools/src/queries.rs:938`) — degrading to `EmbedProfile::default()` with a
+stderr note when the config is unreadable. Parity is at the floor-state
+resolution, not the config loader; on a malformed config the two surfaces
+can differ (doctor exits, status degrades).
+
+**E4. Stub-handling parity note.** The doctor suppresses the entire floor
+check whenever `CURATED_EMBED_STUB` is set (§8.1 step 4); `ct status` passes
+the stub through the helper, so a stub value with no floor row reports
+`uncalibrated`. Both match their spec sentences; parity holds for the
+documented stub (`constant8`, floor rows under both schemes).
+
+**E5. Cite drift (cosmetic).** §4.4's `ollama.rs:216-220` is `:219-224` at
+plan-time; §1.2's `embed_scheme.rs:124-127` is `:126-127` inside
+`read_scheme` at `:118`. Locate by symbol; line numbers drift.
