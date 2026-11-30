@@ -1,0 +1,7 @@
+{
+  "class": "leave_out",
+  "key_phrases": [
+    "single Cargo workspace with two packages",
+    "sharing the same database layer"
+  ]
+}

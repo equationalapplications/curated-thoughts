@@ -1,0 +1,7 @@
+{
+  "class": "keep",
+  "key_phrases": [
+    "cargo-shared-target folder inside the repository root",
+    "recompiles the whole dependency graph"
+  ]
+}

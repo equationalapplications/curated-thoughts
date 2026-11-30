@@ -1,0 +1,7 @@
+{
+  "class": "keep",
+  "key_phrases": [
+    "already exists on the wiki entries table",
+    "requires no database migration"
+  ]
+}
