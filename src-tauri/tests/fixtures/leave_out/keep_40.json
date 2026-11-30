@@ -3,7 +3,7 @@
   "key_phrases": [
     "one file per deposit",
     "reserved for the sidecar's own staging",
-    "one file per deposit",
+    "loose files directly inside the agents deposit folder",
     "sidecar's own staging"
   ]
 }

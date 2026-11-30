@@ -6016,6 +6016,46 @@ mod tests {
             ));
         }
 
+        /// Validator (narrow review m-1): shape rules for every sidecar.
+        /// Keep sidecars: exactly 4 pairwise-distinct phrases. Every
+        /// sidecar (keep + leave-out): each phrase is a normalized
+        /// substring of its fixture body. Deterministic, no provider.
+        #[test]
+        fn leave_out_sidecars_have_four_distinct_in_body_phrases() {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/leave_out");
+            let (keeps, leaves) = load_fixtures(&dir);
+            for fixture in keeps.iter().chain(leaves.iter()) {
+                let body = normalize(&fixture.body);
+                for phrase in &fixture.key_phrases {
+                    assert!(
+                        body.contains(&normalize(phrase)),
+                        "{}: phrase {:?} is not a substring of the body",
+                        fixture.name,
+                        phrase
+                    );
+                }
+                if fixture.name.starts_with("keep_") {
+                    assert_eq!(
+                        fixture.key_phrases.len(),
+                        4,
+                        "{}: expected exactly 4 key phrases",
+                        fixture.name
+                    );
+                    for (i, a) in fixture.key_phrases.iter().enumerate() {
+                        for b in fixture.key_phrases[i + 1..].iter() {
+                            assert_ne!(
+                                normalize(a),
+                                normalize(b),
+                                "{}: duplicate key phrase {:?}",
+                                fixture.name,
+                                a
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         /// Test-plan row 13 in the NORMAL suite (no gate env, no provider):
         /// the duplicate check runs with the deterministic stub completer,
         /// so a watermark-skip regression fails here and not only in the

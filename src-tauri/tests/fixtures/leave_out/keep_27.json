@@ -4,6 +4,6 @@
     "requires a desktop app restart",
     "caches the resolved paths",
     "app restart",
-    "caches the resolved paths"
+    "sidecar caches"
   ]
 }
