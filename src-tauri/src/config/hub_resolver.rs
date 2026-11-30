@@ -626,13 +626,13 @@ pub fn configured_survivors_checked(
 }
 
 #[cfg(test)]
-mod visibility_touch_tests {
+mod checkout_root_tests {
     use super::*;
 
     /// Task 1 smoke check on `checkout_root`'s existing contract (parent dir
     /// of the areas file; `Path::parent` is lexical). Cross-module proof of
-    /// the new `pub(crate)` visibility on both this fn and `match_area`
-    /// lands with Task 2's `db/areas_check.rs` tests (plan Task 1 note).
+    /// the `pub(crate)` visibility on both this fn and `match_area` lands
+    /// with Task 2's tests: a real call from `db/areas_check.rs`.
     #[test]
     fn checkout_root_returns_parent_dir_of_areas_file() {
         let root = checkout_root(Path::new("repo/.ct/areas.toml"));
