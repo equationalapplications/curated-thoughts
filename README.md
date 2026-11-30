@@ -130,6 +130,7 @@ pnpm test
 ### Project Structure
 
 * `src/` — React frontend and app UI (Settings, Review desk, Drafts panels)
+- [Configuration reference](docs/config-reference.md) — `ingest` keys: folder tiers, Librarian guidance (`librarian_guidance`), ontology settings.
 * `src-tauri/` — Rust backend: file watcher, SQLite, librarian engine, MCP server
 * `tools/` — the `ct` headless CLI and dev/ingest helper binaries
 * `specs/` — design specs (older ones are in `docs/superpowers/specs/`)
