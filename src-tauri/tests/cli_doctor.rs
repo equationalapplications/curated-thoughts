@@ -11,7 +11,7 @@
 
 use std::fs;
 use std::sync::Mutex;
-use tauri_app_lib::doctor::run_doctor;
+use tauri_app_lib::doctor::{run_doctor, run_doctor_to};
 use tempfile::TempDir;
 
 /// Serializes tests that mutate the process-wide environment.
@@ -28,11 +28,15 @@ where
     std::env::set_var("CURATED_BRAIN_DIR", brain_dir);
     let cfg = brain_dir.join("config.json");
     std::env::set_var("CURATED_BRAIN_CONFIG", &cfg);
+    // T4 Fable m6: clear the stub BEFORE the closure — a developer shell
+    // that exports CURATED_EMBED_STUB must not flip the warning tests.
+    std::env::remove_var("CURATED_EMBED_STUB");
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
     std::env::remove_var("CURATED_BRAIN_DIR");
     std::env::remove_var("CURATED_BRAIN_CONFIG");
     std::env::remove_var("GENERATION_API_KEY");
+    std::env::remove_var("CURATED_EMBED_STUB");
     if let Err(e) = result {
         std::panic::resume_unwind(e);
     }
@@ -126,5 +130,213 @@ fn doctor_warns_on_missing_vault() {
         let exit_code = run_doctor().unwrap();
         // Exit 0 (config is valid), but should print WARNING about vault
         assert_eq!(exit_code, 0);
+    });
+}
+
+/// Full spec §8.2 warning text, with `{key}` the scheme-suffixed gate key.
+fn floor_warning(key: &str) -> String {
+    format!(
+        "WARNING: embed model \"{key}\" has no calibrated wisdom floor — \
+         automatic fact delivery (wisdom match) will abstain. \
+         See docs/benchmarks/ for calibrated models."
+    )
+}
+
+/// Capture the full doctor report into a string via `run_doctor_to`.
+fn doctor_report() -> (u32, String) {
+    let mut buf: Vec<u8> = Vec::new();
+    let code = run_doctor_to(&mut buf).unwrap();
+    (code, String::from_utf8(buf).unwrap())
+}
+
+/// Config with an uncalibrated `external` embed model; `brain.db` absent is
+/// tolerated (warn-and-continue) and the raw scheme fallback applies.
+#[test]
+fn doctor_warns_on_uncalibrated_external_model() {
+    let temp = TempDir::new().unwrap();
+    fs::write(
+        temp.path().join("config.json"),
+        r#"{"vault_path":"~/vault","generation":{"model":"gpt4"},"embedding":{},"privacy":{},"embed_profile":{"type":"external","model":"Mystery-Embed-XL","base_url":"http://127.0.0.1:9","api_key":"sk-test-secret-embed-42"}}"#,
+    )
+    .unwrap();
+
+    with_temp_brain_dir(&temp, || {
+        let (exit_code, out) = doctor_report();
+        assert_eq!(exit_code, 0, "warning must not change the exit code");
+        assert!(
+            out.contains(&floor_warning("external:mystery-embed-xl")),
+            "expected uncalibrated warning, got:\n{out}"
+        );
+    });
+}
+
+/// No `embed_profile` key resolves to `EmbedProfile::default()` (mirroring
+/// `get_embed_profile`), which is uncalibrated today → the warning fires.
+#[test]
+fn doctor_no_embed_profile_key_resolves_to_default_and_warns() {
+    let temp = TempDir::new().unwrap();
+    fs::write(
+        temp.path().join("config.json"),
+        r#"{"vault_path":"~/vault","generation":{"model":"gpt4"},"embedding":{},"privacy":{}}"#,
+    )
+    .unwrap();
+
+    with_temp_brain_dir(&temp, || {
+        let (exit_code, out) = doctor_report();
+        assert_eq!(exit_code, 0);
+        assert!(
+            out.contains(&floor_warning("local:nomic-embed-code")),
+            "default profile must resolve and warn, got:\n{out}"
+        );
+    });
+}
+
+/// Stub runs print nothing for the DOCUMENTED stub (spec §8.1 step 4 as
+/// amended by Errata E4): `constant8` is calibrated under both schemes, so
+/// the passed-through stub resolves `Calibrated` and stays silent. A stray
+/// stub value would now warn with its stub key (doctor/status parity).
+#[test]
+fn doctor_stub_run_prints_no_floor_warning() {
+    let temp = TempDir::new().unwrap();
+    fs::write(
+        temp.path().join("config.json"),
+        r#"{"vault_path":"~/vault","generation":{"model":"gpt4"},"embedding":{},"privacy":{}}"#,
+    )
+    .unwrap();
+
+    with_temp_brain_dir(&temp, || {
+        std::env::set_var("CURATED_EMBED_STUB", "constant8");
+        let (exit_code, out) = doctor_report();
+        assert_eq!(exit_code, 0);
+        assert!(
+            !out.contains("no calibrated wisdom floor"),
+            "stub run must not print the floor warning, got:\n{out}"
+        );
+    });
+}
+
+/// An instr1-active brain must be tested against the scheme-suffixed key
+/// ONLY, so the warning carries the `:instr1` key (spec §8.1 step 3).
+/// (No raw floor row is seeded: with today's table no base key has a raw
+/// row without its `:instr1` row — the raw-row-present variant becomes
+/// exercisable when Task 6 lands the local raw row.)
+#[test]
+fn doctor_instr1_active_brain_warns_with_instr1_key() {
+    let temp = TempDir::new().unwrap();
+    fs::write(
+        temp.path().join("config.json"),
+        r#"{"vault_path":"~/vault","generation":{"model":"gpt4"},"embedding":{},"privacy":{}}"#,
+    )
+    .unwrap();
+
+    // Seed a brain.db whose read scheme is instr1 (meta row + the V27
+    // `embed_scheme` column reader_scheme requires to honor the meta row).
+    let conn = rusqlite::Connection::open(temp.path().join("brain.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE llm_wiki_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO llm_wiki_meta (key, value) VALUES ('wisdom_active_scheme', 'instr1');
+         CREATE TABLE llm_wiki_entries (id INTEGER PRIMARY KEY, embed_scheme TEXT);",
+    )
+    .unwrap();
+
+    with_temp_brain_dir(&temp, || {
+        let (exit_code, out) = doctor_report();
+        assert_eq!(exit_code, 0);
+        assert!(
+            out.contains(&floor_warning("local:nomic-embed-code:instr1")),
+            "instr1-active brain must warn with the instr1 key, got:\n{out}"
+        );
+    });
+}
+
+/// The floor warning carries no credential material (spec §8.2): neither the
+/// config-embedded API key nor the env key may appear in the report.
+#[test]
+fn doctor_floor_warning_carries_no_credential_material() {
+    let temp = TempDir::new().unwrap();
+    fs::write(
+        temp.path().join("config.json"),
+        r#"{"vault_path":"~/vault","generation":{"model":"gpt4"},"embedding":{},"privacy":{},"embed_profile":{"type":"external","model":"Mystery-Embed-XL","base_url":"http://127.0.0.1:9","api_key":"sk-test-secret-embed-42"}}"#,
+    )
+    .unwrap();
+
+    with_temp_brain_dir(&temp, || {
+        std::env::set_var("GENERATION_API_KEY", "super-secret-generation-99");
+        let (exit_code, out) = doctor_report();
+        assert_eq!(exit_code, 0);
+        // T4 Fable m8: pin that the warning DID print — this test would
+        // otherwise pass vacuously if the warning ever vanished.
+        assert!(
+            out.contains("no calibrated wisdom floor"),
+            "expected the floor warning to print, got:\n{out}"
+        );
+        assert!(!out.contains("sk-test-secret-embed-42"));
+        assert!(!out.contains("super-secret-generation-99"));
+    });
+}
+
+/// Fail-closed scheme state (unknown stored `wisdom_active_scheme`): the
+/// doctor must print the DISTINCT scheme-unreadable warning — never name a
+/// gate key that could be calibrated under its raw row (T1.5 r1 delta fold).
+#[test]
+fn doctor_unknown_stored_scheme_prints_scheme_unreadable_warning() {
+    let temp = TempDir::new().unwrap();
+    fs::write(
+        temp.path().join("config.json"),
+        r#"{"vault_path":"~/vault","generation":{"model":"gpt4"},"embedding":{},"privacy":{}}"#,
+    )
+    .unwrap();
+    // V27-shaped brain.db holding an unknown scheme value (fail-closed arm
+    // of `resolve_reader_scheme`).
+    let conn = rusqlite::Connection::open(temp.path().join("brain.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE llm_wiki_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO llm_wiki_meta (key, value) VALUES ('wisdom_active_scheme', 'bogus');
+         CREATE TABLE llm_wiki_entries (id INTEGER PRIMARY KEY, embed_scheme TEXT);",
+    )
+    .unwrap();
+
+    with_temp_brain_dir(&temp, || {
+        let (exit_code, out) = doctor_report();
+        assert_eq!(exit_code, 0);
+        assert!(
+            out.contains("embed scheme state unreadable"),
+            "expected the scheme-unreadable warning, got:\n{out}"
+        );
+        assert!(
+            !out.contains("has no calibrated wisdom floor"),
+            "must not print the key-naming warning for an unreadable scheme, got:\n{out}"
+        );
+    });
+}
+
+/// brain.db exists but is corrupt ("not a database"): SQLite opens lazily,
+/// so the open succeeds and the failure lands at `PRAGMA table_info` inside
+/// `read_scheme` — the fail-closed arm, NOT the skip arm. The doctor must
+/// print the scheme-unreadable warning (never a gate key) and still exit 0
+/// (T1.5 r1 MINOR-3 fold, corrected by T3 Opus m1: this does not exercise
+/// the `open_brain_readonly`-fails skip branch; that path — open-time
+/// errors such as permissions — remains untested by design here).
+#[test]
+fn doctor_corrupt_brain_db_prints_scheme_unreadable_warning() {
+    let temp = TempDir::new().unwrap();
+    fs::write(
+        temp.path().join("config.json"),
+        r#"{"vault_path":"~/vault","generation":{"model":"gpt4"},"embedding":{},"privacy":{}}"#,
+    )
+    .unwrap();
+    std::fs::write(temp.path().join("brain.db"), b"not a database").unwrap();
+
+    with_temp_brain_dir(&temp, || {
+        let (exit_code, out) = doctor_report();
+        assert_eq!(exit_code, 0, "a corrupt brain.db must not fail the doctor");
+        assert!(
+            out.contains("embed scheme state unreadable"),
+            "corrupt brain.db resolves fail-closed to the scheme-unreadable warning, got:\n{out}"
+        );
+        assert!(
+            !out.contains("has no calibrated wisdom floor"),
+            "must not print the key-naming warning for an unreadable scheme, got:\n{out}"
+        );
     });
 }

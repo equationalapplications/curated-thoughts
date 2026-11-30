@@ -265,6 +265,48 @@ pub fn gate_model_key_for_scheme(
     floor_key_for(&gate_model_key(profile, stub), scheme)
 }
 
+/// Floor state for the active read scheme: [`Calibrated`] when
+/// [`gate_floor`] has a row for the scheme-suffixed gate key, else
+/// [`Uncalibrated`] carrying that exact key (spec §8.4 — one shared helper
+/// for `--doctor` and `ct status`). The scheme-suffixed key is the ONLY key
+/// tested: an instr1-active brain with only a raw floor row reports
+/// uncalibrated, never raw-calibrated. No I/O beyond `conn`; no credential
+/// material in the returned key (`gate_model_key` never includes `api_key`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WisdomFloorState {
+    Calibrated,
+    Uncalibrated { gate_key: String },
+    /// Fail-closed: the brain's scheme state could not be resolved (unknown
+    /// stored `wisdom_active_scheme` value or unreadable table). Recall
+    /// refuses in this state, so it must never report `Calibrated`; the
+    /// warning surfaces the unreadable state instead of a possibly-wrong
+    /// gate key (T1.5 r1 delta MINOR fold).
+    SchemeUnreadable,
+}
+
+pub fn wisdom_floor_state(
+    profile: &EmbedProfile,
+    stub: Option<&str>,
+    conn: &Connection,
+) -> WisdomFloorState {
+    // T1.5 r1 MINOR fold: `Err` here is the FAIL-CLOSED arm (unknown stored
+    // scheme value or unreadable table) — recall refuses in that state, so
+    // the helper must never report `Calibrated` off the raw key's floor row
+    // (external qwen has one). Raw key is the fallback only for the
+    // no-readable-scheme cases, which `read_scheme_for_reader` already maps
+    // to `Ok(Scheme::Raw)` (absent brain.db, pre-V27 shape).
+    let scheme = match crate::embed_scheme::read_scheme_for_reader(conn) {
+        Ok(s) => s,
+        Err(_) => return WisdomFloorState::SchemeUnreadable,
+    };
+    let key = gate_model_key_for_scheme(profile, stub, scheme);
+    if gate_floor(&key).is_some() {
+        WisdomFloorState::Calibrated
+    } else {
+        WisdomFloorState::Uncalibrated { gate_key: key }
+    }
+}
+
 /// True for an id usable with `--exclude`: `^[A-Za-z0-9._:-]{1,128}$`.
 pub fn valid_fact_id(id: &str) -> bool {
     !id.is_empty()
@@ -3184,6 +3226,94 @@ mod tests {
     }
 
     #[test]
+    fn wisdom_floor_state_reports_uncalibrated_raw_key_on_fresh_db() {
+        let conn = open_in_memory().unwrap();
+        let profile = EmbedProfile::Local {
+            model: "Nomic-Embed-Code".into(),
+        };
+        assert_eq!(
+            wisdom_floor_state(&profile, None, &conn),
+            WisdomFloorState::Uncalibrated {
+                gate_key: "local:nomic-embed-code".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn wisdom_floor_state_uses_scheme_suffixed_key_when_instr1_active() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_meta SET value = 'instr1' \
+             WHERE key = 'wisdom_active_scheme'",
+            [],
+        )
+        .unwrap();
+        let profile = EmbedProfile::Local {
+            model: "Nomic-Embed-Code".into(),
+        };
+        // The scheme-suffixed key is the ONLY key tested — a raw
+        // floor row must never satisfy an instr1-active reader. With
+        // today's table no base key has a raw row without its `:instr1`
+        // row, so this pin does NOT yet catch a raw-first fallback
+        // mutation (an OR-fallback would still land here); it becomes a
+        // true mutation pin when Task 6's follow-up PR lands the local
+        // raw row — that PR MUST add the raw-row-present variant
+        // (spec §10 item 5; Errata E6 mutation-pin obligation).
+        assert_eq!(
+            wisdom_floor_state(&profile, None, &conn),
+            WisdomFloorState::Uncalibrated {
+                gate_key: "local:nomic-embed-code:instr1".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn wisdom_floor_state_reports_calibrated_external() {
+        let conn = open_in_memory().unwrap();
+        let ext = EmbedProfile::External {
+            profile: ExternalEmbedProfile {
+                base_url: "https://x".into(),
+                model: "qwen/qwen3-embedding-4b".into(),
+                api_key: None,
+            },
+        };
+        assert_eq!(wisdom_floor_state(&ext, None, &conn), WisdomFloorState::Calibrated);
+    }
+
+    #[test]
+    fn wisdom_floor_state_reports_calibrated_stub() {
+        let conn = open_in_memory().unwrap();
+        let profile = EmbedProfile::Local {
+            model: "Nomic-Embed-Code".into(),
+        };
+        assert_eq!(
+            wisdom_floor_state(&profile, Some("constant8"), &conn),
+            WisdomFloorState::Calibrated
+        );
+    }
+
+    #[test]
+    fn wisdom_floor_state_reports_scheme_unreadable_on_unknown_stored_scheme() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_meta SET value = 'bogus' \
+             WHERE key = 'wisdom_active_scheme'",
+            [],
+        )
+        .unwrap();
+        let profile = EmbedProfile::Local {
+            model: "Nomic-Embed-Code".into(),
+        };
+        // Fail-closed: recall refuses on an unknown stored scheme, so the
+        // helper must return SchemeUnreadable — never Calibrated off the
+        // raw key's floor row, never a misleading gate key.
+        assert_eq!(
+            wisdom_floor_state(&profile, None, &conn),
+            WisdomFloorState::SchemeUnreadable
+        );
+    }
+
+    #[test]
     fn gate_keys_per_scheme() {
         let ext = EmbedProfile::External {
             profile: ExternalEmbedProfile {
@@ -3223,6 +3353,78 @@ mod tests {
             gate_floor(&gate_model_key_for_scheme(&ext, None, Scheme::Instr1)),
             Some(0.64)
         );
+    }
+
+    // ---- Task 4 pins (spec §3, §7, §10 items 1, 3, 4) ----
+
+    /// §10 item 1 (raw-lookup half): the not-yet-calibrated local keys must
+    /// return `None` from the raw lookup — including the `:latest` tag form
+    /// and the bare alias, plus an upper-case variant (`gate_model_key`
+    /// lowercases upstream, so case never reaches `gate_floor` from config).
+    #[test]
+    fn gate_floor_uncalibrated_local_keys_return_none() {
+        assert_eq!(gate_floor("local:nomic-embed-code:latest"), None);
+        assert_eq!(gate_floor("local:nomic-embed"), None);
+        assert_eq!(gate_floor("LOCAL:NOMIC-EMBED-CODE"), None);
+    }
+
+    /// §10 item 2 (key-shape half): the scheme-aware key builder maps the
+    /// local nomic profile to the bare key under `raw` and the `:instr1`
+    /// suffixed key under `instr1` — exactly these strings, no tag, no stub.
+    #[test]
+    fn gate_model_key_for_scheme_local_nomic_exact_keys() {
+        let local = EmbedProfile::Local {
+            model: "Nomic-Embed-Code".into(),
+        };
+        assert_eq!(
+            gate_model_key_for_scheme(&local, None, Scheme::Raw),
+            "local:nomic-embed-code"
+        );
+        assert_eq!(
+            gate_model_key_for_scheme(&local, None, Scheme::Instr1),
+            "local:nomic-embed-code:instr1"
+        );
+    }
+
+    /// §10 item 3: the explicit-scheme funnel (`wisdom_match_with_floor`)
+    /// must apply the scheme filter itself — a dual-stamped brain (both
+    /// `raw` and `instr1` rows) surfaces only the read scheme's rows under
+    /// each scheme, identical vectors on both sides (the filter, not the
+    /// score, decides).
+    #[test]
+    fn wisdom_match_with_floor_filters_dual_stamped_rows_by_scheme() {
+        let conn = open_in_memory().unwrap();
+        seed(&conn, "raw_row", "ent", &Q);
+        seed(&conn, "instr_row", "ent", &Q);
+        conn.execute(
+            "UPDATE llm_wiki_entries SET embed_scheme = 'instr1' WHERE id = 'instr_row'",
+            [],
+        )
+        .unwrap();
+        let exclude: Vec<String> = vec![];
+        let raw = wisdom_match_with_floor(
+            &conn, &Q, KEY, Scheme::Raw, Some(0.1), 5, &exclude, NOW,
+        )
+        .unwrap();
+        assert_eq!(ids(&raw.entries), vec!["raw_row"]);
+        let instr = wisdom_match_with_floor(
+            &conn, &Q, KEY, Scheme::Instr1, Some(0.1), 5, &exclude, NOW,
+        )
+        .unwrap();
+        assert_eq!(ids(&instr.entries), vec!["instr_row"]);
+    }
+
+    /// §10 item 4: within one batch, a row whose blob length differs from
+    /// the query vector's length produces no entry while a same-dimension
+    /// row in the same call still surfaces (extends the minimal
+    /// `dimension_mismatch_skipped` pin to the mixed-dimension case).
+    #[test]
+    fn dimension_mismatch_row_dropped_but_matching_row_kept() {
+        let conn = open_in_memory().unwrap();
+        seed(&conn, "two_d", "ent", &Q);
+        seed(&conn, "three_d", "ent", &[1.0, 0.0, 0.0]);
+        let m = run(&conn, Some(0.1), 5, &[]);
+        assert_eq!(ids(&m.entries), vec!["two_d"]);
     }
 
     #[test]

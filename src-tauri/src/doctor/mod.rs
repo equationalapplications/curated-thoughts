@@ -146,5 +146,67 @@ pub fn run_doctor_to(out: &mut dyn Write) -> Result<u32> {
         }
     }
 
+    // Wisdom floor check (spec §8.1–§8.3): warn when the active embed model
+    // has no calibrated floor for the brain's current read scheme. Only
+    // reached on the exit-0 path (after the exit-1/2/3 early exits above), so
+    // it runs on a fully onboarded config. The warning never changes the exit
+    // code and never prints credential material (the gate key carries no
+    // api_key). T4 Fable m2 fold (Errata E4): the stub is PASSED THROUGH
+    // instead of suppressing the check — the documented stub (`constant8`)
+    // is calibrated under both schemes and stays silent; a stray value warns
+    // with its stub key instead of the doctor going quiet while recall
+    // abstains.
+    let stub_env = crate::embedder::active_embed_stub();
+    {
+        // Absent key resolves to the default, mirroring `get_embed_profile`
+        // (`vault/config.rs`): a fresh install legitimately defaults.
+        let profile = report
+            .config
+            .embed_profile
+            .clone()
+            .unwrap_or_else(crate::embedder::EmbedProfile::default);
+        // Read-only scheme read; T1.5 r1 MINOR fold: the in-memory fallback
+        // applies ONLY when brain.db is absent (§8.1 step 3 raw fallback).
+        // When the DB exists but cannot be opened, SKIP the check — an
+        // in-memory connection would resolve raw and print the wrong
+        // (scheme-less) key for an instr1-active brain.
+        let conn = if paths.db_path.exists() {
+            crate::retrieval::open_brain_readonly(&paths.db_path).ok()
+        } else {
+            rusqlite::Connection::open_in_memory().ok()
+        };
+        if let Some(conn) = conn {
+            match crate::wisdom_match::wisdom_floor_state(&profile, stub_env.as_deref(), &conn) {
+                crate::wisdom_match::WisdomFloorState::Uncalibrated { gate_key } => {
+                    writeln!(
+                        out,
+                        "WARNING: embed model \"{gate_key}\" has no calibrated wisdom floor — automatic fact delivery (wisdom match) will abstain. See docs/benchmarks/ for calibrated models."
+                    )?;
+                }
+                crate::wisdom_match::WisdomFloorState::SchemeUnreadable => {
+                    // Distinct fail-closed text (T1.5 r1 delta fold): the
+                    // scheme state itself is unreadable, so naming a gate key
+                    // here could print a key that IS calibrated under its raw
+                    // row — misleading. The abstention fact is what matters.
+                    writeln!(
+                        out,
+                        "WARNING: embed scheme state unreadable — automatic fact delivery (wisdom match) will abstain. Check llm_wiki_meta.wisdom_active_scheme."
+                    )?;
+                }
+                crate::wisdom_match::WisdomFloorState::Calibrated => {}
+            }
+        } else if paths.db_path.exists() {
+            // brain.db exists but cannot be opened (permissions, lock): the
+            // lane's whole defect is SILENT abstention, so this path must not
+            // be silent either (T3 delta MINOR fold). DISTINCT text (T4
+            // Fable m3): the scheme meta is not the problem here — the
+            // database itself is unreachable.
+            writeln!(
+                out,
+                "WARNING: brain.db could not be opened — automatic fact delivery (wisdom match) will abstain."
+            )?;
+        }
+    }
+
     Ok(0) // Exit code 0
 }
