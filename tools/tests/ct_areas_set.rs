@@ -25,11 +25,16 @@ fn stdout(out: &std::process::Output) -> String {
 }
 
 /// Run the built `ct` binary with `input` piped to stdin (for `--stdin`).
+/// stdout/stderr MUST be piped explicitly: `spawn()` defaults them to
+/// INHERIT, so without this the assertions see empty buffers while the
+/// child's output interleaves into the test log (the 12-failure bug).
 fn run_ct_stdin(args: &[&str], input: &str) -> Output {
     use std::io::Write;
     let mut child = Command::new(env!("CARGO_BIN_EXE_ct"))
         .args(args)
         .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn ct");
     child
