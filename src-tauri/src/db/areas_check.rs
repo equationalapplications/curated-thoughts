@@ -250,7 +250,12 @@ mod tests {
             Some("ign/\n"),
         );
         let f = areas_check_walk(&path).unwrap();
-        assert!(f.uncovered_files.is_empty(), "{:?}", f.uncovered_files);
+        // `.gitignore` itself is walked (hidden(false) — ONLY the spec's
+        // explicit hard-skip list applies) and matches no pattern, so it is
+        // the entire uncovered list; the gitignored `ign/` dir contributes
+        // nothing. (Controller note: if the review rung rules .gitignore a
+        // hard skip, this assertion and the skip list change together.)
+        assert_eq!(f.uncovered_files, [".gitignore"], "{:?}", f.uncovered_files);
     }
 
     /// Test 4: the hard-skipped `target/` is never uncovered, gitignore or
