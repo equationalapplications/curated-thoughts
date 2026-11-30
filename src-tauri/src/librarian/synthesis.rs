@@ -5900,22 +5900,25 @@ mod tests {
                     arms: Vec::new(),
                 });
             }
-            let inner = build_llm_completer(PINNED_GATE_MODEL)
-                .map_err(|e| format!("completer build failed: {e:#}"))?
-                .ok_or_else(|| {
-                    "no generation provider configured (or strict privacy mode blocks \
-                     the external arm); configure the external ZAI profile for the \
-                     pinned gate model before running this gate"
-                        .to_string()
-                })?;
             let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/leave_out");
             let (keeps, leaves) = load_fixtures(&dir);
             let watermark_model = PINNED_GATE_MODEL;
 
             // Every brain-path resolution below (auto-approve embed profile,
             // deposit tier on disk) must land in the scratch brain, not the
-            // live `~/.brain` (issue-#178 tripwire).
+            // live `~/.brain` (issue-#178 tripwire). Micro-fold 4: building
+            // the live completer also resolves brain paths (the ZAI profile
+            // comes from the brain config), so its construction lives INSIDE
+            // the closure like every other brain-touching call.
             with_scratch_brain(|| -> Result<GateReport, String> {
+                let inner = build_llm_completer(PINNED_GATE_MODEL)
+                    .map_err(|e| format!("completer build failed: {e:#}"))?
+                    .ok_or_else(|| {
+                        "no generation provider configured (or strict privacy mode blocks \
+                         the external arm); configure the external ZAI profile for the \
+                         pinned gate model before running this gate"
+                            .to_string()
+                    })?;
                 let mut arms = Vec::new();
                 for (label, arm) in [
                     ("(a) pre-rule golden, no guidance", Arm::PreRule),
