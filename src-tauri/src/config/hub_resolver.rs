@@ -196,7 +196,7 @@ pub fn load_areas_file(path: &Path) -> Result<AreasFile> {
 
 /// The checkout root of a configured key is the parent directory of its
 /// areas-file path (§3.1).
-fn checkout_root(areas_file: &Path) -> PathBuf {
+pub(crate) fn checkout_root(areas_file: &Path) -> PathBuf {
     areas_file
         .parent()
         .map(Path::to_path_buf)
@@ -559,7 +559,7 @@ pub fn resolve_brief_scope(
 /// FIX 3b/3c: the file loads through the cache WITH its pre-compiled
 /// GlobSets; any load failure is an ERROR (loud upstream), and globset
 /// compilation happens ONCE at cache-insert time.
-fn match_area(areas_path: &Path, resolved_path: &str) -> Result<Option<String>> {
+pub(crate) fn match_area(areas_path: &Path, resolved_path: &str) -> Result<Option<String>> {
     let (_, sets) = areas_cache().load(areas_path)?;
     let root = super::canonicalize_lenient(&checkout_root(areas_path).to_string_lossy());
     let rel = Path::new(resolved_path)
@@ -623,4 +623,17 @@ pub fn configured_survivors_checked(
         return Err(reason);
     }
     Ok(survivors)
+}
+
+#[cfg(test)]
+mod visibility_touch_tests {
+    use super::*;
+
+    /// Task 1 compile-touch: proves `checkout_root` is visible crate-wide
+    /// (pub(crate)) for the upcoming `wisdom areas` commands. No behavior.
+    #[test]
+    fn checkout_root_is_crate_visible() {
+        let root = checkout_root(Path::new("/tmp/repo/.ct/areas.toml"));
+        assert_eq!(root, PathBuf::from("/tmp/repo/.ct"));
+    }
 }

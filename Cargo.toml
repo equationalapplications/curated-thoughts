@@ -19,6 +19,7 @@ dirs = "7"
 flate2 = "1"
 fs4 = "1.1"
 walkdir = "2"
+ignore = "0.4"
 tempfile = "3"
 temp-env = "0.3"
 schemars = { version = "1", features = ["derive"] }
