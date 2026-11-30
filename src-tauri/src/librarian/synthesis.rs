@@ -5543,10 +5543,11 @@ mod tests {
         fn with_scratch_brain<T>(f: impl FnOnce() -> T) -> T {
             let brain = tempfile::TempDir::new().unwrap();
             let brain_str = brain.path().to_string_lossy().into_owned();
-            let config =
-                r#"{"vault_path":"/v","privacy":{"mode":"connected","chosen":true}}"#;
-            std::fs::write(brain.path().join("config.json"), config)
-                .expect("write scratch brain config.json");
+            // Controller delta (micro-fold 5 review): route through
+            // write_scratch_config so CT_GATE_GENERATION_JSON (the
+            // controller-injected gate profile) is merged into the scratch
+            // config. The helper is what the live path must actually use.
+            write_scratch_config(brain.path());
             temp_env::with_vars(
                 [
                     ("CURATED_BRAIN_DIR", Some(brain_str.as_str())),
