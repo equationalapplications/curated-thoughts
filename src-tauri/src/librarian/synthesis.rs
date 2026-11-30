@@ -5567,6 +5567,91 @@ mod tests {
             )
         }
 
+        /// Micro-fold 5: the harness must never read the live brain config;
+        /// the CONTROLLER injects the external gate generation profile at
+        /// launch time via `CT_GATE_GENERATION_JSON` (a `GenerationConfig`
+        /// JSON object). Env unset → base JSON only, unchanged.
+        fn write_scratch_config(brain: &std::path::Path) {
+            let mut config: serde_json::Value = serde_json::from_str(
+                r#"{"vault_path":"/v","privacy":{"mode":"connected","chosen":true}}"#,
+            )
+            .expect("base scratch config parses");
+            if let Ok(s) = std::env::var("CT_GATE_GENERATION_JSON") {
+                let generation: serde_json::Value = serde_json::from_str(&s)
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "CT_GATE_GENERATION_JSON is not valid JSON for the scratch \
+                             gate brain config: {e}; set CT_GATE_GENERATION_JSON to the \
+                             external ZAI profile JSON (GenerationConfig shape)"
+                        )
+                    });
+                config["generation"] = generation;
+            }
+            std::fs::write(
+                brain.join("config.json"),
+                serde_json::to_string(&config).expect("serialize scratch config"),
+            )
+            .expect("write scratch brain config.json");
+        }
+
+        #[test]
+        fn env_set_writes_external_generation_profile() {
+            let brain = tempfile::TempDir::new().unwrap();
+            temp_env::with_vars(
+                [(
+                    "CT_GATE_GENERATION_JSON",
+                    Some(
+                        r#"{"provider":"external","model_name":"gate-m","external_url":"http://unit.test/v1","api_key":"FAKE-KEY-NOT-REAL"}"#,
+                    ),
+                )],
+                || {
+                    write_scratch_config(brain.path());
+                    let config: serde_json::Value = serde_json::from_str(
+                        &std::fs::read_to_string(brain.path().join("config.json"))
+                            .expect("read scratch config"),
+                    )
+                    .expect("scratch config parses");
+                    assert_eq!(
+                        config["generation"]["provider"], "external",
+                        "env-set scratch config must carry the external provider"
+                    );
+                    let key = config["generation"]["api_key"]
+                        .as_str()
+                        .expect("api_key present");
+                    assert!(!key.is_empty(), "api_key must be non-empty");
+                },
+            );
+        }
+
+        #[test]
+        fn env_unset_writes_no_generation_key() {
+            let brain = tempfile::TempDir::new().unwrap();
+            temp_env::with_vars([("CT_GATE_GENERATION_JSON", None::<&str>)], || {
+                write_scratch_config(brain.path());
+                let config: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(brain.path().join("config.json"))
+                        .expect("read scratch config"),
+                )
+                .expect("scratch config parses");
+                assert!(
+                    config.get("generation").is_none(),
+                    "env unset: scratch config must have NO generation key"
+                );
+            });
+        }
+
+        #[test]
+        #[should_panic(expected = "CT_GATE_GENERATION_JSON")]
+        fn invalid_env_json_panics_naming_env_var() {
+            let brain = tempfile::TempDir::new().unwrap();
+            temp_env::with_vars(
+                [("CT_GATE_GENERATION_JSON", Some("{not json"))],
+                || {
+                    write_scratch_config(brain.path());
+                },
+            );
+        }
+
         #[derive(serde::Deserialize)]
         struct Sidecar {
             #[serde(default)]
@@ -5916,7 +6001,8 @@ mod tests {
                     .ok_or_else(|| {
                         "no generation provider configured (or strict privacy mode blocks \
                          the external arm); configure the external ZAI profile for the \
-                         pinned gate model before running this gate"
+                         pinned gate model before running this gate; set \
+                         CT_GATE_GENERATION_JSON to the external ZAI profile JSON"
                             .to_string()
                     })?;
                 let mut arms = Vec::new();
