@@ -5392,6 +5392,456 @@ mod tests {
         );
     }
 
+    // ---- Task 9 fold T3-1b: m1 (Q3 prompt semantics) + M5 (spec tests ----
+    // ---- 2 and 14) + m6 (out-of-vocab log line) --------------------------
+
+    /// m1 (Q3, spec :143): a MALFORMED guidance entry must fall back to the
+    /// built-in prompt for the affected document — never to `default` — with
+    /// a loud `guidance_malformed` diagnostic, while the good keys beside
+    /// the bad one are still kept in the parsed config (test-plan 10).
+    /// Driven through the REAL production route: config.json beside
+    /// brain.db → `ingest_policy_for_db` → `guidance_for` →
+    /// `build_system_prompt`, byte-compared against the frozen pre-rule
+    /// golden + the two rule lines (the no-guidance built-in prompt).
+    #[test]
+    fn malformed_guidance_prompt_equals_builtin_prompt() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("config.json"),
+            r#"{"ingest":{"librarian_guidance":{"default":"BADGUIDANCE default","folders":{"good/":"BADGUIDANCE folder","bad/":7}}}}"#,
+        )
+        .unwrap();
+        let db_path = tmp.path().join("brain.db");
+        let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+
+        // Good keys beside the bad one are KEPT in the parsed config.
+        let policy = crate::config::ingest_policy_for_db(conn.path());
+        let g = policy
+            .tiers
+            .librarian_guidance
+            .as_ref()
+            .expect("salvageable guidance parts must be kept");
+        assert_eq!(g.default.as_deref(), Some("BADGUIDANCE default"));
+        assert_eq!(
+            g.folders.get("good/").map(String::as_str),
+            Some("BADGUIDANCE folder")
+        );
+        assert!(!g.folders.contains_key("bad/"));
+
+        // The document under the malformed prefix gets NO guidance, with the
+        // exact guidance_malformed code on the resolution diagnostic.
+        let res = policy.guidance_for("/vault/immutable-source-files/bad/doc.md", None);
+        assert!(
+            res.guidance.is_none(),
+            "Q3: built-in prompt applies, got {:?}",
+            res.guidance
+        );
+        assert_eq!(res.diagnostics.len(), 1);
+        assert_eq!(res.diagnostics[0].code, crate::config::GUIDANCE_MALFORMED_CODE);
+
+        // The prompt for that document is byte-identical to the no-guidance
+        // built-in prompt (guidance None ⇒ the pinned golden bytes).
+        assert_eq!(
+            build_system_prompt(
+                SynthesisMode::Synthesize,
+                &[],
+                &BTreeMap::new(),
+                &[],
+                &BTreeMap::new(),
+                res.guidance.as_deref(),
+            ),
+            format!("{}{}", GOLDEN_PRE_RULE_SYNTHESIZE, rule_suffix()),
+            "a malformed guidance entry must yield the built-in prompt for that document"
+        );
+    }
+
+    /// Spec test-plan 2 (Kind to row), end to end: a deposit whose bytes say
+    /// `kind: trap` ingests through the REAL synthesis → auto-approve commit
+    /// path to `okf_type = 'trap'`; `ct recall` (pinned through
+    /// `recall_item`, the ONE builder recall renders with) and `ct wisdom
+    /// brief` (pinned through `build_brief_at`) return `kind: trap`; an
+    /// untyped deposit stays NULL with no kind on either surface.
+    #[test]
+    fn spec_test_2_kind_to_row_typed_deposit_ingests_to_okf_type() {
+        let brain_tmp = tempfile::TempDir::new().unwrap();
+        let brain = brain_tmp.path().to_string_lossy().into_owned();
+        // Redirect the brain dir (issue #178): the run must not resolve the
+        // live ~/.brain or an inherited config.
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+            ],
+            || {
+                let mut conn = open_in_memory().unwrap();
+
+                // ── typed arm: kind: trap ──
+                let deposit_path = "/vault/immutable-source-files/agents/alpha-trap.md";
+                let deposit_bytes =
+                    "---\nkind: trap\ntitle: Alpha trap\n---\nAlpha deploy notes for the runbook\n";
+                let deposit_kind =
+                    crate::librarian::deposit_kind_from_content(deposit_path, deposit_bytes);
+                assert_eq!(deposit_kind.as_deref(), Some("trap"));
+
+                let (doc_id, chunk_id) = seed_doc_and_chunk(
+                    &conn,
+                    deposit_path,
+                    "Alpha deploy notes for the runbook",
+                );
+                seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
+                let json = serde_json::json!({
+                    "proposals": [{
+                        "target": { "existing_id": "ent-alpha" },
+                        "reasoning": "Because",
+                        "facts": [{
+                            "op": "add",
+                            "body": "Derived trap fact.",
+                            "tags": [],
+                            "evidence": ["C1"]
+                        }],
+                        "edges": [],
+                        "tasks": []
+                    }]
+                })
+                .to_string();
+                let mock = MockCompleter::new(vec![json]);
+                let chunks = vec![ChunkRow {
+                    id: chunk_id,
+                    entity_id: "tier_working::abc".into(),
+                    text: "Alpha deploy notes for the runbook".into(),
+                    symbol_name: None,
+                    start_line: 1,
+                    end_line: 3,
+                    tier: "user_doc".into(),
+                    path: deposit_path.into(),
+                }];
+                run_synthesis_areas_with_completer(
+                    &mut conn,
+                    deposit_path,
+                    &chunks,
+                    doc_id,
+                    SynthesisMode::Synthesize,
+                    true, // auto_approve — commit all the way to llm_wiki_entries
+                    None,
+                    &mock,
+                    "test-model",
+                    false,
+                    None,
+                    deposit_kind.as_deref(),
+                    &BTreeMap::new(),
+                    false,
+                )
+                .unwrap();
+
+                // Row surface: okf_type = 'trap'.
+                let (fact_id, okf): (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT id, okf_type FROM llm_wiki_entries WHERE body = 'Derived trap fact.'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(okf.as_deref(), Some("trap"), "kind: trap must bind okf_type");
+
+                // `ct recall` surface (recall_item is the shared builder).
+                let title: String = conn
+                    .query_row(
+                        "SELECT title FROM llm_wiki_entries WHERE id = ?1",
+                        [&fact_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let recalled = crate::wisdom_match::recall_item(
+                    crate::wisdom_match::RecallItemInput {
+                        id: &fact_id,
+                        entity_id: Some("ent-alpha"),
+                        title: Some(&title),
+                        text: Some("Derived trap fact."),
+                        source_ref: None,
+                        confidence: Some("inferred"),
+                        source_type: Some("librarian_inferred"),
+                        okf_verified: None,
+                        okf_type: okf.as_deref(),
+                    },
+                );
+                assert_eq!(
+                    recalled.get("kind").and_then(|k| k.as_str()),
+                    Some("trap"),
+                    "ct recall must return kind: trap: {recalled}"
+                );
+
+                // `ct wisdom brief` surface.
+                let scope = crate::config::hub_resolver::BriefScope {
+                    repo_group: Some(vec!["ent-alpha".to_string()]),
+                    org_group: None,
+                    reason: None,
+                    diagnostics: vec![],
+                };
+                let brief = crate::wisdom_brief::build_brief_at(
+                    &conn,
+                    &scope,
+                    &crate::wisdom_brief::BriefOpts { max_chars: 2200 },
+                    1_000_000,
+                )
+                .unwrap();
+                assert!(
+                    brief
+                        .statements
+                        .iter()
+                        .any(|s| s.get("kind").and_then(|k| k.as_str()) == Some("trap")
+                            && s.get("id").and_then(|i| i.as_str()) == Some(fact_id.as_str())),
+                    "ct wisdom brief must carry kind: trap, got: {:?}",
+                    brief.statements
+                );
+
+                // ── untyped arm: no kind key at all ──
+                let untyped_path = "/vault/immutable-source-files/agents/beta-plain.md";
+                let untyped_kind =
+                    crate::librarian::deposit_kind_from_content(untyped_path, "---\ntitle: Beta\n---\nBeta overview\n");
+                assert_eq!(untyped_kind, None);
+                let (doc_id2, chunk_id2) =
+                    seed_doc_and_chunk(&conn, untyped_path, "Beta overview");
+                seed_entity_with_fact(&conn, "ent-beta", "Beta", "fact-b1");
+                let json2 = serde_json::json!({
+                    "proposals": [{
+                        "target": { "existing_id": "ent-beta" },
+                        "reasoning": "Because",
+                        "facts": [{
+                            "op": "add",
+                            "body": "Derived untyped fact.",
+                            "tags": [],
+                            "evidence": ["C1"]
+                        }],
+                        "edges": [],
+                        "tasks": []
+                    }]
+                })
+                .to_string();
+                let mock2 = MockCompleter::new(vec![json2]);
+                let chunks2 = vec![ChunkRow {
+                    id: chunk_id2,
+                    entity_id: "tier_working::def".into(),
+                    text: "Beta overview".into(),
+                    symbol_name: None,
+                    start_line: 1,
+                    end_line: 3,
+                    tier: "user_doc".into(),
+                    path: untyped_path.into(),
+                }];
+                run_synthesis_areas_with_completer(
+                    &mut conn,
+                    untyped_path,
+                    &chunks2,
+                    doc_id2,
+                    SynthesisMode::Synthesize,
+                    true,
+                    None,
+                    &mock2,
+                    "test-model",
+                    false,
+                    None,
+                    untyped_kind.as_deref(),
+                    &BTreeMap::new(),
+                    false,
+                )
+                .unwrap();
+                let (uid, uokf): (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT id, okf_type FROM llm_wiki_entries WHERE body = 'Derived untyped fact.'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert!(uokf.is_none(), "an untyped deposit must stay NULL");
+                let untyped_recalled = crate::wisdom_match::recall_item(
+                    crate::wisdom_match::RecallItemInput {
+                        id: &uid,
+                        entity_id: Some("ent-beta"),
+                        title: None,
+                        text: Some("Derived untyped fact."),
+                        source_ref: None,
+                        confidence: Some("inferred"),
+                        source_type: Some("librarian_inferred"),
+                        okf_verified: None,
+                        okf_type: uokf.as_deref(),
+                    },
+                );
+                assert!(
+                    untyped_recalled.get("kind").is_none(),
+                    "an untyped deposit returns no kind: {untyped_recalled}"
+                );
+            },
+        );
+    }
+
+    /// Spec test-plan 14 (Cross-machine kind parity): the SAME `kind: rule`
+    /// deposit ingested through two INDEPENDENT ingest passes on two separate
+    /// on-disk brains (two machines; NOT a network mock) produces the SAME
+    /// `okf_type`. Parity rests on the kind slug derived from the deposit
+    /// bytes, never on fact identity (fact IDs are random).
+    #[test]
+    fn spec_test_14_cross_machine_kind_parity() {
+        // The deposit bytes both "machines" read — identical, as sync delivers.
+        let deposit_path = "/vault/immutable-source-files/agents/parity-rule.md";
+        let deposit_bytes =
+            "---\nkind: rule\ntitle: Parity\n---\nParity deposit body for both machines\n";
+        let run_machine = |brain: &std::path::Path| {
+            let db_path = brain.join("brain.db");
+            let mut conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+            let deposit_kind =
+                crate::librarian::deposit_kind_from_content(deposit_path, deposit_bytes);
+            assert_eq!(deposit_kind.as_deref(), Some("rule"));
+            let (doc_id, chunk_id) =
+                seed_doc_and_chunk(&conn, deposit_path, "Parity deposit body for both machines");
+            seed_entity_with_fact(&conn, "ent-parity", "Parity", "fact-seed");
+            let json = serde_json::json!({
+                "proposals": [{
+                    "target": { "existing_id": "ent-parity" },
+                    "reasoning": "Because",
+                    "facts": [{
+                        "op": "add",
+                        "body": "Parity derived fact.",
+                        "tags": [],
+                        "evidence": ["C1"]
+                    }],
+                    "edges": [],
+                    "tasks": []
+                }]
+            })
+            .to_string();
+            let mock = MockCompleter::new(vec![json]);
+            let chunks = vec![ChunkRow {
+                id: chunk_id,
+                entity_id: "tier_working::parity".into(),
+                text: "Parity deposit body for both machines".into(),
+                symbol_name: None,
+                start_line: 1,
+                end_line: 3,
+                tier: "user_doc".into(),
+                path: deposit_path.into(),
+            }];
+            run_synthesis_areas_with_completer(
+                &mut conn,
+                deposit_path,
+                &chunks,
+                doc_id,
+                SynthesisMode::Synthesize,
+                true, // commit on this machine
+                None,
+                &mock,
+                "test-model",
+                false,
+                None,
+                deposit_kind.as_deref(),
+                &BTreeMap::new(),
+                false,
+            )
+            .unwrap();
+            // (id, okf_type) of THIS machine's committed fact.
+            conn.query_row(
+                "SELECT id, okf_type FROM llm_wiki_entries WHERE body = 'Parity derived fact.'",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .unwrap()
+        };
+        let machine_a = tempfile::TempDir::new().unwrap();
+        let machine_b = tempfile::TempDir::new().unwrap();
+        // Issue #178 guard: synthesis' auto-approve resolves brain paths for
+        // the embed profile; scope them AWAY from the live ~/.brain (the
+        // parity run must never touch the real config/db).
+        let dir_a = machine_a.path().to_string_lossy().into_owned();
+        let dir_b = machine_b.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(dir_a.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+            ],
+            || {
+                let (id_a, okf_a) = run_machine(machine_a.path());
+                let (id_b, okf_b) = run_machine(machine_b.path());
+                assert_eq!(
+                    okf_a.as_deref(),
+                    Some("rule"),
+                    "machine A must stamp okf_type = 'rule'"
+                );
+                assert_eq!(
+                    okf_b.as_deref(),
+                    Some("rule"),
+                    "machine B must stamp okf_type = 'rule'"
+                );
+                assert_eq!(okf_a, okf_b, "cross-machine kind parity: same okf_type");
+                assert_ne!(
+                    id_a, id_b,
+                    "fact IDs are random — parity must not rest on identity"
+                );
+            },
+        );
+    }
+
+    /// m6 (spec :56, test-plan 4 "one log line"): the out-of-vocab `kind:`
+    /// path emits EXACTLY ONE `[librarian]` stderr line naming the
+    /// offending value — asserted here, no longer by inspection.
+    ///
+    /// The stderr surface is observed through the Task 9 child-re-exec
+    /// harness (pipeline/mod.rs precedent): libtest intercepts `eprintln!`
+    /// into a thread-local buffer in-process, so a dup2/pipe capture sees
+    /// nothing. Re-execing this same test binary with `--exact <filter>
+    /// --nocapture` gives a harness-free child whose fd 2 is a real pipe the
+    /// parent asserts on. Requires in-crate access to `deposit_kind_from_content`
+    /// (`pub(crate)`), so this lives here rather than in `tests/`.
+    #[test]
+    fn deposit_kind_out_of_vocab_emits_exactly_one_named_log_line() {
+        // ── child arm: run the parser call, stderr = real fd 2 ──
+        let mod_path = module_path!();
+        let crate_prefix = concat!(env!("CARGO_CRATE_NAME"), "::");
+        let mod_no_crate = mod_path.strip_prefix(crate_prefix).unwrap_or(mod_path);
+        let filter =
+            format!("{mod_no_crate}::deposit_kind_out_of_vocab_emits_exactly_one_named_log_line");
+        if std::env::var(T3_1B_M6_CHILD_ENV).as_deref() == Ok("1") {
+            let got = crate::librarian::deposit_kind_from_content(
+                "immutable-source-files/agents/agent-a/note.md",
+                "---\nkind: book\n---\nbody\n",
+            );
+            assert!(got.is_none(), "an out-of-vocab kind must not type the fact");
+            return;
+        }
+
+        // ── parent arm: re-exec self, capture the child's stderr ──
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", filter.as_str(), "--nocapture", "--test-threads=1"])
+            .env(T3_1B_M6_CHILD_ENV, "1")
+            .env_remove("RUST_TEST_WORKERS")
+            .output()
+            .expect("re-exec test binary");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let needle = "deposit kind 'book' not in KIND_VOCAB";
+        assert!(
+            out.status.success(),
+            "child arm must pass, stderr: {stderr} stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_eq!(
+            stderr.matches(needle).count(),
+            1,
+            "exactly ONE out-of-vocab log line expected (name + offending value), got: {stderr:?}"
+        );
+        assert!(
+            stderr.contains("[librarian] deposit kind 'book' not in KIND_VOCAB"),
+            "the log line must carry the [librarian] name and the offending value: {stderr:?}"
+        );
+        assert!(
+            stderr.contains("immutable-source-files/agents/agent-a/note.md"),
+            "the log line must carry the deposit path: {stderr:?}"
+        );
+    }
+
+    /// Child-only env latch for the m6 re-exec harness.
+    const T3_1B_M6_CHILD_ENV: &str = "T3_1B_M6_OOV_CHILD";
+
     /// §6.3(c): a proposal whose target names a CONFIGURED hub id (or carries
     /// area) yet is not in the candidate set is REPORTED (still uncommitted);
     /// a plain unknown target stays on the legacy silent drop.

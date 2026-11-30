@@ -1078,6 +1078,36 @@ mod tests {
         assert_eq!(st_ids(&roomy), vec!["rule-old", "lesson-old", "untyped-new"]);
     }
 
+    /// Spec test-plan 16 (deposit-kind-guidance :208): a typed fact enters
+    /// the brief at its `kind_tier` slot — `rule`/`trap` at tier 0,
+    /// `decision` at 1, `lesson` at 2, untyped last — with the statement's
+    /// `kind` carried through. Roomy budget: full order, no budget cutting.
+    #[test]
+    fn typed_facts_enter_the_brief_at_their_kind_tier_slot() {
+        let conn = base();
+        fact(&conn, "rule", "hub", Some("rule"), 30, None);
+        fact(&conn, "trap", "hub", Some("trap"), 29, None);
+        fact(&conn, "decision", "hub", Some("decision"), 28, None);
+        fact(&conn, "lesson", "hub", Some("lesson"), 27, None);
+        fact(&conn, "untyped", "hub", None, 26, None);
+        let b = brief(&conn, &scope(&["hub"], &[]), 2200);
+        assert_eq!(
+            st_ids(&b),
+            vec!["rule", "trap", "decision", "lesson", "untyped"],
+            "kind_tier slots: rule/trap tier 0 (newest first), decision 1, lesson 2, untyped last"
+        );
+        let kinds: Vec<Option<&str>> = b
+            .statements
+            .iter()
+            .map(|s| s.get("kind").and_then(|k| k.as_str()))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![Some("rule"), Some("trap"), Some("decision"), Some("lesson"), None],
+            "each statement carries its kind; the untyped statement carries none"
+        );
+    }
+
     #[test]
     fn statement_fields_present() {
         let conn = base();

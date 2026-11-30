@@ -51,6 +51,19 @@ Optional domain guidance for the Librarian's extraction prompts
   `is_doc_clean` synthesis watermark — editing guidance never marks a clean
   document dirty.
 
+### Caution: fixed guidance trades recall for precision
+
+The benchmark gate measured this directly (Run 6, recorded in the spec's
+Errata — `specs/2026-11-28-deposit-kind-guidance/`, Benchmark gate, owner Q6
+ruling): with one fixed guidance string committed beside the fixtures (arm
+(c)), keep-recall fell to **30 of 40** against **40 of 40** for both ungated
+arms — a 25% keep-recall cost — while restated leave-out content fell to
+**11 of 40**. Fixed guidance is a precision-for-recall trade: it helps the
+Librarian leave out what a better record holds, but it will also suppress
+some facts an agent needs. Measure against your own corpus before
+committing fixed guidance, and favor the leave-out rule alone (always on)
+unless you have measured evidence that guidance helps.
+
 ### Pair guidance with `chunks-only` folders
 
 Guidance is most useful when the Librarian is not asked to extract from code
