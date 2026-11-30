@@ -1,3 +1,18 @@
+## [3.23.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.22.0...v3.23.0) (2026-11-30)
+
+### Features
+
+* **doctor:** uncalibrated wisdom-floor warning with scheme-suffixed key (task 2) ([2574bcd](https://github.com/equationalapplications/curated-thoughts/commit/2574bcddab1edbfba2fe80c5f6f886cf951aaf65))
+* **tools:** ct status wisdom_floor state in text + JSON (task 3) ([964a68a](https://github.com/equationalapplications/curated-thoughts/commit/964a68a335f04ba623ea7b6e523c01258c1ac7ab))
+* **wisdom-match:** shared wisdom floor-state helper for doctor + status (task 1) ([efdb928](https://github.com/equationalapplications/curated-thoughts/commit/efdb928569723602800f7eafce2bf418353d4078))
+
+### Bug Fixes
+
+* T3 delta folds — honest raw-fallback pin comment + Task 6 mutation-pin obligation, doctor silent-skip warning on unopenable brain.db, spec status flip to Implemented (code tasks 1-5) ([882c2c9](https://github.com/equationalapplications/curated-thoughts/commit/882c2c93e73fa8bd7c5bfbb0a57dd18de8d4e297))
+* T4 Fable folds — Errata E6 durable Task 6 home + E7 OD-4 owner question, doctor stub passthrough (E4), distinct brain.db text, m5/m6/m8 tests ([779383e](https://github.com/equationalapplications/curated-thoughts/commit/779383e4080a79be3e7b8de83c7effdc5b90edf3))
+* tasks 1-3 T1.5 delta folds (SchemeUnreadable fail-closed arm, distinct doctor text, coverage tests) ([5263f25](https://github.com/equationalapplications/curated-thoughts/commit/5263f25d9fdc20a2644f5da780984be41595d5d9))
+* tasks 1-3 T1.5 r1 review folds (fail-closed floor-state arm, doctor db-open scope, status malformed-config degrade) ([cac60ba](https://github.com/equationalapplications/curated-thoughts/commit/cac60bac086c674beef57f3f6f9f2627bcd1e449))
+
 ## [3.22.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.21.1...v3.22.0) (2026-11-29)
 
 ### Features
