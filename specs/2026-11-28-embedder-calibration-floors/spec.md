@@ -60,7 +60,7 @@ read-scheme raw key) — the state the shared helper reports is E2's
 `Uncalibrated { gate_key }`, and it stays Uncalibrated until the raw row lands.
 The DOCTOR warning is the surface that names the key (§8.2); `ct status` reports
 only the `uncalibrated` label in its text row and `wisdom_floor` JSON field
-(§8.4), and the raw row in §12's floor table is the documented operator
+(§8.4), and the raw row in §3's floor-keys table is the documented operator
 reference for the key itself. `local:nomic-embed-code:instr1` becomes the
 operative key only after `activate_instr1` flips the read scheme; the guarantee
 tension once the raw row lands is E7.
@@ -660,5 +660,6 @@ existing flip-check deferral is unchanged.
 warning name the key — only the doctor does (`doctor/mod.rs:183` prints
 `{gate_key}`; `ct.rs:1205/1224` emit only the label). ADOPTED: the §1 sentence
 now attributes key-naming to the doctor warning alone, states `ct status`
-reports only the `uncalibrated` label, and points operators to §12's floor
-table for the key itself.
+reports only the `uncalibrated` label, and points operators to §3's floor-keys
+table for the key itself. (Cross-reference initially mis-stated as §12 —
+corrected to §3 in this same errata item per the re-review.)
