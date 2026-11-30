@@ -161,6 +161,13 @@ struct HttpLlmCompleter {
 /// Historical default; overridable via `generation.timeout_secs` in brain config.
 const DEFAULT_LLM_TIMEOUT_SECS: u64 = 600;
 
+/// Brain-guidance section framing (Task 6 §C): the exact bytes
+/// `build_system_prompt` wraps guidance in. ONE owner — the leave-out
+/// arm-(c) test harness injects through the same consts, so a production
+/// format change cannot silently desynchronize it.
+pub(crate) const GUIDANCE_SECTION_OPEN: &str = "\n\n--- Brain guidance ---\n";
+pub(crate) const GUIDANCE_SECTION_CLOSE: &str = "\n--- End brain guidance ---";
+
 impl LlmCompleter for HttpLlmCompleter {
     fn complete(&self, system: &str, user: &str) -> Result<String> {
         let client = reqwest::blocking::Client::builder()
@@ -816,8 +823,10 @@ fn build_system_prompt(
         && guidance.is_some_and(|g| !g.trim().is_empty())
     {
         prompt.push_str(&format!(
-            "\n\n--- Brain guidance ---\n{}\n--- End brain guidance ---",
-            guidance.unwrap_or_default()
+            "{}{}{}",
+            GUIDANCE_SECTION_OPEN,
+            guidance.unwrap_or_default(),
+            GUIDANCE_SECTION_CLOSE
         ));
     }
     prompt
@@ -5503,6 +5512,7 @@ mod tests {
         // glob imports do not chain through non-pub `use` bindings.
         use super::super::{
             build_llm_completer, run_synthesis_with_completer, LlmCompleter, SynthesisMode,
+            GUIDANCE_SECTION_OPEN,
         };
         use super::{open_in_memory, rule_suffix, seed_doc_and_chunk, watermark_of, RULE_LINE};
         use crate::librarian::{is_doc_clean, ChunkRow};
@@ -5617,7 +5627,7 @@ mod tests {
         }
 
         fn strip_guidance_section(system: &str) -> &str {
-            match system.find("\n\n--- Brain guidance ---") {
+            match system.find(GUIDANCE_SECTION_OPEN) {
                 Some(i) => &system[..i],
                 None => system,
             }
@@ -5641,9 +5651,10 @@ mod tests {
                     }
                     Arm::NewRules => strip_guidance_section(system).to_string(),
                     Arm::NewRulesGuidance => format!(
-                        "{}\n\n--- Brain guidance ---\n{}\n--- End brain guidance ---",
+                        "{}{}{}",
                         strip_guidance_section(system),
-                        ARM_C_GUIDANCE
+                        ARM_C_GUIDANCE,
+                        super::super::GUIDANCE_SECTION_CLOSE
                     ),
                 };
                 self.inner.complete(&system, user)
@@ -5727,15 +5738,47 @@ mod tests {
         }
 
         fn median_of_three(v: &[usize]) -> usize {
+            assert_eq!(v.len(), 3, "median_of_three is defined for exactly 3 runs");
             let mut v = v.to_vec();
             v.sort_unstable();
             v[1]
         }
 
+        /// Call-counting wrapper around the inner completer: the second
+        /// ingest pass must issue ZERO synthesis calls — the watermark skip,
+        /// not identifier reuse, is the mechanism under test.
+        struct CountingCompleter<'a> {
+            inner: &'a dyn LlmCompleter,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+
+        impl LlmCompleter for CountingCompleter<'_> {
+            fn complete(&self, system: &str, user: &str) -> Result<String> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.inner.complete(system, user)
+            }
+        }
+
+        /// Deterministic stub completer: every call would return a valid,
+        /// empty proposal batch — but the counter must prove pass two never
+        /// reaches it. Works without `CT_LIVE_LLM` (no provider touched).
+        struct EmptyProposalCompleter;
+
+        impl LlmCompleter for EmptyProposalCompleter {
+            fn complete(&self, _system: &str, _user: &str) -> Result<String> {
+                Ok(serde_json::json!({ "proposals": [] }).to_string())
+            }
+        }
+
         /// Test-plan row 13: the second full ingest of all 80 files adds zero
         /// rows BECAUSE the watermark skip holds (`is_doc_clean`), not because
-        /// identifiers repeat. Fact IDs are random, so a forced re-run would
-        /// create new rows — the skip is the only mechanism under test.
+        /// identifiers repeat. The second pass REALLY ingests — every fixture
+        /// goes through `run_one` again (the same entry point as the first
+        /// pass, force OFF), with the inner completer wrapped in a call
+        /// counter. If synthesis ignored the watermark, or `run_one` stamped
+        /// a hash that `is_doc_clean` would reject, the completer would be
+        /// reached and the counter assert fires. Deterministic: runs in the
+        /// normal suite with the stub completer, never a provider.
         fn duplicate_watermark_check(
             inner: &dyn LlmCompleter,
             keeps: &[Fixture],
@@ -5757,6 +5800,10 @@ mod tests {
                     r.get(0)
                 })
                 .unwrap();
+            let counter = CountingCompleter {
+                inner,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            };
             for (f, doc_id) in keeps.iter().chain(leaves.iter()).zip(&doc_ids) {
                 let (synth_hash, synth_model) = watermark_of(&conn, *doc_id);
                 assert!(
@@ -5769,9 +5816,22 @@ mod tests {
                     "watermark skip must hold for {} after the first ingest",
                     f.name
                 );
-                // The skip is HONORED: no synthesis call is issued for a clean
-                // document, so this loop adds nothing by construction.
+                // The REAL second ingest: same entry point, force OFF. Zero
+                // rows must be added AND the model seam must see zero calls.
+                // seed_doc_and_chunk re-inserts the fixture chunk, so the
+                // prior pass's chunk row is cleared first — the watermark
+                // skip fires before any chunk is read, so this plumbing
+                // cannot influence the mechanism under test.
+                conn.execute("DELETE FROM chunks WHERE doc_id = ?1", [doc_id])
+                    .unwrap();
+                let _ = run_one(&mut conn, f, &counter, watermark_model);
             }
+            assert_eq!(
+                counter.calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "second ingest must issue zero synthesis calls (watermark skip, \
+                 not ID reuse, prevents the work)"
+            );
             let count_after_second: i64 = conn
                 .query_row("SELECT COUNT(*) FROM curated_proposal_items", [], |r| {
                     r.get(0)
@@ -5954,6 +6014,18 @@ mod tests {
                 &["the dedupe gate prevents a second row".to_string()],
                 &phrases
             ));
+        }
+
+        /// Test-plan row 13 in the NORMAL suite (no gate env, no provider):
+        /// the duplicate check runs with the deterministic stub completer,
+        /// so a watermark-skip regression fails here and not only in the
+        /// paid live gate.
+        #[test]
+        fn leave_out_second_ingest_watermark_skip_is_real() {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/leave_out");
+            let (keeps, leaves) = load_fixtures(&dir);
+            let stub = EmptyProposalCompleter;
+            duplicate_watermark_check(&stub, &keeps, &leaves, "test-model");
         }
     }
 }
