@@ -442,7 +442,7 @@ pub fn ontology_set_run(
              gate entirely) — nothing was written"
         );
     }
-    let dir_key = dir.map(validated_folder_key).transpose()?;
+    let dir_key = dir.map(|d| validated_folder_key(d, "--dir")).transpose()?;
 
     let paths = retrieval::resolve_brain_paths();
     if !paths.db_path.exists() {
@@ -560,20 +560,32 @@ fn mode_str(mode: tauri_app_lib::config::OntologyMode) -> String {
     }
 }
 
-/// Validate and normalize a `--dir` prefix into the `folder_ontology` key
-/// that will be written. An absolute path or an unmatchable key (empty,
-/// leading `./`, `.`/`..` segments) would be written INERT — the resolver
-/// skips it, so the folder the user meant to mark stays gated (the D8
-/// harm) while the command reports success.
-fn validated_folder_key(prefix: &str) -> Result<String> {
+/// Validate and normalize a `--dir`/`--tier` prefix into a folder-map key.
+/// An absolute path or an unmatchable key (empty, leading `./`, `.`/`..`
+/// segments) would be written INERT — the resolver skips it, so the folder
+/// the user meant to mark stays gated (the D8 harm) while the command
+/// reports success. `flag` is the flag the caller actually used (`--dir`
+/// for guidance/ontology prefixes, `--tier` for tiers) so the refusal names
+/// it (fold T3-1a m5). Glob metacharacters (`*`, `?`, `[`) are refused
+/// (fold T3-1a M2): prefixes match LITERALLY (deepest prefix wins), so a
+/// glob can never match anything — writing one would silently gate nothing.
+fn validated_folder_key(prefix: &str, flag: &str) -> Result<String> {
     use tauri_app_lib::config::{key_is_matchable, normalize_key};
+    if prefix.chars().any(|c| matches!(c, '*' | '?' | '[')) {
+        bail!(
+            "{flag} {prefix:?} contains a glob character (`*`, `?` or `[`) — \
+             folder prefixes match literally (deepest prefix wins), so a glob \
+             never matches anything; pass the plain prefix (e.g. `src`) — \
+             nothing was written"
+        );
+    }
     let looks_absolute = std::path::Path::new(prefix).is_absolute()
         || prefix.starts_with('/')
         || prefix.starts_with('\\')
         || prefix.as_bytes().get(1) == Some(&b':');
     if looks_absolute || !key_is_matchable(prefix) {
         bail!(
-            "--dir {prefix:?} is not a vault-relative folder prefix (e.g. `ops` or \
+            "{flag} {prefix:?} is not a vault-relative folder prefix (e.g. `ops` or \
              `notes/work`; no leading `/`, `./`, `.` or `..` segments) — nothing was written"
         );
     }
@@ -668,8 +680,11 @@ pub struct LibrarianSetArgs<'a> {
 /// `ct librarian set` body (spec §D, test-plan 11). One command sets
 /// Librarian guidance (`--guidance`/`--guidance-file`, optionally scoped to
 /// a folder with `--dir`), clears it (`--clear`), writes `folder_tiers`
-/// (`--tier`, repeatable) and routes `--schema` through the SAME code path
-/// as [`ontology_set_run`] so two writers cannot drift.
+/// (`--tier`, repeatable) and selects the ontology schema (`--schema`,
+/// spec §D fold T3-1a M3: writes top-level `ontology.schema` — the same
+/// target the Desktop `set_ontology_selection` writer uses — under the
+/// SAME one-writer discipline as [`ontology_set_run`], so two writers
+/// cannot drift).
 ///
 /// MUST rules (spec §D): every value is validated BEFORE the first write;
 /// any refusal leaves config.json byte-unchanged; a degraded or tied config
@@ -709,10 +724,15 @@ pub fn librarian_set_run(
     }
     let schema = match schema {
         None => None,
-        Some(s @ ("off" | "strict")) => Some(s.to_string()),
-        Some(other) => bail!("--schema must be `off` or `strict`, got {other:?}"),
+        Some(
+            s @ ("schema-org" | "schema-software-org" | "emergent" | "off"),
+        ) => Some(s.to_string()),
+        Some(other) => bail!(
+            "--schema must be `schema-org`, `schema-software-org`, `emergent` or \
+             `off`, got {other:?}"
+        ),
     };
-    let dir_key = dir.map(validated_folder_key).transpose()?;
+    let dir_key = dir.map(|d| validated_folder_key(d, "--dir")).transpose()?;
     let mut tier_pairs: Vec<(String, IngestTier)> = Vec::new();
     for spec in tiers {
         let Some((prefix, value)) = spec.rsplit_once('=') else {
@@ -726,7 +746,7 @@ pub fn librarian_set_run(
                 "--tier value must be `full`, `chunks-only` or `none`, got {other:?}"
             ),
         };
-        let key = validated_folder_key(prefix)?;
+        let key = validated_folder_key(prefix, "--tier")?;
         if tier_pairs
             .iter()
             .any(|(existing, _)| normalize_key(existing) == normalize_key(&key))
@@ -805,6 +825,29 @@ pub fn librarian_set_run(
              `ct librarian set` (r3-M3 / ontology_degraded_or_tied)"
         );
         return Ok(1);
+    }
+
+    // Degraded-INGEST refusal (fold T3-1a M1): the lenient loader parks the
+    // on-disk `ingest` value in `raw_ingest` when it had to drop malformed
+    // keys (e.g. `librarian_guidance: {"default": 7}`), and
+    // `BrainConfig::write` then leaves the WHOLE on-disk ingest block
+    // untouched (config/mod.rs `raw_ingest` guard). Writing through that
+    // config would print `wrote:`/`config_written: true` while the ingest
+    // keys this command targets were never persisted — refuse and name the
+    // fact instead. Checked on the LENIENT load (the strict `load` below
+    // errors out on the same malformed value before a typed config exists).
+    if paths.config_path.exists() {
+        let lenient = tauri_app_lib::config::BrainConfig::load_lenient(&paths)
+            .map_err(|e| anyhow::anyhow!("load brain config {}: {e}", paths.config_path.display()))?;
+        if lenient.config.raw_ingest.is_some() {
+            eprintln!(
+                "refusing: the ingest block loaded DEGRADED (malformed keys were \
+                 dropped and the on-disk block is preserved verbatim) — a write \
+                 here would skip the whole ingest block while reporting success; \
+                 fix or remove the malformed keys by hand first, then rerun"
+            );
+            return Ok(1);
+        }
     }
 
     // Load with `BrainConfig::load` (not `load_lenient`) for the same
@@ -940,27 +983,63 @@ pub fn librarian_set_run(
                 println!("plan: tier {k} = {t:?}");
             }
             if let Some(s) = &schema {
-                println!("plan: schema {s} (via ct ontology set's code path)");
+                println!(
+                    "plan: schema {s} — writes top-level ontology.schema (enters \
+                     the ontology drift watermark; spec §D)"
+                );
             }
             println!("plan only — pass --yes to write");
         }
         return Ok(0);
     }
 
-    // `--schema` routes through the SAME code path as `ct ontology set`
-    // (spec §D: two writers cannot drift): the shared in-memory
-    // [`apply_config_mode`] mutation, folded into THIS command's single
-    // `BrainConfig::write` below (M-2 fold). No second write, no reload —
-    // and no `ontology_set_run` stdout on this command's `--json` surface
-    // (M-1 fold: stdout carries ONLY the JSON object when `--json` is set).
-    // Its validation (schema value, degraded/tied refusal) already ran above.
+    // `--schema` implements spec §D (fold T3-1a M3): it selects the
+    // ontology schema and writes TOP-LEVEL `ontology.schema` — the same
+    // target `set_ontology_selection` (Desktop settings) writes via
+    // `BrainConfig::replace_ontology`, and the input the rung-3 resolver +
+    // `ontology_config_watermark_hash` read LIVE when `ontology_default` is
+    // absent (spec §D: the write enters the watermark and fires a drift
+    // report; docs must say so). The DEFECT this replaces routed the
+    // selection into `ingest.ontology_default` via `apply_config_mode`,
+    // which Q5 never approved. The shared surface with `ontology_set_run`
+    // is the one-writer discipline: same refuse predicates above, same
+    // `validated_folder_key`, same single `BrainConfig::load` → mutate →
+    // ONE `BrainConfig::write` — no second writer path (M-2 fold; stdout
+    // carries ONLY the JSON object when `--json` is set, M-1 fold).
+    //
+    // In-memory mirror of `replace_ontology`'s degrade-clearing steps
+    // (clear `raw_ontology`, purge a parked `preserved_keys["ontology"]`)
+    // so an unparseable on-disk ontology block is REPLACED by the
+    // deliberate change instead of preserved over it by the write guard.
+    // `schema` was validated to the four real `OntologySelection` values
+    // above; NO-manifest-rows warning fires like `ontology_set_run`.
+    let mut schema_warning: Option<String> = None;
     if let Some(selection) = &schema {
-        let mode = match selection.as_str() {
-            "off" => tauri_app_lib::config::OntologyMode::Off,
-            "strict" => tauri_app_lib::config::OntologyMode::Strict,
-            other => unreachable!("--schema validated to off|strict above: {other}"),
+        use tauri_app_lib::ontology_config::{OntologyConfigBlock, OntologySelection};
+        let parsed: OntologySelection = serde_json::from_value(serde_json::json!(selection))
+            .unwrap_or_else(|e| unreachable!("--schema validated above: {e}"));
+        let brain = crate::write::resolve()?;
+        let conn = crate::write::open_rw(&brain)?;
+        // Same migration-free-open caveat as ontology_set_run: a one-shot
+        // CLI entry point may be the first thing to open a bumped schema.
+        tauri_app_lib::db::connection::migrate_open_db(&conn, brain.paths.db_path.parent())?;
+        if tauri_app_lib::db::ontology_set::manifest_row_count(&conn)? == 0 {
+            let warning = "this brain has NO manifest rows — the gate SKIPs until \
+                 the wiki engine seeds `tier_fact` (open the app once; CT cannot \
+                 create it, §1.6); the write below is recorded but gates nothing yet"
+                .to_string();
+            eprintln!("warning: {warning}");
+            schema_warning = Some(warning);
+        }
+        cfg.raw_ontology = None;
+        if let Some(pk) = cfg.preserved_keys.as_mut() {
+            if let Some(map) = pk.as_object_mut() {
+                map.remove("ontology");
+            }
+        }
+        cfg.ontology = OntologyConfigBlock {
+            schema: Some(parsed),
         };
-        apply_config_mode(&mut cfg, None, mode);
     }
 
     // Apply guidance/tier edits and write ONCE via BrainConfig::write.
@@ -1011,6 +1090,7 @@ pub fn librarian_set_run(
                     .map(|(k, t)| (k.clone(), serde_json::to_value(t).unwrap()))
                     .collect::<serde_json::Map<String, serde_json::Value>>(),
                 "schema": schema,
+                "warning": schema_warning,
             }))?
         );
     } else {
@@ -1027,8 +1107,11 @@ pub fn librarian_set_run(
         for (k, t) in &tier_pairs {
             println!("wrote: tier {k} = {t:?}");
         }
-        if schema.is_some() {
-            println!("wrote: schema (via ct ontology set's code path)");
+        if let Some(s) = &schema {
+            println!(
+                "wrote: schema {s} — top-level ontology.schema (enters the \
+                 ontology drift watermark; spec §D)"
+            );
         }
     }
     Ok(0)

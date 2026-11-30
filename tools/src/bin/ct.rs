@@ -366,10 +366,12 @@ enum LibrarianCmd {
         /// `folder_ontology`.
         #[arg(long = "tier", value_name = "PREFIX=TIER", action = clap::ArgAction::Append)]
         tiers: Vec<String>,
-        /// Ontology schema selection (`off`|`strict`). Routes through the
-        /// SAME code path as `ct ontology set` — one writer, no drift.
-        /// Note: this write DOES enter `ontology_config_watermark_hash`
-        /// when `ontology_default` is absent and fires a drift report.
+        /// Ontology schema selection (`schema-org`|`schema-software-org`|
+        /// `emergent`|`off`). Writes top-level `ontology.schema` — the same
+        /// target the Desktop settings writer uses, one writer discipline
+        /// shared with `ct ontology set`. Note: this write DOES enter
+        /// `ontology_config_watermark_hash` when `ontology_default` is
+        /// absent and fires a drift report on the next pass.
         #[arg(long)]
         schema: Option<String>,
         /// Print the resulting settings: length, source and a hash per

@@ -12,7 +12,7 @@ documents for search without fact extraction, `none` skips the folder. The
 **deepest matching prefix wins**. Example:
 
 ```json
-"ingest": { "folder_tiers": { "src/**": "chunks-only" } }
+"ingest": { "folder_tiers": { "src": "chunks-only" } }
 ```
 
 ## `ingest.librarian_guidance`
@@ -59,9 +59,13 @@ guidance — the guidance then tells the Librarian what to leave out of
 narrative folders, while the raw record stays searchable as chunks:
 
 ```bash
-ct librarian set --tier 'src/**=chunks-only' \
+ct librarian set --tier 'src=chunks-only' \
   --guidance 'The code and the specs are the record.' --yes
 ```
+
+Prefixes match **literally** (deepest prefix wins) — no globs. `ct librarian
+set` refuses any prefix containing `*`, `?` or `[`: a glob can never match
+anything.
 
 ### `attribution_kind:` is NOT deposit `kind:`
 
@@ -88,11 +92,16 @@ guidance. Diagnostics carry length and source only — never the text.
 
 ## `ct librarian set --schema` and the drift report
 
-`ct librarian set --schema <off|strict>` writes `ingest.ontology.schema`
-(routing through the same code path as `ct ontology set`, so there is one
-writer and no drift). Unlike guidance, this write **does** enter
-`ontology_config_watermark_hash` when `ontology_default` is absent, and it
-**fires a drift report** on the next pass.
+`ct librarian set --schema <schema-org|schema-software-org|emergent|off>`
+writes the TOP-LEVEL `ontology.schema` key (`"ontology": { "schema": ... }`)
+— the same value the Desktop settings writer sets — under the same
+validate-before-write / one-write discipline as `ct ontology set` (one
+writer shape, no drift). Unlike guidance, this write **does** enter
+`ontology_config_watermark_hash` when `ingest.ontology_default` is absent
+(the resolver then reads `ontology.schema` live), and it **fires a drift
+report** on the next pass. On a brain with no manifest rows yet it prints
+the NO-manifest-rows warning: the write is recorded but gates nothing
+until the wiki engine seeds `tier_fact`.
 
 ## Further keys
 

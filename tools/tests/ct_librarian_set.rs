@@ -5,8 +5,14 @@
 //!   scopes either text form to a per-folder entry (Q5 addendum).
 //! - `--clear` (+ optional `--dir`): remove brain-wide / per-folder guidance.
 //! - `--tier <prefix>=<tier>`: repeatable; writes `ingest.folder_tiers`.
-//! - `--schema <off|strict>`: routes through the SAME code path as
-//!   `ontology_set_run` (no second writer).
+//!   Prefixes are literal (no globs; `*`/`?`/`[` refused, fold T3-1a M2)
+//!   and the error names the flag used (m5).
+//! - `--schema <selection>`: writes TOP-LEVEL `ontology.schema`; enters the
+//!   ontology drift watermark when `ontology_default` is absent (fold
+//!   T3-1a M3 / spec §D).
+//! - A config whose ingest block loaded degraded (`raw_ingest` marker)
+//!   refuses — `BrainConfig::write` would skip the whole ingest block
+//!   (fold T3-1a M1).
 //! - `--json`: prints length, source and a hash per guidance entry — NEVER
 //!   the text. Diagnostics never echo guidance text.
 //! - `--yes` confirms the write; without it only a plan is printed.
@@ -372,12 +378,26 @@ fn without_yes_prints_plan_and_writes_nothing() {
     });
 }
 
-/// `--schema <off|strict>` routes through `ontology_set_run`'s code path:
-/// the write lands in `ingest.ontology_default` (NOT a manifest row).
+/// `--schema <selection>` implements spec §D (fold T3-1a M3): it writes the
+/// TOP-LEVEL `ontology.schema` (NOT `ingest.ontology_default`), is a config
+/// write (no manifest row), prints the NO-manifest-rows warning, changes
+/// `ontology_config_watermark_hash` when `ontology_default` is absent, and
+/// a stale watermark makes the next `ct heal` fire the drift report.
 #[test]
-fn schema_routes_through_ontology_set_run() {
+fn schema_writes_ontology_schema_watermark_and_drift() {
     with_brain(|dir| {
-        let out = run_ct(dir, &["librarian", "set", "--schema", "strict", "--yes"]);
+        let db = dir.join("brain.db").to_str().unwrap().to_string();
+        let watermark = || {
+            let policy = tauri_app_lib::config::ingest_policy_for_db(Some(db.as_str()));
+            tauri_app_lib::config::ontology_config_watermark_hash(
+                &policy.tiers,
+                policy.ontology_selection,
+                policy.ontology_unparseable,
+            )
+        };
+        let before_hash = watermark();
+
+        let out = run_ct(dir, &["librarian", "set", "--schema", "emergent", "--yes"]);
         assert_eq!(
             out.status.code(),
             Some(0),
@@ -385,7 +405,17 @@ fn schema_routes_through_ontology_set_run() {
             String::from_utf8_lossy(&out.stderr)
         );
         let cfg = cfg_json(dir);
-        assert_eq!(cfg["ingest"]["ontology_default"], "strict", "{cfg}");
+        assert_eq!(cfg["ontology"]["schema"], "emergent", "{cfg}");
+        assert!(
+            cfg["ingest"].get("ontology_default").is_none()
+                || cfg["ingest"]["ontology_default"].is_null(),
+            "the defect wrote ingest.ontology_default — must stay absent: {cfg}"
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("NO manifest rows"),
+            "NO-manifest-rows warning must fire like ontology_set_run: {err}"
+        );
         let rows: i64 = rusqlite::Connection::open(dir.join("brain.db"))
             .unwrap()
             .query_row("SELECT COUNT(*) FROM llm_wiki_entity_manifests", [], |r| {
@@ -394,20 +424,86 @@ fn schema_routes_through_ontology_set_run() {
             .unwrap();
         assert_eq!(rows, 0, "--schema is a config write, not a manifest row");
 
-        let out = run_ct(dir, &["librarian", "set", "--schema", "bogus", "--yes"]);
-        assert_ne!(out.status.code(), Some(0), "invalid schema must refuse");
+        let after_hash = watermark();
+        assert_ne!(
+            before_hash, after_hash,
+            "ontology.schema must enter the watermark when ontology_default is absent"
+        );
+
+        // Drift report fires on the next pass: stamp the pre-change hash as
+        // the recorded watermark, then run `ct heal` (report arm).
+        {
+            let conn = rusqlite::Connection::open(dir.join("brain.db")).unwrap();
+            conn.execute(
+                "INSERT INTO llm_wiki_meta (key, value) VALUES \
+                 ('ontology_config_watermark', ?1)",
+                [r#"{"hash":"deadbeef","stamped_at":7}"#],
+            )
+            .unwrap();
+        }
+        let out = run_ct(dir, &["heal"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("ontology drift"),
+            "a changed ontology.schema must fire the drift report on the next pass: {err}"
+        );
     });
 }
 
+/// Every real `OntologySelection` value round-trips into top-level
+/// `ontology.schema` (serde kebab-case names).
+#[test]
+fn schema_accepts_every_real_selection() {
+    for (arg, on_disk) in [
+        ("schema-org", "schema-org"),
+        ("schema-software-org", "schema-software-org"),
+        ("emergent", "emergent"),
+        ("off", "off"),
+    ] {
+        with_brain(|dir| {
+            let out = run_ct(dir, &["librarian", "set", "--schema", arg, "--yes"]);
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{arg}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let cfg = cfg_json(dir);
+            assert_eq!(cfg["ontology"]["schema"], on_disk, "{cfg}");
+        });
+    }
+}
+
+/// Invalid selections refuse BEFORE any write, byte-unchanged — including
+/// the old defect's `off|strict` vocabulary, which Q5 never approved for
+/// `--schema` (`strict` is an `OntologyMode`, not an `OntologySelection`).
+#[test]
+fn schema_invalid_selections_refuse_byte_unchanged() {
+    for bad in ["bogus", "strict", "software-org", "Schema-Org"] {
+        with_brain(|dir| {
+            let before = config_bytes(dir);
+            let out = run_ct(dir, &["librarian", "set", "--schema", bad, "--yes"]);
+            assert_ne!(out.status.code(), Some(0), "{bad} must refuse");
+            assert_eq!(
+                config_bytes(dir),
+                before,
+                "invalid selection {bad} must leave config byte-unchanged"
+            );
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("schema-org"), "{bad}: {err}");
+        });
+    }
+}
+
 /// M-1 fold: `--schema` + `--json` + `--yes` prints ONLY the JSON object on
-/// stdout — no human text from the ontology-set path may precede it (the
-/// whole trimmed stdout must parse as one object).
+/// stdout — no human text from the schema path may precede it (the whole
+/// trimmed stdout must parse as one object).
 #[test]
 fn schema_with_json_prints_only_the_object() {
     with_brain(|dir| {
         let out = run_ct(
             dir,
-            &["librarian", "set", "--schema", "strict", "--json", "--yes"],
+            &["librarian", "set", "--schema", "emergent", "--json", "--yes"],
         );
         assert_eq!(
             out.status.code(),
@@ -419,9 +515,9 @@ fn schema_with_json_prints_only_the_object() {
         let v: serde_json::Value =
             serde_json::from_str(&stdout).expect("stdout must be exactly one JSON object");
         assert_eq!(v["config_written"], true, "{v}");
-        assert_eq!(v["schema"], "strict", "{v}");
+        assert_eq!(v["schema"], "emergent", "{v}");
         let cfg = cfg_json(dir);
-        assert_eq!(cfg["ingest"]["ontology_default"], "strict", "{cfg}");
+        assert_eq!(cfg["ontology"]["schema"], "emergent", "{cfg}");
     });
 }
 
@@ -544,5 +640,125 @@ fn new_default_assembled_cap_refuses_against_existing_folders() {
             before,
             "refusal must leave config.json byte-unchanged"
         );
+    });
+}
+
+/// Fold T3-1a M1: an ingest block that loaded DEGRADED (here: a malformed
+/// `librarian_guidance` value, `"default": 7` — the lenient loader drops it
+/// and parks `raw_ingest`) must refuse with exit 1, a message naming the
+/// degraded ingest block, byte-unchanged config, empty stdout. Without the
+/// refusal, `BrainConfig::write` would skip the whole ingest block while
+/// the command printed `config_written: true`.
+#[test]
+fn degraded_ingest_block_refuses_loudly() {
+    with_brain(|dir| {
+        std::fs::write(
+            dir.join("config.json"),
+            br#"{"vault_path":"/v","ingest":{"librarian_guidance":{"default":7}}}"#,
+        )
+        .unwrap();
+        let before = config_bytes(dir);
+        let out = run_ct(
+            dir,
+            &["librarian", "set", "--guidance", "some text", "--yes"],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "degraded ingest block must refuse with exit 1: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("ingest block loaded DEGRADED"), "{err}");
+        assert!(err.contains("by hand"), "{err}");
+        assert_eq!(
+            config_bytes(dir),
+            before,
+            "refusal must leave config.json byte-unchanged"
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
+    });
+}
+
+/// Fold T3-1a M2: glob metacharacters in folder prefixes never match
+/// anything (prefix matching is literal) — each of `*`, `?`, `[` must be
+/// refused with a clear message, config byte-unchanged, on BOTH the `--tier`
+/// and `--dir` paths.
+#[test]
+fn glob_characters_in_prefixes_refused() {
+    for (flag, prefix) in [
+        ("--tier", "src/*"),
+        ("--tier", "src?"),
+        ("--tier", "src[0-9]"),
+        ("--dir", "notes/*"),
+        ("--dir", "a?"),
+        ("--dir", "a[b"),
+    ] {
+        with_brain(|dir| {
+            let before = config_bytes(dir);
+            let out = match flag {
+                "--tier" => {
+                    let spec = format!("{prefix}=chunks-only");
+                    run_ct(dir, &["librarian", "set", "--tier", &spec, "--yes"])
+                }
+                _ => run_ct(
+                    dir,
+                    &["librarian", "set", "--guidance", "text", "--dir", prefix, "--yes"],
+                ),
+            };
+            assert_ne!(
+                out.status.code(),
+                Some(0),
+                "{flag} {prefix} (glob) must refuse: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("glob character"), "{flag} {prefix}: {err}");
+            assert_eq!(
+                config_bytes(dir),
+                before,
+                "{flag} {prefix}: refusal must leave config.json byte-unchanged"
+            );
+        });
+    }
+    // The plain prefix the glob example used to recommend works.
+    with_brain(|dir| {
+        let out = run_ct(
+            dir,
+            &["librarian", "set", "--tier", "src=chunks-only", "--yes"],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(cfg_json(dir)["ingest"]["folder_tiers"]["src"], "chunks-only");
+    });
+}
+
+/// Fold T3-1a m5: the "not a vault-relative folder prefix" refusal names the
+/// flag the caller actually used — `--tier` on the tier path (and `--dir`
+/// on the guidance path).
+#[test]
+fn prefix_refusal_names_the_flag_used() {
+    with_brain(|dir| {
+        let out = run_ct(dir, &["librarian", "set", "--tier", "/abs/ops=full", "--yes"]);
+        assert_ne!(out.status.code(), Some(0));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("--tier"), "must name --tier: {err}");
+        assert!(
+            !err.contains("--dir /\"/abs/ops\""),
+            "must not misname the flag: {err}"
+        );
+
+        let out = run_ct(
+            dir,
+            &["librarian", "set", "--guidance", "text", "--dir", "/abs/ops", "--yes"],
+        );
+        assert_ne!(out.status.code(), Some(0));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("--dir"), "must name --dir: {err}");
     });
 }
