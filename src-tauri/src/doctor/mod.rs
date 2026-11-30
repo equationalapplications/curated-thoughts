@@ -146,5 +146,38 @@ pub fn run_doctor_to(out: &mut dyn Write) -> Result<u32> {
         }
     }
 
+    // Wisdom floor check (spec §8.1–§8.3): warn when the active embed model
+    // has no calibrated floor for the brain's current read scheme. Only
+    // reached on the exit-0 path (after the exit-1/2/3 early exits above), so
+    // it runs on a fully onboarded config. The warning never changes the exit
+    // code and never prints credential material (the gate key carries no
+    // api_key). Stub runs are exempt: `CURATED_EMBED_STUB` has its own test
+    // floors (§8.1 step 4).
+    if crate::embedder::active_embed_stub().is_none() {
+        // Absent key resolves to the default, mirroring `get_embed_profile`
+        // (`vault/config.rs`): a fresh install legitimately defaults.
+        let profile = report
+            .config
+            .embed_profile
+            .clone()
+            .unwrap_or_else(crate::embedder::EmbedProfile::default);
+        // Read-only scheme read; `brain.db` absent is tolerated (already
+        // warned above). An in-memory fallback keeps the check running with
+        // `read_scheme_for_reader`'s fail-closed `raw` degradation (§8.1
+        // step 3: no readable scheme ⇒ raw-key fallback) instead of skipping.
+        let conn = crate::retrieval::open_brain_readonly(&paths.db_path)
+            .or_else(|_| rusqlite::Connection::open_in_memory());
+        if let Ok(conn) = conn {
+            if let crate::wisdom_match::WisdomFloorState::Uncalibrated { gate_key } =
+                crate::wisdom_match::wisdom_floor_state(&profile, None, &conn)
+            {
+                writeln!(
+                    out,
+                    "WARNING: embed model \"{gate_key}\" has no calibrated wisdom floor — automatic fact delivery (wisdom match) will abstain. See docs/benchmarks/ for calibrated models."
+                )?;
+            }
+        }
+    }
+
     Ok(0) // Exit code 0
 }
