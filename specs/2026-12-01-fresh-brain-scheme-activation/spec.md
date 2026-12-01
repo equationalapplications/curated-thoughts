@@ -1,9 +1,18 @@
 # Spec — #414: activate the `instr1` read scheme on read-write brain open (Direction D)
 
 **Date:** 2026-12-01
-**Status:** Draft (r2)
+**Status:** Draft (r3)
 
 **Revision history** (newest first)
+- r3 (2026-12-01): cycle-3 delta re-review fold (APPROVE WITH NITS, $0.68/19t;
+  receipt `spec-opus-r2-delta.json`). m1 `AppDb::open` routed through
+  `open_with_config_without_activation` (no callers today; keeps a future
+  maintenance bin off the hook); m2 helper logs via unconditional
+  `eprintln!` (the `tracing` subscriber exists only under the non-default
+  `mcp-server` feature); m3 `SkippedSchemeUnreadable` logs a once-per-process
+  warning; n1 implementer audit list replaces the test-module count; n2 I9
+  wording pinned to the production `SQLITE_OPEN_READ_WRITE` path. 3-3 cycle
+  COMPLETE — verdict stable at APPROVE WITH NITS across cycles 2 and 3.
 - r2 (2026-12-01): cycle-2 Opus review fold (APPROVE WITH NITS, $1.92/41t;
   `.hermes/spec1/` receipt `spec-opus-r1.json`, scratch copy
   `~/.hermes/cache/scratch/ct414-spec-review/`). m1-m7 and n1-n3 folded,
@@ -279,6 +288,12 @@ activation:
   temporary stub database (`lib.rs:975-976`) on every vault switch and every
   restore. With the real config, that stub is flip-eligible on a calibrated
   install. It is not a brain, and it must stay unchanged and silent.
+- **The historical single-arg wrapper.** `AppDb::open`
+  (`connection.rs:3025-3028`) calls `open_with_config`, so after the split it
+  would inherit activation (r3-m1). It has no callers in `src-tauri` or
+  `tools/src` today. Route it through
+  `open_with_config_without_activation` so a future maintenance bin that
+  picks the historical API cannot flip a brain by accident.
 - **The bench and maintenance bins.** `semantic_search_bench`
   (`tools/src/bin/semantic_search_bench.rs:187`, `:353`, the `--build` and
   `--measure` paths), `semantic_search_profile`
@@ -373,6 +388,16 @@ The amended order is therefore:
 2. Run the `raw` sweep, so live rows carry `raw` stamps with real `raw`
    vectors.
 3. Set the READ meta to `raw`.
+
+This is a deliberate reordering of #265's stated order (READ meta → WRITE →
+sweep), not a reinterpretation (r3-RR): #265's WRITE flip cannot be actuated
+at runtime (`WRITE_SCHEME` is compile-time, its recorded mechanism gap), so
+the WRITE flip moves to build time and necessarily precedes everything. The
+sweep then precedes the READ meta flip so that no hooked open of the interim
+window can re-flip the brain: with hooks removed from the rollback build the
+window has no host that could flip, and the live unstamped rows block
+re-activation everywhere else. Fidelity and the degraded window are exactly
+as #265 states them.
 
 Hand SQL that only rewrites `embed_scheme` to `raw` is forbidden. It would
 label an `instr1` vector as `raw`.
@@ -599,12 +624,19 @@ and U11 pin the no-config and no-lock rows.
 
 **Logging.** The helper writes one line to stderr on `Activated`:
 `[curated-thoughts] embed scheme: activated instr1 read scheme on open (zero unstamped rows; issue #414)`.
-Under the `mcp-server` feature it uses `tracing::info!`, as
-`connection.rs:3007-3010` does for its warning. On `Err`, the helper writes
+The helper uses `eprintln!` UNCONDITIONALLY (r3-m2): the `tracing`
+subscriber is installed only under the non-default `mcp-server` feature
+(`src-tauri/Cargo.toml:82`, subscriber at `mcp_server.rs:331-332`), so a
+feature-conditional `tracing::info!` would drop the line in hosts built
+without it. Stderr is safe everywhere: the sidecar's stdout carries JSON-RPC
+frames, and CLI hosts print to the terminal. On `Err`, the helper writes
 one warning line in the same way, and the open continues. The helper writes
-nothing for any other outcome. An automatic state change must leave a trace.
-Skips are the steady state and must not print on every open. The sidecar's
-stdout carries JSON-RPC frames, so all output must go to stderr.
+nothing for any other outcome — except `SkippedSchemeUnreadable`, which
+writes one warning line, once per process (r3-m3): an unknown stored scheme
+value is a corrupt or skewed brain, not a steady state, and staying silent
+about it would repeat the defect class this spec removes. An automatic state
+change must leave a trace. Skips are the steady state and must not print on
+every open.
 
 One existing line can appear (r2-m5). Step 3 calls `load_embed_profile`. On
 a config with no `embed_profile` key, `get_embed_profile` prints the standard
@@ -617,10 +649,11 @@ second profile loader would duplicate the config resolution.
 
 | Outcome | Output from the helper | Other output |
 |---|---|---|
-| `Activated { .. }` | one info line | the fallback notice, if no `embed_profile` key |
+| `Activated { .. }` | one stderr line | the fallback notice, if no `embed_profile` key |
 | `Err` | one warning line | the fallback notice, if no `embed_profile` key |
+| `SkippedSchemeUnreadable` | one warning line, once per process (r3-m3) | none (step 3 does not run) |
 | `SkippedProfileUncalibrated`, `SkippedUnstampedRows`, `SkippedProfileUnavailable`, `AlreadyActive`, `Refused` | none | the fallback notice, if no `embed_profile` key |
-| `SkippedReadOnly`, `SkippedPreV27`, `SkippedSchemeUnreadable`, `SkippedAlreadyInstr1` | none | none (step 3 does not run) |
+| `SkippedReadOnly`, `SkippedPreV27`, `SkippedAlreadyInstr1` | none | none (step 3 does not run) |
 
 **Errors.** An error at any step (for example `SQLITE_BUSY` after the
 5-second busy timeout) leaves the brain unchanged. `activate_instr1` rolls
@@ -703,10 +736,13 @@ meta-keep test), the V27 body in `connection.rs`, `WISDOM_GATE_FLOORS`, the
 doctor, every reader SQL statement, and `CHANGELOG.md`.
 
 **Known test-fallout risk (r2-m6).** H1 reads the process-global
-`CURATED_EMBED_STUB` in every `open_with_config` call. At least 12 test
-modules open through `open_with_config` (for example `lib.rs`,
-`db/wisdom.rs:1022`, `db/schema_guard.rs:411`, `db/connection.rs:5914` and
-`:8324`). `temp_env::with_vars` serializes only other `temp_env` users. So a
+`CURATED_EMBED_STUB` in every `open_with_config` call. Test modules across at
+least `lib.rs`, `db/wisdom.rs:1022`, `db/schema_guard.rs:411`,
+`db/connection.rs:5914` and `:8324` open through `open_with_config` (r3-n1:
+the implementer produces the full caller audit list from
+`grep -rn 'open_with_config(' src-tauri tools/src` at plan time; do not rely
+on this spec's count). `temp_env::with_vars` serializes only other `temp_env`
+users. So a
 test that runs while another test has set the stub can see its empty brain
 flip to `instr1`. A serial run does not expose this; a parallel run can make
 it flaky. The rules are:
@@ -885,9 +921,13 @@ the real hook points.
   `migrate_and_activate_brain_db` flips it. On a twin, plain
   `migrate_brain_db` does not.
 - **I9 — H2 on a write-protected brain (r2-m2).** A V27+ flip-eligible brain
-  file with mode 0444. Call `migrate_and_activate_brain_db`. Assert it does
-  not panic, and, after restoring write access, that meta is unchanged. Skip
-  this test when the process runs as root (root ignores the mode).
+  file with mode 0444. Call `migrate_and_activate_brain_db`, whose migrate
+  step opens with `SQLITE_OPEN_READ_WRITE` alone (`connection.rs:3117-3118`)
+  — SQLite's documented behavior then falls back to a read-only connection
+  instead of failing, which is exactly the path under test (r3-n2). Assert it
+  does not panic, and, after restoring write access, that meta is unchanged.
+  Skip this test when the process runs as root (root ignores the mode; CI
+  containers often do).
 - **I10 — the stub swap writes nothing (r2-m1).** Calibrated config. Run the
   stub-swap open that `release_global_db_lock` uses
   (`open_with_config_without_activation` on an empty temporary database).
@@ -927,14 +967,20 @@ Out of scope:
 
 Open questions for the owner:
 
-1. **Default installs stay silent on MCP `wiki_search`.** Constraint 3 stops
-   open-time activation on `local:nomic-embed-code`. A literal default install
-   therefore keeps an empty `wiki_search` until the operator activates by hand
-   or #415 lands the `:instr1` floor row (§8). Do you accept this until #415?
-2. **Benchmark waiver.** The matcher SQL stays byte-identical. Only the stored
-   read scheme changes, and only onto keys that already have benchmarks. Do you
-   grant the 2026-11-27 waiver of the LongMemEval, abstention and paraphrase
-   runs for this change? If yes, the spec and the PR body must record it.
+1. **RESOLVED BY THE RULING — default installs stay silent on MCP
+   `wiki_search` until #415.** Constraint 3 states the activation check stays
+   fail-closed when the active embedder profile lacks calibrated `instr1`
+   support. `local:nomic-embed-code` has no `:instr1` floor row, so a literal
+   default install keeps an empty `wiki_search` until the operator activates
+   by hand or #415 lands the `:instr1` floor row (§8). This silence is the
+   ruling's own consequence, not an open decision; recorded here so the PR
+   and release notes state it plainly.
+2. **Benchmark waiver (STILL OPEN — awaiting owner answer).** The matcher SQL
+   stays byte-identical. Only the stored read scheme changes, and only onto
+   keys that already have benchmarks. Asked in-thread 2026-12-01: does the
+   owner grant the 2026-11-27 waiver of the LongMemEval, abstention and
+   paraphrase runs for this change? If yes, the spec and the PR body must
+   record it.
 
 ## Author notes to reviewer
 
