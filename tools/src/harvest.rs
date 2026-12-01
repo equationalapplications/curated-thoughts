@@ -3916,4 +3916,20 @@ mod tests {
         mutate(&db, "DROP TABLE llm_wiki_events");
         assert!(matches!(gate_result(&db), Err(SchemaGateError::Missing(_))));
     }
+
+    // ---- Run 4 R11: DESKTOP_REVIEWER drift guard ----
+
+    /// R11: `DESKTOP_REVIEWER` re-states the private constant in
+    /// `src-tauri/src/proposals_api.rs` (its module is private, so it cannot
+    /// be imported). A rename or value change there fails this test loudly.
+    #[test]
+    fn desktop_reviewer_matches_proposals_api() {
+        let src = include_str!("../../src-tauri/src/proposals_api.rs");
+        let line = format!("pub const DESKTOP_REVIEWER: &str = \"{DESKTOP_REVIEWER}\";");
+        assert!(
+            src.lines().any(|l| l.trim() == line),
+            "src-tauri/src/proposals_api.rs no longer holds `{line}`; update \
+             harvest::DESKTOP_REVIEWER and the default scope with it"
+        );
+    }
 }
