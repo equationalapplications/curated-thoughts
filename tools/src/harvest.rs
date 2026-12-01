@@ -866,6 +866,44 @@ fn parse_count(summary: &str, phrase: &str) -> Option<u32> {
     }
 }
 
+/// Hop cap for the redirect walk. Merge-time path compression keeps healthy
+/// chains one hop deep; the cap only bounds a hand-crafted chain.
+const REDIRECT_MAX_HOPS: usize = 64;
+
+/// Every id on the `entity_redirects` chain of `entity_id`, starting with
+/// the id itself (run 4 R6). Mirrors
+/// `tauri_app_lib::db::merge_duplicates::resolve_redirect_chain`
+/// (`pub(crate)` use only through `entities::resolve_entity_id`, so it is
+/// re-implemented here, read-only): follow `merged_into` from the id; no
+/// row means the id is its own final id (`ChainResolution::None`). Where the
+/// lib errors on a cycle, the walk stops at the first repeated id and keeps
+/// the ids seen (a resolved proposal's event was written under a non-cycle
+/// id; a cycle added later can only make pairing miss, the safe direction).
+/// The commit writes the event under the survivor at resolution time, and a
+/// later merge can extend the chain, so pairing must try every id on it.
+/// A brain without the table has no redirects.
+fn redirect_chain_ids(conn: &Connection, entity_id: &str) -> Result<Vec<String>> {
+    let mut ids = vec![entity_id.to_string()];
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entity_redirects')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        return Ok(ids);
+    }
+    let mut stmt = conn.prepare("SELECT merged_into FROM entity_redirects WHERE entity_id = ?1")?;
+    while ids.len() <= REDIRECT_MAX_HOPS {
+        let cur = ids.last().expect("never empty").clone();
+        let next: Option<String> = stmt.query_row([&cur], |r| r.get(0)).optional()?;
+        match next {
+            Some(n) if !ids.contains(&n) => ids.push(n),
+            _ => break,
+        }
+    }
+    Ok(ids)
+}
+
 /// Pair a proposal with its resolution event and compare counts (spec
 /// §4.3). `items` must already carry their system flags.
 pub fn reconcile(
@@ -898,14 +936,26 @@ pub fn reconcile(
             // `resolved_at` (s) and the event's `created_at` (ms) come from
             // one `now_timestamps()` call. The type filter excludes
             // `approved_at_agent_tier`, which shares the timestamp.
-            let mut stmt = conn.prepare(
+            // Run 4 R6: the commit writes the event under the redirect
+            // survivor, while the stored `entity_id` keeps the old id; pair
+            // on every id of the chain.
+            let ids = redirect_chain_ids(conn, entity_id)?;
+            let placeholders = (1..=ids.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let at = ids.len() + 1;
+            let mut stmt = conn.prepare(&format!(
                 "SELECT summary FROM llm_wiki_events
-                  WHERE entity_id = ?1
+                  WHERE entity_id IN ({placeholders})
                     AND event_type IN ('approved','rejected')
-                    AND created_at BETWEEN ?2 * 1000 AND ?2 * 1000 + 999",
-            )?;
+                    AND created_at BETWEEN ?{at} * 1000 AND ?{at} * 1000 + 999"
+            ))?;
+            let mut params: Vec<rusqlite::types::Value> =
+                ids.into_iter().map(rusqlite::types::Value::from).collect();
+            params.push(rusqlite::types::Value::from(secs));
             let found = stmt
-                .query_map(rusqlite::params![entity_id, secs], |r| r.get(0))?
+                .query_map(rusqlite::params_from_iter(params), |r| r.get(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             found
         }
@@ -4043,5 +4093,94 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(names, ["p_tmp.json"]);
+    }
+
+    // ---- Run 4 R6: reconcile follows the entity redirect chain ----
+
+    /// Raw SQL: a redirect row is written by the merge pass, which this
+    /// test does not drive; inserting the row is the only way to reach a
+    /// merged-away entity in a unit seed (plan "Raw SQL" general rule).
+    fn redirect(conn: &Connection, from: &str, to: &str) {
+        conn.execute(
+            "INSERT INTO entity_redirects (entity_id, merged_into, created_at) VALUES (?1, ?2, 0)",
+            [from, to],
+        )
+        .unwrap();
+    }
+
+    /// One trigger doc + one reject-all desk resolution on `ent`.
+    fn seed_reject_all_on(conn: &mut Connection, id: &str, ent: &str) {
+        let (doc, h) = seed_doc(conn, &format!("notes/{id}.md"), &[&format!("{id} text")]);
+        seed_proposal(
+            conn,
+            PSeed {
+                id,
+                entity_id: Some(ent),
+                sources: vec![(doc, ProposalSourceRole::Trigger)],
+                items: vec![fact(&format!("{id}_f1"), &format!("{id} fact"), &[&h[0]])],
+            },
+        );
+        resolve(
+            conn,
+            id,
+            &[(&format!("{id}_f1"), false)],
+            Some(DESKTOP_REVIEWER),
+            true,
+            false,
+        );
+    }
+
+    /// R6 (MAJOR): a proposal naming a merged-away entity has its event
+    /// written under the survivor (`commit.rs` resolves the id before the
+    /// event), while `curated_proposals.entity_id` keeps the old id. The
+    /// harvest pairs on every id of the redirect chain, so the pack is
+    /// `paired` and reconciled, not `missing`. A merge AFTER the resolution
+    /// (event under the old id, chain old → new) pairs too.
+    #[test]
+    fn reconcile_follows_entity_redirect_chain() {
+        let (_d, _db, mut conn) = brain();
+        // Merged before the resolution: event under the survivor.
+        seed_entity(&conn, "ent_r6_old");
+        seed_entity(&conn, "ent_r6_new");
+        redirect(&conn, "ent_r6_old", "ent_r6_new");
+        seed_reject_all_on(&mut conn, "p_r6_before", "ent_r6_old");
+        pin_resolution(&conn, "p_r6_before", T);
+        let stored: String = conn
+            .query_row(
+                "SELECT entity_id FROM curated_proposals WHERE id = 'p_r6_before'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stored, "ent_r6_old",
+            "the stored id keeps the merged-away id"
+        );
+        let (_, rec) = reconciled(&conn, "p_r6_before");
+        assert_eq!(rec.event, "paired");
+        assert!(rec.reconciled);
+        assert_eq!(rec.event_duplicates, Some(0));
+        assert_eq!(rec.event_unanchored, Some(0));
+
+        // Merged after the resolution: event under the old id.
+        seed_entity(&conn, "ent_r6_b_old");
+        seed_entity(&conn, "ent_r6_b_new");
+        seed_reject_all_on(&mut conn, "p_r6_after", "ent_r6_b_old");
+        pin_resolution(&conn, "p_r6_after", T + 10);
+        redirect(&conn, "ent_r6_b_old", "ent_r6_b_new");
+        let (_, rec) = reconciled(&conn, "p_r6_after");
+        assert_eq!(rec.event, "paired");
+        assert!(rec.reconciled);
+    }
+
+    /// R6 guard: a redirect cycle never loops; the walk stops.
+    #[test]
+    fn redirect_chain_walk_stops_on_cycle() {
+        let (_d, _db, conn) = brain();
+        redirect(&conn, "ent_c1", "ent_c2");
+        redirect(&conn, "ent_c2", "ent_c1");
+        let ids = redirect_chain_ids(&conn, "ent_c1").unwrap();
+        assert_eq!(ids, ["ent_c1", "ent_c2"]);
+        assert_eq!(redirect_chain_ids(&conn, "ent_none").unwrap(), ["ent_none"]);
     }
 }
