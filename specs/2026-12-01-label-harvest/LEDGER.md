@@ -18,6 +18,8 @@ proposed readings, unchanged, and flags them for the controller:
 - Task 0: lib baseline has 1 **environmental** failure, `db::ddl_compat::tests::rust_llm_wiki_ddl_matches_core_llm_wiki_package`. It reads `node_modules/@equationalapplications/core-llm-wiki/dist/index.js`, and this worktree has no `node_modules`. `pnpm install` was not run, to keep disk margin. It is not a code failure; it is excluded from the "green" judgement for lib.
 - Task 0: whole-tree `cargo fmt --check` is already RED at base in both crates (rc=1). New files are kept `rustfmt`-clean.
 - Disk after baseline: `/` 167G free, `/mnt/kv-work` 31G free (target dir ~8G).
+- Task 2: host `TMPDIR` is `~/.hermes/cache/scratch`, inside the `~/.hermes` git tree, so the path-guard fail-loud check fired. Deviation: `clean_root()` tries the host temp dir, then `/tmp` on Unix, and fails loud only when neither is clean.
+- Task 2: a sibling worktree (`ct-lane4-areas-cli`) builds into `/mnt/kv-work/build` (68G) concurrently. `/mnt/kv-work` free space is `df -h` 30G (30028 MiB) and shrinking from outside this run.
 - Gate script: `tools-harvest`, `tools`, `clippy-tools` serial, plus a `rustfmt --check` of `tools/src/harvest.rs`; it refuses to run under 30G free on `/mnt/kv-work`.
 
 ## Tasks
@@ -26,3 +28,4 @@ proposed readings, unchanged, and flags them for the controller:
 |---|---|---|---|---|
 | 0 | tools; lib; clippy-tools; clippy-lib; `cargo fmt --check` | tools 394/0. lib 2045 pass / 1 fail (env, see notes) / 1 ignored. clippy-tools clean. clippy-lib clean. fmt RED at base. | ~20 min (fresh build) | 0c6d22a9 |
 | 1 | tools-harvest; tools; clippy-tools | tools-harvest 6/0; tools 400/0 (+6); clippy clean | 487 s gates | (see git log: task 1) |
+| 2 | tools-harvest; tools; clippy-tools | RED 7/7 failing (stub `todo!`), then tools-harvest 13/0; tools 407/0 (+7); clippy clean | 488 s gates | (see git log: task 2) |

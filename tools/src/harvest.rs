@@ -8,7 +8,7 @@
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 use std::fmt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 /// Open `brain.db` read-only for the harvest (spec §4.2).
@@ -109,6 +109,124 @@ pub fn with_snapshot<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result
     let value = out?;
     ended?;
     Ok(value)
+}
+
+/// Which `--out` guard rule refused (spec §6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardRule {
+    /// Step 2: the not-yet-existing tail holds a `..` component.
+    DotDotTail,
+    /// Step 4: an ancestor holds a `.git` entry (directory or worktree file).
+    GitTree,
+    /// Step 5: the path lies inside the canonical vault root.
+    InsideVault,
+}
+
+impl GuardRule {
+    fn name(self) -> &'static str {
+        match self {
+            Self::DotDotTail => "no-dotdot-tail",
+            Self::GitTree => "outside-git-tree",
+            Self::InsideVault => "outside-vault",
+        }
+    }
+}
+
+/// A refused `--out` path: the rule and the offending ancestor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardRefusal {
+    pub rule: GuardRule,
+    pub ancestor: PathBuf,
+}
+
+impl fmt::Display for GuardRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let rule = self.rule.name();
+        let anc = self.ancestor.display();
+        match self.rule {
+            GuardRule::DotDotTail => write!(
+                f,
+                "--out refused (rule {rule}): the part of the path below {anc} does not exist yet \
+                 and contains a `..` component; pass a path without `..`"
+            ),
+            GuardRule::GitTree => write!(
+                f,
+                "--out refused (rule {rule}): {anc} holds a .git entry, so a pack there is one \
+                 `git add` away from a commit. Packs hold private text and must stay outside \
+                 every git working tree. Choose a directory outside every git tree, for example \
+                 under /tmp or on another volume (a dotfiles-repo home refuses every path under \
+                 $HOME; this is intended). No flag disables this guard."
+            ),
+            GuardRule::InsideVault => write!(
+                f,
+                "--out refused (rule {rule}): the path lies inside the vault root {anc}; a pack \
+                 there would be ingested as a new document. Choose a directory outside the vault."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for GuardRefusal {}
+
+/// The `--out` path guard (spec §6.2). Pure: reads the filesystem, writes
+/// nothing, and runs before the database opens. Returns the absolute target
+/// directory (canonical existing ancestor + the not-yet-existing tail).
+///
+/// `vault_root` is the configured vault path; the caller canonicalizes it.
+/// `None` (no vault configured) leaves step 5 nothing to refuse (plan E3).
+pub fn check_out_dir(
+    dir: &Path,
+    cwd: &Path,
+    vault_root: Option<&Path>,
+) -> Result<PathBuf, GuardRefusal> {
+    // 1. Absolute against the current directory.
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        cwd.join(dir)
+    };
+
+    // 3 (located first). Nearest existing ancestor. `exists` resolves `..`
+    // and symlinks through the OS, so an existing `x/..` counts as existing.
+    let existing = abs
+        .ancestors()
+        .find(|a| a.exists())
+        .unwrap_or_else(|| Path::new("/"));
+    let tail = abs.strip_prefix(existing).unwrap_or(Path::new(""));
+
+    // 2. No `..` in the not-yet-existing tail.
+    let canon = existing
+        .canonicalize()
+        .unwrap_or_else(|_| existing.to_path_buf());
+    if tail.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(GuardRefusal {
+            rule: GuardRule::DotDotTail,
+            ancestor: canon,
+        });
+    }
+
+    // 4. Walk to the root; any `.git` entry (directory or file) refuses.
+    for anc in canon.ancestors() {
+        if std::fs::symlink_metadata(anc.join(".git")).is_ok() {
+            return Err(GuardRefusal {
+                rule: GuardRule::GitTree,
+                ancestor: anc.to_path_buf(),
+            });
+        }
+    }
+
+    // 5. Refuse inside the canonical vault root.
+    let target = canon.join(tail);
+    if let Some(vault) = vault_root {
+        let vault = vault.canonicalize().unwrap_or_else(|_| vault.to_path_buf());
+        if target.starts_with(&vault) {
+            return Err(GuardRefusal {
+                rule: GuardRule::InsideVault,
+                ancestor: vault,
+            });
+        }
+    }
+    Ok(target)
 }
 
 #[cfg(test)]
@@ -246,5 +364,146 @@ mod tests {
         mutate(&db2, "DROP TABLE llm_wiki_events;");
         assert_eq!(user_version(&db2), version);
         assert_gate_names(&db2, "llm_wiki_events");
+    }
+
+    // ---- Task 2: `--out` path guard (spec §6.2, §8.1 #9) ----
+
+    /// A fresh temp root that is provably outside every git tree.
+    ///
+    /// Tries the host temp dir first, then `/tmp` on Unix (some hosts point
+    /// `TMPDIR` into a git-tracked home). Fails loud when neither is clean,
+    /// since every acceptance assertion would then be meaningless.
+    fn clean_root() -> (TempDir, PathBuf) {
+        fn git_ancestor(p: &Path) -> Option<PathBuf> {
+            p.ancestors()
+                .find(|a| std::fs::symlink_metadata(a.join(".git")).is_ok())
+                .map(Path::to_path_buf)
+        }
+        let mut candidates = vec![std::env::temp_dir()];
+        if cfg!(unix) {
+            candidates.push(PathBuf::from("/tmp"));
+        }
+        let mut seen = Vec::new();
+        for base in candidates {
+            let Ok(canon_base) = base.canonicalize() else {
+                continue;
+            };
+            match git_ancestor(&canon_base) {
+                None => {
+                    let dir = TempDir::new_in(&canon_base).unwrap();
+                    let canon = dir.path().canonicalize().unwrap();
+                    return (dir, canon);
+                }
+                Some(g) => seen.push(format!(
+                    "{} (git tree at {})",
+                    canon_base.display(),
+                    g.display()
+                )),
+            }
+        }
+        panic!(
+            "every host temp dir sits inside a git tree; path-guard tests cannot run here: {}",
+            seen.join("; ")
+        );
+    }
+
+    fn refusal(dir: &Path, cwd: &Path, vault: Option<&Path>) -> GuardRefusal {
+        check_out_dir(dir, cwd, vault).expect_err("path guard must refuse")
+    }
+
+    #[test]
+    fn path_guard_refuses_git_dir_ancestor() {
+        let (_t, root) = clean_root();
+        std::fs::create_dir_all(root.join("repo/.git")).unwrap();
+        std::fs::create_dir_all(root.join("repo/sub")).unwrap();
+        let r = refusal(&root.join("repo/sub/packs"), &root, None);
+        assert_eq!(r.rule, GuardRule::GitTree);
+        assert_eq!(r.ancestor, root.join("repo"));
+    }
+
+    #[test]
+    fn path_guard_refuses_git_file_ancestor() {
+        let (_t, root) = clean_root();
+        std::fs::create_dir_all(root.join("wt")).unwrap();
+        std::fs::write(
+            root.join("wt/.git"),
+            "gitdir: /elsewhere/.git/worktrees/wt\n",
+        )
+        .unwrap();
+        let r = refusal(&root.join("wt/packs"), &root, None);
+        assert_eq!(r.rule, GuardRule::GitTree);
+        assert_eq!(r.ancestor, root.join("wt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_guard_refuses_symlink_into_git_tree() {
+        let (_t, root) = clean_root();
+        std::fs::create_dir_all(root.join("repo/.git")).unwrap();
+        std::fs::create_dir_all(root.join("repo/inner")).unwrap();
+        std::os::unix::fs::symlink(root.join("repo/inner"), root.join("link")).unwrap();
+        let r = refusal(&root.join("link/packs"), &root, None);
+        assert_eq!(r.rule, GuardRule::GitTree);
+        assert_eq!(r.ancestor, root.join("repo"));
+    }
+
+    #[test]
+    fn path_guard_refuses_inside_vault_root() {
+        let (_t, root) = clean_root();
+        std::fs::create_dir_all(root.join("vault/notes")).unwrap();
+        let vault = root.join("vault");
+        let r = refusal(&root.join("vault/notes/packs"), &root, Some(&vault));
+        assert_eq!(r.rule, GuardRule::InsideVault);
+        assert_eq!(r.ancestor, vault);
+        // The vault root itself is refused too.
+        let r = refusal(&vault, &root, Some(&vault));
+        assert_eq!(r.rule, GuardRule::InsideVault);
+    }
+
+    #[test]
+    fn path_guard_refuses_dotdot_tail() {
+        let (_t, root) = clean_root();
+        let r = refusal(Path::new("missing/../packs"), &root, None);
+        assert_eq!(r.rule, GuardRule::DotDotTail);
+        assert_eq!(r.ancestor, root);
+    }
+
+    #[test]
+    fn path_guard_accepts_plain_temp_dir() {
+        let (_t, root) = clean_root();
+        std::fs::create_dir_all(root.join("vault")).unwrap();
+        let vault = root.join("vault");
+        let got = check_out_dir(&root.join("packs/run1"), &root, Some(&vault)).unwrap();
+        assert_eq!(got, root.join("packs/run1"));
+        // Relative to cwd, existing directory, and no vault configured (E3).
+        std::fs::create_dir_all(root.join("existing")).unwrap();
+        let got = check_out_dir(Path::new("existing"), &root, None).unwrap();
+        assert_eq!(got, root.join("existing"));
+    }
+
+    #[test]
+    fn path_guard_message_names_rule_and_ancestor() {
+        let (_t, root) = clean_root();
+        std::fs::create_dir_all(root.join("repo/.git")).unwrap();
+        let msg = refusal(&root.join("repo/packs"), &root, None).to_string();
+        assert!(msg.contains("outside-git-tree"), "{msg}");
+        assert!(
+            msg.contains(&root.join("repo").display().to_string()),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("/tmp") && msg.contains("another volume"),
+            "{msg}"
+        );
+
+        std::fs::create_dir_all(root.join("vault")).unwrap();
+        let vault = root.join("vault");
+        let msg = refusal(&root.join("vault/p"), &root, Some(&vault)).to_string();
+        assert!(msg.contains("outside-vault"), "{msg}");
+        assert!(msg.contains(&vault.display().to_string()), "{msg}");
+
+        let msg = refusal(Path::new("gone/../p"), &root, None).to_string();
+        assert!(msg.contains("no-dotdot-tail"), "{msg}");
+        assert!(msg.contains(&root.display().to_string()), "{msg}");
     }
 }
