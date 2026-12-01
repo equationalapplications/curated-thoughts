@@ -1,3 +1,9 @@
+## [3.24.1](https://github.com/equationalapplications/curated-thoughts/compare/v3.24.0...v3.24.1) (2026-12-01)
+
+### Bug Fixes
+
+* fold T4 Fable — M1 operator-facing activate_instr1 notes (config-reference + 8b/voyage bench docs), m1 OD-4 fact fix, m2 spec bookkeeping, m3 verbatim->recipe wording, m4 header tripwire wording, m5 voyage-None + 8b value pins in gate_keys, m6 canary explicit key pin, m8 spec paths + sweep headers ([5bd64f6](https://github.com/equationalapplications/curated-thoughts/commit/5bd64f6dea84451f892e7dee55025c65991832a8))
+
 ## [3.24.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.23.0...v3.24.0) (2026-12-01)
 
 ### Features
