@@ -6,6 +6,7 @@
 **Issue:** equationalapplications/curated-thoughts#414 (OD-4 referral, parent spec `specs/2026-11-28-embedder-calibration-floors`)
 
 **Revision history**
+- r5 (2026-12-01): **Q1 owner ruling received** (Kurt, in-thread msg `1577412675116470415`) — see "Owner ruling — Q1" below. Spec authored under Direction D.
 - r4 (2026-12-01): Fable c2 delta re-review ($4.91 / 8 turns, resumed session, `.hermes/step0/investigation-fable-c2.json`) — **VERDICT: APPROVE**; all 9 cycle-1 findings confirmed resolved, changed cites independently spot-checked, version-skew claim reproduced by the reviewer. Three residual one-line minors + nit folded here: N1 D pre-check contradiction fixed (drop "non-empty table" — the activation check itself flips an empty table, `activate_is_idempotent` `embed_scheme.rs:979-991`); N2 reachability sentence corrected (external-4b fresh brains have been able to hit this since V27 — the repro itself is a 4b brain on ct-3.22.0, pre-#417; #417 widened it to 8b and quieted the doctor there); N3 transcript evidence gap fixed (in-session status lines were captured truncated; full-status post-session snapshot appended to the transcript); N4 spec cite fixed to `spec.md:70-72`.
 - r3 (2026-12-01): Fable r1 ($4.21 / 55 turns, `.hermes/step0/investigation-fable-r1.json`, verdict REQUEST CHANGES, 0 BLOCKER / 2 MAJOR / 7 minor) — all findings verified against the live tree and folded: M1 A′ matrix cell corrected (V27's seed fires only at column-add, so A′ does NOT cover pre-fix empty brains — Opus r1's M2 reasoning was itself wrong there); M2 incoherence is NOT fresh-install-specific (clear-branch vault switch regenerates it — new matrix column + rewritten Q4 + candidate hooks); m1 Problem statement scoped per surface/profile (default profile is uncalibrated Local nomic); m2/m3 D-mechanics pinned (private fn, meta-key marker, steady-state pre-check); m4 migration claim scoped; m5 B-cell annotated; m6 cites fixed; m7 version skew resolved (scheme-path files identical v3.22.0→bb46486f). RESEARCH_REQUEST answered with receipts (inlined).
 - r2 (2026-12-01): Opus r1 ($0.67 / 17 turns) — M1 V27-backfill claim corrected (V27 stamps `raw`); M2 coverage mislabel fixed + A′ added (A′ reasoning since corrected by Fable M1); M3 B-hazard corrected + Direction D added; m1/m3/m4 cites and floor keys fixed; m5 RESEARCH_REQUEST answered.
@@ -193,6 +194,20 @@ add, `local:nomic-embed-code:instr1` as primary deliverable
 (`spec.md:70-72`), is what would make a fixed default install actually
 deliver. The class also regenerates on EXISTING brains via the clear-branch
 vault switch (Fable M2), so "new installs only" is not a bounded population.
+
+## Owner ruling — Q1 (Kurt, 2026-12-01, in-thread msg `1577412675116470415` — VERBATIM)
+
+Go with **D** — run the existing fail-closed `activate_instr1` check on read-write brain open when the read scheme is still `raw`.
+
+Pin three constraints for the Opus spec authoring pass so we don't pay for an avoidable revision cycle:
+
+1. **Marker vs. vault-switch semantics:** Note that if you don't write the marker on refusal AND already skip whenever `read_scheme == "instr1"`, check whether a separate meta marker is only needed to honor an explicit operator downgrade back to `raw` — and if a marker is kept, ensure whatever vault-switch / brain-reset path resets `read_scheme` to `raw` also clears that marker so the vault-switch class genuinely re-fires as promised.
+2. **Read-only DB openers stay pure:** Never run D's write check on `SQLITE_OPEN_READ_ONLY` connections (e.g., `ct proposals harvest` in PR #418 or read-only CLI readers) — gate it strictly to the normal read-write DB open/init path.
+3. **Profile safety:** Confirm the reused activation check remains fail-closed if live `raw` rows exist OR if the active embedder profile lacks calibrated `instr1` support (consistent with E9), leaving the brain untouched with no marker written on refusal.
+
+Proceed with the Opus spec run on #414 under D.
+
+(E9 reference: the #417 embedder-floors voyage ruling — uncalibrated profile keys stay pinned out of the gate; an uncalibrated profile must never be reported as deliverable. See `specs/2026-11-28-embedder-calibration-floors/spec.md` §E9 and this doc's open question 5.)
 
 ## Proposed fix directions (no decision made here — spec's job)
 
