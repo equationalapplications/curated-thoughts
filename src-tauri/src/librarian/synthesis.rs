@@ -8965,16 +8965,18 @@ mod tests {
             sleep: &(dyn Fn(u64) + Send + Sync),
         ) -> std::result::Result<HarvestedReport, String> {
             with_scratch_brain(|| -> std::result::Result<HarvestedReport, String> {
+                // Run 4 R8: truncate first, so a failed completer build
+                // never leaves the previous run's lines in the journal.
+                let journal = harvest_journal();
+                fs::write(&journal.path, "").map_err(|e| {
+                    format!("truncate harvest journal {}: {e}", journal.path.display())
+                })?;
                 let inner = make_completer()?;
                 let retry = RetryingCompleter::with_sleep(&*inner, sleep);
                 let completer = ArmCompleter {
                     inner: &retry,
                     arm: Arm::NewRules,
                 };
-                let journal = harvest_journal();
-                fs::write(&journal.path, "").map_err(|e| {
-                    format!("truncate harvest journal {}: {e}", journal.path.display())
-                })?;
                 Ok(replay_harvested_core(
                     fixtures,
                     &completer,
@@ -9369,6 +9371,33 @@ mod tests {
             let text = fs::read_to_string(&journal).unwrap();
             assert!(!text.contains("stale"), "the stale run must be truncated");
             assert_eq!(text.lines().count(), 4, "exactly one run: 4 labels");
+        }
+
+        /// Run 4 R8: the journal is truncated BEFORE the completer is built,
+        /// so a run whose completer fails to build still leaves the file
+        /// holding exactly one run (here: none), never the previous run.
+        #[test]
+        fn leave_out_harvested_replay_failed_start_leaves_journal_empty() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let journal = tmp.path().join("harvest.jsonl");
+            fs::write(&journal, "{\"stale\":\"line from an earlier run\"}\n").unwrap();
+            let (_corpus, fixtures) = two_fixture_corpus();
+            let out = temp_env::with_vars(
+                [(HARVEST_JOURNAL_ENV, Some(journal.to_str().unwrap()))],
+                || {
+                    replay_in_scratch(
+                        &fixtures,
+                        || Err("completer build failed: stub".to_string()),
+                        &|_| {},
+                    )
+                },
+            );
+            assert!(out.is_err(), "a failed completer build is an error");
+            assert_eq!(
+                fs::read_to_string(&journal).unwrap(),
+                "",
+                "journal must be empty"
+            );
         }
 
         /// Spec §8.2 #26, through the entry seam (as

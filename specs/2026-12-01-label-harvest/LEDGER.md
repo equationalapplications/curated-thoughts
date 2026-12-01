@@ -143,6 +143,17 @@ Stopped after R6. The pre-flight before `clippy-tools` (a pre-commit check I ran
 
 Done and pushed (each green on its targeted gate, tools-harvest 68/0 after R6): R7, R9, R10, R11, R15, R16, R14 (partial), R6. NOT started: R8, R12, R13 (lib side, `synthesis.rs`). NOT run: the run 4 full battery (tools, lib, replay-skip, clippy-tools, clippy-lib, gate-identity, rustfmt). clippy-tools has NOT run on R6-R16 yet. Resume once the floor clears: `gate.sh clippy-tools`, then R8 → R12 → R13 (RED-first, `gate.sh libf leave_out_harvested` + `identity` each), then the full battery.
 
+### Run 4 resume-2 — OWNER RULINGS (Kurt, Discord msg 1577406439193059392, 2026-12-01), verbatim dispositions
+
+1. E1-E3 RATIFIED as implemented, including R1's E3 refinement (corrupt config fails closed; missing config keeps default behavior).
+2. R14 overwrite half: KEEP REFUSAL exit 1, amend nothing — silent overwrite risks clobbering in-progress manual scrubbing in --out packs.
+3. R16 spec amendment APPROVED: agent_tier_review becomes the 5th not_promotable_reason in spec §4.3, matching OQ-5 and the landed code.
+4. doc_hashes §6 acknowledgment APPROVED: add the one-sentence confirmation-oracle trade-off note in §6.
+5. The partial-proposal event-trace promotable check DEFERRED TO BACKLOG — do not implement, not on this PR.
+
+Resumed: the lane-4 sibling gate completed; floor cleared. Remaining: R8, R12, R13, full battery, cleanup commit (spec fold + status flip + scaffolding delete).
+| R8 | (see git log: R8) | `leave_out_harvested_replay_failed_start_leaves_journal_empty` FAILS (stale line survives a failed completer build) | lib-harvest; clippy-lib; gate-identity | 11/0/1 ignored (+1); clippy-lib clean; identity OK (0 / 0, one appended hunk). `harvest_journal()` + truncate now precede `make_completer()?` inside the closure. | 61 s RED + 59 s + 48 s GREEN |
+
 ## Stop note (run 2, 2026-12-01): disk floor — RESOLVED
 
 Run 2 stopped before the Task 11 full gates. The pre-flight before the full `lib` gate showed `/mnt/kv-work` at **30630 MiB** free (floor 30720 MiB); a recheck gave the same value. `/` had 169978 MiB free. No cargo/rustc process was running. `.cargo-shared-target` is 8866 MiB. `/mnt/kv-work` was 31294 MiB at run start; the ~660 MiB drop is this run's two `synthesis.rs` lib-test rebuilds. Per AGENTS.md no cache was deleted.
