@@ -603,6 +603,18 @@ enum AreasCmd {
         #[arg(long = "file")]
         file: Option<String>,
     },
+    /// Check one hub's areas file against the disk and the brain (lane 4).
+    /// Exit 0 when clean; exit 3 when any finding exists; exit 1 on refusal
+    /// or error. See section 5.3.
+    Check {
+        /// The hub's entity id, named DIRECTLY by its configured
+        /// `wisdom.areas_paths` key.
+        #[arg(long)]
+        hub: String,
+        /// Print the report as JSON (owner decision 4, section 12).
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1165,6 +1177,9 @@ fn run(cmd: Cmd, matches: &clap::ArgMatches) -> Result<i32> {
                             file: file.as_deref(),
                         },
                     )
+                }
+                AreasCmd::Check { hub, json } => {
+                    curated_thoughts_tools::cmds::wisdom_areas_check_cmd(&hub, json)
                 }
             },
         },

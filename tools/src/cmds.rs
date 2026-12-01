@@ -2878,6 +2878,143 @@ pub fn wisdom_areas_set_cmd(cli: AreasSetCli<'_>) -> Result<i32> {
     Ok(0)
 }
 
+// ---------------------------------------------------------------------------
+// Task 7 (spec 2026-11-28-wisdom-areas-cli §5): `ct wisdom areas check`
+// ---------------------------------------------------------------------------
+
+/// `ct wisdom areas check --hub <id> [--json]`.
+///
+/// Thin shell in the `wisdom_areas_set_cmd` pattern with ONE difference that
+/// is the whole §5.3 contract: this shell catches its OWN refusals and
+/// detectable runtime failures (missing `brain.db`, config load failure, the
+/// engine's whole refusal ladder) and returns `Ok(1)` itself — never `Err`
+/// to the dispatcher, whose stderr-only path would hide the JSON error
+/// object a `--json` caller parses. Read-only everywhere: the db opens
+/// SQLITE_OPEN_READ_ONLY, there is no `--yes`, and the check never migrates
+/// (a pre-V30 db refuses with the engine's UPGRADE_HINT instead).
+pub fn wisdom_areas_check_cmd(hub: &str, json: bool) -> Result<i32> {
+    // A caught refusal (§5.3): the JSON error object goes to STDOUT in JSON
+    // mode; the refusal text goes to stderr in text mode. Always Ok(1).
+    // Fully-qualified paths: a nested item does not capture the enclosing
+    // fn's local `use` imports reliably across editions.
+    fn refused(json: bool, message: &str) -> Result<i32> {
+        if json {
+            crate::paths::print_json(
+                &tauri_app_lib::db::areas_check::areas_check_error_object(message),
+            );
+        } else {
+            eprintln!("{message}");
+        }
+        Ok(tauri_app_lib::db::areas_check::areas_check_exit_code(
+            tauri_app_lib::db::areas_check::AreasCheckOutcome::Refusal,
+        ))
+    }
+
+    use tauri_app_lib::config::BrainConfig;
+    use tauri_app_lib::db::areas_check::{
+        areas_check_exit_code, areas_check_hub, AreasCheckOutcome,
+    };
+
+    let paths = tauri_app_lib::retrieval::resolve_brain_paths();
+    if !paths.db_path.exists() {
+        return refused(
+            json,
+            &format!(
+                "brain.db not found at {} — run ingest first",
+                paths.db_path.display()
+            ),
+        );
+    }
+    // Check READS only and never migrates: read-only open, always (the set
+    // precedent) — so even a buggy downstream probe could not write, and a
+    // pre-V30 db refuses from the engine instead of being migrated.
+    let conn = match rusqlite::Connection::open_with_flags(
+        &paths.db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            return refused(json, &format!("open {}: {e}", paths.db_path.display()));
+        }
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+
+    let cfg = match BrainConfig::load(&paths) {
+        Ok(c) => c,
+        Err(e) => {
+            return refused(
+                json,
+                &format!("load brain config {}: {e}", paths.config_path.display()),
+            );
+        }
+    };
+
+    let Some(wisdom) = cfg.wisdom.as_ref() else {
+        // §6.1: a wisdom block DROPPED fail-closed at load (duplicate
+        // areas-file directories, or a relative areas path) must never
+        // masquerade as plain "unconfigured" — surface the drop alongside.
+        let dropped = if cfg.raw_wisdom.is_some() {
+            " (the on-disk `wisdom` block was dropped fail-closed at load: \
+             duplicate areas-file directories, or a relative areas path)"
+        } else {
+            ""
+        };
+        return refused(
+            json,
+            &format!(
+                "check refused: wisdom.areas_paths is not configured in {}{dropped} \
+                 — there is no hub to check against",
+                paths.config_path.display()
+            ),
+        );
+    };
+
+    // Everything below is the engine's refusal ladder or the report itself;
+    // every Err is a caught refusal. `{:#}` is BINDING (T6 review m3): the
+    // parse causes (e.g. the unloadable-file context chain) must survive.
+    let report = match areas_check_hub(&conn, wisdom, hub) {
+        Ok(r) => r,
+        Err(e) => return refused(json, &format!("{e:#}")),
+    };
+
+    let outcome = AreasCheckOutcome::from_report(&report);
+    let code = areas_check_exit_code(outcome);
+    if json {
+        crate::paths::print_json(&report);
+        return Ok(code);
+    }
+    // Text mode: one typed block per class (doctor convention), one indented
+    // line per finding, the `(N)` header line EVEN for an empty class, then
+    // the summary line; the count is the total across all three classes.
+    println!("hub: {}", report.hub);
+    println!("file: {}", report.file);
+    println!("uncovered ({}):", report.uncovered_files.len());
+    for f in &report.uncovered_files {
+        println!("  {f}");
+    }
+    println!("dead patterns ({}):", report.dead_patterns.len());
+    for d in &report.dead_patterns {
+        println!("  {}: {}", d.area, d.pattern);
+    }
+    println!(
+        "unknown stored areas ({}):",
+        report.unknown_stored_areas.len()
+    );
+    for u in &report.unknown_stored_areas {
+        println!(
+            "  {} ({} fact rows){}",
+            u.area,
+            u.fact_rows,
+            if u.case_only { " [case-only]" } else { "" }
+        );
+    }
+    let total = report.uncovered_files.len()
+        + report.dead_patterns.len()
+        + report.unknown_stored_areas.len();
+    println!("check: {total} finding(s)");
+    Ok(code)
+}
+
 #[cfg(test)]
 use tempfile::TempDir;
 
