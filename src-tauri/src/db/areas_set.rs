@@ -274,10 +274,39 @@ pub fn areas_set(
              over a degraded wisdom block"
         );
     }
-    // §4.3.1 guards, same posture as `areas_set_validate_conn`: ONE
-    // `configured_survivors` walk for the §3.3 fail-closed collision check,
-    // then chain walk + liveness for THIS hub. Read-only db use only (§7).
+    // §4.3.1 guards, same posture as `areas_set_validate_conn`: the
+    // unconfigured-map / unknown-key refusals come FIRST (spec §9 set-2 /
+    // set-3 contract texts: the unknown-hub refusal LISTS the configured
+    // keys; the empty-map refusal uses the rename text form). Without this
+    // ordering an unregistered hub never reaches the decision-5 branch —
+    // the later liveness check pre-empts it with "survivor … not live",
+    // which names the wrong problem for a hub that is simply not a
+    // configured key. Registration (`--file`) skips both: an unregistered
+    // hub is registration's PREMISE. Then ONE `configured_survivors` walk
+    // for the §3.3 fail-closed collision check, then chain walk + liveness
+    // for THIS hub. Read-only db use only (§7).
     let wisdom = brain_cfg.wisdom.clone().unwrap_or_default();
+    if explicit_path.is_none() {
+        if wisdom.areas_paths.is_empty() {
+            bail!(
+                "set refused: wisdom.areas_paths is not configured — there is no hub \
+                 to set against"
+            );
+        }
+        if wisdom.areas_paths.iter().all(|(id, _)| id != hub_id) {
+            let keys = wisdom
+                .areas_paths
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "set refused: hub `{hub_id}` is not a configured wisdom.areas_paths key; \
+                 configured keys: {keys} — pass --file <abs-path> to register it; \
+                 set never infers a path"
+            );
+        }
+    }
     let survivors = configured_survivors(conn, &wisdom);
     if let Some(reason) = detect_collision(&survivors) {
         bail!("set refused: configured hubs collide: {reason}");
