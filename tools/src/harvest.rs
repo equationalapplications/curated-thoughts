@@ -810,9 +810,13 @@ fn parse_count(summary: &str, phrase: &str) -> Option<u32> {
         [] => Some(0),
         [at] => {
             let head = summary[..*at].strip_suffix(' ')?;
+            // Run 4 R7: step past the last non-digit by its UTF-8 width, so
+            // a multibyte char before the count never splits a sequence.
             let start = head
-                .rfind(|c: char| !c.is_ascii_digit())
-                .map_or(0, |i| i + 1);
+                .char_indices()
+                .rev()
+                .find(|(_, c)| !c.is_ascii_digit())
+                .map_or(0, |(i, c)| i + c.len_utf8());
             head[start..].parse().ok()
         }
         _ => None,
@@ -3791,5 +3795,28 @@ mod tests {
         let mut buf = Vec::new();
         assert_eq!(run(&opts, &db, &absent, cfg.path(), &mut buf).unwrap(), 0);
         assert!(dir.join("p_cfg.json").exists());
+    }
+
+    // ---- Run 4 R7: UTF-8-safe count parsing ----
+
+    /// R7: a multibyte character right before the count must not slice
+    /// inside a UTF-8 sequence.
+    #[test]
+    fn parse_count_is_utf8_safe() {
+        assert_eq!(
+            parse_count("Zoë3 duplicate fact(s) skipped", PHRASE_DUPLICATES),
+            Some(3)
+        );
+        assert_eq!(
+            parse_count(
+                "entity Zoë: 12 unanchored fact(s) skipped",
+                PHRASE_UNANCHORED
+            ),
+            Some(12)
+        );
+        assert_eq!(
+            parse_count("Zoë duplicate fact(s) skipped", PHRASE_DUPLICATES),
+            None
+        );
     }
 }

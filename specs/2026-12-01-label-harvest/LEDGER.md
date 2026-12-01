@@ -105,6 +105,31 @@ Controller rulings (finding-disposition SOP): all five Task 16 review findings a
 | R5 | (see git log: R5) | none: no behavior change by order; existing tests stay unchanged and green (stated deviation from RED-first) | tools-harvest | 61/0 (58 lib + 3 bin), unchanged, no test edited (diff hunks all above `mod tests`). `build_pack` stays (loads bodies itself, so every existing test call is untouched) and delegates to new `build_pack_with(conn, row, &wiki)`; `run` loads `wiki_bodies` once inside the snapshot, after scope selection, and passes it to every pack. | 150 s |
 | R-final | (see git log: R-final) | — | full battery on the final tree (`f84ec3e7` code): tools; lib; replay-skip; clippy-tools; clippy-lib; gate-identity; rustfmt; files check; sweep | tools 455/0 (+1 vs Task 16: R1); lib 2055 pass / 1 fail (env-only `ddl_compat`) / 2 ignored (+2 vs Task 16: R2, R4); replay-skip 1/0 with the skip line; clippy-tools clean, `harvest.rs` rustfmt OK; clippy-lib clean; gate-identity OK (0 `leave_out/` lines, 0 `-` lines in `synthesis.rs`, one appended hunk at 8568, nothing inside `load_fixtures`); new `synthesis.rs` hunk rustfmt-clean; `ct.rs` rustfmt shows only the 2 base diffs (verified identical on `e20480a6`). Files: exactly the 5 spec §10 files; corpus = `README.md` only. Sweep: `.cargo-shared-target` 8.5G, no stray `target/`; `/` 169919 MiB, `/mnt/kv-work` 30877 MiB free. | 297 s tools + 221 s lib + 0 s replay-skip + 38 s + 43 s clippy (`CARGO_INCREMENTAL=0`) |
 
+## Run 4 — T1.5 ladder batch fold (controller FIX ORDER, 2026-12-01; range e20480a6..0ebf56d2)
+
+Controller dispositions: R6-R16 adjudicated REAL, **FIX IN LANE**, one commit per finding, RED-first where a test can fail. DEFERRED TO OWNER (not implemented; merge ask): E1-E3 readings ratification; the `doc_hashes` §6 acknowledgment sentence; sonnet-m2 event-trace promotable check for partials.
+
+- R6 (MAJOR): reconcile pairs on the redirect chain of the stored `entity_id` (tools-side walk mirroring `merge_duplicates::resolve_redirect_chain`; no tauri-lib visibility change).
+- R7: `parse_count` is UTF-8 safe.
+- R8: `replay_in_scratch` truncates the harvest journal before building the completer.
+- R9: null-reviewer `--id` message depends on status.
+- R10: `schema_gate` splits a missing object from a failed lookup.
+- R11: `DESKTOP_REVIEWER` drift guard against `src-tauri/src/proposals_api.rs`.
+- R12: the loader panics on unexpected corpus entries (only `hv_*` dirs and `README.md`).
+- R13: `HARVESTED.json` `name` equals the directory; `decision` is validated.
+- R14: pack writes go through a sibling temp file + rename.
+- R15: the e2e test's `PermissionsExt` import is `cfg(unix)`-gated.
+- R16: an agent-tier review pack is not promotable (`agent_tier_review`).
+
+Implementer notes on spec conflicts (authority: spec > fix order):
+- **R14 — partial, rest DEFERRED TO OWNER.** Spec §4.4 ("If one exists, the command writes nothing and exits 1"), §4.1 exit table and §8.1 #12 (`out_existing_pack_writes_nothing`) require refusal when a target pack exists. "Reruns overwrite cleanly / stale file at the target path is replaced" contradicts them, so it is NOT implemented. Implemented: the spec-compatible half — each pack is written to a sibling temp file (0600) and renamed into place, so a crash mid-write never leaves a truncated pack under the final name; a stale temp file from a crashed run is replaced. The existing-pack refusal stays.
+- **R9 — implemented with the spec phrase kept.** Spec §4.1 pins the null-reviewer message text "auto-approved, no reviewer". Per §1.2 every NULL `reviewed_by` comes from an auto-approve path (Librarian, desktop explicit auto-approve); a `rejected` status there means every item was rejected at commit. The messages therefore name the status and keep the spec phrase verbatim: partial → "was auto-approved, no reviewer (status partial)"; rejected → "was rejected with no reviewer recorded (auto-approved, no reviewer; status rejected)".
+- **R16 — implemented; spec §4.3 needs an owner amendment.** Spec §4.1 rules that a fixture built from an agent-tier review must not be promoted, but §4.3 enumerates exactly four `not_promotable_reason` values. `agent_tier_review` is a fifth value, checked FIRST. The exported row carries `reviewed_by`; agent tier = non-null and not `desktop-ui` (the scope never exports NULL). Merge ask: amend §4.3's list and order.
+
+| R | Commit | RED | Gate (targeted) | Result | Wall |
+|---|---|---|---|---|---|
+| R7 | (see git log: R7) | `parse_count_is_utf8_safe` PANICS at the byte slice (`Zoë3 …`) | tools-harvest | 62/0 (59 lib + 3 bin; +1). `parse_count` finds the last non-digit with `char_indices().rev()` and steps `c.len_utf8()`. | 88 s RED + 148 s GREEN |
+
 ## Stop note (run 2, 2026-12-01): disk floor — RESOLVED
 
 Run 2 stopped before the Task 11 full gates. The pre-flight before the full `lib` gate showed `/mnt/kv-work` at **30630 MiB** free (floor 30720 MiB); a recheck gave the same value. `/` had 169978 MiB free. No cargo/rustc process was running. `.cargo-shared-target` is 8866 MiB. `/mnt/kv-work` was 31294 MiB at run start; the ~660 MiB drop is this run's two `synthesis.rs` lib-test rebuilds. Per AGENTS.md no cache was deleted.
