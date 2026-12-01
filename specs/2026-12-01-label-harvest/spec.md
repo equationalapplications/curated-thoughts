@@ -22,6 +22,13 @@
   - **r2-m4** — the path guard states the dotfiles-home effect and the workaround (§6.2).
   - **r2-m5** — an empty `content_hash` never counts as a match (§4.3).
   - **r2-m6** — §2 marks directive 5 "resolved pending OQ-2".
+- **Rev 3 (2026-12-01, cycle 3, final fold).** Folds the Opus r3 verdict (REQUEST CHANGES; APPROVE WITH NITS once MAJOR-1 is folded):
+  - **r3-MAJOR-1** — the harvest reconciles its `system_flag` counts against the commit's resolution event (§4.3 "Reconciliation"). An unreconciled pack loses every leave-out candidate and gets `promotable: false`, `unreconciled_commit_rejects`. New tests §8.1 #28-#31. §11 states the remaining risk.
+  - **r3-MINOR-1** — the §1.2 table adds the desktop `resolve_proposal_cmd` per-item row. OQ-5 notes that it depends on that row.
+  - **r3-MINOR-2** — new flag `system_unanchored_unverifiable` for evidence whose hashes are all empty, with a `--list` count (§4.3, §4.4). New test §8.1 #32.
+  - **r3-MINOR-3** — the schema gate adds `llm_wiki_entries` and `llm_wiki_events` (§4.2).
+  - **r3-MINOR-4** — test §8.2 #21 sets the sentinel through `temp_env` and asserts that the resolved path differs from the sentinel.
+  - **r3-MINOR-5** — `system_duplicate` compares the effective body: `edited_payload.body`, else `payload.body` (§4.3).
 
 ## 1. Problem
 
@@ -67,6 +74,7 @@ The label-harvesting loop turns the owner's review decisions into benchmark fixt
 | Surface | `reviewed_by` | `human_surface` |
 |---|---|---|
 | Desktop desk approve and reject | `desktop-ui` (`proposals_api.rs:21`, `:173`, `:237`) | `true` (`proposals_api.rs:169`, `:233`) |
+| Desktop `resolve_proposal_cmd`, per-item decisions (`auto_approve` false) | `desktop-ui` (`proposals_api.rs:85-96`) | `true` (`proposals_api.rs:90`) |
 | Desktop `resolve_proposal_cmd`, explicit auto-approve | `NULL` (`proposals_api.rs:90-96`) | `false` |
 | Desktop legacy review shim | `desktop-ui` (`src-tauri/src/db/review_shim.rs:223`, `:258`) | `false` |
 | CLI `ct proposals review` | OS account, else `cli-operator` (`tools/src/cmds.rs:2355-2357`) | `false` (`proposals_review.rs:168-172`) |
@@ -203,6 +211,7 @@ Exit codes follow the `ct` contract (`tools/src/write.rs:44-45`):
 - The table `curated_proposal_deleted_sources` must exist in `sqlite_master`. Its DDL is idempotent and runs on every `migrate()`; V23 is only a stamp (`schema.rs:469-474`). A version number can therefore disagree with the table's presence.
 - `pragma_table_info('curated_proposals')` must list `reviewed_by` (V21, `schema.rs:466`).
 - `pragma_table_info('chunks')` must list `content_hash` (V9, `schema.rs:159-160`).
+- The tables `llm_wiki_entries` (read by the `system_duplicate` check) and `llm_wiki_events` (read by the reconciliation, §4.3) must exist in `sqlite_master`.
 
 If one check fails, the command exits 1 and names the missing object. The message tells the user to open the app once. The command never migrates to fix it.
 
@@ -222,9 +231,19 @@ struct Pack {
     sources: Vec<HarvestedSource>,     // directive 3: 1:N, never flat
     doc_hashes: Vec<String>,           // one per source, same order
     items: Vec<HarvestedItem>,
+    reconciliation: Reconciliation,
     promotable: bool,
     not_promotable_reason: Option<String>,
-    // "no_live_trigger" | "no_fact_items" | "no_trigger_evidence"
+    // "unreconciled_commit_rejects" | "no_live_trigger" | "no_fact_items" | "no_trigger_evidence"
+}
+
+struct Reconciliation {
+    event: String,                     // "paired" | "none_by_design" | "missing" | "ambiguous"
+    event_duplicates: Option<u32>,     // parsed from the paired event; None otherwise
+    event_unanchored: Option<u32>,
+    flagged_duplicates: u32,           // items with system_duplicate
+    flagged_unanchored: u32,           // system_unanchored + system_unanchored_unverifiable
+    reconciled: bool,
 }
 
 struct HarvestedSource {
@@ -246,7 +265,8 @@ struct HarvestedItem {
     payload: serde_json::Value,
     edited_payload: Option<serde_json::Value>,
     evidence: serde_json::Value,       // stored array, verbatim
-    system_flag: Option<String>,       // "system_duplicate" | "system_unanchored" | None
+    system_flag: Option<String>,
+    // "system_duplicate" | "system_unanchored" | "system_unanchored_unverifiable" | None
     label_class: Option<String>,       // "leave_out" | "keep" | None
     evidence_resolution: Vec<EvidenceResolution>, // one per evidence entry, same order
     evidence_current: Option<bool>,
@@ -268,21 +288,34 @@ Field rules:
 - **Hash matching.** An empty `content_hash` never counts as a match, on either side. `chunks.content_hash` defaults to `''`, and the unique index excludes `''` (`schema.rs:160`, `:165-166`). Many chunks can carry `''`, so an empty match would pair unrelated text.
 - **`evidence_resolution`** records where each evidence entry points. The harvest compares the entry's non-empty `content_hash` with the chunks of the proposal's live sources, in source order. The first match sets `source_index`, `role` and `chunk_position`. An entry with an empty hash, or no match, stays unresolved. The harvest never resolves by `chunk_id`: a rowid can be reused after a re-chunk (`commit.rs:683-688`).
 - **`system_flag`** marks a commit-side rejection (§1.2). It applies only to a `rejected` `fact_add` item:
-  - `system_duplicate`: the item body, normalized, equals the normalized body of any `llm_wiki_entries` row in the brain. Normalization trims and collapses whitespace, as `normalize_fact_body` does (`commit.rs:2165-2169`). The harvest re-implements that one-line rule, because the function is private.
-  - `system_unanchored`: no evidence entry has a non-empty `content_hash` that matches any chunk in the brain. This mirrors the hash path of `evidence_has_live_chunk` (`commit.rs:680-700`).
+  - `system_duplicate`: the item's effective body, normalized, equals the normalized body of any `llm_wiki_entries` row in the brain. The effective body is `edited_payload.body` when present, else `payload.body`. The commit dedupes on the same effective payload (`commit.rs:3261`). Normalization trims and collapses whitespace, as `normalize_fact_body` does (`commit.rs:2165-2169`). The harvest re-implements that one-line rule, because the function is private.
+  - `system_unanchored`: the item has at least one evidence entry with a non-empty `content_hash`, and no such hash matches any chunk in the brain. This mirrors the hash path of `evidence_has_live_chunk` (`commit.rs:680-700`).
+  - `system_unanchored_unverifiable`: every evidence entry of the item has an empty `content_hash`, or the item has no evidence. The commit falls back to `chunk_id` for such entries (`commit.rs:717-725`). The harvest never resolves by `chunk_id`, so it cannot verify the anchor. It drops the label and counts the item, so the loss stays visible (§4.4). Empty hashes occur only in legacy or edge rows: synthesis copies `content_hash` from the live chunk row (`synthesis.rs:376-389`, `:423-444`, `:961`), real ingest always writes a non-empty chunk hash (`schema.rs:163-164`), and the test seed helper backfills the hash the same way (`synthesis.rs:2368`).
 - The `system_duplicate` check is deliberately wider than the commit check. The commit scopes to the entity cluster and to live rows (`commit.rs:1660-1671`). The harvest matches every row in the brain, deleted or not. A wider match only drops a candidate label; it never invents one. A side effect: a reviewer-rejected item that restates an existing fact also gets the flag and is dropped.
 - The brain stores no marker for an item absent from the decision set (`commit.rs:3238-3244`). The harvest cannot tell it apart from a Reject. It counts as a reviewer decision.
 - Other commit-side rejections (`summary_update`, `edge_add`) need no flag. Their item types never get a `label_class`.
-- **`label_class`** is the harvester's suggestion. It is `None` when `system_flag` is set. Otherwise a rejected `fact_add` or `fact_update` item gets `leave_out`. An accepted `fact_add` or `fact_update` item gets `keep`. Every other item gets `None`.
+- **Reconciliation (r3-MAJOR-1).** The harvest-time flags can miss a commit-side rejection: the matched fact was rewritten later, the reviewer edited the item into a duplicate (the commit saves `edited_payload` only for an applied item, `commit.rs:3312-3316`), or the content was re-anchored later. The commit's resolution event closes most of that gap:
+  - **What the event holds.** `write_resolution_event` writes one `llm_wiki_events` row with `event_type` `approved` or `rejected`. Its summary carries "N duplicate fact(s) skipped" and "N unanchored fact(s) skipped" when N > 0 (`commit.rs:2784-2855`, counts `:2807-2818`, insert `:2849-2852`). The row stores no `proposal_id`.
+  - **When the event exists.** The commit writes it only when the proposal has an `entity_id` at the end of the resolution (`commit.rs:3364-3365`). A resolution that created an entity and landed nothing deletes the entity and clears `entity_id` (`commit.rs:3345-3360`).
+  - **Pairing rule.** `resolved_at` (seconds) and the event's `created_at` (milliseconds) come from one `now_timestamps()` call (`commit.rs:3076`, `:731-736`; event `:2852`; status `:3375-3379`). The harvest pairs a proposal with every event row where `entity_id` equals the proposal's `entity_id`, `event_type IN ('approved','rejected')`, and `created_at BETWEEN resolved_at * 1000 AND resolved_at * 1000 + 999`. The `event_type` filter excludes `approved_at_agent_tier` rows, which share the timestamp (`commit.rs:2880-2886`).
+  - **Outcomes** (`Reconciliation.event`):
+    - `paired` — exactly one row matches. The harvest reads both counts from its summary. An absent phrase means 0. A phrase that occurs more than once makes the pack unreconciled.
+    - `ambiguous` — more than one row matches: the same entity resolved twice in the same second. The pack is unreconciled.
+    - `missing` — the proposal has an `entity_id` but no row matches. The pack is unreconciled.
+    - `none_by_design` — the proposal's `entity_id` is NULL, so the commit wrote no event. The pack counts as reconciled (residual risk, §11).
+  - **Count check.** A `paired` pack is unreconciled when `flagged_duplicates < event_duplicates` or `flagged_unanchored < event_unanchored`. Then the commit rejected more items than the harvest found.
+  - **Effect.** In an unreconciled pack, every rejected `fact_add` and `fact_update` item gets `label_class = None`. The pack gets `promotable: false` with `unreconciled_commit_rejects`.
+- **`label_class`** is the harvester's suggestion. It is `None` when `system_flag` is set, or when the item is a rejected fact item in an unreconciled pack. Otherwise a rejected `fact_add` or `fact_update` item gets `leave_out`. An accepted `fact_add` or `fact_update` item gets `keep`. Every other item gets `None`.
 - **`evidence_current`** warns the author that the source changed after review. It is `true` when every entry with a non-empty `content_hash` resolved. It is `false` when one such entry did not resolve. It is `None` when no entry has a non-empty `content_hash`.
-- **`promotable`** is `true` only when all three conditions hold. The first failed condition sets `not_promotable_reason`:
-  1. A live trigger source exists (`no_live_trigger`).
-  2. At least one item has a `label_class` (`no_fact_items`).
-  3. At least one item with a `label_class` has an evidence entry that resolves into a live trigger source (`no_trigger_evidence`). The fixture body comes from the trigger source (§5.4), so only those labels can have phrases in it.
+- **`promotable`** is `true` only when all four conditions hold. The first failed condition, in this order, sets `not_promotable_reason`:
+  1. `reconciliation.reconciled` is `true` (`unreconciled_commit_rejects`).
+  2. A live trigger source exists (`no_live_trigger`).
+  3. At least one item has a `label_class` (`no_fact_items`).
+  4. At least one item with a `label_class` has an evidence entry that resolves into a live trigger source (`no_trigger_evidence`). The fixture body comes from the trigger source (§5.4), so only those labels can have phrases in it.
 
 ### 4.4 Output
 
-- `--list` prints one tab-separated line per proposal: `id`, `status`, `resolved_at` (RFC 3339 UTC), reviewer kind, reason present (`y`/`n`), live sources, deleted sources, leave-out candidates, keep candidates, system-flagged items, `promotable` (`y`/`n`).
+- `--list` prints one tab-separated line per proposal: `id`, `status`, `resolved_at` (RFC 3339 UTC), reviewer kind, reason present (`y`/`n`), live sources, deleted sources, leave-out candidates, keep candidates, system-flagged items, unverifiable items (`system_unanchored_unverifiable`), reconciliation outcome (`Reconciliation.event`), `promotable` (`y`/`n`).
 - Reviewer kind is `desktop` when `reviewed_by = 'desktop-ui'` and `other` otherwise. It supports the OQ-5 ruling without printing an account name.
 - `--list` prints no document path, no text, no reason text and no `reviewed_by` value. Agent transcripts capture terminal output.
 - `--out` prints one line per pack: `id`, the pack file name, `promotable`.
@@ -454,6 +487,8 @@ report + CT_HARVEST_JOURNAL   (no gate decision)
 | Database busy | The harvest sets a 5 s busy timeout after `open_ro` (§4.2). After 5 s, exit 1. |
 | Rejected `fact_add` is a commit-side rejection | `system_flag` set, `label_class = None`. |
 | No labelled item resolves into the trigger source | Pack written, `promotable: false`, `no_trigger_evidence`. |
+| Flags fall short of the event counts, or the event is `missing` or `ambiguous` | Every rejected fact item gets `label_class = None`. Pack written, `promotable: false`, `unreconciled_commit_rejects`. |
+| Every evidence hash of a rejected `fact_add` is empty | `system_unanchored_unverifiable`, `label_class = None`, counted in `--list`. |
 | Proposal with zero sources | Pack written, `promotable: false`, `no_live_trigger`. |
 | Trigger document deleted | Source has `deleted: true` and no chunks. `promotable: false`. |
 | Item payload is not valid JSON | Exit 1, message names the item id. |
@@ -490,9 +525,17 @@ Each test seeds a scratch database through `migrate_brain_db` on a temp file. No
 19. **Evidence resolution (r2-M2).** An item with one entry hashed to a trigger chunk, one to an evidence-source chunk, one with an empty hash and one with no match gives four `EvidenceResolution` rows: `trigger`, `evidence`, unresolved, unresolved. A source chunk whose `content_hash` is `''` never matches an entry whose hash is `''`.
 20. **Promotable rule (r2-M2).** A proposal whose only labelled item resolves into an evidence source gives `promotable: false` with `no_trigger_evidence`. Adding one labelled item that resolves into the trigger gives `promotable: true`.
 
+Tests #28-#32 continue the §8.1 list. They are numbered after §8.2 so that earlier references stay stable. Each seeds the proposal through the real `resolve_proposal`, so the real resolution event exists.
+
+28. **Rewritten fact (r3-MAJOR-1).** A reviewer accepts every item. One `fact_add` duplicates fact F, so the proposal ends `partial`. A later `fact_update` rewrites F's body. The harvest flags 0 duplicates against an event count of 1. The pack is unreconciled: every rejected fact item has `label_class = None`, and `promotable: false` with `unreconciled_commit_rejects`.
+29. **Edited into a duplicate (r3-MAJOR-1).** A reviewer edits a `fact_add` body to equal an existing fact. The commit rejects it as a duplicate and saves no `edited_payload`. The harvest compares `payload.body`, flags 0, and reconciles to unreconciled as in #28.
+30. **Re-anchored (r3-MAJOR-1).** A `fact_add` is skipped as unanchored at commit. A later chunk with the same `content_hash` is ingested. The harvest flags 0 unanchored against an event count of 1. The pack is unreconciled as in #28.
+31. **Pairing (r3-MAJOR-1).** One event in the matching second gives `paired` with the parsed counts. Two events for the same entity in that second give `ambiguous`. A proposal with an `entity_id` and no event gives `missing`. A proposal with a NULL `entity_id` gives `none_by_design` and `reconciled: true`. An `approved_at_agent_tier` row in the same second never pairs.
+32. **Unverifiable evidence (r3-MINOR-2).** A rejected `fact_add` whose evidence entries all have `content_hash = ""` gets `system_unanchored_unverifiable` and `label_class = None`. `--list` shows it in the unverifiable count. It counts toward `flagged_unanchored`.
+
 ### 8.2 Lib crate (`mod leave_out_extraction`, normal suite, no provider)
 
-21. **Live brain untouched (r2-M1).** The test points `CURATED_BRAIN_DIR` at a sentinel directory holding a sentinel `config.json` and `brain.db`. It runs the replay core with the stub completer on one temp fixture. The sentinel files stay byte-identical. Every brain path resolved inside the run lands in the scratch directory. `CT_ALLOW_LIVE_BRAIN` stays unset.
+21. **Live brain untouched (r2-M1, r3-MINOR-4).** The test points `CURATED_BRAIN_DIR` at a sentinel directory holding a sentinel `config.json` and `brain.db`. It must set that variable with `temp_env::with_vars`, the same mechanism `with_scratch_brain` uses (`synthesis.rs:6238-6243`). `temp_env` serializes every such override under one lock, so the test cannot race other env-mutating tests in a parallel libtest run. Inside the run, the test asserts that `resolve_brain_paths()` returns a path that differs from the sentinel and lies in the scratch directory. It runs the replay core with the stub completer on one temp fixture. The sentinel files stay byte-identical. `CT_ALLOW_LIVE_BRAIN` stays unset.
 22. `leave_out_harvested_fixtures_are_well_formed` loads the committed corpus and enforces §5.3. It passes with zero fixtures.
 23. Loader rejection tests on temp corpora: a sha256 mismatch, an unknown `HARVESTED.json` key (`doc_path`), `redacted: false`, a phrase not in the body, cross-class phrase containment, and zero leave-out labels.
 24. The lint rejects an absolute home path (`/home/`, `/Users/`, `C:\Users\`) and an email address in `doc.md` or `labels.json`.
@@ -553,7 +596,10 @@ No change to the schema, `commit.rs`, `proposals_api.rs`, `leave_out/`, or any `
 - A reason field in the desktop rejection (`proposals_api.rs:227` passes `None`).
 - Keep labels from a reason such as "lost a needed fact". No item carries the missing fact.
 - A stored `human_surface` flag on proposals (OQ-5 option (iii)). It needs a schema change.
-- Exact recovery of commit-side rejections. The brain keeps no per-item rejection cause. The `system_flag` rules (§4.3) are a conservative reconstruction. A fact purged after the commit leaves no trace, so its duplicate item keeps its candidate label; the owner's promotion review is the last check.
+- Exact recovery of commit-side rejections. The brain keeps no per-item rejection cause. The `system_flag` rules and the reconciliation (§4.3) close the known gaps: a rewritten fact, an item edited into a duplicate, re-anchored evidence, and a purged fact. Each makes the flags fall short of the event counts, so the pack becomes unreconciled. Residual risks remain, and the owner's promotion review is the last check:
+  - **Count masking.** The check compares counts, not items. The wider `system_duplicate` rule can flag a reviewer-rejected restatement while it misses the real commit-side duplicate. The counts then match, and the missed item keeps a leave-out label.
+  - **No event by design.** When `entity_id` is NULL, no event exists (`none_by_design`). One inversion path stays open: the resolution created a new entity, every accepted fact item was unanchored at commit, and the content was re-anchored later.
+  - **Pairing.** The pairing rule depends on the event and the status update sharing one timestamp (`commit.rs:3076`). A deleted or edited event row gives `missing`, which is safe. A future change to that timestamp source would break the pairing, and test #31 would catch it.
 
 ## 12. Open questions for the owner
 
@@ -563,5 +609,5 @@ No change to the schema, `commit.rs`, `proposals_api.rs`, `leave_out/`, or any `
 - **OQ-4.** Confirm that an agent may author a fixture (§5.4) when the owner reviews the promotion diff. The alternative is owner-only authoring.
 - **OQ-5 (r2-B1).** Do decisions from agent-tier reviewers count as owner labels? An agent-tier review resolves with `human_surface: false` (`proposals_review.rs:168-172`). Examples are the CLI review loop and the desktop legacy shim (§1.2). The brain stores no `human_surface` flag on a rejection. The harvest sees only the `reviewed_by` string, and `desktop-ui` does not prove a human surface. Options:
   - (i) Keep every non-null reviewer. This is the default until the ruling (§4.1).
-  - (ii) Keep only `reviewed_by = 'desktop-ui'`. This drops CLI reviews but still admits legacy-shim decisions.
+  - (ii) Keep only `reviewed_by = 'desktop-ui'`. This drops CLI reviews but still admits legacy-shim decisions. It depends on the desktop per-item row in the §1.2 table: `resolve_proposal_cmd` with `auto_approve` false writes `desktop-ui` with `human_surface: true` (`proposals_api.rs:85-96`). That path is the main source of per-item `partial` labels.
   - (iii) Record `human_surface` on the proposal row in a separate spec, then filter on it. That needs a schema change, which this spec excludes.
