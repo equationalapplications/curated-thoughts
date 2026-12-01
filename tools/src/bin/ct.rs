@@ -544,7 +544,7 @@ enum WisdomCmd {
         #[command(subcommand)]
         cmd: SchemeCmd,
     },
-    /// Areas administration (spec 2026-11-14-areas §12): rename.
+    /// Areas administration (specs 2026-11-14-areas §12 + 2026-11-28-wisdom-areas-cli): set / check / rename.
     Areas {
         #[command(subcommand)]
         cmd: AreasCmd,
