@@ -2540,7 +2540,17 @@ impl BrainConfig {
                 }
             }
 
-            if let Some(lg) = ing_obj.get("librarian_guidance") {
+            // Fold T3-1d m2: a JSON `null` for `librarian_guidance` is
+            // ABSENT, not malformed — the strict loader's typed
+            // `Option<LibrarianGuidance>` already treats `null` as `None`,
+            // so the lenient arm must match. Without this, `null` fell into
+            // the wholly-non-object salvage arm, emitted a
+            // guidance_malformed diagnostic and froze the whole `ingest`
+            // block via `raw_ingest` even though nothing was wrong.
+            if let Some(lg) = ing_obj
+                .get("librarian_guidance")
+                .filter(|v| !v.is_null())
+            {
                 // m2 (Q3 loudness): an unknown sub-key inside
                 // `librarian_guidance` (a typo of `default`/`folders`) must
                 // never vanish silently. Scanned BEFORE the typed-parse
@@ -5363,6 +5373,30 @@ mod tests {
         assert!(
             report.config.raw_ingest.is_some(),
             "a dropped librarian_guidance entry must set the raw_ingest marker"
+        );
+    }
+
+    /// Fold T3-1d m2: `"librarian_guidance": null` is ABSENT, not malformed —
+    /// same semantics as the strict loader's `Option<LibrarianGuidance>`.
+    /// Loads lenient with NO diagnostics, guidance stays `None`, and the
+    /// `raw_ingest` freeze marker is NOT set.
+    #[test]
+    fn lenient_null_librarian_guidance_is_absent_not_malformed() {
+        let text = brain_config_json(r#"{"librarian_guidance":null}"#);
+        let report = BrainConfig::load_lenient_from_str(&text).unwrap();
+        assert!(
+            report.config.ingest.librarian_guidance.is_none(),
+            "null guidance must load as None, got {:?}",
+            report.config.ingest.librarian_guidance
+        );
+        assert!(
+            report.diagnostics.is_empty(),
+            "null guidance must produce NO diagnostics, got {:?}",
+            report.diagnostics
+        );
+        assert!(
+            report.config.raw_ingest.is_none(),
+            "null guidance must NOT freeze the ingest block via raw_ingest"
         );
     }
 

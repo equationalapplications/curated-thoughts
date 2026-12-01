@@ -5,8 +5,8 @@
 //!   scopes either text form to a per-folder entry (Q5 addendum).
 //! - `--clear` (+ optional `--dir`): remove brain-wide / per-folder guidance.
 //! - `--tier <prefix>=<tier>`: repeatable; writes `ingest.folder_tiers`.
-//!   Prefixes are literal (no globs; `*`/`?`/`[` refused, fold T3-1a M2)
-//!   and the error names the flag used (m5).
+//!   Prefixes are literal (no globs; `*` refused with an error, `?`/`[`
+//!   warn-and-accept, fold T3-1d m3) and the error names the flag used (m5).
 //! - `--schema <selection>`: writes TOP-LEVEL `ontology.schema`; enters the
 //!   ontology drift watermark when `ontology_default` is absent (fold
 //!   T3-1a M3 / spec §D).
@@ -791,19 +791,17 @@ fn degraded_ingest_block_refuses_loudly() {
     });
 }
 
-/// Fold T3-1a M2: glob metacharacters in folder prefixes never match
-/// anything (prefix matching is literal) — each of `*`, `?`, `[` must be
-/// refused with a clear message, config byte-unchanged, on BOTH the `--tier`
-/// and `--dir` paths.
+/// Fold T3-1d m3 (narrows fold T3-1a M2): prefixes match literally, so a
+/// `*` prefix can never match a real path key and is REFUSED with an error,
+/// config byte-unchanged, on BOTH the `--tier` and `--dir` paths. `?` and
+/// `[` only draw a one-line literal-match warning — a folder literally
+/// named `a?` or `a[b` is a real key and must be accepted (the old
+/// refuse-all-three behavior broke `ct ontology set --dir '[Archive]'`).
 #[test]
-fn glob_characters_in_prefixes_refused() {
+fn star_prefix_refused_question_bracket_warn_and_accept() {
     for (flag, prefix) in [
         ("--tier", "src/*"),
-        ("--tier", "src?"),
-        ("--tier", "src[0-9]"),
         ("--dir", "notes/*"),
-        ("--dir", "a?"),
-        ("--dir", "a[b"),
     ] {
         with_brain(|dir| {
             let before = config_bytes(dir);
@@ -820,15 +818,51 @@ fn glob_characters_in_prefixes_refused() {
             assert_ne!(
                 out.status.code(),
                 Some(0),
-                "{flag} {prefix} (glob) must refuse: {}",
+                "{flag} {prefix} (`*`) must refuse: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
             let err = String::from_utf8_lossy(&out.stderr);
-            assert!(err.contains("glob character"), "{flag} {prefix}: {err}");
+            assert!(err.contains("contains `*`"), "{flag} {prefix}: {err}");
             assert_eq!(
                 config_bytes(dir),
                 before,
                 "{flag} {prefix}: refusal must leave config.json byte-unchanged"
+            );
+        });
+    }
+    // `?` and `[` are literal folders: accepted with a one-line warning.
+    for (flag, prefix) in [
+        ("--tier", "src?"),
+        ("--tier", "src[0-9]"),
+        ("--dir", "a?"),
+        ("--dir", "a[b"),
+    ] {
+        with_brain(|dir| {
+            let out = match flag {
+                "--tier" => {
+                    let spec = format!("{prefix}=chunks-only");
+                    run_ct(dir, &["librarian", "set", "--tier", &spec, "--yes"])
+                }
+                _ => run_ct(
+                    dir,
+                    &["librarian", "set", "--guidance", "text", "--dir", prefix, "--yes"],
+                ),
+            };
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{flag} {prefix} (literal `?`/`[` folder) must be accepted: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("matching is literal"),
+                "{flag} {prefix} must carry the one-line literal-match warning: {err}"
+            );
+            assert_eq!(
+                err.matches("matching is literal").count(),
+                1,
+                "exactly ONE warning line expected: {err:?}"
             );
         });
     }

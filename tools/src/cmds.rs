@@ -566,17 +566,26 @@ fn mode_str(mode: tauri_app_lib::config::OntologyMode) -> String {
 /// the user meant to mark stays gated (the D8 harm) while the command
 /// reports success. `flag` is the flag the caller actually used (`--dir`
 /// for guidance/ontology prefixes, `--tier` for tiers) so the refusal names
-/// it (fold T3-1a m5). Glob metacharacters (`*`, `?`, `[`) are refused
-/// (fold T3-1a M2): prefixes match LITERALLY (deepest prefix wins), so a
-/// glob can never match anything — writing one would silently gate nothing.
+/// it (fold T3-1a m5). Fold T3-1d m3: only `*` is REFUSED — a `*` folder
+/// prefix can never match a real path key (prefixes match LITERALLY,
+/// deepest prefix wins), so writing one would silently gate nothing.
+/// `?` and `[` only draw a one-line stderr warning: they are suspicious but
+/// a folder literally named `a?` or `a[b` is a real (if unusual) key, and
+/// refusing it broke `ct ontology set --dir '[Archive]'` on genuine
+/// literal-named folders.
 fn validated_folder_key(prefix: &str, flag: &str) -> Result<String> {
     use tauri_app_lib::config::{key_is_matchable, normalize_key};
-    if prefix.chars().any(|c| matches!(c, '*' | '?' | '[')) {
+    if prefix.contains('*') {
         bail!(
-            "{flag} {prefix:?} contains a glob character (`*`, `?` or `[`) — \
-             folder prefixes match literally (deepest prefix wins), so a glob \
-             never matches anything; pass the plain prefix (e.g. `src`) — \
-             nothing was written"
+            "{flag} {prefix:?} contains `*` — folder prefixes match \
+             literally (deepest prefix wins), so a glob can never match \
+             anything; pass the plain prefix (e.g. `src`) — nothing was written"
+        );
+    }
+    if prefix.chars().any(|c| matches!(c, '?' | '[')) {
+        eprintln!(
+            "note: {flag} {prefix:?} contains a glob-like character (`?` or `[`) — \
+             matching is literal, so only a folder literally named {prefix:?} matches"
         );
     }
     let looks_absolute = std::path::Path::new(prefix).is_absolute()
@@ -834,8 +843,9 @@ pub fn librarian_set_run(
     // untouched (config/mod.rs `raw_ingest` guard). Writing through that
     // config would print `wrote:`/`config_written: true` while the ingest
     // keys this command targets were never persisted — refuse and name the
-    // fact instead. Checked on the LENIENT load (the strict `load` below
-    // errors out on the same malformed value before a typed config exists).
+    // fact instead. Checked on the LENIENT load (the strict `load` used by
+    // writers falls back to the lenient parse, so the same malformed value
+    // surfaces here, not as a strict-load error).
     if paths.config_path.exists() {
         let lenient = tauri_app_lib::config::BrainConfig::load_lenient(&paths)
             .map_err(|e| anyhow::anyhow!("load brain config {}: {e}", paths.config_path.display()))?;

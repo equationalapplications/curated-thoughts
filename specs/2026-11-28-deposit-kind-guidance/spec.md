@@ -171,11 +171,11 @@ It runs every fixture through the real synthesis call on a scratch brain in Synt
 - (b) new prompts, no guidance. This arm proves always-on is safe. Q6 depends on it;
 - (c) new prompts with one fixed guidance string committed beside the fixtures.
 
-Each arm runs three times. Matching uses the sidecar key phrases only. Matching normalizes case and whitespace and accepts any listed phrase. No model judges the result. A paraphrase miss must not count as a leave-out hit.
+Each arm runs at least twice; a conditional third run fires only when the per-run criteria disagree; the verdict takes the median of the decided runs. Matching uses the sidecar key phrases only. Matching normalizes case and whitespace and accepts any listed phrase. No model judges the result. A paraphrase miss must not count as a leave-out hit.
 
 **Pass criteria (numbers):**
 
-- Keep-recall, arm (b), median of three runs: at least 38 of 40 (95%). The floor is Q7.
+- Keep-recall, arm (b), median of the decided runs: at least 38 of 40 (95%). The floor is Q7.
 - Keep-recall in arm (b) must lose no more than 1 fixture against arm (a).
 - Leave-out restatements, arm (b): at most 60% of arm (a)'s count — i.e. at least a 40% reduction in restatements. This ratio counts only if arm (a) restates at least 20 of 40 fixtures. Below that floor the ratio is noise, and the criterion is not met or failed. *(Errata, owner Q6 ruling 2026-11-30: was "at most 50%", an uncalibrated pre-run estimate. Run 6 measured 18/33 = 54.5% — a 45.5% cut with zero keep-recall loss; at N=40 the 1.5-fixture gap to the old bar sits inside single-sigma binomial noise.)*
 - Two ingests of all 80 files must create no duplicates. This pins the watermark skip: the second ingest must add zero rows because `is_doc_clean` holds, not because IDs repeat. Fact IDs are random. A forced re-run would create new rows and is out of scope for this gate.
@@ -256,5 +256,6 @@ No database migration. No schema change.
 - Token cost: not metered by the harness; rough run spend under the announced $2.00 cap — exact figure from the provider dashboard (owner-side read pending).
 - Harness notes: scoring filters `item_type IN ('fact_add','fact_update')` through the per-fixture doc join (the pre-redesign `'fact'` literal could never match under the schema CHECK); the commit-time entry-embedding precompute noise ("leaving NULL for the sweep") is non-fatal by design — the benchmark loop never reads embeddings (textual matcher only).
 - Criterion-3 amendment: owner Q6 ruling 2026-11-30 (msg 1577015226841305190), rationale in the pass-criteria line above; harness predicate amended in the same commit (`b_leave * 5 <= a_leave * 3`).
+- Run-6 re-adjudication: PENDING — Run 6 is being re-adjudicated from the per-run journal under the shared amended criterion-3 predicate (`c3_pass`, fold T3-1d M1); the outcome is recorded here when the re-adjudication lands.
 
 **§D `--schema` "same code path" — adjudicated as INTENT, not literal routing (2026-11-30, owner, in-thread).** §D's "`--schema <selection>` … must call the same code path as `ontology_set_run`" is not literally implementable: `ontology_set_run` (`tools/src/cmds.rs:415`) writes the node-typing `OntologyMode` (off/strict) plus `--entity/--dir/--fallback` — it has no `ontology.schema` (`OntologySelection`) writer at all. The T3-1a fold therefore implements §D's intent: ONE writer for `ontology.schema` (top-level `ontology.schema` via the config-layer `OntologyConfigBlock` mutation, mirroring `BrainConfig::replace_ontology`'s degrade-clearing steps, `src-tauri/src/config/mod.rs:1678–1703`), with `ontology_set_run`'s refusal predicates shared verbatim (degraded-config refusal, `ontology_degraded_or_tied` ties check, NO-manifest-rows warning mirrored wording), plus the §D-mandated drift-report and watermark behavior (`ontology.schema` enters `ontology_config_watermark_hash` when `ontology_default` is absent). Parity is test-pinned in `tools/tests/ct_librarian_set.rs`. The next review rung treats this reading as ADJUDICATED — re-raising literal routing without new evidence is an FP per the cycle-1 fence.

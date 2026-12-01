@@ -57,9 +57,10 @@ pub struct WisdomDepositParams {
     /// to `hub_reason: "absent"` BEFORE the resolver runs (tier-3 r1 n1).
     #[serde(default)]
     pub repo_path: Option<String>,
-    /// Optional statement kind (deposit-kind-guidance spec §A.1). Must be in
-    /// [`crate::wisdom_match::KIND_VOCAB`] or the deposit fails at the door;
-    /// absent means untyped.
+    /// Optional statement kind (deposit-kind-guidance spec §A.1). Must be
+    /// one of `rule`, `decision`, `lesson`, `trap`
+    /// ([`crate::wisdom_match::KIND_VOCAB`]) or the deposit fails at the
+    /// door; absent means untyped.
     #[serde(default)]
     pub kind: Option<String>,
 }

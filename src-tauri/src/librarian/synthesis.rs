@@ -1606,6 +1606,26 @@ pub(crate) fn run_synthesis_with_completer(
     )
 }
 
+/// Fold T3-1d m4: guidance load diagnostics print ONCE per process, not
+/// once per document — every document of an ingest under a malformed
+/// config resolves the same broken guidance, and repeating the identical
+/// line per document drowned the log. The once-latch is a process-wide
+/// static; the helper is a free `pub(crate)` fn so the print-once contract
+/// is assertable via the child-re-exec stderr harness (see the
+/// `guidance_load_diagnostics_print_exactly_once` test).
+pub(crate) fn emit_guidance_load_diagnostics_once(
+    source_path: &str,
+    diagnostics: &[crate::config::GuidanceDiagnostic],
+) {
+    static GUIDANCE_DIAG_PRINTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    for d in diagnostics {
+        if !GUIDANCE_DIAG_PRINTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("[librarian] guidance resolution for {source_path}: {} {}", d.code, d.message);
+        }
+    }
+}
+
 /// Scoped form of [`run_synthesis_with_completer`] (Task 6, spec §6):
 /// `deposit_hub` is the RESOLVED owning hub from the deposit's `hub:`
 /// frontmatter (None = absent/unresolved — degrade, never error) and
@@ -1749,9 +1769,15 @@ pub(crate) fn run_synthesis_areas_with_completer(
     // config) degrades to today's prompt, byte-identical.
     let guidance_resolution = crate::config::ingest_policy_for_db(conn.path())
         .guidance_for(source_path, vault_root);
-    for d in &guidance_resolution.diagnostics {
-        eprintln!("[librarian] guidance resolution for {source_path}: {} {}", d.code, d.message);
-    }
+    // Fold T3-1d m4: the load-diagnostic line fires ONCE per process, not
+    // once per document — every document of an ingest with a malformed
+    // config resolves the same broken guidance and would otherwise repeat
+    // the identical line per document. The helper is a free fn so the
+    // print-once contract is unit-testable via the child-re-exec harness.
+    emit_guidance_load_diagnostics_once(
+        source_path,
+        &guidance_resolution.diagnostics,
+    );
     let system = build_system_prompt(
         mode,
         &vocab,
@@ -5956,6 +5982,65 @@ mod tests {
     /// Child-only env latch for the m6 re-exec harness.
     const T3_1B_M6_CHILD_ENV: &str = "T3_1B_M6_OOV_CHILD";
 
+    /// Fold T3-1d m4: two guidance resolutions over the same malformed
+    /// config (two "documents") must produce ONE diagnostic line, not two —
+    /// the once-latch in `emit_guidance_load_diagnostics_once`. Same
+    /// child-re-exec stderr harness as the m6 test above (libtest
+    /// intercepts `eprintln!` in-process, so the child arm runs with a real
+    /// fd 2 under `--nocapture`).
+    #[test]
+    fn guidance_load_diagnostics_print_exactly_once() {
+        // ── child arm: two resolution passes, stderr = real fd 2 ──
+        let mod_path = module_path!();
+        let crate_prefix = concat!(env!("CARGO_CRATE_NAME"), "::");
+        let mod_no_crate = mod_path.strip_prefix(crate_prefix).unwrap_or(mod_path);
+        let filter =
+            format!("{mod_no_crate}::guidance_load_diagnostics_print_exactly_once");
+        if std::env::var(T3_1D_M4_CHILD_ENV).as_deref() == Ok("1") {
+            let diags = vec![crate::config::GuidanceDiagnostic {
+                code: "guidance_tie".to_string(),
+                message: "two folders tie for this document".to_string(),
+            }];
+            emit_guidance_load_diagnostics_once("/vault/doc-a.md", &diags);
+            emit_guidance_load_diagnostics_once("/vault/doc-b.md", &diags);
+            return;
+        }
+
+        // ── parent arm: re-exec self, capture the child's stderr ──
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", filter.as_str(), "--nocapture", "--test-threads=1"])
+            .env(T3_1D_M4_CHILD_ENV, "1")
+            .env_remove("RUST_TEST_WORKERS")
+            .output()
+            .expect("re-exec test binary");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let needle = "[librarian] guidance resolution for";
+        assert!(
+            out.status.success(),
+            "child arm must pass, stderr: {stderr} stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_eq!(
+            stderr.matches(needle).count(),
+            1,
+            "exactly ONE guidance diagnostic line per process expected, got: {stderr:?}"
+        );
+        // The once-latch keeps the FIRST document's line; the second pass
+        // (a different source_path) must not append its own.
+        assert!(
+            stderr.contains("/vault/doc-a.md"),
+            "the surviving line is the first document's: {stderr:?}"
+        );
+        assert!(
+            !stderr.contains("/vault/doc-b.md"),
+            "the second resolution must not print its own line: {stderr:?}"
+        );
+    }
+
+    /// Child-only env latch for the m4 re-exec harness.
+    const T3_1D_M4_CHILD_ENV: &str = "T3_1D_M4_PRINT_ONCE_CHILD";
+
     /// §6.3(c): a proposal whose target names a CONFIGURED hub id (or carries
     /// area) yet is not in the candidate set is REPORTED (still uncommitted);
     /// a plain unknown target stays on the legacy silent drop.
@@ -6289,6 +6374,16 @@ mod tests {
             panic!("journal carries an unknown arm label: {label}");
         }
 
+        /// Criterion 3, ONE shared predicate (fold T3-1d M1): arm (b)
+        /// restatements <= 60% of arm (a)'s count (owner Q6 ruling
+        /// 2026-11-30), decided only when arm (a) restates >= 20. Used by
+        /// BOTH `adjudicate` and `run3_needed` so the scheduler can never
+        /// disagree with the verdict about which side of the bar a run is
+        /// on.
+        fn c3_pass(a_leave: usize, b_leave: usize) -> bool {
+            a_leave >= 20 && b_leave * 5 <= a_leave * 3
+        }
+
         /// FOLD-B item 4: PURE adjudication of the three criteria from the
         /// arm stats (medians via `median_of_runs`). Mirrors the live
         /// assertions exactly: (1) arm (b) keep-recall median >= 38/40;
@@ -6320,7 +6415,9 @@ mod tests {
                     // 54.5% — a 45.5% cut with zero keep-recall loss; the
                     // 50% bar was an uncalibrated pre-run estimate and 18 vs
                     // 16.5 sits inside single-sigma binomial noise at N=40.
-                    passed: a_leave >= 20 && b_leave * 5 <= a_leave * 3,
+                    // Fold T3-1d M1: the predicate is shared with
+                    // `run3_needed` via `c3_pass`.
+                    passed: c3_pass(a_leave, b_leave),
                 },
             }
         }
@@ -6334,7 +6431,9 @@ mod tests {
             if errors > 0 {
                 return Err(format!("journal incomplete: {errors} error units"));
             }
-            // Group: arm label -> run -> (keep_hits, keep_total, leave_hits, leave_total).
+            // Per-run tally: ("hit" on keep → keep_hits, "hit" on leave →
+            // leave_hits, anything else on keep → keep_misses, anything else
+            // on leave → leave_misses).
             type RunTally = HashMap<usize, (usize, usize, usize, usize)>;
             let mut per_arm: HashMap<String, RunTally> = HashMap::new();
             for l in lines {
@@ -7136,8 +7235,9 @@ mod tests {
         ) -> bool {
             // Criterion 1: arm (b) keep-recall >= keep_floor per run.
             // Criterion 2: arm (b) loses <= 1 keep fixture vs arm (a) per run.
-            // Criterion 3: b_leave*2 <= a_leave, only when a_leave >= noise
-            // floor (None = inert/noise for that run).
+            // Criterion 3: the SHARED `c3_pass` predicate (fold T3-1d M1,
+            // amended <= 60% bar), only when a_leave >= noise floor
+            // (None = inert/noise for that run).
             let keep_floor = floors.0;
             let noise_floor = floors.1;
             let decided = |c1: [bool; 2], c2: [bool; 2], c3: [Option<bool>; 2]| -> bool {
@@ -7165,12 +7265,12 @@ mod tests {
             ];
             let c3 = [
                 if a_leave_runs[0] >= noise_floor {
-                    Some(b_leave_runs[0] * 2 <= a_leave_runs[0])
+                    Some(c3_pass(a_leave_runs[0], b_leave_runs[0]))
                 } else {
                     None
                 },
                 if a_leave_runs[1] >= noise_floor {
-                    Some(b_leave_runs[1] * 2 <= a_leave_runs[1])
+                    Some(c3_pass(a_leave_runs[1], b_leave_runs[1]))
                 } else {
                     None
                 },
@@ -7443,7 +7543,14 @@ mod tests {
         #[ignore = "live gate: runs only with CT_LIVE_LLM=1 (controller-executed; pinned external model)"]
         fn leave_out_extraction_live_benchmark() {
             let report = run_gate_if_enabled().expect("live gate run failed");
-            assert!(!report.skipped, "gate env set but the harness skipped");
+            // Fold T3-1d M2: skip-never-fail (spec :161). If the harness
+            // skipped, report it and return — an assert here would turn a
+            // legitimate skip (e.g. the env set but the resume path used)
+            // into a failure.
+            if report.skipped {
+                println!("gate skipped (env unset or no work to do); nothing adjudicated");
+                return;
+            }
             print_report(&report);
             let [a, _b, c] = report.arms.as_slice() else {
                 panic!("expected three arm tables");
@@ -7486,7 +7593,12 @@ mod tests {
 
         /// Deterministic skip-behavior proof: without the gate env the entry
         /// point returns `skipped`, builds no completer, and touches no
-        /// provider — skip, never fail.
+        /// provider — skip, never fail. Fold T3-1d M2 seam: the live entry
+        /// (`leave_out_extraction_live_benchmark`, `#[ignore]`) is not
+        /// unit-callable, so this test drives the same gate seam it consumes
+        /// — `run_gate_if_enabled` with the env absent returns
+        /// `skipped: true` — and the live entry now early-returns on exactly
+        /// that flag (the `assert!(!report.skipped, ...)` is gone).
         #[test]
         fn leave_out_extraction_harness_skips_without_gate_env() {
             if std::env::var(GATE_ENV).is_ok() {
@@ -8189,8 +8301,34 @@ mod tests {
             // a_leave straddles the noise floor (20 vs 19): criterion 3 is
             // inert in one run and decided in the other.
             assert!(run3_needed([40, 40], [39, 39], [20, 19], [5, 5], (38, 20)));
-            // Ratio present in both runs but decided differently.
-            assert!(run3_needed([40, 40], [39, 39], [24, 24], [13, 12], (38, 20)));
+            // Ratio present in both runs and decided differently under the
+            // SHARED amended predicate (fold T3-1d M1): 17/30 = 56.7% passes
+            // the <= 60% bar, 19/30 = 63.3% fails it → straddle → run 3.
+            // (The pre-M1 pair [13, 12] over a=24 straddled only under the
+            // stale 50% bar; under the amended bar both runs pass.)
+            assert!(run3_needed([40, 40], [39, 39], [30, 30], [17, 19], (38, 20)));
+        }
+
+        /// Fold T3-1d M1: a run sitting in the 50–60% band (a=30, b=17:
+        /// 17*5=85 <= 30*3=90 passes the amended bar, 17*2=34 > 30 failed
+        /// the old one) is DECIDED by the scheduler — both runs agree on
+        /// pass, so no run 3 fires. This is the case the old 50% bar in
+        /// `run3_needed` would have adjudicated FAIL while `adjudicate`
+        /// said PASS (the M1 defect).
+        #[test]
+        fn run3_not_needed_when_both_runs_sit_in_amended_band() {
+            assert!(!run3_needed([40, 40], [39, 39], [30, 30], [17, 17], (38, 20)));
+            // The shared predicate agrees with adjudicate on the verdict.
+            assert!(c3_pass(30, 17), "17/30 = 56.7% is inside the <= 60% bar");
+        }
+
+        /// Fold T3-1d M1: one run in the amended band (new-pass) and one
+        /// above 60% (new-fail) is a genuine straddle → run 3 fires. Under
+        /// the stale 50% bar both runs "failed" and the scheduler skipped
+        /// run 3 while the amended verdict disagreed.
+        #[test]
+        fn run3_fires_when_amended_predicate_straddles() {
+            assert!(run3_needed([40, 40], [39, 39], [30, 30], [17, 19], (38, 20)));
         }
 
         /// run3_needed: <=1-loss criterion undecidable (straddles) → RUN.
