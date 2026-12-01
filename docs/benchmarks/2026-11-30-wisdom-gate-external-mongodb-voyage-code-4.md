@@ -7,7 +7,7 @@ Spec: `specs/2026-11-28-embedder-calibration-floors/spec.md` §4.2/§4.4; owner 
 ```bash
 export CARGO_TARGET_DIR=/mnt/kv-work/build/cargo/curated-thoughts
 cargo build --release --manifest-path tools/Cargo.toml --bin calibrate_wisdom_gate
-PROFILE='{"type":"external","model":"mongodb/voyage-code-4"}' \
+PROFILE='{"type":"external","model":"mongodb/voyage-code-4"}'
   "$CARGO_TARGET_DIR/release/calibrate_wisdom_gate" \
   --facts src-tauri/tests/fixtures/wisdom_gate/facts.jsonl \
   --probes src-tauri/tests/fixtures/wisdom_gate/probes.jsonl \
