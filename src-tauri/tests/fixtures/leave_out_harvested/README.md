@@ -1,0 +1,182 @@
+# Harvested leave-out corpus
+
+This directory holds the harvested leave-out realism corpus. Spec:
+`specs/2026-12-01-label-harvest/spec.md` (§5, §6).
+
+The fixtures turn the owner's review decisions into extraction labels.
+A reviewer-rejected fact item becomes a **leave-out** label (the model must
+not restate it). A reviewer-accepted fact item on a `partial` proposal
+becomes a **keep** label (the model must keep it).
+
+The corpus is separate from `../leave_out/`. The leave-out gate, its loader
+and its `MANIFEST.json` do not read this directory. The corpus never gates a
+release.
+
+The corpus may hold zero fixtures. Every deterministic test passes with zero.
+
+## Layout
+
+```
+leave_out_harvested/
+  README.md          # this file
+  hv_001/
+    doc.md           # scrubbed fixture body
+    labels.json      # keep and leave-out labels
+    HARVESTED.json   # provenance + pins; allow-listed keys only
+```
+
+`NNN` in `hv_NNN` is a sequence number. It never derives from a path or a
+title.
+
+`labels.json`:
+
+```json
+{
+  "labels": [
+    { "id": "L1", "class": "leave_out", "key_phrases": ["phrase restated by the rejected item"] },
+    { "id": "L2", "class": "keep", "key_phrases": ["phrase a", "phrase b"] }
+  ]
+}
+```
+
+`HARVESTED.json` holds exactly these eight keys. The loader rejects any
+other key:
+
+```json
+{
+  "name": "hv_001",
+  "source": "harvested",
+  "decision": "partial",
+  "doc_hashes": ["<doc_hash of each pack source, pack order>"],
+  "redacted": true,
+  "harvested_at": "2026-12-01",
+  "doc_sha256": "<sha256 of doc.md>",
+  "labels_sha256": "<sha256 of labels.json>"
+}
+```
+
+## Label rules (the loader enforces each one)
+
+1. Each label has a `class` of `keep` or `leave_out`.
+2. Each label has 1 to 4 key phrases. The phrases are distinct after
+   normalization (case and whitespace).
+3. Each key phrase is a substring of `doc.md` after normalization.
+4. A fixture has at least one `leave_out` label.
+5. No keep phrase contains a leave-out phrase, and no leave-out phrase
+   contains a keep phrase, after normalization.
+6. The sha256 of `doc.md` and `labels.json` match `doc_sha256` and
+   `labels_sha256`.
+7. `redacted` is `true`, and `doc_hashes` is not empty.
+
+A privacy lint also runs on every fixture: `doc.md` and `labels.json` must
+hold no absolute home path (`/home/`, `/Users/`, `C:\Users\`) and no email
+address. The lint is a backstop only (see below).
+
+## Authoring path
+
+The **author** is the person or agent who builds a harvested fixture. An
+agent may author a scrubbed draft. The owner reviews the diff and approves
+each promotion PR before any fixture commits to git.
+
+Work only from packs harvested **without** `--include-agent-reviews`. A
+fixture built from an agent-tier review must never be promoted. Ground truth
+is strictly human-labeled.
+
+1. Run `ct proposals harvest --list`. Choose proposals with `promotable` =
+   `y`.
+2. Run `ct proposals harvest --out <DIR> --id <PROPOSAL_ID>`. `DIR` must be
+   outside every git working tree and outside the vault (see "The `--out`
+   guard").
+3. Read the pack. Build `doc.md` from the chunks of the first live trigger
+   source, in `position` order.
+4. Scrub `doc.md`. Remove names, emails, paths, account names and any
+   content the owner marks private.
+5. Write the labels. Use only items with a `label_class` and no
+   `system_flag`. Prefer items with an `evidence_resolution` entry whose
+   `role` is `trigger`. For a leave-out label, choose phrases from `doc.md`
+   that the rejected item body restates.
+6. Drop a candidate when no phrase survives the scrub. Drop a candidate
+   whose evidence resolves only into evidence sources and whose phrases are
+   absent from `doc.md`. Drop a candidate when `evidence_current` is `false`
+   and the text changed. Never invent a phrase that `doc.md` does not hold.
+7. Write `HARVESTED.json`. Copy `doc_hashes` from the pack. Compute both
+   sha256 values. `source` is exactly `"harvested"`.
+8. Copy the `hv_NNN/` directory into this corpus. Run the deterministic
+   tests:
+
+   ```bash
+   export CARGO_TARGET_DIR=<absolute repo root>/.cargo-shared-target
+   cargo test --manifest-path src-tauri/Cargo.toml --lib --features test-utils leave_out_harvested
+   ```
+
+9. Open a promotion PR. The owner reviews the full diff of `doc.md` and
+   `labels.json` before merge.
+
+The pack never moves into the repository. Only the three scrubbed files do.
+
+## Privacy rules
+
+- **Packs never enter git.** A pack is the raw export of one proposal. It
+  holds private source text, document paths and the reviewer stamp. Never
+  commit a pack to any repository, and never copy one into this directory.
+- **No `proposal_id` in any committed file.** The `proposal_id` lives only
+  in the untracked `--out` pack. `HARVESTED.json` `source` is exactly
+  `"harvested"`, never `"harvested:<id>"`.
+- **The `HARVESTED.json` allow-list.** Only the eight keys above. No
+  `doc_path`, no `reviewed_by`, no `reject_reason`, no text.
+- **Scrub by hand.** No mechanical check proves that private content is
+  gone. The lint catches home paths and email addresses only. It is a
+  backstop, not a scrub.
+- **Owner review.** An agent may draft a fixture. The owner reviews every
+  promotion diff before any fixture commits to git.
+
+### The `--out` guard
+
+`ct proposals harvest --out DIR` refuses, before the database opens:
+
+- a `DIR` whose not-yet-existing tail holds a `..` component;
+- a `DIR` with any `.git` entry (directory or file) on the walk from its
+  nearest existing ancestor to the filesystem root, symlinks resolved;
+- a `DIR` inside the configured vault root.
+
+No flag disables the guard.
+
+**Dotfiles home.** If your home directory is itself a dotfiles git
+repository, the guard refuses every path under `$HOME`. This is intended: a
+pack there is one `git add` away from a commit. Choose a directory outside
+every git tree, for example under `/tmp` or on another volume.
+
+On Unix, `DIR` gets mode `0700` when the command creates it, and each pack
+gets mode `0600`.
+
+## Known over-count (for the promotion review)
+
+At commit, an evidence entry with an empty stored `content_hash` and a live
+`chunk_id` is backfilled from the chunk row, so the commit counted it as
+anchored. The harvest never resolves by `chunk_id`, so it flags such an item
+`system_unanchored_unverifiable`. That inflates `flagged_unanchored` in the
+pack's reconciliation. Such rows are rare.
+
+Treat a count-matched reconciliation as a check on **counts**, not on
+**items**: the counts can match while a specific commit-side rejection was
+missed. The owner's promotion review is the last check.
+
+## Opt-in replay
+
+The replay runs this corpus through the real synthesis call with the pinned
+gate model and the arm (b) prompt. It reports keep hits and leave-out
+restatements per fixture and in total. It asserts no rate and never gates.
+It is controller-executed only:
+
+```bash
+CT_LIVE_LLM=1 cargo test --manifest-path src-tauri/Cargo.toml --lib --features test-utils \
+  leave_out_harvested_live_replay -- --ignored --nocapture
+```
+
+Without `CT_LIVE_LLM=1` it skips and passes. With zero fixtures it prints
+"no harvested fixtures".
+
+The replay writes one journal line per label to the absolute path in
+`CT_HARVEST_JOURNAL`, or to `<temp>/ct-harvest-journal.jsonl`. It truncates
+that file at the start of each run. It never writes to the gate journal
+(`CT_GATE_JOURNAL`).

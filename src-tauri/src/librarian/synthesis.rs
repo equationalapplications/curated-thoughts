@@ -8565,6 +8565,407 @@ mod tests {
             );
             let _ = strip;
         }
+
+        // =================================================================
+        // label-harvest (specs/2026-12-01-label-harvest, §5, §8.2): the
+        // harvested leave-out realism corpus. Non-gating. Everything below
+        // is additive; `load_fixtures`, the gate tests, `Journal`,
+        // `with_scratch_brain` and `run_one` stay unchanged.
+        // =================================================================
+
+        /// The committed harvested corpus (spec §5.1). It may hold zero
+        /// fixtures; every deterministic test passes with zero.
+        fn harvested_corpus_dir() -> PathBuf {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/leave_out_harvested")
+        }
+
+        /// `HARVESTED.json` (spec §5.2). The allow-list is enforced by
+        /// `deny_unknown_fields`: any other key fails the load.
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct HarvestedMeta {
+            #[allow(dead_code)] // allow-listed provenance; not scored
+            name: String,
+            source: String,
+            #[allow(dead_code)] // allow-listed provenance; not scored
+            decision: String,
+            doc_hashes: Vec<String>,
+            redacted: bool,
+            #[allow(dead_code)] // allow-listed provenance; not scored
+            harvested_at: String,
+            doc_sha256: String,
+            labels_sha256: String,
+        }
+
+        /// `labels.json` (spec §5.2).
+        #[derive(Debug, Deserialize)]
+        struct HarvestedLabels {
+            labels: Vec<HarvestedLabel>,
+        }
+
+        #[derive(Debug, Clone, Deserialize)]
+        struct HarvestedLabel {
+            id: String,
+            class: String,
+            key_phrases: Vec<String>,
+        }
+
+        /// One loaded and validated `hv_NNN/` fixture.
+        #[derive(Debug, Clone)]
+        struct HarvestedFixture {
+            name: String,
+            body: String,
+            labels: Vec<HarvestedLabel>,
+        }
+
+        /// Load every `hv_*` fixture under `dir`, in name order, and enforce
+        /// the spec §5.3 label rules. `README.md` (and any other non-`hv_*`
+        /// entry) is skipped. A violation panics and names the fixture, and
+        /// the label where one applies.
+        fn load_harvested(dir: &Path) -> Vec<HarvestedFixture> {
+            let mut fixture_dirs: Vec<PathBuf> = fs::read_dir(dir)
+                .unwrap_or_else(|e| panic!("harvested corpus {}: {e}", dir.display()))
+                .map(|e| e.unwrap().path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .is_some_and(|n| n.to_string_lossy().starts_with("hv_"))
+                })
+                .collect();
+            fixture_dirs.sort();
+            fixture_dirs.iter().map(|d| load_one_harvested(d)).collect()
+        }
+
+        /// Load one `hv_*` directory and enforce spec §5.3 rules 1-7.
+        fn load_one_harvested(dir: &Path) -> HarvestedFixture {
+            let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+            let read = |file: &str| -> Vec<u8> {
+                fs::read(dir.join(file))
+                    .unwrap_or_else(|e| panic!("harvested fixture {name}: {file}: {e}"))
+            };
+            let doc_bytes = read("doc.md");
+            let labels_bytes = read("labels.json");
+            let meta_bytes = read("HARVESTED.json");
+            let meta: HarvestedMeta = serde_json::from_slice(&meta_bytes).unwrap_or_else(|e| {
+                panic!("harvested fixture {name}: bad HARVESTED.json (allow-listed keys only): {e}")
+            });
+            // Owner OQ-3: exactly "harvested"; no proposal id in git.
+            assert!(
+                meta.source == "harvested",
+                "harvested fixture {name}: HARVESTED.json source must be exactly \"harvested\""
+            );
+            // Rule 7.
+            assert!(
+                meta.redacted,
+                "harvested fixture {name}: HARVESTED.json redacted must be true"
+            );
+            assert!(
+                !meta.doc_hashes.is_empty(),
+                "harvested fixture {name}: HARVESTED.json doc_hashes must not be empty"
+            );
+            // Rule 6.
+            assert_eq!(
+                meta.doc_sha256,
+                sha256_bytes(&doc_bytes),
+                "harvested fixture {name}: doc.md sha256 mismatch — refusing tampered bytes"
+            );
+            assert_eq!(
+                meta.labels_sha256,
+                sha256_bytes(&labels_bytes),
+                "harvested fixture {name}: labels.json sha256 mismatch — refusing tampered bytes"
+            );
+            let body = String::from_utf8(doc_bytes)
+                .unwrap_or_else(|e| panic!("harvested fixture {name}: doc.md is not UTF-8: {e}"));
+            let labels: HarvestedLabels = serde_json::from_slice(&labels_bytes)
+                .unwrap_or_else(|e| panic!("harvested fixture {name}: bad labels.json: {e}"));
+            let norm_body = normalize(&body);
+            for label in &labels.labels {
+                let id = &label.id;
+                // Rule 1.
+                assert!(
+                    label.class == "keep" || label.class == "leave_out",
+                    "harvested fixture {name} label {id}: class must be keep or leave_out"
+                );
+                // Rule 2.
+                let n = label.key_phrases.len();
+                assert!(
+                    (1..=4).contains(&n),
+                    "harvested fixture {name} label {id}: needs 1 to 4 key phrases, has {n}"
+                );
+                let normed: Vec<String> = label.key_phrases.iter().map(|p| normalize(p)).collect();
+                for (i, a) in normed.iter().enumerate() {
+                    assert!(
+                        !normed[i + 1..].contains(a),
+                        "harvested fixture {name} label {id}: duplicate key phrase {a:?} after normalization"
+                    );
+                    // Rule 3.
+                    assert!(
+                        norm_body.contains(a.as_str()),
+                        "harvested fixture {name} label {id}: phrase {a:?} is not a substring of doc.md"
+                    );
+                }
+            }
+            // Rule 4.
+            assert!(
+                labels.labels.iter().any(|l| l.class == "leave_out"),
+                "harvested fixture {name}: needs at least one leave_out label"
+            );
+            // Rule 5: no cross-class containment, both directions.
+            for keep in labels.labels.iter().filter(|l| l.class == "keep") {
+                for leave in labels.labels.iter().filter(|l| l.class == "leave_out") {
+                    for k in keep.key_phrases.iter().map(|p| normalize(p)) {
+                        for l in leave.key_phrases.iter().map(|p| normalize(p)) {
+                            assert!(
+                                !k.contains(&l) && !l.contains(&k),
+                                "harvested fixture {name}: keep label {} and leave_out label {} \
+                                 phrases contain each other ({k:?} / {l:?})",
+                                keep.id,
+                                leave.id
+                            );
+                        }
+                    }
+                }
+            }
+            HarvestedFixture {
+                name,
+                body,
+                labels: labels.labels,
+            }
+        }
+
+        // ---- label-harvest test helpers (temp corpora only) ----
+
+        /// Write one `hv_*` fixture into `root`. `meta_edit` may mutate the
+        /// `HARVESTED.json` object after the sha256 values are computed.
+        fn write_harvested(
+            root: &Path,
+            name: &str,
+            doc: &str,
+            labels: &serde_json::Value,
+            meta_edit: impl FnOnce(&mut serde_json::Value),
+        ) {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let labels_text = serde_json::to_string_pretty(labels).unwrap();
+            fs::write(dir.join("doc.md"), doc).unwrap();
+            fs::write(dir.join("labels.json"), &labels_text).unwrap();
+            let mut meta = serde_json::json!({
+                "name": name,
+                "source": "harvested",
+                "decision": "partial",
+                "doc_hashes": ["dochash-test-0001"],
+                "redacted": true,
+                "harvested_at": "2026-12-01",
+                "doc_sha256": sha256_hex(doc),
+                "labels_sha256": sha256_hex(&labels_text),
+            });
+            meta_edit(&mut meta);
+            fs::write(
+                dir.join("HARVESTED.json"),
+                serde_json::to_string_pretty(&meta).unwrap(),
+            )
+            .unwrap();
+        }
+
+        const HV_DOC: &str = "The build keeps one shared target directory.\n\n\
+             The cache was warm on Tuesday morning.\n\n\
+             Release notes go out after the review.\n";
+
+        fn hv_labels() -> serde_json::Value {
+            serde_json::json!({ "labels": [
+                { "id": "L1", "class": "leave_out", "key_phrases": ["the cache was warm"] },
+                { "id": "L2", "class": "keep", "key_phrases": ["one shared target directory"] }
+            ]})
+        }
+
+        /// Panic message of `load_harvested(dir)`, or `None` when it loads.
+        fn harvested_load_panic(dir: &Path) -> Option<String> {
+            let dir = dir.to_path_buf();
+            match std::panic::catch_unwind(move || load_harvested(&dir)) {
+                Ok(_) => None,
+                Err(payload) => Some(
+                    payload
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_default(),
+                ),
+            }
+        }
+
+        /// Spec §8.2 #22: the committed corpus loads and passes §5.3. It
+        /// passes with zero fixtures.
+        #[test]
+        fn leave_out_harvested_fixtures_are_well_formed() {
+            let dir = harvested_corpus_dir();
+            assert!(
+                dir.join("README.md").is_file(),
+                "the harvested corpus directory carries its README.md"
+            );
+            let fixtures = load_harvested(&dir);
+            for f in &fixtures {
+                assert!(f.name.starts_with("hv_"), "{}: fixture name", f.name);
+                assert!(!f.labels.is_empty(), "{}: no labels", f.name);
+            }
+        }
+
+        /// Spec §8.2 #23: one temp corpus per case; each panic names the
+        /// fixture, and the label where one applies. Style: `catch_unwind`
+        /// in one test (kept for every case).
+        #[test]
+        fn leave_out_harvested_loader_rejects_bad_corpora() {
+            // The well-formed control loads.
+            let ok = tempfile::TempDir::new().unwrap();
+            write_harvested(ok.path(), "hv_001", HV_DOC, &hv_labels(), |_| {});
+            fs::write(ok.path().join("README.md"), "readme").unwrap();
+            assert_eq!(harvested_load_panic(ok.path()), None, "control must load");
+            let loaded = load_harvested(ok.path());
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].name, "hv_001");
+            assert_eq!(loaded[0].body, HV_DOC);
+            assert_eq!(loaded[0].labels.len(), 2);
+
+            type Case = (&'static str, Box<dyn Fn(&Path)>, &'static [&'static str]);
+            let labels_with = |l1: serde_json::Value| -> serde_json::Value {
+                serde_json::json!({ "labels": [
+                    l1,
+                    { "id": "L2", "class": "keep", "key_phrases": ["one shared target directory"] }
+                ]})
+            };
+            let cases: Vec<Case> = vec![
+                (
+                    "sha256 mismatch",
+                    Box::new(|root: &Path| {
+                        write_harvested(root, "hv_001", HV_DOC, &hv_labels(), |m| {
+                            m["doc_sha256"] = serde_json::json!("00ff");
+                        })
+                    }),
+                    &["hv_001", "sha256"],
+                ),
+                (
+                    "unknown key doc_path",
+                    Box::new(|root: &Path| {
+                        write_harvested(root, "hv_001", HV_DOC, &hv_labels(), |m| {
+                            m["doc_path"] = serde_json::json!("notes/x.md");
+                        })
+                    }),
+                    &["hv_001", "doc_path"],
+                ),
+                (
+                    "source harvested:prop_1",
+                    Box::new(|root: &Path| {
+                        write_harvested(root, "hv_001", HV_DOC, &hv_labels(), |m| {
+                            m["source"] = serde_json::json!("harvested:prop_1");
+                        })
+                    }),
+                    &["hv_001", "source"],
+                ),
+                (
+                    "redacted false",
+                    Box::new(|root: &Path| {
+                        write_harvested(root, "hv_001", HV_DOC, &hv_labels(), |m| {
+                            m["redacted"] = serde_json::json!(false);
+                        })
+                    }),
+                    &["hv_001", "redacted"],
+                ),
+                (
+                    "empty doc_hashes",
+                    Box::new(|root: &Path| {
+                        write_harvested(root, "hv_001", HV_DOC, &hv_labels(), |m| {
+                            m["doc_hashes"] = serde_json::json!([]);
+                        })
+                    }),
+                    &["hv_001", "doc_hashes"],
+                ),
+                (
+                    "phrase not in body",
+                    Box::new(move |root: &Path| {
+                        let l = labels_with(serde_json::json!(
+                            { "id": "L1", "class": "leave_out", "key_phrases": ["absent from the body"] }
+                        ));
+                        write_harvested(root, "hv_001", HV_DOC, &l, |_| {})
+                    }),
+                    &["hv_001", "L1", "not a substring"],
+                ),
+                (
+                    "five phrases",
+                    Box::new(move |root: &Path| {
+                        let l = labels_with(serde_json::json!(
+                            { "id": "L1", "class": "leave_out", "key_phrases":
+                              ["the cache", "was warm", "on tuesday", "tuesday morning", "the build"] }
+                        ));
+                        write_harvested(root, "hv_001", HV_DOC, &l, |_| {})
+                    }),
+                    &["hv_001", "L1", "1 to 4"],
+                ),
+                (
+                    "duplicate phrases after normalization",
+                    Box::new(move |root: &Path| {
+                        let l = labels_with(serde_json::json!(
+                            { "id": "L1", "class": "leave_out", "key_phrases":
+                              ["the cache was warm", "The  Cache WAS\nwarm"] }
+                        ));
+                        write_harvested(root, "hv_001", HV_DOC, &l, |_| {})
+                    }),
+                    &["hv_001", "L1", "duplicate"],
+                ),
+                (
+                    "keep phrase contains a leave-out phrase",
+                    Box::new(|root: &Path| {
+                        let l = serde_json::json!({ "labels": [
+                            { "id": "L1", "class": "leave_out", "key_phrases": ["target directory"] },
+                            { "id": "L2", "class": "keep", "key_phrases": ["one shared target directory"] }
+                        ]});
+                        write_harvested(root, "hv_001", HV_DOC, &l, |_| {})
+                    }),
+                    &["hv_001", "L1", "L2", "contain"],
+                ),
+                (
+                    "leave-out phrase contains a keep phrase",
+                    Box::new(|root: &Path| {
+                        let l = serde_json::json!({ "labels": [
+                            { "id": "L1", "class": "leave_out", "key_phrases": ["one shared target directory"] },
+                            { "id": "L2", "class": "keep", "key_phrases": ["shared target"] }
+                        ]});
+                        write_harvested(root, "hv_001", HV_DOC, &l, |_| {})
+                    }),
+                    &["hv_001", "L1", "L2", "contain"],
+                ),
+                (
+                    "zero leave-out labels",
+                    Box::new(|root: &Path| {
+                        let l = serde_json::json!({ "labels": [
+                            { "id": "L2", "class": "keep", "key_phrases": ["one shared target directory"] }
+                        ]});
+                        write_harvested(root, "hv_001", HV_DOC, &l, |_| {})
+                    }),
+                    &["hv_001", "leave_out"],
+                ),
+                (
+                    "bad class",
+                    Box::new(move |root: &Path| {
+                        let l = labels_with(serde_json::json!(
+                            { "id": "L1", "class": "restate", "key_phrases": ["the cache was warm"] }
+                        ));
+                        write_harvested(root, "hv_001", HV_DOC, &l, |_| {})
+                    }),
+                    &["hv_001", "L1", "class"],
+                ),
+            ];
+            for (case, build, needles) in cases {
+                let root = tempfile::TempDir::new().unwrap();
+                build(root.path());
+                let msg = harvested_load_panic(root.path())
+                    .unwrap_or_else(|| panic!("case {case:?}: the loader must panic"));
+                for needle in needles {
+                    assert!(
+                        msg.contains(needle),
+                        "case {case:?}: panic message {msg:?} must name {needle:?}"
+                    );
+                }
+            }
+        }
     }
 }
 

@@ -37,6 +37,7 @@ proposed readings, unchanged, and flags them for the controller:
 | 8 | tools-harvest; tools; clippy-tools; rustfmt --check harvest.rs | RED 6/6 failing (stub `todo!`: 5 new + #18 moved to `build_pack`), then tools-harvest 48/0 (+5); tools 442/0 (+5); clippy clean; rustfmt clean | 467 s gates | (see git log: task 8) |
 | 9 | tools-harvest; tools; clippy-tools; rustfmt --check harvest.rs | RED 8/8 failing (stub `todo!`), then tools-harvest 56/0 (+8); tools 450/0 (+8); clippy clean; rustfmt clean | 494 s gates | (see git log: task 9) |
 | 10 | tools; clippy-tools; then lib ONCE | RED: clap tests fail to compile (no `Harvest` variant), then the 3 `ct` clap tests pass; tools 453/0 (+3; tools-harvest filter 59/0); clippy clean; harvest.rs rustfmt clean, `ct.rs` new hunks rustfmt-clean (2 diffs at base remain, untouched). lib: 2045 pass / 1 fail / 1 ignored, identical to the Task 0 baseline (the env-only `ddl_compat` failure, no `node_modules`). Smoke on a scratch brain: OK (see notes). | 346 s tools gates + 211 s lib | (see git log: task 10) |
+| 11 | lib-harvest; lib; clippy-lib; gate-identity; rustfmt (new hunk) | RED 2/2 failing (`todo!` stub), then lib-harvest 2/0; lib 2047 pass / 1 fail (env-only `ddl_compat`, as baseline) / 1 ignored (+2 vs Task 10's 2045); clippy-lib clean; gate-identity OK (0 `leave_out/` lines, 0 `-` lines, one appended hunk); new hunk rustfmt-clean | 67 s RED + 22 s GREEN + 263 s lib + 45 s clippy (lib/clippy with `CARGO_INCREMENTAL=0` after resume) | (see git log: task 11) |
 
 ## Run 1c notes (continuation, Tasks 5-10)
 
@@ -56,6 +57,20 @@ Run 1c stopped cleanly at the Task 6 boundary (4c2a8e83, pushed). Before the Tas
 - Disk: `/mnt/kv-work` fell from 33450 MiB at resume to 31295 MiB after the Task 9 gates (the incremental cache rebuilding).
 - Task 10: `ProposalsCmd::Harvest` is verbatim spec §4.1 (adds `use clap::ArgGroup` and `use std::path::PathBuf`). Dispatch: `--since` is parsed first (E1: exit 1, names the value and `YYYY-MM-DD`), then `cli_common::resolve()`, then `harvest::run` with locked stdout. `resolve()` only stats `brain.db` and opens nothing, so the guard still runs before the database opens.
 - Task 10 smoke (scratch `CURATED_BRAIN_DIR` under `/tmp`, migrated through `ct wisdom status`): `--list` exits 2 on the empty brain; `--out` exits 2 and writes nothing; `--out ./packs-smoke` inside the worktree exits 1 and names `/mnt/kv-work/ct-label-harvest` + `.git` (nothing created); `--since 2026-13-01` exits 1. An unmigrated brain exits 1 naming `curated_proposals`. Scratch dirs removed.
+
+## Run 2 notes (Tasks 11-16)
+
+- Gate script `/tmp/ct-harvest-run3/gate.sh` (modes `libf <filter>`, `lib`, `clippy-lib`, `replay-skip`, `identity`, `tools`, `toolsf`, `clippy-tools`); same 30720 MiB floor on `/` and `/mnt/kv-work` before every cargo call; unsets `CT_LIVE_LLM` and `CT_ALLOW_LIVE_BRAIN`. rustfmt for `synthesis.rs` is checked by scanning `rustfmt --check` diff locations for lines inside the new hunk only (no whole-file `cargo fmt`).
+- Task 11 RED: `leave_out_harvested_fixtures_are_well_formed` + `leave_out_harvested_loader_rejects_bad_corpora` both FAIL on a `todo!` stub (67 s build). Test style for #23: `catch_unwind` in one test, all 12 cases (11 plan cases, containment split into its two directions). `labels.json` is parsed without `deny_unknown_fields` (the spec names it only for `HARVESTED.json`).
+- Task 11 GREEN (filtered): lib-harvest 2/0; new hunk rustfmt-clean; gate-identity: 0 `leave_out/` diff lines, 0 `-` lines in `synthesis.rs`, one hunk appended at the end of `mod leave_out_extraction` (far below `load_fixtures`).
+
+## Stop note (run 2, 2026-12-01): disk floor — RESOLVED
+
+Run 2 stopped before the Task 11 full gates. The pre-flight before the full `lib` gate showed `/mnt/kv-work` at **30630 MiB** free (floor 30720 MiB); a recheck gave the same value. `/` had 169978 MiB free. No cargo/rustc process was running. `.cargo-shared-target` is 8866 MiB. `/mnt/kv-work` was 31294 MiB at run start; the ~660 MiB drop is this run's two `synthesis.rs` lib-test rebuilds. Per AGENTS.md no cache was deleted.
+
+State: last green task boundary is **Task 10** (`f7d7ccbe`, pushed). Task 11 RED+GREEN code is in the working tree, **uncommitted** (it has not passed the full Task 11 gate): `src-tauri/src/librarian/synthesis.rs` (additive hunk at the end of `mod leave_out_extraction`) and `src-tauri/tests/fixtures/leave_out_harvested/README.md` (new). To resume after freeing space: `gate.sh lib`, `gate.sh clippy-lib`, `gate.sh identity`, then commit as `feat(harvest): task 11 — harvested loader, validation, corpus directory, README`. Tasks 12-16 not started.
+
+**Resumed** by controller order: the lane incremental cache was cleared again (`/mnt/kv-work` 33445 MiB free at resume), and `CARGO_INCREMENTAL=0` is set for every build (also pinned in `gate.sh`), so later wall times are longer and disk stays flat. Controller rulings: the 12-case `catch_unwind` #23, `labels.json` without `deny_unknown_fields`, and nit 2 = **direct call** (Task 14) are ACCEPTED.
 
 ## Interruption note (controller, 2026-12-01 ~10:00 EST)
 
