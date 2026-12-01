@@ -117,6 +117,18 @@ report** on the next pass. On a brain with no manifest rows yet it prints
 the NO-manifest-rows warning: the write is recorded but gates nothing
 until the wiki engine seeds `tier_fact`.
 
+## Wisdom gate floors and `activate_instr1`
+
+External embedder models with a calibrated wisdom-gate floor (e.g.
+`external:qwen/qwen3-embedding-8b`) change what the operator sees on a
+never-activated brain: the doctor/status warning goes quiet (the read-scheme key
+now has a floor row) while **recall still returns nothing** for
+instr1-stamped deposits until the brain's instr1 scheme is activated
+(`activate_instr1`, spec Errata E7 operator contract, RESOLVED 2026-11-30).
+The brain is not broken — it stays silent until activation. For brain vaults
+that hold only raw-scheme vectors, the calibrated raw floor applies as soon as
+the row exists.
+
 ## Further keys
 
 `ingest.folder_ontology` (`off | strict` per prefix) and

@@ -1,7 +1,9 @@
 # Local embedder calibration floors (CT #356, lane 3)
 
-**Status:** Implemented (code tasks 1–5; calibration campaign = follow-up PR
-per Errata E1) — rev 2, owner-approved 2026-11-28 with explicit rulings
+**Status:** Implemented (code tasks 1–5 merged via PR #408; Task 6 executed via
+OpenRouter substitutions — floors landed in PR #417 per Errata E9; the
+default-profile campaign is deferred to issue #415) — rev 2, owner-approved
+2026-11-28 with explicit rulings
 OD-1..OD-4; rulings recorded verbatim in PR #408 comment and §9
 
 **Authority:** INTENT.md rule 7 and "How changes are made" step 4. Owner ruling
@@ -420,8 +422,17 @@ check reads the same config source that the brain uses
   migrations and the write paths, not of the floor table. Recommended: keep it out
   of scope here and file a separate issue to auto-activate `instr1` (or seed the
   active scheme) on fresh brains. The doctor/status warning in section 8 must not
-  report "calibrated" on such a brain; it resolves the read scheme, so it will
-  warn correctly until activation happens.
+  report "calibrated" on such a brain; it resolves the read scheme, so it warns
+  correctly only while the brain's read-scheme key has NO floor row. Once a raw
+  row exists for that key — true since 2026-10-07 for
+  `external:qwen/qwen3-embedding-4b` (its row plus the
+  `wisdom_floor_state_reports_calibrated_external` pin), from the 2026-11-30
+  external substitutions for the 8b pair (Errata E9), and later for the default
+  profile via issue #415 — the warning goes
+  quiet and recall abstains until the owner runs `activate_instr1`. This is the
+  E7 ruling's explicit operator contract (Errata E7, RESOLVED 2026-11-30): the
+  never-activated-vs-skipped distinction would need brain-content inspection,
+  which the owner declined (recorded verbatim on #414, comment `7299759217`).
 
 AGENTS.md says to stop and ask when the spec does not answer a question. These four
 decisions blocked the `Reviewed` status; all four were settled by the owner on
@@ -505,7 +516,8 @@ INTENT.md stays unchanged.
 
 ## Errata
 
-None yet for calibration numbers (Task 6's campaign records them here).
+Calibration numbers: recorded in **Errata E9** below (Task 6's campaign,
+2026-11-30; owner rulings through 2026-12-01).
 Implementation-phase amendments (T3 Opus r1 folds, 2026-11-29, head `5263f25d`):
 
 **E1. Task 6 deliverable split (owner ruling recorded).** §2 req 1 (a
@@ -643,6 +655,16 @@ action = run `activate_instr1`), or (b) direct the distinct-state design
 (referred implementation home: #414). The §8 sentence stands as-written until
 this ruling; the E6 flip-check defers to it.
 
+**RESOLVED 2026-11-30 ~22:20 ET, owner ruling verbatim (msg
+`1577164480972988477`):** "1 — accept the explicit `activate_instr1`
+operator contract in the spec/docs text (no new brain-inspection warning
+code on #414)". Recorded verbatim on #414 (comment `7299759217`). Ruling
+(a) adopted: the §9 OD-4 guarantee sentence is amended in this PR's commit
+(satisfying E6's E7-GATE bullet — the amendment lands with the rows); no
+distinct warning state is built. Note the ruling is model-agnostic: it
+covers the raw rows this PR lands for the external keys, not only the
+deferred default-profile row.
+
 **E8. Post-ready CodeRabbit folds (2026-11-30, review `6112136153`, against
 cleanup head `50868370`).** The post-ready-flip incremental review raised three
 findings, adjudicated as follows. (1) Status "Implemented (code tasks 1–5)"
@@ -663,3 +685,81 @@ now attributes key-naming to the doctor warning alone, states `ct status`
 reports only the `uncalibrated` label, and points operators to §3's floor-keys
 table for the key itself. (Cross-reference initially mis-stated as §12 —
 corrected to §3 in this same errata item per the re-review.)
+
+**E9. TASK 6 EXECUTED VIA OPENROUTER SUBSTITUTION (owner rulings 2026-11-30,
+msgs `1577168708751859802` + model-selection reply (reply id not captured in
+lane records — thread 1576792477128589464), thread
+1576792477128589464).** E6's host/model premises changed by owner ruling: the
+route is OpenRouter INSTEAD of macbook-01/Ollama (the macbook-01 Axon HOLD of
+card `t_49005a62` stays active; the deterministic daemon-env failure needs a
+LaunchAgent bounce). OpenRouter serves NO nomic model (live catalog check
+2026-11-30: 40 embedding models, zero nomic), so OD-1's
+`local:nomic-embed-code` is unreachable via this route; the owner selected two
+substitutions, each run on both schemes (4 runs per §4.2's recipe — command
+shape verbatim; the runs' `CARGO_TARGET_DIR` was the lane machine's shared
+cache seat, disclosed in the bench docs, not AGENTS.md's canonical build
+location; `PROFILE =
+{"type":"external","model":"<id>"}`, key resolved from `OPENROUTER_API_KEY`
+env only — never persisted):
+
+- `external:mongodb/voyage-code-4` — Voyage AI (MongoDB distribution) via
+  OpenRouter, **1024-d** (live-probed; NOT the 2048 marketing figure),
+  $0.00000012/tok.
+- `external:qwen/qwen3-embedding-8b` — Qwen via OpenRouter, **4096-d**,
+  $0.00000001/tok.
+
+Pre-flight spend estimate **$0.0100 combined** (exact fixture char counts
+136,876/model at 0.28 tok/char) vs the owner's **$0.25 cap**; smoke probes (5-6
+tokens, ~$0.0000007) confirmed both IDs + dims before any batch. Runs executed
+2026-11-30 ~22:58-23:03 ET (build 3m42s warm, 4 runs ~5 min total, actual spend
+under the estimate). MEASURED, against the binding OD-2 bars (FP ≤ 0.05 AND
+hit@2 ≥ 0.44 raw / 0.57 instr1):
+
+- `external:qwen/qwen3-embedding-8b` raw: floor 0.69, hit@2 0.60, FP 0.05 —
+  **PASS** → row landed (0.69).
+- `external:qwen/qwen3-embedding-8b:instr1`: floor 0.63, hit@2 0.70, FP 0.04 —
+  **PASS** → row landed (0.63).
+- `external:mongodb/voyage-code-4` raw: floor 0.60, hit@2 0.44, FP 0.05 — at
+  the raw bar (exactly 0.44), passes.
+- `external:mongodb/voyage-code-4:instr1`: floor 0.72, hit@2 0.44, FP 0.05 —
+  **MISSES the 0.57 instr1 bar**.
+
+**Voyage-code-4 = STOP per §6/E6:** partial pass (raw passes, instr1 misses) is
+a stop. NO voyage rows are landed; both full sweep tables are recorded in
+`docs/benchmarks/2026-11-30-wisdom-gate-external-mongodb-voyage-code-4{,-instr1}.md`
+and its freeze dirs are committed as evidence. A raw-only voyage pair would
+leave every instr1-stamped deposit unrecallable (§6 consequence), so nothing
+ships without the owner's written approval. The measured instr1 0.44 equals the
+qwen3 RAW bar — consistent with the instruction prefix being a FOREIGN prompt
+for voyage-code-4 (§4.4 model-path property), unlike the qwen3 family where it
+is native.
+
+**Voyage-code-4 RESOLVED — owner ruling (a), 2026-12-01 (msg
+`1577268136477204552`, thread 1576792477128589464):** `mongodb/voyage-code-4`
+stays uncalibrated — NO floor rows added; its freeze vectors and bench records
+stay committed as empirical evidence only. Voyage hit **0.44** on BOTH schemes
+(**0.00 lift** from the `instr1` text prefix, failing the 0.57 instr1 bar),
+indicating Voyage expects native asymmetric `input_type` (`query`/`document`)
+handling rather than `instr1`'s inline instruction prefix. Shipping a raw-only
+**0.60** row is **rejected per §6/E6** because instr1-stamped deposits would be
+unrecallable under that profile. Option (c) — a provider-native asymmetric
+query/document scheme — stays **deferred to backlog** unless demand arises;
+`local:nomic-embed-code[:instr1]` remains tracked separately pending the
+macbook-01 Ollama run (issue **#415**). PR #417 ships with the passing
+qwen3-embedding-8b pair (0.69 raw / 0.63 instr1) plus the §9 OD-4 guarantee
+amendment (E7 ruling (a)).
+
+Also landed in this PR's commit: the §9 OD-4 guarantee sentence amended per the
+E7 ruling (a) (operator contract — see E7 RESOLVED), which the E6 E7-GATE
+bullet required to land with rows (satisfied: it is model-agnostic and covers
+the external raw rows landed here). Fixture sha256s are byte-identical to the
+2026-10-07 qwen3-4b run (fixtures unchanged since). The default-profile
+deliverable (`local:nomic-embed-code[:instr1]`) is NOT landed — deferred to
+issue **#415** (blocked on the macbook-01 LaunchAgent bounce); E6's None-assert
+flips and the mutation-pin obligation stay OPEN, tracked there. Freeze dirs
+follow `freeze_dir_for`'s sanitized-key convention:
+`external_mongodb_voyage-code-4{,_instr1}`, `external_qwen_qwen3-embedding-8b{,_instr1}`.
+Two freeze-replay test fns landed for the qwen3-8b rows (voyage has no rows →
+no replay fns, per E6's rows-justified-by-snapshots symmetry). LEDGER: the
+in-PR LEDGER was deleted at cleanup (E6); this Errata is the durable record —
+nothing was written to a LEDGER file.

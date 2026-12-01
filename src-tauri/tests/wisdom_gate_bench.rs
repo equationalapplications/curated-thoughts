@@ -2,10 +2,16 @@
 //! Recomputes hit@2 / FP through `wisdom_match_with_floor` from the vectors
 //! the calibration runs froze. Guards the CODE PATH, not the model.
 //!
-//! Two snapshots, one per read scheme:
-//! - `wisdom_gate/`          — raw scheme (cell A, floor 0.70)
-//! - `wisdom_gate_instr1/`   — instr1 scheme (spec-rev2 cell E: BOTH sides take
-//!   the byte-exact Qwen3 query instruction, floor 0.64)
+//! Raw/instr1 floor replay pairs (raw + instr1 each):
+//! - `wisdom_gate/` + `wisdom_gate_instr1/` — v1 qwen3-embedding-4b pair
+//!   (floors 0.70 / 0.64; instr1 = spec-rev2 cell E: BOTH sides take the
+//!   byte-exact Qwen3 query instruction)
+//! - `external_qwen_qwen3-embedding-8b{,_instr1}/` — Task 6 OpenRouter pair
+//!   (floors 0.69 / 0.63, spec Errata E9)
+//!
+//! Composite floor tripwires — their OWN replay fns, NOT [`replay`] pairs:
+//! `replay_two_stage` (chunk-hop @ 0.65) and `replay_activity_two_stage`
+//! (activity two-stage restricted-cosine).
 #![cfg(feature = "slow-tests")]
 
 use rusqlite::params;
@@ -39,6 +45,33 @@ fn wisdom_gate_floor_still_holds_instr1() {
         INSTR1_DIR,
         RAW_DIR,
         "external:qwen/qwen3-embedding-4b:instr1",
+        Scheme::Instr1,
+    );
+}
+
+// Task 6 substitution pass (2026-11-30, spec Errata E9): qwen3-embedding-8b
+// calibrated on both schemes via OpenRouter; freeze dirs follow the
+// sanitized-key convention. (voyage-code-4 ran the same pass but its instr1
+// scheme missed the OD-2 hit@2 bar, so per the stop rule its freeze dirs are
+// committed as evidence only — no rows, no replays. Owner ruled 2026-12-01
+// (spec Errata E9, RESOLVED): voyage-code-4 stays uncalibrated.)
+
+#[test]
+fn wisdom_gate_floor_still_holds_qwen3_8b_raw() {
+    replay(
+        &freeze_dir_for("external:qwen/qwen3-embedding-8b"),
+        RAW_DIR,
+        "external:qwen/qwen3-embedding-8b",
+        Scheme::Raw,
+    );
+}
+
+#[test]
+fn wisdom_gate_floor_still_holds_qwen3_8b_instr1() {
+    replay(
+        &freeze_dir_for("external:qwen/qwen3-embedding-8b:instr1"),
+        RAW_DIR,
+        "external:qwen/qwen3-embedding-8b:instr1",
         Scheme::Instr1,
     );
 }
