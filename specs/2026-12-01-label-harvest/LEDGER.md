@@ -12,10 +12,17 @@ proposed readings, unchanged, and flags them for the controller:
 - E2: several `--id` values → every id checked before output; the first failing id in argument order sets exit code + message.
 - E3: no vault path configured → guard step 5 passes; steps 1-4 still run.
 
+## Environment notes
+
+- Task 0: the tauri build script needs `src-tauri/binaries/curated-thoughts-mcp-x86_64-unknown-linux-gnu`. Created an empty placeholder (gitignored), as CI does (`.github/workflows/build.yml:196`).
+- Task 0: lib baseline has 1 **environmental** failure, `db::ddl_compat::tests::rust_llm_wiki_ddl_matches_core_llm_wiki_package`. It reads `node_modules/@equationalapplications/core-llm-wiki/dist/index.js`, and this worktree has no `node_modules`. `pnpm install` was not run, to keep disk margin. It is not a code failure; it is excluded from the "green" judgement for lib.
+- Task 0: whole-tree `cargo fmt --check` is already RED at base in both crates (rc=1). New files are kept `rustfmt`-clean.
+- Disk after baseline: `/` 167G free, `/mnt/kv-work` 31G free (target dir ~8G).
+- Gate script: `tools-harvest`, `tools`, `clippy-tools` serial, plus a `rustfmt --check` of `tools/src/harvest.rs`; it refuses to run under 30G free on `/mnt/kv-work`.
+
 ## Tasks
 
 | Task | Gate command(s) | Result | Wall time | Commit |
 |---|---|---|---|---|
-| 0 | tools; lib; clippy-tools; clippy-lib; `cargo fmt --check` | tools 394 pass / 0 fail. lib 2045 pass / **1 fail (env)** / 1 ignored — `db::ddl_compat::tests::rust_llm_wiki_ddl_matches_core_llm_wiki_package` reads `node_modules/@equationalapplications/core-llm-wiki/dist/index.js`; this worktree has no `node_modules` (no `pnpm install`), so the failure is environmental, not a code failure. `pnpm install` was not run, to keep disk margin. clippy-tools clean. clippy-lib clean. Whole-tree `cargo fmt --check` already RED at base in both crates (rc=1). | ~20 min (fresh build) | (this commit) |
-
-Task 0 env notes: the tauri build script needs `src-tauri/binaries/curated-thoughts-mcp-x86_64-unknown-linux-gnu`. Created an empty placeholder (gitignored), as CI does (`.github/workflows/build.yml:196`). Disk after the baseline: `/` 167G free, `/mnt/kv-work` 31G free (the target dir takes ~8G).
+| 0 | tools; lib; clippy-tools; clippy-lib; `cargo fmt --check` | tools 394/0. lib 2045 pass / 1 fail (env, see notes) / 1 ignored. clippy-tools clean. clippy-lib clean. fmt RED at base. | ~20 min (fresh build) | 0c6d22a9 |
+| 1 | tools-harvest; tools; clippy-tools | tools-harvest 6/0; tools 400/0 (+6); clippy clean | 487 s gates | (see git log: task 1) |
