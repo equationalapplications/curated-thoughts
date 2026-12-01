@@ -848,7 +848,14 @@ mod tests {
         let conn = open_in_memory().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let (cfg, path) = cfg_with_hub(dir.path(), T6_YAML);
-        std::fs::create_dir_all(path.parent().unwrap().join("src")).unwrap();
+        // Controller fixup (gate 2093/1): both T6_YAML patterns need a REAL
+        // file on disk — an empty src/ dir leaves src/** and docs/** dead.
+        let base = path.parent().unwrap().join("src");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("a.rs"), b"x").unwrap();
+        let docs = path.parent().unwrap().join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("d.md"), b"x").unwrap();
         seed_entity(&conn, "ent-hub");
         seed_fact(&conn, "f1", "ent-hub", Some("deploy"), None);
 
