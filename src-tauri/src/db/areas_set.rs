@@ -625,9 +625,10 @@ fn overlap_warnings(
 }
 
 /// §4.3 step 5: never in-place — write-to-temp + rename into place. A temp
-/// write failure (e.g. unwritable directory) leaves the OLD file intact;
-/// a rename failure removes the temp sibling and also leaves the old file
-/// intact. fs writes go ONLY to the target file + its temp sibling.
+/// write failure (e.g. unwritable directory) removes the temp sibling and
+/// leaves the OLD file intact; a rename failure also removes the temp
+/// sibling and leaves the old file intact. fs writes go ONLY to the target
+/// file + its temp sibling.
 fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
@@ -645,13 +646,21 @@ fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     // m4 (task-3 fold): sync_data BEFORE the rename — the rename alone does
     // not flush file contents, so a crash right after rename could leave a
     // truncated target (the `BrainConfig::write` shape).
-    {
+    // CodeRabbit CR#7 fold: a staging closure owns the temp sibling from
+    // creation — ANY staging failure (create/write/sync) removes it, so a
+    // failed run never leaves a partial temp file behind.
+    let staged = (|| -> anyhow::Result<()> {
         let mut file = std::fs::File::create(&tmp)
             .map_err(|e| anyhow!("set refused: cannot write temp sibling {}: {e}", tmp.display()))?;
         file.write_all(bytes)
             .map_err(|e| anyhow!("set refused: cannot write temp sibling {}: {e}", tmp.display()))?;
         file.sync_data()
             .map_err(|e| anyhow!("set refused: cannot sync temp sibling {}: {e}", tmp.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = staged {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
