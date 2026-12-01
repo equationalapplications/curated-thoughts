@@ -44,7 +44,7 @@ impl fmt::Display for MissingObject {
 
 impl std::error::Error for MissingObject {}
 
-/// Why the schema gate refused (spec §4.2; run 4 R10). Both arms fail
+/// Why the schema gate refused (spec §4.2; fix R10). Both arms fail
 /// closed with exit 1; only `Missing` carries the migrate remedy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SchemaGateError {
@@ -97,7 +97,7 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
 /// Never reads `user_version` or `schema_version`: the V23 table's DDL runs
 /// on every migrate, so a version stamp can disagree with the objects. A
 /// failed lookup also refuses (fail closed), but as `Lookup`, carrying the
-/// SQLite error and the query target, never the migrate remedy (run 4 R10).
+/// SQLite error and the query target, never the migrate remedy (fix R10).
 pub fn schema_gate(conn: &Connection) -> Result<(), SchemaGateError> {
     for table in REQUIRED_TABLES {
         let found: bool = conn
@@ -231,7 +231,7 @@ impl std::error::Error for GuardRefusal {}
 /// directory (canonical existing ancestor + the not-yet-existing tail).
 ///
 /// `vault_root` is the configured vault path; the caller canonicalizes it.
-/// `None` (no vault configured) leaves step 5 nothing to refuse (plan E3).
+/// `None` (no vault configured) leaves step 5 nothing to refuse (spec §6.2 step 5).
 pub fn check_out_dir(
     dir: &Path,
     cwd: &Path,
@@ -241,7 +241,7 @@ pub fn check_out_dir(
 }
 
 /// `check_out_dir` with an injectable canonicalize (tests simulate an
-/// ancestor that vanishes mid-guard, run 5 R19).
+/// ancestor that vanishes mid-guard, fix R19).
 fn check_out_dir_with(
     dir: &Path,
     cwd: &Path,
@@ -264,7 +264,7 @@ fn check_out_dir_with(
     let tail = abs.strip_prefix(existing).unwrap_or(Path::new(""));
 
     // 2. No `..` in the not-yet-existing tail.
-    // Run 5 R19: step 3 needs the canonical ancestor; never fall back to the
+    // Fix R19: step 3 needs the canonical ancestor; never fall back to the
     // raw path (fail closed).
     let canon = canonicalize(existing).map_err(|_| GuardRefusal {
         rule: GuardRule::Uncanonical,
@@ -290,7 +290,7 @@ fn check_out_dir_with(
     // 5. Refuse inside the canonical vault root.
     let target = canon.join(tail);
     if let Some(vault) = vault_root {
-        // Run 6 R24: the vault side fails closed like the target side: a
+        // Fix R24: the vault side fails closed like the target side: a
         // raw (uncanonical) vault path can defeat the prefix match.
         let vault = canonicalize(vault).map_err(|_| GuardRefusal {
             rule: GuardRule::Uncanonical,
@@ -378,7 +378,7 @@ fn since_epoch(date: NaiveDate) -> i64 {
 /// Default: `status IN ('rejected','partial') AND reviewed_by = 'desktop-ui'`.
 /// With `include_agent_reviews`: `reviewed_by IS NOT NULL`. Order:
 /// `resolved_at ASC, id ASC`. `--id` values are all checked before any
-/// output; the first failing id in argument order sets the exit (plan E2).
+/// output; the first failing id in argument order sets the exit (spec §4.1).
 pub fn select_scope(conn: &Connection, filter: &Filter) -> Result<Vec<ProposalRow>, ScopeExit> {
     let mut rows = Vec::new();
     if !filter.ids.is_empty() {
@@ -798,7 +798,7 @@ fn is_fact_item(item: &HarvestedItem) -> bool {
 /// pair. The unanchored check mirrors the hash path of the commit's
 /// `evidence_has_live_chunk` against every chunk in the brain.
 ///
-/// Known over-count (plan Task 6): at commit, an empty stored hash is
+/// Known over-count (spec §4.3; corpus README): at commit, an empty stored hash is
 /// backfilled from the chunk row by `chunk_id` before the anchor check
 /// (`commit.rs` `evidence_json_with_hashes`). Such an entry was anchored at
 /// commit, but the harvest flags it `system_unanchored_unverifiable`. That
@@ -882,7 +882,7 @@ fn parse_count(summary: &str, phrase: &str) -> Option<u32> {
         [] => Some(0),
         [at] => {
             let head = summary[..*at].strip_suffix(' ')?;
-            // Run 4 R7: step past the last non-digit by its UTF-8 width, so
+            // Fix R7: step past the last non-digit by its UTF-8 width, so
             // a multibyte char before the count never splits a sequence.
             let start = head
                 .char_indices()
@@ -900,7 +900,7 @@ fn parse_count(summary: &str, phrase: &str) -> Option<u32> {
 const REDIRECT_MAX_HOPS: usize = 64;
 
 /// Every id on the `entity_redirects` chain of `entity_id`, starting with
-/// the id itself (run 4 R6). Mirrors
+/// the id itself (fix R6). Mirrors
 /// `tauri_app_lib::db::merge_duplicates::resolve_redirect_chain`
 /// (`pub(crate)` use only through `entities::resolve_entity_id`, so it is
 /// re-implemented here, read-only): follow `merged_into` from the id; no
@@ -965,7 +965,7 @@ pub fn reconcile(
             // `resolved_at` (s) and the event's `created_at` (ms) come from
             // one `now_timestamps()` call. The type filter excludes
             // `approved_at_agent_tier`, which shares the timestamp.
-            // Run 4 R6: the commit writes the event under the redirect
+            // Fix R6: the commit writes the event under the redirect
             // survivor, while the stored `entity_id` keeps the old id; pair
             // on every id of the chain.
             let ids = redirect_chain_ids(conn, entity_id)?;
@@ -1048,7 +1048,7 @@ pub struct Pack {
     pub items: Vec<HarvestedItem>,
     pub reconciliation: Reconciliation,
     pub promotable: bool,
-    /// `agent_tier_review` (run 4 R16) | `unreconciled_commit_rejects` |
+    /// `agent_tier_review` (fix R16) | `unreconciled_commit_rejects` |
     /// `no_live_trigger` | `no_fact_items` | `no_trigger_evidence`.
     pub not_promotable_reason: Option<String>,
 }
@@ -1091,7 +1091,7 @@ fn not_promotable_reason(
 
 /// Assemble one pack: sources, items, flags, reconciliation, promotable.
 /// Loads the wiki bodies itself; `run` loads them once per run and calls
-/// `build_pack_with` (run 3 R5).
+/// `build_pack_with` (fix R5).
 pub fn build_pack(conn: &Connection, row: &ProposalRow) -> Result<Pack> {
     build_pack_with(conn, row, &wiki_bodies(conn)?)
 }
@@ -1108,7 +1108,7 @@ pub fn build_pack_with(
     classify_items(conn, &mut items, wiki)?;
     let reconciliation = reconcile(conn, row, &items)?;
     apply_reconciliation(&mut items, &reconciliation);
-    // Run 4 R16 (spec §4.1): a fixture built from an agent-tier review must
+    // Fix R16 (spec §4.1): a fixture built from an agent-tier review must
     // never be promoted. The scope never exports a NULL reviewer, so any
     // reviewer other than the desktop desk is agent tier. Checked first.
     let reason = if row.reviewed_by.as_deref() != Some(DESKTOP_REVIEWER) {
@@ -1135,17 +1135,19 @@ pub fn build_pack_with(
 
 /// The vault root for guard step 5, read from the config only (the
 /// database stays closed). No config file, or no vault path in it: step 5
-/// has nothing to refuse (plan E3). A config file that EXISTS but fails to
-/// load fails closed (run 3 R1): the guard cannot verify the pack is
+/// has nothing to refuse (spec §6.2 step 5). A config file that EXISTS but fails to
+/// load fails closed (fix R1): the guard cannot verify the pack is
 /// outside the vault.
 fn guard_vault_root(config_path: &Path) -> Result<Option<PathBuf>, GuardRefusal> {
     match tauri_app_lib::vault::VaultConfig::new(config_path.to_path_buf()).get_vault_path() {
         Ok(vault) => Ok(vault.map(PathBuf::from)),
-        Err(_) if config_path.exists() => Err(GuardRefusal {
+        // `load_lenient` returns `Ok` for a missing file, so any `Err` means
+        // the config is unreadable, whether or not `exists()` says so (fix
+        // R25(b)): fail closed.
+        Err(_) => Err(GuardRefusal {
             rule: GuardRule::VaultUnreadable,
             ancestor: config_path.to_path_buf(),
         }),
-        Err(_) => Ok(None),
     }
 }
 
@@ -1244,8 +1246,9 @@ fn create_out_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Write one pack through a sibling temp file, then hard-link it into place
-/// (run 4 R14, run 5 R17): a crash mid-write never leaves a truncated pack
-/// under the final name, and an existing final file is never replaced. A stale temp from a crashed run is removed first, so the
+/// (fix R14, fix R17): a crash mid-write never leaves a truncated pack
+/// under the final name, and an existing final file is never replaced.
+/// A stale temp from a crashed run is removed first, so the
 /// temp is always created fresh with mode 0600. The caller has already
 /// pre-checked that no final pack exists (spec §4.4).
 fn write_pack_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -1270,7 +1273,7 @@ fn write_pack_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        // Run 5 R17: publish with a hard link, which fails with
+        // Fix R17: publish with a hard link, which fails with
         // `AlreadyExists` instead of replacing, so a pack that appeared after
         // the pre-check (e.g. manual scrubbing) is never clobbered.
         std::fs::hard_link(&tmp, path).map_err(describe_publish_error)
@@ -1279,7 +1282,7 @@ fn write_pack_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
-/// Name the cause of a failed hard-link publish (run 6 R23). `AlreadyExists`
+/// Name the cause of a failed hard-link publish (fix R23). `AlreadyExists`
 /// passes through for the existing-pack refusal; any other failure (a
 /// filesystem without hard links, a cross-device link) keeps its kind, so it
 /// still fails closed, but says plainly why.
@@ -1297,7 +1300,7 @@ fn describe_publish_error(e: std::io::Error) -> std::io::Error {
     )
 }
 
-/// Publish every pack in order (run 5 R18). When pack k fails, the packs
+/// Publish every pack in order (fix R18). When pack k fails, the packs
 /// THIS run published (1..k-1) are removed best-effort and named in the
 /// error, so a rerun starts clean. Nothing that existed before the run is
 /// touched: a pre-existing final pack makes `write_pack_file` refuse.
@@ -1345,8 +1348,8 @@ pub fn run(
     out: &mut dyn std::io::Write,
 ) -> Result<i32> {
     // 1. The guard runs before the database opens. Vault read is config
-    //    only; unconfigured means step 5 has nothing to refuse (plan E3),
-    //    an existing but unreadable config fails closed (run 3 R1).
+    //    only; unconfigured means step 5 has nothing to refuse (spec §6.2 step 5),
+    //    an existing but unreadable config fails closed (fix R1).
     let out_dir = match &opts.mode {
         Mode::List => None,
         Mode::Out(dir) => {
@@ -1378,7 +1381,7 @@ pub fn run(
     let scoped = with_snapshot(&conn, |c| match select_scope(c, &opts.filter) {
         Err(exit) => Ok(Err(exit)),
         Ok(rows) => {
-            // Run 3 R5: the wiki bodies load once per run, inside the snapshot.
+            // Fix R5: the wiki bodies load once per run, inside the snapshot.
             let wiki = wiki_bodies(c)?;
             rows.iter()
                 .map(|row| build_pack_with(c, row, &wiki))
@@ -1417,7 +1420,7 @@ pub fn run(
     if !dir.exists() {
         create_out_dir(&dir).with_context(|| format!("create --out {}", dir.display()))?;
     }
-    // Run 5 R18: publish everything first, print only after success, so a
+    // Fix R18: publish everything first, print only after success, so a
     // failed run leaves no stdout lines for packs it then removed.
     let mut jobs = Vec::with_capacity(packs.len());
     let mut lines = Vec::with_capacity(packs.len());
@@ -1463,7 +1466,7 @@ mod tests {
     }
 
     /// Raw SQL: a dropped table or column is a state the real API cannot
-    /// reach (plan "Raw SQL" allow-list).
+    /// reach (test-seed rule: raw SQL only for a state the real API cannot reach).
     fn mutate(db: &Path, sql: &str) {
         let conn = Connection::open(db).unwrap();
         conn.execute_batch(sql).unwrap();
@@ -1580,7 +1583,7 @@ mod tests {
         assert_gate_names(&db2, "llm_wiki_events");
     }
 
-    // ---- Task 2: `--out` path guard (spec §6.2, §8.1 #9) ----
+    // ---- `--out` path guard (spec §6.2, §8.1 #9) ----
 
     /// A fresh temp root that is provably outside every git tree.
     ///
@@ -1721,7 +1724,7 @@ mod tests {
         assert!(msg.contains(&root.display().to_string()), "{msg}");
     }
 
-    // ---- Task 3: seed helpers (reused by every later task) ----
+    // ---- seed helpers (reused by every later task) ----
 
     use tauri_app_lib::db::commit::{resolve_proposal, ResolveOptions};
     use tauri_app_lib::db::proposals::{
@@ -1887,7 +1890,7 @@ mod tests {
         .unwrap();
     }
 
-    /// Raw SQL for time (plan exception): `resolve_proposal` takes its clock
+    /// Raw SQL for time (test-seed exception): `resolve_proposal` takes its clock
     /// from `now_timestamps()`, so a test pins `resolved_at` after the real
     /// resolve.
     fn pin_resolved(conn: &Connection, id: &str, secs: i64) {
@@ -1955,7 +1958,7 @@ mod tests {
         }
     }
 
-    // ---- Task 3: scope query and filters (spec §4.1) ----
+    // ---- scope query and filters (spec §4.1) ----
 
     #[test]
     fn scope_excludes_approved_pending_superseded() {
@@ -2172,7 +2175,7 @@ mod tests {
         assert_eq!(err.code, 1);
         assert!(err.message.contains("approved"), "{}", err.message);
 
-        // Spec §4.1 pins "auto-approved, no reviewer"; run 4 R9 adds the
+        // Spec §4.1 pins "auto-approved, no reviewer"; fix R9 adds the
         // status-specific wording around it.
         for (id, status_words) in [
             ("p_auto_partial", "status partial"),
@@ -2230,7 +2233,7 @@ mod tests {
         assert_eq!(select_scope(&conn, &filter).unwrap_err().code, 2);
     }
 
-    // ---- Task 4: sources, chunks, doc_hashes (spec §4.3, §8.1 #1, #2) ----
+    // ---- sources, chunks, doc_hashes (spec §4.3, §8.1 #1, #2) ----
 
     #[test]
     fn pack_sources_one_trigger_two_evidence_in_order() {
@@ -2292,7 +2295,7 @@ mod tests {
         );
     }
 
-    /// Deleted-source seeding order (plan Task 4): insert, delete through the
+    /// Deleted-source seeding order: insert, delete through the
     /// real `delete_document` while the proposal is pending (it records the
     /// deleted-sources row only then), resolve with `auto_approve = false`.
     #[test]
@@ -2383,7 +2386,7 @@ mod tests {
         assert_eq!(got, [(0, "first"), (1, "second"), (2, "third")]);
     }
 
-    // ---- Task 5: items, evidence resolution, evidence_current (§4.3) ----
+    // ---- items, evidence resolution, evidence_current (§4.3) ----
 
     /// A hash no chunk carries (16-byte hex, like `compute_chunk_hash`).
     const NO_MATCH: &str = "00000000000000000000000000000bad";
@@ -2576,7 +2579,7 @@ mod tests {
             doc,
         );
         // Raw SQL: the real API always stores serialized JSON, so a corrupt
-        // payload is a state it cannot reach (plan raw-SQL rule).
+        // payload is a state it cannot reach (test-seed rule: raw SQL only for unreachable states).
         conn.execute(
             "UPDATE curated_proposal_items SET payload = '{not json' WHERE id = 't5b_f1'",
             [],
@@ -2589,7 +2592,7 @@ mod tests {
         assert!(err.to_string().contains("t5b_f1"), "{err}");
     }
 
-    // ---- Task 6: system_flag and label_class (spec §4.3) ----
+    // ---- system_flag and label_class (spec §4.3) ----
 
     /// Items of `id` with flags and label classes set.
     fn classified(conn: &Connection, id: &str) -> Vec<HarvestedItem> {
@@ -2738,7 +2741,7 @@ mod tests {
         );
         // Raw SQL: the commit saves `edited_payload` only for an applied
         // item (`commit.rs`), so a rejected item carrying one is a legacy
-        // state the real API cannot reach (plan raw-SQL rule).
+        // state the real API cannot reach (test-seed rule: raw SQL only for unreachable states).
         for (id, body) in [
             ("eff_edited_dup", "known   body"),
             ("eff_payload_dup", "novel body two"),
@@ -2806,7 +2809,7 @@ mod tests {
         );
     }
 
-    /// #18 through `build_pack` (moved from the item builder in Task 8).
+    /// #18 through `build_pack` (moved from the item builder to `build_pack`).
     #[test]
     fn accept_all_partial_has_zero_leave_out() {
         let (_d, _db, mut conn) = brain();
@@ -2839,12 +2842,12 @@ mod tests {
         );
     }
 
-    // ---- Task 7: reconciliation against the resolution event (§4.3) ----
+    // ---- reconciliation against the resolution event (§4.3) ----
 
     /// A fixed base second; every pairing test pins time relative to it.
     const T: i64 = 1_700_000_000;
 
-    /// Raw SQL for time (plan exception): pin the most recent
+    /// Raw SQL for time (test-seed exception): pin the most recent
     /// `approved`/`rejected` event, the one the last real resolve wrote.
     fn pin_last_event(conn: &Connection, ms: i64) {
         conn.execute(
@@ -2862,7 +2865,7 @@ mod tests {
         pin_last_event(conn, secs * 1000 + 500);
     }
 
-    /// Raw SQL for time (plan exception): an extra event row for a pairing
+    /// Raw SQL for time (test-seed exception): an extra event row for a pairing
     /// state.
     fn insert_event(conn: &Connection, ent: &str, event_type: &str, ms: i64) {
         conn.execute(
@@ -3286,7 +3289,7 @@ mod tests {
         assert!(rec.reconciled);
     }
 
-    // ---- Task 8: Pack, promotable, not_promotable_reason (§4.3) ----
+    // ---- Pack, promotable, not_promotable_reason (§4.3) ----
 
     fn pack_of(conn: &Connection, id: &str) -> Pack {
         build_pack(conn, &row_of(conn, id)).unwrap()
@@ -3303,7 +3306,7 @@ mod tests {
     }
 
     /// A trigger + evidence proposal whose trigger is deleted through the
-    /// real `delete_document` while pending (Task 4 seeding order), then
+    /// real `delete_document` while pending (the deleted-source seeding order), then
     /// resolved reject-all by the desk.
     fn seed_deleted_trigger(conn: &mut Connection, id: &str, items: Vec<NewProposalItem>) {
         let tp = format!("notes/{id}_trig.md");
@@ -3458,7 +3461,7 @@ mod tests {
         );
     }
 
-    // ---- Task 9: --list / --out output and the orchestrator (§4.4) ----
+    // ---- --list / --out output and the orchestrator (§4.4) ----
 
     /// `run` against `db` with no vault configured. Returns the exit code
     /// and stdout.
@@ -3710,7 +3713,7 @@ mod tests {
         assert!(!scrubbed.contains("alice") && !scrubbed.contains("tessera"));
     }
 
-    // ---- Task 15: end-to-end loop on temp-dir corpora (nothing committed) ----
+    // ---- end-to-end loop on temp-dir corpora (nothing committed) ----
 
     /// The leave-out gate's normalization (case + whitespace), for the
     /// spec §5.3 substring rule the drafted fixture must meet.
@@ -3824,10 +3827,10 @@ mod tests {
         .unwrap();
     }
 
-    /// Plan Task 15 (tools side): seed a scratch brain, harvest it with
+    /// End-to-end loop (tools side): seed a scratch brain, harvest it with
     /// `--list` and `--out`, draft `hv_001/` from the pack in a temp dir,
     /// and check it against spec §5.2-§5.3. All text is invented in-test.
-    /// Unix-only, like the other mode-checking test (run 4 R15): it imports
+    /// Unix-only, like the other mode-checking test (fix R15): it imports
     /// `PermissionsExt` to assert the pack's 0600 mode.
     #[test]
     #[cfg(unix)]
@@ -3987,7 +3990,7 @@ mod tests {
         // 9. Every file lives under temp dirs dropped at test end.
     }
 
-    // ---- Run 3 R1: guard step 5 fails closed on an unreadable config ----
+    // ---- Fix R1: guard step 5 fails closed on an unreadable config ----
 
     /// R1 (review S1): a config file that EXISTS but whose vault root
     /// cannot be read refuses `--out` with exit 1, before the database
@@ -4032,7 +4035,7 @@ mod tests {
         assert!(dir.join("p_cfg.json").exists());
     }
 
-    // ---- Run 4 R7: UTF-8-safe count parsing ----
+    // ---- Fix R7: UTF-8-safe count parsing ----
 
     /// R7: a multibyte character right before the count must not slice
     /// inside a UTF-8 sequence.
@@ -4055,7 +4058,7 @@ mod tests {
         );
     }
 
-    // ---- Run 4 R10: schema-gate lookup failure is not "missing" ----
+    // ---- Fix R10: schema-gate lookup failure is not "missing" ----
 
     /// R10: a corrupt database fails closed with a lookup error that names
     /// the query target and carries the SQLite error, without the migrate
@@ -4100,7 +4103,7 @@ mod tests {
         assert!(matches!(gate_result(&db), Err(SchemaGateError::Missing(_))));
     }
 
-    // ---- Run 4 R11: DESKTOP_REVIEWER drift guard ----
+    // ---- Fix R11: DESKTOP_REVIEWER drift guard ----
 
     /// R11: `DESKTOP_REVIEWER` re-states the private constant in
     /// `src-tauri/src/proposals_api.rs` (its module is private, so it cannot
@@ -4116,7 +4119,7 @@ mod tests {
         );
     }
 
-    // ---- Run 4 R16: agent-tier reviews are never promotable ----
+    // ---- Fix R16: agent-tier reviews are never promotable ----
 
     /// R16 (spec §4.1): a fixture built from an agent-tier review must not
     /// be promoted. With `--include-agent-reviews` the pack is exported for
@@ -4150,7 +4153,7 @@ mod tests {
         assert_eq!(by_id("p_agent_r16")[12], "n", "{stdout}");
     }
 
-    // ---- Run 4 R14: packs are written through a sibling temp file ----
+    // ---- Fix R14: packs are written through a sibling temp file ----
 
     /// R14: each pack is written to `.<id>.json.partial` (0600) and renamed
     /// into place, so a crash mid-write never leaves a truncated pack under
@@ -4188,11 +4191,12 @@ mod tests {
         assert_eq!(names, ["p_tmp.json"]);
     }
 
-    // ---- Run 4 R6: reconcile follows the entity redirect chain ----
+    // ---- Fix R6: reconcile follows the entity redirect chain ----
 
     /// Raw SQL: a redirect row is written by the merge pass, which this
     /// test does not drive; inserting the row is the only way to reach a
-    /// merged-away entity in a unit seed (plan "Raw SQL" general rule).
+    /// merged-away entity in a unit seed (test-seed rule: raw SQL only for a
+    /// state the real API cannot reach).
     fn redirect(conn: &Connection, from: &str, to: &str) {
         conn.execute(
             "INSERT INTO entity_redirects (entity_id, merged_into, created_at) VALUES (?1, ?2, 0)",
@@ -4277,7 +4281,7 @@ mod tests {
         assert_eq!(redirect_chain_ids(&conn, "ent_none").unwrap(), ["ent_none"]);
     }
 
-    // ---- Run 5 R19: step 3 fails closed when canonicalize fails ----
+    // ---- Fix R19: step 3 fails closed when canonicalize fails ----
 
     /// R19: spec §6.2 step 3 needs the canonical ancestor. When it cannot
     /// be resolved (vanished mid-guard, symlink loop), the guard refuses
@@ -4299,7 +4303,7 @@ mod tests {
         assert!(check_out_dir(&target, &root, None).is_ok());
     }
 
-    // ---- Run 5 R17: publishing never replaces an existing pack ----
+    // ---- Fix R17: publishing never replaces an existing pack ----
 
     /// R17 (owner R14 ruling: manual scrubbing is never clobbered): a file
     /// that appears at the target path after the pre-check makes publishing
@@ -4324,7 +4328,7 @@ mod tests {
         assert_eq!(names, ["p_race.json"]);
     }
 
-    // ---- Run 5 R18: a failed run removes the packs it wrote ----
+    // ---- Fix R18: a failed run removes the packs it wrote ----
 
     /// R18: when publishing pack k fails, the packs this run wrote (1..k-1)
     /// are removed best-effort and named in the error, so a rerun starts
@@ -4372,7 +4376,7 @@ mod tests {
         assert_eq!(names, [".p_c.json.partial"]);
     }
 
-    // ---- Run 6 R24: the vault side of step 5 fails closed too ----
+    // ---- Fix R24: the vault side of step 5 fails closed too ----
 
     /// R24 (T4-6): a configured vault root that does not canonicalize (a
     /// missing vault, possibly under a symlinked parent, defeats the prefix
@@ -4390,7 +4394,7 @@ mod tests {
         assert!(!target.exists());
     }
 
-    // ---- Run 6 R23: a hard-link publish failure names its cause ----
+    // ---- Fix R23: a hard-link publish failure names its cause ----
 
     /// R23 (T4-5): a hard-link failure other than `AlreadyExists` (a
     /// filesystem without hard links — FAT/exFAT, some network mounts, which
@@ -4408,5 +4412,24 @@ mod tests {
         }
         let e = describe_publish_error(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
         assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+    }
+
+    // ---- Fix R25(b): every vault-config read error fails closed ----
+
+    /// R25(b) (T4 nit): `load_lenient` returns `Ok` for a missing file, so
+    /// any `Err` means unreadable, even when `exists()` is false (here the
+    /// parent is a regular file: ENOTDIR). The guard refuses.
+    #[test]
+    fn vault_config_read_error_fails_closed_even_without_exists() {
+        let dir = TempDir::new().unwrap();
+        let plain = dir.path().join("plainfile");
+        std::fs::write(&plain, "not a directory").unwrap();
+        let cfg = plain.join("config.json");
+        assert!(!cfg.exists());
+        let refusal = guard_vault_root(&cfg).expect_err("an unreadable config must refuse");
+        assert_eq!(refusal.rule, GuardRule::VaultUnreadable);
+        assert_eq!(refusal.ancestor, cfg);
+        // A missing config file still has nothing to refuse (spec §6.2).
+        assert_eq!(guard_vault_root(&dir.path().join("absent.json")), Ok(None));
     }
 }

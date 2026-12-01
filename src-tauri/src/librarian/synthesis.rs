@@ -8617,10 +8617,10 @@ mod tests {
 
         /// Load every `hv_*` fixture under `dir`, in name order, and enforce
         /// the spec §5.3 label rules. `README.md` is skipped; any other
-        /// non-`hv_*` entry panics (run 4 R12). A violation panics and names
+        /// non-`hv_*` entry panics (fix R12). A violation panics and names
         /// the fixture, and the label where one applies.
         fn load_harvested(dir: &Path) -> Vec<HarvestedFixture> {
-            // Run 4 R12: only `hv_*` directories and the `README.md` file
+            // Fix R12: only `hv_*` directories and the `README.md` file
             // may sit here; anything else fails loud and names the entry.
             let mut fixture_dirs: Vec<PathBuf> = Vec::new();
             for entry in fs::read_dir(dir)
@@ -8662,7 +8662,7 @@ mod tests {
             let doc_bytes = read("doc.md");
             let labels_bytes = read("labels.json");
             let meta_bytes = read("HARVESTED.json");
-            // Run 5 R20 (owner OQ-3): banned committed-file keys, checked
+            // Fix R20 (owner OQ-3): banned committed-file keys, checked
             // before parsing so the lint names them.
             for (file, bytes) in [
                 ("labels.json", &labels_bytes),
@@ -8680,7 +8680,7 @@ mod tests {
                 meta.source == "harvested",
                 "harvested fixture {name}: HARVESTED.json source must be exactly \"harvested\""
             );
-            // Run 4 R13: `name` is the fixture directory; `decision` is a
+            // Fix R13: `name` is the fixture directory; `decision` is a
             // harvested proposal status (spec §3.1, §4.1).
             assert!(
                 meta.name == name,
@@ -8691,7 +8691,7 @@ mod tests {
                 meta.decision == "rejected" || meta.decision == "partial",
                 "harvested fixture {name}: HARVESTED.json decision must be \"rejected\" or \"partial\""
             );
-            // Run 5 R20: `harvested_at` is a `YYYY-MM-DD` date; each
+            // Fix R20: `harvested_at` is a `YYYY-MM-DD` date; each
             // `doc_hashes` entry has the `documents.hash` shape (sha256 hex).
             assert!(
                 chrono::NaiveDate::parse_from_str(&meta.harvested_at, "%Y-%m-%d").is_ok(),
@@ -8737,7 +8737,7 @@ mod tests {
             let labels: HarvestedLabels = serde_json::from_slice(&labels_bytes)
                 .unwrap_or_else(|e| panic!("harvested fixture {name}: bad labels.json: {e}"));
             let norm_body = normalize(&body);
-            // Run 3 R4: label ids are unique within a fixture; the journal
+            // Fix R4: label ids are unique within a fixture; the journal
             // key is `<name>#<id>`, so a duplicate would collapse.
             let mut seen_ids = std::collections::HashSet::new();
             for label in &labels.labels {
@@ -8762,7 +8762,7 @@ mod tests {
                 );
                 let normed: Vec<String> = label.key_phrases.iter().map(|p| normalize(p)).collect();
                 for (i, a) in normed.iter().enumerate() {
-                    // Run 3 R2: "" is a substring of every body, so an empty
+                    // Fix R2: "" is a substring of every body, so an empty
                     // phrase would pass rule 3 and always hit.
                     assert!(
                         !a.is_empty(),
@@ -8821,7 +8821,7 @@ mod tests {
                 // Fold JSON-escaped backslashes (`\\` in labels.json) so a
                 // Windows path is caught in either file.
                 let folded = text.to_lowercase().replace("\\\\", "\\");
-                // Run 5 nit: case-folded, like the Windows check.
+                // Fix: T3 nits: case-folded, like the Windows check.
                 let rule = if folded.contains("/home/") {
                     Some("absolute home path /home/")
                 } else if folded.contains("/users/") {
@@ -8843,7 +8843,7 @@ mod tests {
             Ok(())
         }
 
-        /// Run 5 R20 (owner OQ-3): keys no committed file may carry.
+        /// Fix R20 (owner OQ-3): keys no committed file may carry.
         const BANNED_COMMITTED_KEYS: [&str; 3] = ["proposal_id", "doc_path", "reject_reason"];
 
         /// Privacy lint, banned-key half: refuse any object key in
@@ -8881,7 +8881,7 @@ mod tests {
         /// `CT_HARVEST_JOURNAL` (absolute), else
         /// `<temp>/ct-harvest-journal.jsonl`. Deliberately NOT
         /// `Journal::from_env()`, which reads the gate journal variable.
-        /// Run 5 R21: a relative value is refused; it would land the
+        /// Fix R21: a relative value is refused; it would land the
         /// raw-completer journal inside the git working tree.
         fn harvest_journal() -> std::result::Result<Journal, String> {
             let path = match std::env::var(HARVEST_JOURNAL_ENV) {
@@ -8893,6 +8893,30 @@ mod tests {
                     "{HARVEST_JOURNAL_ENV} must be an absolute path (got {}); a relative path \
                      would write the raw-completer journal inside the working tree",
                     path.display()
+                ));
+            }
+            // Fix R25(a): never the gate journal (truncating it would wipe
+            // the gate's resume data). Compare with symlinked dirs resolved.
+            let gate = std::env::var(JOURNAL_ENV)
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| std::env::temp_dir().join("ct-gate-journal.jsonl"));
+            let resolve = |p: &Path| -> PathBuf {
+                if let Ok(full) = p.canonicalize() {
+                    return full;
+                }
+                match (
+                    p.parent().and_then(|d| d.canonicalize().ok()),
+                    p.file_name(),
+                ) {
+                    (Some(dir), Some(file)) => dir.join(file),
+                    _ => p.to_path_buf(),
+                }
+            };
+            if resolve(&path) == resolve(&gate) {
+                return Err(format!(
+                    "{HARVEST_JOURNAL_ENV} resolves to the gate journal ({JOURNAL_ENV}, {}); \
+                     choose a different file, the replay never writes the gate journal",
+                    gate.display()
                 ));
             }
             Ok(Journal::new(path))
@@ -8949,7 +8973,7 @@ mod tests {
         /// `fixture` = `key` = `<name>#<label id>` (a per-fixture key would
         /// collapse labels under the last-line-per-key rule). A failure is
         /// the result `error` for that fixture's labels; the run continues.
-        /// The core only appends; the entry truncates (Task 14).
+        /// The core only appends; the entry truncates (`replay_in_scratch`).
         fn replay_harvested_core(
             fixtures: &[HarvestedFixture],
             completer: &dyn LlmCompleter,
@@ -9015,7 +9039,7 @@ mod tests {
             report
         }
 
-        // ---- label-harvest replay entry (spec §5.5, plan Task 14) ----
+        // ---- label-harvest replay entry (spec §5.5) ----
 
         /// Replay entry. Without `CT_LIVE_LLM=1` it returns `Ok(None)` and
         /// builds nothing. With zero committed fixtures it prints
@@ -9058,7 +9082,7 @@ mod tests {
             sleep: &(dyn Fn(u64) + Send + Sync),
         ) -> std::result::Result<HarvestedReport, String> {
             with_scratch_brain(|| -> std::result::Result<HarvestedReport, String> {
-                // Run 4 R8: truncate first, so a failed completer build
+                // Fix R8: truncate first, so a failed completer build
                 // never leaves the previous run's lines in the journal.
                 let journal = harvest_journal()?;
                 fs::write(&journal.path, "").map_err(|e| {
@@ -9268,7 +9292,7 @@ mod tests {
             }
         }
 
-        /// Plan Task 15 (lib side): one `hv_001/` with the shape the tools
+        /// End-to-end loop (lib side): one `hv_001/` with the shape the tools
         /// e2e helper drafts (trigger chunks joined by blank lines; one
         /// keep and one leave-out label from item bodies; the eight
         /// allow-listed `HARVESTED.json` keys). Text invented in-test.
@@ -9292,7 +9316,7 @@ mod tests {
             });
         }
 
-        /// Plan Task 15 (lib side): the temp corpus loads, passes the lint,
+        /// End-to-end loop (lib side): the temp corpus loads, passes the lint,
         /// and the replay core scores it with a stub that restates the
         /// leave-out phrase and keeps the keep phrase: 1/1 and 1/1. One
         /// harvest-journal line per label; the gate journal is untouched.
@@ -9442,7 +9466,7 @@ mod tests {
             );
         }
 
-        /// Spec §8.2 #21, truncation half (plan Task 13/14): each run of
+        /// Spec §8.2 #21, truncation half (spec §5.5): each run of
         /// the shared closure truncates the harvest journal first, so the
         /// file holds exactly one run.
         #[test]
@@ -9471,7 +9495,7 @@ mod tests {
             assert_eq!(text.lines().count(), 4, "exactly one run: 4 labels");
         }
 
-        /// Run 5 R20 (owner OQ-3): the privacy lint refuses the banned
+        /// Fix R20 (owner OQ-3): the privacy lint refuses the banned
         /// committed-file keys `proposal_id`, `doc_path`, `reject_reason` in
         /// `labels.json` and `HARVESTED.json`; `harvested_at` parses as
         /// `YYYY-MM-DD`; each `doc_hashes` entry has the `documents.hash`
@@ -9539,7 +9563,7 @@ mod tests {
             }
         }
 
-        /// Run 4 R13: `HARVESTED.json` `name` must equal the fixture
+        /// Fix R13: `HARVESTED.json` `name` must equal the fixture
         /// directory, and `decision` must be a harvested proposal status
         /// (`rejected` or `partial`, spec §3.1 / §4.1).
         #[test]
@@ -9574,7 +9598,7 @@ mod tests {
             }
         }
 
-        /// Run 4 R12: only `hv_*` directories and the `README.md` file may
+        /// Fix R12: only `hv_*` directories and the `README.md` file may
         /// sit in the corpus; a mis-named directory or a stray file panics
         /// and names the entry, instead of being silently skipped.
         #[test]
@@ -9599,7 +9623,7 @@ mod tests {
             assert!(load_harvested(readme_only.path()).is_empty());
         }
 
-        /// Run 5 nit: the `/home/` and `/Users/` checks are case-folded.
+        /// Fix: T3 nits: the `/home/` and `/Users/` checks are case-folded.
         #[test]
         fn leave_out_harvested_lint_home_paths_are_case_folded() {
             for text in ["see /HOME/someone/x.md", "see /users/someone/x.md"] {
@@ -9609,7 +9633,34 @@ mod tests {
             }
         }
 
-        /// Run 5 R21: a RELATIVE `CT_HARVEST_JOURNAL` is refused with a clear
+        /// Fix R25(a) (T4 nit): a `CT_HARVEST_JOURNAL` that resolves to the
+        /// gate journal is refused before any truncation (it would wipe the
+        /// gate's resume data).
+        #[test]
+        fn leave_out_harvested_journal_colliding_with_gate_is_refused() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let shared = tmp.path().join("journal.jsonl");
+            fs::write(&shared, "gate resume data\n").unwrap();
+            let (_corpus, fixtures) = two_fixture_corpus();
+            let out = temp_env::with_vars(
+                [
+                    (HARVEST_JOURNAL_ENV, Some(shared.to_str().unwrap())),
+                    (JOURNAL_ENV, Some(shared.to_str().unwrap())),
+                ],
+                || {
+                    replay_in_scratch(
+                        &fixtures,
+                        || Ok(Box::new(EmptyProposalCompleter) as Box<dyn LlmCompleter>),
+                        &|_| {},
+                    )
+                },
+            );
+            let err = out.expect_err("a harvest journal equal to the gate journal must fail");
+            assert!(err.contains(JOURNAL_ENV), "{err}");
+            assert_eq!(fs::read_to_string(&shared).unwrap(), "gate resume data\n");
+        }
+
+        /// Fix R21: a RELATIVE `CT_HARVEST_JOURNAL` is refused with a clear
         /// message before anything is written (a relative path would land
         /// the raw-completer journal inside the git working tree).
         #[test]
@@ -9634,7 +9685,7 @@ mod tests {
             );
         }
 
-        /// Run 4 R8: the journal is truncated BEFORE the completer is built,
+        /// Fix R8: the journal is truncated BEFORE the completer is built,
         /// so a run whose completer fails to build still leaves the file
         /// holding exactly one run (here: none), never the previous run.
         #[test]
@@ -9885,7 +9936,7 @@ mod tests {
             assert!(msg.contains("hv_001") && msg.contains("email"), "{msg:?}");
         }
 
-        /// Run 3 R2 (review S2): an empty or whitespace-only key phrase
+        /// Fix R2 (review S2): an empty or whitespace-only key phrase
         /// normalizes to "", which is a substring of every body and makes
         /// `phrases_hit` always hit; the loader refuses it, naming the
         /// fixture and the label.
@@ -9903,7 +9954,7 @@ mod tests {
             }
         }
 
-        /// Run 3 R4 (review N2): duplicate label ids inside one fixture
+        /// Fix R4 (review N2): duplicate label ids inside one fixture
         /// would collapse under the journal's last-line-per-key rule
         /// (`<name>#<id>`); the loader refuses them, naming the fixture and
         /// the duplicated id.

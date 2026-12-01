@@ -1211,7 +1211,7 @@ fn run(cmd: Cmd) -> Result<i32> {
 }
 
 /// `ct proposals harvest` (spec §4). `--since` is parsed before anything
-/// opens (plan E1); the `--out` path guard runs inside `harvest::run` before
+/// opens (spec §4.1); the `--out` path guard runs inside `harvest::run` before
 /// the database opens. Clap guarantees exactly one of `--list` / `--out`.
 fn proposals_harvest(
     out: Option<PathBuf>,
