@@ -44,6 +44,36 @@ impl fmt::Display for MissingObject {
 
 impl std::error::Error for MissingObject {}
 
+/// Why the schema gate refused (spec §4.2; run 4 R10). Both arms fail
+/// closed with exit 1; only `Missing` carries the migrate remedy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SchemaGateError {
+    /// The object is absent: open the app once to migrate.
+    Missing(MissingObject),
+    /// The lookup itself failed (corrupt, locked or unreadable database).
+    Lookup {
+        /// The table or `table.column` the failed query was checking.
+        target: String,
+        /// The underlying SQLite error text.
+        error: String,
+    },
+}
+
+impl fmt::Display for SchemaGateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(m) => m.fmt(f),
+            Self::Lookup { target, error } => write!(
+                f,
+                "brain.db schema check for {target} failed: {error}; the database may be \
+                 corrupt, locked or unreadable (the harvest only reads it and never rewrites it)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SchemaGateError {}
+
 /// Tables the harvest reads, checked in `sqlite_master` by name.
 const REQUIRED_TABLES: &[&str] = &[
     "curated_proposals",
@@ -66,9 +96,9 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
 ///
 /// Never reads `user_version` or `schema_version`: the V23 table's DDL runs
 /// on every migrate, so a version stamp can disagree with the objects. A
-/// failed lookup counts as missing: the harvest cannot prove the object is
-/// there, so it refuses.
-pub fn schema_gate(conn: &Connection) -> Result<(), MissingObject> {
+/// failed lookup also refuses (fail closed), but as `Lookup`, carrying the
+/// SQLite error and the query target, never the migrate remedy (run 4 R10).
+pub fn schema_gate(conn: &Connection) -> Result<(), SchemaGateError> {
     for table in REQUIRED_TABLES {
         let found: bool = conn
             .query_row(
@@ -76,11 +106,14 @@ pub fn schema_gate(conn: &Connection) -> Result<(), MissingObject> {
                 [table],
                 |r| r.get(0),
             )
-            .unwrap_or(false);
+            .map_err(|e| SchemaGateError::Lookup {
+                target: (*table).to_string(),
+                error: e.to_string(),
+            })?;
         if !found {
-            return Err(MissingObject {
+            return Err(SchemaGateError::Missing(MissingObject {
                 object: (*table).to_string(),
-            });
+            }));
         }
     }
     for (table, column) in REQUIRED_COLUMNS {
@@ -90,11 +123,14 @@ pub fn schema_gate(conn: &Connection) -> Result<(), MissingObject> {
                 [table, column],
                 |r| r.get(0),
             )
-            .unwrap_or(false);
+            .map_err(|e| SchemaGateError::Lookup {
+                target: format!("{table}.{column}"),
+                error: e.to_string(),
+            })?;
         if !found {
-            return Err(MissingObject {
+            return Err(SchemaGateError::Missing(MissingObject {
                 object: format!("{table}.{column}"),
-            });
+            }));
         }
     }
     Ok(())
@@ -1257,7 +1293,7 @@ mod tests {
         conn.execute_batch(sql).unwrap();
     }
 
-    fn gate_result(db: &Path) -> Result<(), MissingObject> {
+    fn gate_result(db: &Path) -> Result<(), SchemaGateError> {
         let conn = open_snapshot(db).unwrap();
         schema_gate(&conn)
     }
@@ -1265,7 +1301,10 @@ mod tests {
     fn assert_gate_names(db: &Path, object: &str) {
         let before = std::fs::read(db).unwrap();
         let err = gate_result(db).expect_err("schema gate must refuse");
-        assert_eq!(err.object, object);
+        let SchemaGateError::Missing(missing) = &err else {
+            panic!("expected a missing object, got {err}");
+        };
+        assert_eq!(missing.object, object);
         let msg = err.to_string();
         assert!(msg.contains(object), "{msg}");
         assert!(msg.contains("open the app once to migrate"), "{msg}");
@@ -3831,5 +3870,50 @@ mod tests {
             parse_count("Zoë duplicate fact(s) skipped", PHRASE_DUPLICATES),
             None
         );
+    }
+
+    // ---- Run 4 R10: schema-gate lookup failure is not "missing" ----
+
+    /// R10: a corrupt database fails closed with a lookup error that names
+    /// the query target and carries the SQLite error, without the migrate
+    /// remedy; a truly missing object keeps the `Missing` arm.
+    #[test]
+    fn harvest_schema_gate_lookup_failure_is_not_missing() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("brain.db");
+        std::fs::write(&db, vec![0x5au8; 8192]).unwrap();
+        let before = std::fs::read(&db).unwrap();
+        let err = gate_result(&db).expect_err("a corrupt database must refuse");
+        let SchemaGateError::Lookup { target, error } = &err else {
+            panic!("expected a lookup failure, got {err}");
+        };
+        assert_eq!(target, REQUIRED_TABLES[0]);
+        assert!(!error.is_empty());
+        let msg = err.to_string();
+        assert!(msg.contains(REQUIRED_TABLES[0]), "{msg}");
+        assert!(msg.contains(error.as_str()), "{msg}");
+        assert!(!msg.contains("migrate"), "{msg}");
+        assert_eq!(std::fs::read(&db).unwrap(), before, "bytes changed");
+
+        // The exit contract is unchanged: `run` exits 1.
+        let opts = HarvestOpts {
+            mode: Mode::List,
+            filter: Filter::default(),
+        };
+        let mut buf = Vec::new();
+        let code = run(
+            &opts,
+            &db,
+            &dir.path().join("config.json"),
+            dir.path(),
+            &mut buf,
+        );
+        assert_eq!(code.unwrap(), 1);
+        assert!(buf.is_empty());
+
+        // A missing object still reports `Missing`.
+        let (_d, db) = scratch_brain();
+        mutate(&db, "DROP TABLE llm_wiki_events");
+        assert!(matches!(gate_result(&db), Err(SchemaGateError::Missing(_))));
     }
 }
