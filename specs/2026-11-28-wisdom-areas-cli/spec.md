@@ -118,6 +118,13 @@ Set {
     /// inline args. For scripted writes.
     #[arg(long)]
     stdin: bool,
+    /// First-register an UNREGISTERED hub at this ABSOLUTE areas-file path
+    /// (owner decision 5, section 12): `set` records
+    /// `wisdom.areas_paths[<hub>] = <path>` through CT's own config write.
+    /// Preview by default; `--yes` executes. A REGISTERED hub is never
+    /// re-pointed — a differing `--file` refuses.
+    #[arg(long)]
+    file: Option<String>,
     /// Overwrite an existing areas file. Without it, an existing file
     /// refuses (owner decision 2, section 12).
     #[arg(long)]
@@ -173,13 +180,13 @@ are mutually exclusive.
    so developer comments survive; inline `--area` input renders
    canonically, preserving first-match-wins file order). `set` writes no
    brain state and no database row. Registration of the path in
-   `wisdom.areas_paths` follows owner decision 5 (section 12): the
-   recommended default has `set` record
-   `wisdom.areas_paths[<hub>] = <absolute path>` through CT's own config
-   command, dry-run preview by default, `--yes` to execute. If the key
-   already exists and matches, no config write happens. If the key is
-   missing, `set` refuses under the current default — it never infers a
-   path — until the owner picks an option for decision 5.
+   `wisdom.areas_paths` follows owner decision 5 (section 12, ratified
+   option (i)): a missing key plus `--file <abs-path>` registers —
+   `set` records `wisdom.areas_paths[<hub>] = <absolute path>` through
+   CT's own config write, dry-run preview by default, `--yes` to
+   execute. If the key already exists and matches, no config write
+   happens. A missing key with no `--file` refuses — `set` never infers a
+   path.
 
 The supported update flow for the skill is: read the file, edit it, then
 `set --stdin --force --yes`. Decision 2's `--force` guard exists for humans;
@@ -610,11 +617,10 @@ symbol name if a line moves.
    through CT's own config command, dry-run preview + `--yes`.
    (ii) A sibling `register` subcommand for the config write alone.
    (iii) Registration stays an owner hand step, and CTI #97 records that.
-   Recommendation (chosen default for the spec until the owner rules):
-   option (i) — the smallest fix that makes the CTI #97 flow possible
-   and stays rule-7-clean. Sections 4.3.7 and 7 are written against
-   option (i). If the owner picks (ii) or (iii), rework those two
-   sections accordingly.
+   **RATIFIED:** option (i), approved by the owner 2026-11-28 (recorded
+   in the Status line) — the smallest fix that makes the CTI #97 flow
+   possible and stays rule-7-clean. Sections 4.3.7 and 7 are written
+   against option (i).
 
 ## 13. Errata — delivery-time records (2026-12-01, owner-confirmable)
 
