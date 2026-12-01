@@ -3538,6 +3538,7 @@ mod tests {
 
     /// The leave-out gate's normalization (case + whitespace), for the
     /// spec §5.3 substring rule the drafted fixture must meet.
+    #[cfg(unix)]
     fn e2e_normalize(s: &str) -> String {
         s.split_whitespace()
             .map(str::to_lowercase)
@@ -3545,6 +3546,7 @@ mod tests {
             .join(" ")
     }
 
+    #[cfg(unix)]
     fn e2e_sha256(bytes: &[u8]) -> String {
         use sha2::{Digest, Sha256};
         Sha256::digest(bytes)
@@ -3554,6 +3556,7 @@ mod tests {
     }
 
     /// The `HARVESTED.json` allow-list (spec §5.2).
+    #[cfg(unix)]
     const E2E_ALLOW_LIST: [&str; 8] = [
         "decision",
         "doc_hashes",
@@ -3571,6 +3574,7 @@ mod tests {
     /// `system_flag`, and evidence resolving into that trigger, whose
     /// effective body `doc.md` holds (never an invented phrase);
     /// `HARVESTED.json` with the eight allow-listed keys only.
+    #[cfg(unix)]
     fn e2e_draft_fixture(pack: &serde_json::Value, out: &Path, name: &str) {
         // Step 3: the first live trigger source, chunks in position order.
         let sources = pack["sources"].as_array().unwrap();
@@ -3647,7 +3651,10 @@ mod tests {
     /// Plan Task 15 (tools side): seed a scratch brain, harvest it with
     /// `--list` and `--out`, draft `hv_001/` from the pack in a temp dir,
     /// and check it against spec §5.2-§5.3. All text is invented in-test.
+    /// Unix-only, like the other mode-checking test (run 4 R15): it imports
+    /// `PermissionsExt` to assert the pack's 0600 mode.
     #[test]
+    #[cfg(unix)]
     fn harvest_e2e_pack_drafts_valid_fixture() {
         use std::os::unix::fs::PermissionsExt;
         let (_d, db, mut conn) = brain();
