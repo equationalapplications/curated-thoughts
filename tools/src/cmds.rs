@@ -2741,6 +2741,15 @@ pub fn wisdom_areas_set_cmd(cli: AreasSetCli<'_>) -> Result<i32> {
         use serde_yaml::{Mapping, Sequence, Value};
         let mut areas_map = Mapping::new();
         for (name, pats) in pairs {
+            // T4 delta fold (review M1): an area with NO patterns parses
+            // fine (`parse_areas_file` only checks the value is a list) but
+            // can never match anything — a typo must refuse loudly, same
+            // posture as the duplicate-name refusal below.
+            if pats.is_empty() {
+                anyhow::bail!(
+                    "set refused: area {name:?} has no --pattern — each area needs at least one pattern"
+                );
+            }
             let key = Value::String(name.clone());
             if areas_map.contains_key(&key) {
                 anyhow::bail!(

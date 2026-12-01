@@ -230,6 +230,67 @@ fn inline_duplicate_area_name_refuses() {
     });
 }
 
+/// T4 delta fold (review M1): an area given WITHOUT any `--pattern` refuses
+/// loudly — `parse_areas_file` accepts an empty pattern list, so the old
+/// silent behavior would write an area that can never match anything. Both
+/// orderings pinned: the TRAILING area (`--area a --pattern p --area b`) and
+/// the MIDDLE area (`--area a --area b --pattern p`).
+#[test]
+fn inline_area_without_pattern_refuses() {
+    with_seeded_brain(|| {
+        let (_guard, areas_path) = fixture_config_with_hub();
+        let trailing = run_ct(&[
+            "wisdom", "areas", "set", "--hub", "ent-hub",
+            "--area", "deploy", "--pattern", "src/**",
+            "--area", "docs",
+            "--yes",
+        ]);
+        assert_ne!(trailing.status.code(), Some(0), "stderr={}", stderr(&trailing));
+        assert!(
+            stderr(&trailing).contains("has no --pattern"),
+            "stderr={}",
+            stderr(&trailing)
+        );
+        assert!(!areas_path.exists(), "nothing written");
+
+        let middle = run_ct(&[
+            "wisdom", "areas", "set", "--hub", "ent-hub",
+            "--area", "deploy",
+            "--area", "docs", "--pattern", "docs/**",
+            "--yes",
+        ]);
+        assert_ne!(middle.status.code(), Some(0), "stderr={}", stderr(&middle));
+        assert!(
+            stderr(&middle).contains("has no --pattern"),
+            "stderr={}",
+            stderr(&middle)
+        );
+        assert!(!areas_path.exists(), "nothing written");
+    });
+}
+
+/// T4 delta fold (review m1): the clap-layer refusal for a `--pattern`
+/// before any `--area` is pinned by a CLI test (it moved out of the shell in
+/// the M1 restructure and had no coverage).
+#[test]
+fn pattern_before_area_refuses() {
+    with_seeded_brain(|| {
+        let _guard = fixture_config_with_hub();
+        let out = run_ct(&[
+            "wisdom", "areas", "set", "--hub", "ent-hub",
+            "--pattern", "src/**",
+            "--area", "deploy",
+            "--yes",
+        ]);
+        assert_ne!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        assert!(
+            stderr(&out).contains("--pattern before any --area"),
+            "stderr={}",
+            stderr(&out)
+        );
+    });
+}
+
 // ---- spec §9 ct_areas_set 2: unknown hub ----
 
 /// Unknown `--hub` id: nonzero exit, stderr lists ALL configured keys.

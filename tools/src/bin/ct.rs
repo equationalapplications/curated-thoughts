@@ -658,6 +658,20 @@ fn areas_set_inline_pairs(matches: &clap::ArgMatches) -> Result<Vec<(String, Vec
         bail!("internal error: `wisdom areas set` dispatch without its matches");
     };
     let mut events: Vec<(usize, bool, String)> = Vec::new();
+    // T4 delta fold (review m2): the zip below assumes exactly ONE index per
+    // value — true while `area`/`pattern` stay single-value Append args. A
+    // future `num_args`/`value_delimiter` would break the pairing silently;
+    // the debug assert makes it loud in tests instead.
+    debug_assert_eq!(
+        sm.indices_of("area").map(|i| i.count()),
+        sm.get_many::<String>("area").map(|v| v.count()),
+        "clap area arg must stay single-value for index pairing"
+    );
+    debug_assert_eq!(
+        sm.indices_of("pattern").map(|i| i.count()),
+        sm.get_many::<String>("pattern").map(|v| v.count()),
+        "clap pattern arg must stay single-value for index pairing"
+    );
     if let (Some(idx), Some(vals)) = (sm.indices_of("area"), sm.get_many::<String>("area")) {
         events.extend(idx.zip(vals).map(|(i, v)| (i, true, v.clone())));
     }
