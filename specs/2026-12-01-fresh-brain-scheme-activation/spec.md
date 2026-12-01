@@ -1,7 +1,19 @@
 # Spec — #414: activate the `instr1` read scheme on read-write brain open (Direction D)
 
 **Date:** 2026-12-01
-**Status:** Draft
+**Status:** Draft (r2)
+
+**Revision history** (newest first)
+- r2 (2026-12-01): cycle-2 Opus review fold (APPROVE WITH NITS, $1.92/41t;
+  `.hermes/spec1/` receipt `spec-opus-r1.json`, scratch copy
+  `~/.hermes/cache/scratch/ct414-spec-review/`). m1-m7 and n1-n3 folded,
+  tagged inline `(r2-mN)` / `(r2-nN)`. The RESEARCH_REQUEST is answered with
+  the #265 mechanism-4 cite (§3). The review confirmed two points against the
+  code: (a) the constraint-1 no-marker reasoning holds (the step-2 skip plus
+  no write on refusal means a marker could only affect the downgrade case);
+  (b) the §1 safety order (unlocked probe, then the locked recount inside
+  `activate_instr1`) is correct.
+- r1 (2026-12-01): initial Draft.
 **Branch:** lane-414-fresh-brain-scheme
 **Priority:** P1. Every fresh brain on a calibrated external profile recalls
 nothing on its semantic surfaces until an operator runs a manual command. A
@@ -127,7 +139,7 @@ Add one public function to `src-tauri/src/embed_scheme.rs`, next to
 
 ```rust
 pub enum OpenActivation {
-    Activated,                                   // flip executed
+    Activated { gate_key: String },              // flip executed (r2-n1)
     SkippedReadOnly,                             // constraint 2
     SkippedPreV27,                               // no embed_scheme column
     SkippedSchemeUnreadable,                     // unknown stored value
@@ -162,7 +174,8 @@ must return before the next step starts.
 5. Run the unlocked probe `embed_sweep::has_unstamped_entries(conn)` (new,
    §1.1). If it is true, return `SkippedUnstampedRows`.
 6. Call `activate_instr1(conn, WRITE_SCHEME)` (`embed_scheme.rs:240-264`).
-   Map `Activated` to `Activated`, `AlreadyActive` to `AlreadyActive`, and
+   Map `Activated` to `Activated { gate_key }`, where `gate_key` is the key
+   from step 4 (r2-n1). Map `AlreadyActive` to `AlreadyActive`, and
    `Refused { outstanding }` to `Refused { outstanding }`.
 
 Steps 1-5 take no write lock. Only step 6 takes `BEGIN IMMEDIATE`. The caller
@@ -203,19 +216,36 @@ write lock. A row that lands between step 5 and step 6 makes step 6 return
 
 ### 2. Hook points
 
-Add one shared helper to `src-tauri/src/db/connection.rs`:
+Add two shared helpers to `src-tauri/src/db/connection.rs` (r2-m6, r2-n1):
 
 ```rust
-pub fn activate_scheme_on_open(conn: &Connection, config_path: &Path)
+/// Injectable core. Tests call this with an explicit profile loader and stub.
+pub fn activate_scheme_on_open_with(
+    conn: &Connection,
+    load_profile: impl FnOnce() -> anyhow::Result<EmbedProfile>,
+    stub: Option<&str>,
+) -> anyhow::Result<OpenActivation>
+
+/// Production wrapper used at H1, H2 and H3.
+pub fn activate_scheme_on_open(conn: &Connection, config_path: &Path) -> OpenActivationReport
 ```
 
-It calls `embed_scheme::activate_instr1_on_open(conn, || retrieval::load_embed_profile(config_path), embedder::active_embed_stub().as_deref())`.
-It never returns an error and never fails the open (§9). The helper runs at
-exactly these hook points:
+`activate_scheme_on_open_with` calls
+`embed_scheme::activate_instr1_on_open(conn, load_profile, stub)`, writes the
+log line for its outcome (§10), and returns the outcome. It reads no process
+state. `activate_scheme_on_open` is the only place that reads the process
+globals: it passes `|| retrieval::load_embed_profile(config_path)` and
+`embedder::active_embed_stub().as_deref()`. It returns the outcome or the
+error as a value (`OpenActivationReport`, an alias for
+`anyhow::Result<OpenActivation>`), so tests assert on the returned value, not
+on log output. The callers at H1, H2 and H3 ignore the returned value. The
+helper never fails the open (§10). The helper runs at exactly these hook
+points:
 
-- **H1 — `AppDb::open_with_config`** (`connection.rs:3034-3074`). Call the
-  helper after the `run_okf_migration` block and before `Ok(AppDb(conn))`.
-  This keeps the order that the test
+- **H1 — `AppDb::open_with_config`** (`connection.rs:3034-3074`). Split the
+  current body into `AppDb::open_with_config_without_activation` (r2-m1). The
+  new function holds today's body unchanged. `open_with_config` calls it, then
+  calls the helper before it returns. This keeps the order that the test
   `open_with_config_runs_migrate_then_ensure_then_okf_migration_in_order`
   pins. H1 covers app startup, the vault-switch reopen on both branches
   (`switch_reopen_paths`, `lib.rs:2157-2159`, called at `lib.rs:2389`), the
@@ -237,7 +267,28 @@ exactly these hook points:
 - **H3 — `ct watch` startup.** After the probe migration succeeds
   (`tools/src/cmds.rs:1960-1962`), call the helper on the probe connection
   with `brain.config_path` (`tools/src/paths.rs:21-23`). `ct watch` is the
-  headless ingest host. It can be the first host to open a fresh brain.
+  headless ingest host. It can be the first host to open a fresh brain. The
+  probe connection comes from `write::open_rw`, which sets a 5-second busy
+  timeout (`tools/src/write.rs:69-71`) before the helper runs (r2-n3).
+
+`open_with_config` has callers that are not hosts (r2-m1). Each one must call
+`AppDb::open_with_config_without_activation` instead, so it runs no
+activation:
+
+- **The global-lock stub swap.** `release_global_db_lock` opens an empty
+  temporary stub database (`lib.rs:975-976`) on every vault switch and every
+  restore. With the real config, that stub is flip-eligible on a calibrated
+  install. It is not a brain, and it must stay unchanged and silent.
+- **The bench and maintenance bins.** `semantic_search_bench`
+  (`tools/src/bin/semantic_search_bench.rs:187`, `:353`, the `--build` and
+  `--measure` paths), `semantic_search_profile`
+  (`tools/src/bin/semantic_search_profile.rs:40`) and `bulk_reindex`
+  (`tools/src/bin/bulk_reindex.rs:91`). These belong to the same class as the
+  calibration helpers. They must not change the meta of the brain they are
+  pointed at.
+
+The remaining `open_with_config` callers are tests. They keep
+`open_with_config` (see the fallout note under "Files touched").
 
 These openers must NOT run the helper:
 
@@ -264,7 +315,8 @@ through a host that writes: the app pipeline, `ct ingest`, `ct librarian
 run`, `ct watch`, or the `wisdom_ctx` commands. Each of these hosts passes H1, H2
 or H3 when it starts. An empty brain is flip-eligible, so the first hooked
 open flips it before its first row exists. The sidecar resolves the read
-scheme once per request (`embed_scheme.rs:162-164`), not once per process.
+scheme once per request (`tool_dispatch.rs:224-226`, `:258-270`; r2-n2), not
+once per process.
 So a sidecar that started before the app flipped the brain reads `instr1` on
 its next request.
 
@@ -285,8 +337,8 @@ Reasoning, in the order the ruling asks:
    read scheme back to `raw` on a brain with zero unstamped rows. That brain
    reads `raw` with no `raw` rows to read. It is the silent state this spec
    removes. Re-flipping it is correct. A real rollback re-embeds rows under
-   `raw` (mechanism 4 of the #265 spec, a manual owner procedure). After the first such
-   row exists, step 5 skips, and the brain stays `raw`.
+   `raw` (§3.1). After the first such row exists, step 5 skips, and the brain
+   stays `raw`.
 4. With no marker, the clear branch has nothing to reset. A `.bak` restore
    has nothing to carry. V22 gating and rootless opens have nothing to defer
    (`connection.rs:845-850`). The vault-switch class re-fires because the
@@ -298,10 +350,37 @@ Consequences:
   meta-keep test (`db/queries.rs:1019-1035`, four surviving meta rows) does
   not change. After a clear, the H1 reopen flips the emptied brain for a
   calibrated profile.
-- The manual rollback order becomes a documented requirement. The owner must
-  re-stamp at least one live row under `raw` before setting the read scheme
-  to `raw`, or must stop every hooked host first. Otherwise the next hooked
-  open flips the brain back. `docs/config-reference.md` must state this (§10).
+- The manual rollback order changes. §3.1 states the new order.
+  `docs/config-reference.md` must state it (§10).
+
+#### 3.1 Interaction with the #265 rollback procedure (r2-m4)
+
+The rollback procedure is mechanism 4 of
+`docs/superpowers/specs/2026-10-07-issue265-wisdom-instruction-prefix-design.md`
+(`:127-149`). Its order is: set the READ meta to `raw`, flip the WRITE
+scheme to `raw`, then sweep under `raw` (a full re-embed). `WRITE_SCHEME` is
+a compile-time constant (`embed_scheme.rs:33`). So the WRITE flip needs a code
+change and a rebuild between the meta flip and the re-embed. The #265 spec
+records this as a mechanism gap.
+
+Open-time activation affects that order in one window. After the READ meta is
+`raw` and before the first `raw` re-embed lands, the brain is flip-eligible.
+Any hooked open by a current (`instr1`) build in that window flips it back.
+The amended order is therefore:
+
+1. Install the rollback build (WRITE scheme `raw`). The rollback code change
+   must also remove the hook calls (H1, H2, H3) from that build.
+2. Run the `raw` sweep, so live rows carry `raw` stamps with real `raw`
+   vectors.
+3. Set the READ meta to `raw`.
+
+Hand SQL that only rewrites `embed_scheme` to `raw` is forbidden. It would
+label an `instr1` vector as `raw`.
+
+After step 2, every live row is unstamped from the view of an `instr1` build.
+So a stray current build skips with `SkippedUnstampedRows` and cannot re-flip
+the brain. A brain flipped by open-time activation therefore stays protected
+against an accidental re-fire during any genuine rollback.
 
 Tests: U13 (downgrade re-fire and downgrade hold), I2 (clear-branch re-fire),
 and U3, U5, I4, I6 (the meta row set is unchanged on every non-`Activated`
@@ -312,22 +391,26 @@ next hooked open evaluates the brain again.
 
 ### 4. Owner constraint 2 — read-only openers stay pure
 
-Two layers enforce the constraint:
+Two mechanisms enforce the constraint:
 
-1. **Structure.** Open-time activation runs only at H1, H2 and H3. Each one
-   holds a connection that it opened read-write and already migrated. No
+1. **Structure.** Open-time activation runs only at H1, H2 and H3. No
    read-only opener calls the helper (§2 list).
-2. **Guard.** Step 1 returns `SkippedReadOnly` for a connection opened with
-   `SQLITE_OPEN_READ_ONLY`. This holds before any read of the scheme. A
-   future caller that passes a read-only connection gets a no-op, not an
-   error.
+2. **The guard (r2-m2).** Step 1 returns `SkippedReadOnly` when
+   `conn.is_readonly(DatabaseName::Main)` is true. This holds before any
+   read of the scheme. The guard is the only protection for one real
+   production case. `migrate_brain_db` opens with `SQLITE_OPEN_READ_WRITE`
+   alone (`connection.rs:3117-3118`). On a write-protected file, SQLite then
+   opens the connection read-only instead of failing. On a V27+ brain the
+   migration is a lock-free no-op and returns `Ok`. So H2 reaches the helper
+   with a read-only connection, and the guard must stop it.
 
-`migrate_brain_db` and `migrate_and_activate_brain_db` return early when the
-file cannot be opened read-write (`connection.rs:3117-3129`). So a read-only
-brain file never reaches the helper.
+The early return in `migrate_brain_db` (`connection.rs:3119-3129`) covers
+only a file that SQLite cannot open at all. It does not cover a
+write-protected file.
 
-Tests: U10 (guard), I5 (`ct wisdom match`, `ct wisdom brief`, the doctor and
-`ct wisdom scheme status` leave a flip-eligible brain at `raw`).
+Tests: U10 (the guard, for both open modes), I9 (H2 on a write-protected
+file), I5 (`ct wisdom match`, `ct wisdom brief`, the doctor and `ct wisdom
+scheme status` leave a flip-eligible brain at `raw`).
 
 Fail-closed behavior: a read-only connection performs no write attempt and
 takes no lock.
@@ -363,6 +446,28 @@ The manual `ct wisdom scheme activate instr1` keeps its current behavior. It
 has no profile check. Constraint 3 binds the automatic path only. See "Out of
 scope".
 
+#### 5.1 Version skew (r2-m3)
+
+Open-time activation assumes that every writer of the brain is a V27+ build.
+`activate_instr1` names the hazard (`embed_scheme.rs:236-238`). V27 adds the
+column with `DEFAULT 'raw'` (`connection.rs:1095`). A pre-V27 binary, for
+example a stale sidecar with the same name, inserts rows without a stamp.
+Those rows get `raw` and stay invisible to `instr1` readers until a sweep.
+
+Under the manual contract, the operator chose the moment of the flip. Under
+open-time activation, the first upgraded host chooses it. The check still
+fails closed for rows that exist at flip time: the locked recount refuses.
+Rows that a stale binary writes after the flip are the residual risk.
+
+After such a row lands, the brain reads `instr1` and holds unstamped rows.
+`ct wisdom scheme status` then shows a non-zero `raw` count, so the state
+describes itself. `ct wisdom scheme sweep` re-embeds those rows under
+`instr1`. `docs/config-reference.md` must tell the operator: "If facts go
+missing after an upgrade, run `ct wisdom scheme status`, then `ct wisdom
+scheme sweep`" (§10). On a brain that is still `raw`, such rows make every
+later hooked open skip with `SkippedUnstampedRows`, and the same two commands
+apply.
+
 ### 6. Outcome per brain class (investigation Q2)
 
 | Brain class | Read scheme | Profile | Unstamped rows | Outcome | Write lock |
@@ -388,9 +493,11 @@ rows. An `instr1` brain never reaches step 6, because step 2 skips it.
 single meta row through the same function as `ct wisdom scheme activate`. No
 other state records which path flipped the brain. The scheme sweep keys only
 on row stamps (`embed_sweep.rs:203-220`, `:279-287`), not on the read
-scheme. The readers of the read scheme are `wisdom_match.rs`,
-`wiki_graph.rs`, `tool_dispatch.rs` and `embed_scheme.rs` only (grep for
-`read_scheme(` / `reader_scheme(`). The database heal pass (`db/heal.rs`)
+scheme. The read scheme is read in seven files: `wisdom_match.rs`,
+`embed_scheme.rs`, `db/connection.rs`, `tool_dispatch.rs`, `wiki_graph.rs`,
+`tools/src/queries.rs` (the gate and `scheme status`) and
+`tools/src/bin/calibrate_two_stage.rs`. No reader records which path flipped
+the brain (r2-m7). The database heal pass (`db/heal.rs`)
 and the ontology drift and heal code (`db/heal_ontology.rs`) do not read
 `embed_scheme` or the read scheme. So a brain flipped at open and a brain
 flipped by hand are the same brain. Test U14 pins this.
@@ -494,15 +601,38 @@ and U11 pin the no-config and no-lock rows.
 `[curated-thoughts] embed scheme: activated instr1 read scheme on open (zero unstamped rows; issue #414)`.
 Under the `mcp-server` feature it uses `tracing::info!`, as
 `connection.rs:3007-3010` does for its warning. On `Err`, the helper writes
-one warning line in the same way, and the open continues. Every other
-outcome is silent. An automatic state change must leave a trace. Skips are
-the steady state and must not print on every open. The sidecar's stdout
-carries JSON-RPC frames, so all output must go to stderr.
+one warning line in the same way, and the open continues. The helper writes
+nothing for any other outcome. An automatic state change must leave a trace.
+Skips are the steady state and must not print on every open. The sidecar's
+stdout carries JSON-RPC frames, so all output must go to stderr.
+
+One existing line can appear (r2-m5). Step 3 calls `load_embed_profile`. On
+a config with no `embed_profile` key, `get_embed_profile` prints the standard
+notice `[embed] no embed_profile configured; defaulting …` to stderr once per
+process (`vault/config.rs:107-116`). So a default install on a `raw` brain
+prints this notice at the first hooked open in each process. This now
+includes hosts that did not load the profile at open before, for example
+`ct librarian run` and `ct proposals review`. We accept this notice. A quiet
+second profile loader would duplicate the config resolution.
+
+| Outcome | Output from the helper | Other output |
+|---|---|---|
+| `Activated { .. }` | one info line | the fallback notice, if no `embed_profile` key |
+| `Err` | one warning line | the fallback notice, if no `embed_profile` key |
+| `SkippedProfileUncalibrated`, `SkippedUnstampedRows`, `SkippedProfileUnavailable`, `AlreadyActive`, `Refused` | none | the fallback notice, if no `embed_profile` key |
+| `SkippedReadOnly`, `SkippedPreV27`, `SkippedSchemeUnreadable`, `SkippedAlreadyInstr1` | none | none (step 3 does not run) |
 
 **Errors.** An error at any step (for example `SQLITE_BUSY` after the
 5-second busy timeout) leaves the brain unchanged. `activate_instr1` rolls
 back its own transaction (`embed_scheme.rs:256-262`). The helper logs the
 error and returns. The open succeeds. The next hooked open tries again.
+
+**UI stall at the vault-switch reopen (r2-n3).** At H1 inside the vault
+switch, the reopen runs while the `db_state` mutex is held
+(`lib.rs:2388-2389`). If the sidecar holds the write lock, the flip's
+`BEGIN IMMEDIATE` waits up to the 5-second busy timeout. The UI can stall for
+up to 5 seconds. This happens at most once per brain, because only a
+flip-eligible brain takes the lock (§9.1). We accept this.
 
 **Changelog.** `CHANGELOG.md` is generated by semantic-release from commit
 messages. The implementation commit must use the type `fix(scheme):`, so the
@@ -522,8 +652,11 @@ facts:
 3. A brain on an uncalibrated profile, the default included, keeps the E7
    operator contract. Manual activation makes MCP `wiki_search` return rows.
    The gate still abstains.
-4. The manual rollback must re-stamp rows under `raw` before it sets the
-   read scheme to `raw`, or must run with every read-write host stopped (§3).
+4. The rollback follows #265 mechanism 4 with the amended order of §3.1:
+   install the rollback build, sweep under `raw`, then set the read scheme to
+   `raw`. Hand SQL that only rewrites stamps is forbidden (r2-m4).
+5. If facts go missing after an upgrade, run `ct wisdom scheme status`, then
+   `ct wisdom scheme sweep` (§5.1, r2-m3).
 
 The E7 sentence "recall still returns nothing … until … activated" stays true
 for uncalibrated profiles, for brains with unstamped rows, and for any brain
@@ -554,12 +687,14 @@ operator does nothing.
 |---|---|---|
 | `src-tauri/src/embed_scheme.rs` | Add `OpenActivation` and `activate_instr1_on_open` (§1). Add unit tests U1-U14, U16. | The one owner of the scheme vocabulary and the cutover check. `activate_instr1_locked` stays private and unchanged. |
 | `src-tauri/src/embed_sweep.rs` | Add `has_unstamped_entries` (§1.1) and test U15. | The unlocked probe lives beside the count it must agree with. |
-| `src-tauri/src/db/connection.rs` | Add `activate_scheme_on_open` and `migrate_and_activate_brain_db` (§2). Call the helper at the end of `AppDb::open_with_config`. | H1 and H2. `migrate()`, V27, `migrate_open_db`, `migrate_brain_db`, `open_in_memory` and `open_app_db` do not change. |
+| `src-tauri/src/db/connection.rs` | Add `activate_scheme_on_open_with`, `activate_scheme_on_open` and `migrate_and_activate_brain_db` (§2). Split `AppDb::open_with_config` into `open_with_config_without_activation` plus the helper call (r2-m1, r2-m6). | H1 and H2. `migrate()`, V27, `migrate_open_db`, `migrate_brain_db`, `open_in_memory` and `open_app_db` do not change. |
+| `src-tauri/src/lib.rs` (`release_global_db_lock`) | The stub swap at `:975` calls `open_with_config_without_activation` (r2-m1). | The temporary stub is not a brain. |
+| `tools/src/bin/semantic_search_bench.rs`, `semantic_search_profile.rs`, `bulk_reindex.rs` | Call `open_with_config_without_activation` (r2-m1). | Bench and maintenance bins must not change brain meta. |
 | `src-tauri/src/mcp_server.rs` | `migrate_brain_for_mcp` takes the config path and calls `migrate_and_activate_brain_db`. | H2, sidecar startup. |
 | `tools/src/bin/ct.rs` | `wisdom_ctx` calls `migrate_and_activate_brain_db`. | H2, parity with the sidecar open sequence. |
 | `tools/src/cmds.rs` | `ct watch` startup calls `activate_scheme_on_open` after the probe migration. | H3. |
-| `src-tauri/tests/scheme_open_activation.rs` (new) | Integration tests I1-I4, I6, I8. | Brain-file and config-file level coverage of H1 and H2. |
-| `src-tauri/src/lib.rs` (tests module only) | Tests I2 and I3 through the `switch_reopen_paths` seam. | The clear and restore branches reopen through this seam. |
+| `src-tauri/tests/scheme_open_activation.rs` (new) | Integration tests I1-I4, I6, I8, I9. | Brain-file and config-file level coverage of H1 and H2. |
+| `src-tauri/src/lib.rs` (tests module) | Tests I2, I3 and I10 through the `switch_reopen_paths` seam and the stub swap. | The clear and restore branches reopen through this seam. |
 | `tools/tests/ct_wisdom_scheme.rs` | Test I5 (the doctor leg may live in `src-tauri/tests/cli_doctor.rs`). | The CLI read-only and admin paths must leave a flip-eligible brain at `raw`. |
 | `docs/config-reference.md` | Rewrite the section at `:120-130` (§10). | Operator contract after the fix. |
 
@@ -567,14 +702,26 @@ Files that must NOT change: `db/queries.rs` (`clear_vault_tables` and its
 meta-keep test), the V27 body in `connection.rs`, `WISDOM_GATE_FLOORS`, the
 doctor, every reader SQL statement, and `CHANGELOG.md`.
 
-**Known test-fallout risk.** Some existing tests open a brain through
-`AppDb::open_with_config` with `CURATED_EMBED_STUB=constant8` set. The stub
-key is calibrated, so H1 now flips an empty test brain to `instr1`. A test
-that then inserts `raw` fixture rows and expects them to be visible will
-fail. The implementer must run the full `src-tauri` and `tools` suites
-serially (AGENTS.md cargo rules). Each failing test must seed its scheme
-explicitly after the open, or stamp its fixture rows `instr1`. A fix must not
-weaken or bypass open-time activation for all tests.
+**Known test-fallout risk (r2-m6).** H1 reads the process-global
+`CURATED_EMBED_STUB` in every `open_with_config` call. At least 12 test
+modules open through `open_with_config` (for example `lib.rs`,
+`db/wisdom.rs:1022`, `db/schema_guard.rs:411`, `db/connection.rs:5914` and
+`:8324`). `temp_env::with_vars` serializes only other `temp_env` users. So a
+test that runs while another test has set the stub can see its empty brain
+flip to `instr1`. A serial run does not expose this; a parallel run can make
+it flaky. The rules are:
+
+1. Tests of open-time activation itself call `activate_scheme_on_open_with`
+   with an explicit loader and stub. They never depend on the environment.
+2. An existing test that opens through `open_with_config` and depends on the
+   `raw` read scheme must switch to `open_with_config_without_activation`, or
+   seed its scheme explicitly after the open. The implementer must audit every
+   `open_with_config` test caller for this dependency. A clean serial run
+   alone is not sufficient evidence.
+3. A fix must not weaken or bypass open-time activation in production code.
+
+The implementer must run the full `src-tauri` and `tools` suites serially
+(AGENTS.md cargo rules) after the audit.
 
 ## Rejected alternatives
 
@@ -625,7 +772,8 @@ and integration tests use the stub or fake blobs. Open-time activation
 embeds nothing, so a test that checks only the flip needs no embedder.
 
 "Meta unchanged" below means: the full `llm_wiki_meta` row set (key and
-value) is identical before and after the call.
+value) is identical before and after the call. "`Activated`" below means
+`Activated { gate_key }`, and the test asserts the expected key (r2-n1).
 
 ### Unit tests — `embed_scheme.rs` and `embed_sweep.rs`
 
@@ -654,7 +802,11 @@ Fixtures use `open_in_memory` and the existing `seed_with_blob` helper
   unchanged.
 - **U9** Bare pre-V27 table (no `embed_scheme` column) → `SkippedPreV27`.
 - **U10** Flip-eligible brain file opened with `SQLITE_OPEN_READ_ONLY` →
-  `SkippedReadOnly`. Reopen read-write and assert meta unchanged.
+  `SkippedReadOnly`. Second case (r2-m2): set the file mode to 0444 and open
+  it with `SQLITE_OPEN_READ_WRITE` only, the production path of
+  `migrate_brain_db`. Assert `conn.is_readonly(Main)` is true and the outcome
+  is `SkippedReadOnly`. In both cases, restore write access, reopen, and
+  assert meta unchanged.
 - **U11** Steady state takes no write lock. Use an on-disk brain. A second
   connection holds `BEGIN IMMEDIATE`. The caller sets `busy_timeout(0)`.
   For an `instr1` brain, an uncalibrated brain, and a brain with a live `raw`
@@ -675,8 +827,10 @@ Fixtures use `open_in_memory` and the existing `seed_with_blob` helper
   `some_future_scheme` — `has_unstamped_entries` must equal
   `count_unstamped_entries > 0`.
 - **U16** Stub rule. External 4b profile with `stub = Some("constant8")` →
-  `Activated`, and the gate key used is `stub:constant8:instr1`. Local nomic
-  with `stub = Some("constant8")` → `Activated`. This matches
+  `Activated { gate_key: "stub:constant8:instr1" }` (r2-n1). Local nomic with
+  `stub = Some("constant8")` → `Activated { gate_key:
+  "stub:constant8:instr1" }`. Twin: local nomic with `stub = None` →
+  `SkippedProfileUncalibrated { gate_key: "local:nomic-embed-code:instr1" }`. This matches
   `wisdom_floor_state` (`wisdom_match.rs:292-313`).
 
 ### Integration tests
@@ -722,13 +876,25 @@ the real hook points.
   rows unchanged.
 - **I7 — steady-state opens take no write lock.** U11 covers the function.
   Add one helper-level case: an activated brain, a second connection holding
-  `BEGIN IMMEDIATE`, then `activate_scheme_on_open` with `busy_timeout(0)`.
-  Assert that it logs nothing and that the second connection's transaction
-  still commits. The full `open_with_config` path is not used here, because
+  `BEGIN IMMEDIATE`, then `activate_scheme_on_open_with` with
+  `busy_timeout(0)`. Assert that the returned value is
+  `Ok(SkippedAlreadyInstr1)` and that the second connection's transaction
+  still commits (r2-n1: assert on the return value, not on log output). The full `open_with_config` path is not used here, because
   other migration steps are outside this spec.
 - **I8 — sidecar parity.** On a flip-eligible brain,
   `migrate_and_activate_brain_db` flips it. On a twin, plain
   `migrate_brain_db` does not.
+- **I9 — H2 on a write-protected brain (r2-m2).** A V27+ flip-eligible brain
+  file with mode 0444. Call `migrate_and_activate_brain_db`. Assert it does
+  not panic, and, after restoring write access, that meta is unchanged. Skip
+  this test when the process runs as root (root ignores the mode).
+- **I10 — the stub swap writes nothing (r2-m1).** Calibrated config. Run the
+  stub-swap open that `release_global_db_lock` uses
+  (`open_with_config_without_activation` on an empty temporary database).
+  Assert the stub's read scheme is still `raw` and its meta is unchanged.
+  Also assert, by a source-level check in the style of the inventory tests,
+  that `release_global_db_lock` and the three bench and maintenance bins call
+  `open_with_config_without_activation`, not `open_with_config`.
 
 ### Suites that must stay green
 
@@ -799,4 +965,11 @@ or where this spec departs from the investigation's framing of D.
    no D cost. This agrees with the investigation's Fable m4 scope note.
 6. **Constraint 3 leaves default installs unfixed.** The investigation lists
    default installs as an affected class. Under constraint 3, D does not
-   change them. Open question 1 asks the owner to confirm.
+   change them. Still open: owner question 1.
+7. **Resolved in r2 (cycle-2 Opus review).** The review confirmed items 1-5.
+   It found four r1 claims that the code does not support. r2 corrects them:
+   H1 had non-host callers (r2-m1, §2); a write-protected file does reach H2,
+   so the step-1 guard carries the load (r2-m2, §4); the rollback hand SQL
+   would write a false stamp, so §3.1 now cites the #265 mechanism-4 order
+   (r2-m4); default installs print the existing profile fallback notice
+   (r2-m5, §10).
