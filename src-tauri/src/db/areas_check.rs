@@ -126,6 +126,11 @@ pub(crate) fn areas_check_walk_parsed(
     for entry in WalkBuilder::new(&root_path)
         .hidden(false) // git tracks dotfiles; only the spec's skip list applies
         .require_git(false) // honor .gitignore even in a non-git scratch tree
+        // §5.1a follows GIT's view of the tree: .gitignore, the global
+        // excludes and .git/info/exclude stay honored, but the `ignore`
+        // crate also honors ripgrep-only `.ignore` files by default — those
+        // are NOT git, so they must not hide files from the check.
+        .ignore(false)
         // T5 delta m1: links are NOT followed (WalkBuilder default, made
         // explicit) — the walk stays inside the checkout; a symlink's
         // file_type is neither dir nor file, so symlinked files are not
@@ -551,6 +556,27 @@ mod tests {
         // OPEN with the owner: it needs a spec amendment + matcher-side
         // design, not a walk-side filter.)
         assert_eq!(f.uncovered_files, [".gitignore"], "{:?}", f.uncovered_files);
+    }
+
+    /// CR#5: the spec (§5.1a) follows GIT's view of the tree. The `ignore`
+    /// crate also honors ripgrep-only `.ignore` files, which are not git —
+    /// a file listed there must still be walked (and so surface uncovered).
+    #[test]
+    fn dot_ignore_file_not_honored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            YAML_SRC_ONLY,
+            &["src/a.rs", "secret.txt"],
+            None,
+        );
+        fs::write(path.parent().unwrap().join(".ignore"), "secret.txt\n").unwrap();
+        let f = areas_check_walk(&path).unwrap();
+        assert!(
+            f.uncovered_files.contains(&"secret.txt".to_string()),
+            "a `.ignore`-listed file must still be walked: {:?}",
+            f.uncovered_files
+        );
     }
 
     /// Test 4: the hard-skipped `target/` is never uncovered, gitignore or
