@@ -161,6 +161,9 @@ pub enum GuardRule {
     /// Step 5 cannot run: the config file exists but its vault root cannot
     /// be read, so the guard cannot verify the path is outside the vault.
     VaultUnreadable,
+    /// Step 3 cannot run: the nearest existing ancestor does not
+    /// canonicalize (it vanished mid-guard, or a symlink loops).
+    Uncanonical,
 }
 
 impl GuardRule {
@@ -170,6 +173,7 @@ impl GuardRule {
             Self::GitTree => "outside-git-tree",
             Self::InsideVault => "outside-vault",
             Self::VaultUnreadable => "outside-vault",
+            Self::Uncanonical => "canonical-ancestor",
         }
     }
 }
@@ -204,6 +208,12 @@ impl fmt::Display for GuardRefusal {
                 "--out refused (rule {rule}): the path lies inside the vault root {anc}; a pack \
                  there would be ingested as a new document. Choose a directory outside the vault."
             ),
+            GuardRule::Uncanonical => write!(
+                f,
+                "--out refused (rule {rule}): {anc} cannot be resolved to a canonical path (it \
+                 vanished, or a symlink loops), so the guard cannot verify the target. Retry \
+                 with a stable directory."
+            ),
             GuardRule::VaultUnreadable => write!(
                 f,
                 "--out refused (rule {rule}): vault root unreadable; cannot verify the pack is \
@@ -227,6 +237,17 @@ pub fn check_out_dir(
     cwd: &Path,
     vault_root: Option<&Path>,
 ) -> Result<PathBuf, GuardRefusal> {
+    check_out_dir_with(dir, cwd, vault_root, |p| p.canonicalize())
+}
+
+/// `check_out_dir` with an injectable canonicalize (tests simulate an
+/// ancestor that vanishes mid-guard, run 5 R19).
+fn check_out_dir_with(
+    dir: &Path,
+    cwd: &Path,
+    vault_root: Option<&Path>,
+    canonicalize: impl Fn(&Path) -> std::io::Result<PathBuf>,
+) -> Result<PathBuf, GuardRefusal> {
     // 1. Absolute against the current directory.
     let abs = if dir.is_absolute() {
         dir.to_path_buf()
@@ -243,9 +264,12 @@ pub fn check_out_dir(
     let tail = abs.strip_prefix(existing).unwrap_or(Path::new(""));
 
     // 2. No `..` in the not-yet-existing tail.
-    let canon = existing
-        .canonicalize()
-        .unwrap_or_else(|_| existing.to_path_buf());
+    // Run 5 R19: step 3 needs the canonical ancestor; never fall back to the
+    // raw path (fail closed).
+    let canon = canonicalize(existing).map_err(|_| GuardRefusal {
+        rule: GuardRule::Uncanonical,
+        ancestor: existing.to_path_buf(),
+    })?;
     if tail.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(GuardRefusal {
             rule: GuardRule::DotDotTail,
@@ -4182,5 +4206,27 @@ mod tests {
         let ids = redirect_chain_ids(&conn, "ent_c1").unwrap();
         assert_eq!(ids, ["ent_c1", "ent_c2"]);
         assert_eq!(redirect_chain_ids(&conn, "ent_none").unwrap(), ["ent_none"]);
+    }
+
+    // ---- Run 5 R19: step 3 fails closed when canonicalize fails ----
+
+    /// R19: spec §6.2 step 3 needs the canonical ancestor. When it cannot
+    /// be resolved (vanished mid-guard, symlink loop), the guard refuses
+    /// instead of walking the raw path.
+    #[test]
+    fn path_guard_refuses_when_ancestor_does_not_canonicalize() {
+        let (_root_guard, root) = clean_root();
+        let target = root.join("packs");
+        let refusal = check_out_dir_with(&target, &root, None, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        })
+        .expect_err("an uncanonical ancestor must refuse");
+        assert_eq!(refusal.rule, GuardRule::Uncanonical);
+        assert_eq!(refusal.ancestor, root);
+        let msg = refusal.to_string();
+        assert!(msg.contains("canonical-ancestor"), "{msg}");
+        assert!(!target.exists());
+        // The real canonicalize still accepts the clean temp dir.
+        assert!(check_out_dir(&target, &root, None).is_ok());
     }
 }
