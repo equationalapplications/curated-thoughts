@@ -67,10 +67,24 @@ other key:
 6. The sha256 of `doc.md` and `labels.json` match `doc_sha256` and
    `labels_sha256`.
 7. `redacted` is `true`, and `doc_hashes` is not empty.
+8. `harvested_at` is a `YYYY-MM-DD` date. Each `doc_hashes` entry is 64
+   lowercase sha256 hex chars (the `documents.hash` shape).
+9. `name` in `HARVESTED.json` equals the fixture directory name.
+   `decision` is `rejected` or `partial`.
+10. No key phrase is empty or whitespace-only after normalization.
+11. Label ids are unique within a fixture.
+12. Only `hv_NNN/` directories and this `README.md` sit in this directory.
+    Any other directory (for example `HV_001/`) or file (for example a
+    stray pack) fails the load.
 
-A privacy lint also runs on every fixture: `doc.md` and `labels.json` must
-hold no absolute home path (`/home/`, `/Users/`, `C:\Users\`) and no email
-address. The lint is a backstop only (see below).
+A privacy lint also runs on every fixture:
+
+- `doc.md` and `labels.json` hold no absolute home path (`/home/`,
+  `/Users/`, `C:\Users\`, matched case-insensitively) and no email address.
+- `labels.json` and `HARVESTED.json` carry none of the keys `proposal_id`,
+  `doc_path` or `reject_reason`, at any depth.
+
+The lint is a backstop only (see below).
 
 ## Authoring path
 
@@ -139,6 +153,13 @@ The pack never moves into the repository. Only the three scrubbed files do.
   nearest existing ancestor to the filesystem root, symlinks resolved;
 - a `DIR` inside the configured vault root.
 
+The guard also refuses, fail closed:
+
+- when the nearest existing ancestor of `DIR`, or the configured vault root,
+  cannot be resolved to a canonical path (it vanished, or a symlink loops);
+- when the config file cannot be read. A missing config file is fine: step 5
+  then has nothing to check.
+
 No flag disables the guard.
 
 **Dotfiles home.** If your home directory is itself a dotfiles git
@@ -148,6 +169,14 @@ every git tree, for example under `/tmp` or on another volume.
 
 On Unix, `DIR` gets mode `0700` when the command creates it, and each pack
 gets mode `0600`.
+
+Each pack is written to a hidden sibling temp file and published with a hard
+link, which never replaces an existing file. If a pack file already exists,
+or appears during the run, the command exits 1 and leaves it untouched, so
+manual scrubbing in an `--out` pack is never clobbered. If a run fails
+part-way, it removes the packs it wrote and names them, so a rerun starts
+clean. `DIR` must be on a filesystem with hard links (not FAT/exFAT or some
+network mounts); otherwise the command exits 1 and says so.
 
 ## Known over-count (for the promotion review)
 
@@ -178,5 +207,7 @@ Without `CT_LIVE_LLM=1` it skips and passes. With zero fixtures it prints
 
 The replay writes one journal line per label to the absolute path in
 `CT_HARVEST_JOURNAL`, or to `<temp>/ct-harvest-journal.jsonl`. It truncates
-that file at the start of each run. It never writes to the gate journal
-(`CT_GATE_JOURNAL`).
+that file at the start of each run, before it builds the completer. It
+refuses a relative `CT_HARVEST_JOURNAL` (it would land inside the working
+tree) and one that resolves to the gate journal (`CT_GATE_JOURNAL`), which
+it never writes.

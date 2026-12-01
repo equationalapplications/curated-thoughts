@@ -40,6 +40,16 @@
   - `agent_tier_review` is the fifth `not_promotable_reason` (§4.3), matching OQ-5.
   - §6.4 records the `doc_hashes` confirmation-oracle trade-off.
   - The `--out` refusal of an existing pack stays (§4.4): a silent overwrite could clobber manual scrubbing in progress in an `--out` pack.
+- **Rev 6 (2026-12-01, post-Implementation hardening from the T3 and T4 review folds).** The status stays Implemented. The body sections below now describe the landed code:
+  - **Path guard (§6.2).** Step 3 fails closed: when the nearest existing ancestor (target side) or the configured vault root (vault side) does not canonicalize, the guard refuses with rule `canonical-ancestor` instead of comparing a raw path. Any vault-config read error refuses (`load_lenient` treats only a missing file as absent), refining the owner-ratified E3 reading.
+  - **Publish (§4.4, §6.3).** Each pack is written to a sibling temp file (0600) and published with a hard link, which never replaces an existing file. A failed run removes the packs it wrote and names them. A filesystem without hard links (FAT/exFAT, some network mounts) or a cross-device link fails closed with that cause named.
+  - **Loader (§5.3).** New rules 8-13: banned committed keys (`proposal_id`, `doc_path`, `reject_reason`) at any depth in `labels.json` and `HARVESTED.json`; `harvested_at` is `YYYY-MM-DD`; each `doc_hashes` entry is 64 lowercase sha256 hex chars (the `documents.hash` shape); `name` equals the directory; `decision` is `rejected` or `partial`; only `hv_*` directories and `README.md` may sit in the corpus; empty or whitespace-only key phrases and duplicate label ids are refused.
+  - **Replay journal (§5.5).** `CT_HARVEST_JOURNAL` must be an absolute path and must not resolve to the gate journal. The journal is truncated before the completer is built.
+  - **Classification precedence (§4.3).** It mirrors the commit, verified in the tree: the duplicate check runs before the anchor check (`commit.rs:1653-1676` returns `Duplicate` before `:1693-1697` returns `SkippedUnanchored`). T4-1 proposed anchor-first; that premise did not hold, so the precedence is unchanged.
+  - **Reconciliation (§4.3).** It pairs events on every id of the stored `entity_id`'s `entity_redirects` chain, because the commit writes the event under the redirect survivor.
+  - **OPEN OWNER QUESTIONS (merge ask; not implemented):**
+    - **T4-2:** a vault root configured only through the `CURATED_VAULT_ROOT` environment variable is invisible to guard step 5, which reads `config.json` only.
+    - **T4-3:** should `deny_unknown_fields` extend to the label structs (`labels.json`)? The run-2 ruling kept it on `HARVESTED.json` only; the banned-key lint now covers the privacy keys.
 
 ## 1. Problem
 
@@ -309,7 +319,7 @@ Field rules:
 - **Deleted sources** come from `curated_proposal_deleted_sources`. They carry no chunks.
 - **Hash matching.** An empty `content_hash` never counts as a match, on either side. `chunks.content_hash` defaults to `''`, and the unique index excludes `''` (`schema.rs:160`, `:165-166`). Many chunks can carry `''`, so an empty match would pair unrelated text.
 - **`evidence_resolution`** records where each evidence entry points. The harvest compares the entry's non-empty `content_hash` with the chunks of the proposal's live sources, in source order. The first match sets `source_index`, `role` and `chunk_position`. An entry with an empty hash, or no match, stays unresolved. The harvest never resolves by `chunk_id`: a rowid can be reused after a re-chunk (`commit.rs:683-688`).
-- **`system_flag`** marks a commit-side rejection (§1.2). It applies only to a `rejected` `fact_add` item:
+- **`system_flag`** marks a commit-side rejection (§1.2). It applies only to a `rejected` `fact_add` item. The checks run in the commit's order: duplicate first, then the anchor (Rev 6):
   - `system_duplicate`: the item's effective body, normalized, equals the normalized body of any `llm_wiki_entries` row in the brain. The effective body is `edited_payload.body` when present, else `payload.body`. The commit dedupes on the same effective payload (`commit.rs:3261`). Normalization trims and collapses whitespace, as `normalize_fact_body` does (`commit.rs:2165-2169`). The harvest re-implements that one-line rule, because the function is private.
   - `system_unanchored`: the item has at least one evidence entry with a non-empty `content_hash`, and no such hash matches any chunk in the brain. This mirrors the hash path of `evidence_has_live_chunk` (`commit.rs:680-700`).
   - `system_unanchored_unverifiable`: every evidence entry of the item has an empty `content_hash`, or the item has no evidence. The commit falls back to `chunk_id` for such entries (`commit.rs:717-725`). The harvest never resolves by `chunk_id`, so it cannot verify the anchor. It drops the label and counts the item, so the loss stays visible (§4.4). Empty hashes occur only in legacy or edge rows: synthesis copies `content_hash` from the live chunk row (`synthesis.rs:376-389`, `:423-444`, `:961`), real ingest always writes a non-empty chunk hash (`schema.rs:163-164`), and the test seed helper backfills the hash the same way (`synthesis.rs:2368`).
@@ -319,7 +329,8 @@ Field rules:
 - **Reconciliation (r3-MAJOR-1).** The harvest-time flags can miss a commit-side rejection: the matched fact was rewritten later, the reviewer edited the item into a duplicate (the commit saves `edited_payload` only for an applied item, `commit.rs:3312-3316`), or the content was re-anchored later. The commit's resolution event closes most of that gap:
   - **What the event holds.** `write_resolution_event` writes one `llm_wiki_events` row with `event_type` `approved` or `rejected`. Its summary carries "N duplicate fact(s) skipped" and "N unanchored fact(s) skipped" when N > 0 (`commit.rs:2784-2855`, counts `:2807-2818`, insert `:2849-2852`). The row stores no `proposal_id`.
   - **When the event exists.** The commit writes it only when the proposal has an `entity_id` at the end of the resolution (`commit.rs:3364-3365`). A resolution that created an entity and landed nothing deletes the entity and clears `entity_id` (`commit.rs:3345-3360`).
-  - **Pairing rule.** `resolved_at` (seconds) and the event's `created_at` (milliseconds) come from one `now_timestamps()` call (`commit.rs:3076`, `:731-736`; event `:2852`; status `:3375-3379`). The harvest pairs a proposal with every event row where `entity_id` equals the proposal's `entity_id`, `event_type IN ('approved','rejected')`, and `created_at BETWEEN resolved_at * 1000 AND resolved_at * 1000 + 999`. The `event_type` filter excludes `approved_at_agent_tier` rows, which share the timestamp (`commit.rs:2880-2886`).
+  - **Redirects.** The commit resolves a merged-away `entity_id` to its survivor before it writes the event, but the stored `entity_id` keeps the old id. The pairing therefore matches every id on the stored id's `entity_redirects` chain (Rev 6).
+  - **Pairing rule.** `resolved_at` (seconds) and the event's `created_at` (milliseconds) come from one `now_timestamps()` call (`commit.rs:3076`, `:731-736`; event `:2852`; status `:3375-3379`). The harvest pairs a proposal with every event row whose `entity_id` is on the proposal's `entity_id` redirect chain (the id itself first), `event_type IN ('approved','rejected')`, and `created_at BETWEEN resolved_at * 1000 AND resolved_at * 1000 + 999`. The `event_type` filter excludes `approved_at_agent_tier` rows, which share the timestamp (`commit.rs:2880-2886`).
   - **Outcomes** (`Reconciliation.event`):
     - `paired` — exactly one row matches. The harvest reads both counts from its summary. An absent phrase means 0. A phrase that occurs more than once makes the pack unreconciled.
     - `ambiguous` — more than one row matches: the same entity resolved twice in the same second. The pack is unreconciled.
@@ -343,6 +354,7 @@ Field rules:
 - `--out` prints one line per pack: `id`, the pack file name, `promotable`.
 - `--out` creates `DIR` when it is absent. On Unix, `DIR` gets mode `0700` and each pack gets mode `0600`.
 - Before it writes, `--out` checks every target file. If one exists, the command writes nothing and exits 1.
+- Each pack is written to a sibling temp file and published with a hard link, which never replaces a file that appeared after the check (exit 1). A failed run removes the packs it wrote and names them. A filesystem without hard links fails closed with that cause named (Rev 6).
 
 ## 5. Design: the harvested leave-out corpus
 
@@ -407,6 +419,12 @@ The loader enforces each rule. A violation fails loud and names the fixture and 
 5. No keep phrase contains a leave-out phrase, and no leave-out phrase contains a keep phrase, after normalization. Otherwise a keep hit forces a leave-out hit.
 6. The sha256 of `doc.md` and `labels.json` match `doc_sha256` and `labels_sha256`.
 7. `redacted` is `true`, and `doc_hashes` is not empty.
+8. No committed file carries the key `proposal_id`, `doc_path` or `reject_reason`, at any depth (privacy lint, owner OQ-3).
+9. `harvested_at` is a `YYYY-MM-DD` date. Each `doc_hashes` entry is 64 lowercase sha256 hex chars (the `documents.hash` shape).
+10. `name` equals the fixture directory name. `decision` is `rejected` or `partial`.
+11. Only `hv_*` directories and `README.md` sit in the corpus directory.
+12. No key phrase is empty or whitespace-only after normalization.
+13. Label ids are unique within a fixture.
 
 ### 5.4 Authoring path
 
@@ -444,7 +462,7 @@ The **replay** is a new `#[ignore]` test, `leave_out_harvested_live_replay`, ins
 
 It reuses the gate's retry wrapper. A final failure is the result `error`, never a panic.
 
-It writes one journal line per label to `CT_HARVEST_JOURNAL` (absolute path), or to `<temp>/ct-harvest-journal.jsonl`. The `fixture` field is `<name>#<label id>`. The replay must never write to the gate journal (`CT_GATE_JOURNAL`, `synthesis.rs:6956-6964`). A shared journal would mix harvested lines into the gate's report. This cycle adds no resume and no reuse for the harvest journal.
+It writes one journal line per label to `CT_HARVEST_JOURNAL` (absolute path), or to `<temp>/ct-harvest-journal.jsonl`. A relative value, or one that resolves to the gate journal, is refused before anything is written. The `fixture` field is `<name>#<label id>`. The replay must never write to the gate journal (`CT_GATE_JOURNAL`, `synthesis.rs:6956-6964`). A shared journal would mix harvested lines into the gate's report. This cycle adds no resume and no reuse for the harvest journal.
 
 ## 6. Privacy
 
@@ -464,9 +482,9 @@ The guard runs before the database opens:
 
 1. Make `DIR` absolute against the current directory.
 2. Refuse `DIR` when its not-yet-existing tail contains a `..` component.
-3. Find the nearest existing ancestor of `DIR`. Canonicalize it, which resolves symlinks.
+3. Find the nearest existing ancestor of `DIR`. Canonicalize it, which resolves symlinks. If it does not canonicalize (it vanished, or a symlink loops), refuse.
 4. Walk from that ancestor to the filesystem root. Refuse when any directory on the walk holds an entry named `.git`. The entry may be a directory or a file; a worktree uses a file.
-5. Read the configured vault path (`VaultConfig::get_vault_path`, `src-tauri/src/vault/config.rs:78`). Refuse when `DIR` is inside the canonical vault root. A pack inside the vault would be ingested as a new document. When no vault path is configured (no config file, or none set in it), this step has nothing to refuse, and steps 1-4 still run. When the config file exists but cannot be read, the guard refuses: it cannot verify that `DIR` is outside the vault.
+5. Read the configured vault path (`VaultConfig::get_vault_path`, `src-tauri/src/vault/config.rs:78`). Refuse when `DIR` is inside the canonical vault root. A pack inside the vault would be ingested as a new document. When no vault path is configured (no config file, or none set in it), this step has nothing to refuse, and steps 1-4 still run. When the config cannot be read (any read error other than a missing file), the guard refuses: it cannot verify that `DIR` is outside the vault. When the configured vault root does not canonicalize, the guard refuses too (Rev 6).
 
 The refusal message names the rule and the offending ancestor. The guard applies to every git working tree, not only this repository. The vault is a git repository too.
 
