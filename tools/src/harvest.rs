@@ -501,6 +501,180 @@ pub fn doc_hashes(sources: &[HarvestedSource]) -> Vec<String> {
     sources.iter().map(|s| s.doc_hash.clone()).collect()
 }
 
+/// Where one evidence entry points (spec §4.3 "evidence_resolution").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EvidenceResolution {
+    /// Copied from the entry; may be `""`.
+    pub content_hash: String,
+    /// Index into `Pack.sources`; `None` = unresolved.
+    pub source_index: Option<usize>,
+    /// Role of that source.
+    pub role: Option<String>,
+    /// Position of the matched chunk.
+    pub chunk_position: Option<i64>,
+}
+
+/// One proposal item (spec §4.3). `payload`, `edited_payload` and
+/// `evidence` are copied verbatim.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HarvestedItem {
+    pub id: String,
+    pub item_type: String,
+    /// `accepted` | `rejected` | `pending`.
+    pub status: String,
+    pub payload: serde_json::Value,
+    pub edited_payload: Option<serde_json::Value>,
+    /// The stored evidence array, verbatim.
+    pub evidence: serde_json::Value,
+    /// `system_duplicate` | `system_unanchored` |
+    /// `system_unanchored_unverifiable` | `None`.
+    pub system_flag: Option<String>,
+    /// `leave_out` | `keep` | `None`.
+    pub label_class: Option<String>,
+    /// One per evidence entry, same order.
+    pub evidence_resolution: Vec<EvidenceResolution>,
+    pub evidence_current: Option<bool>,
+}
+
+/// An item column is not valid JSON (spec §7): the run exits 1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidItemJson {
+    pub item_id: String,
+    pub column: &'static str,
+}
+
+impl fmt::Display for InvalidItemJson {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "harvest: item {} has a {} that is not valid JSON",
+            self.item_id, self.column
+        )
+    }
+}
+
+impl std::error::Error for InvalidItemJson {}
+
+/// The stored `content_hash` of each evidence entry, `""` when absent.
+fn evidence_hashes(evidence: &serde_json::Value) -> Vec<String> {
+    evidence
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|e| {
+                    e.get("content_hash")
+                        .and_then(|h| h.as_str())
+                        .unwrap_or("")
+                        .to_string()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Resolve one evidence hash against the live sources' chunks, in pack
+/// source order; the first match wins. An empty hash never matches, on
+/// either side (r2-m5). Never resolves by `chunk_id`: a rowid can be reused
+/// after a re-chunk (spec §4.3).
+fn resolve_evidence(hash: &str, sources: &[HarvestedSource]) -> EvidenceResolution {
+    let mut res = EvidenceResolution {
+        content_hash: hash.to_string(),
+        source_index: None,
+        role: None,
+        chunk_position: None,
+    };
+    if hash.is_empty() {
+        return res;
+    }
+    for (index, source) in sources.iter().enumerate() {
+        if source.deleted {
+            continue;
+        }
+        if let Some(chunk) = source
+            .chunks
+            .iter()
+            .find(|c| !c.content_hash.is_empty() && c.content_hash == hash)
+        {
+            res.source_index = Some(index);
+            res.role = Some(source.role.clone());
+            res.chunk_position = Some(chunk.position);
+            return res;
+        }
+    }
+    res
+}
+
+/// `true` when every non-empty hash resolved, `false` when one did not,
+/// `None` when no entry has a non-empty hash (spec §4.3).
+fn evidence_current(resolution: &[EvidenceResolution]) -> Option<bool> {
+    let mut hashed = resolution.iter().filter(|r| !r.content_hash.is_empty());
+    let first = hashed.next()?;
+    Some(first.source_index.is_some() && hashed.all(|r| r.source_index.is_some()))
+}
+
+fn parse_item_json(item_id: &str, column: &'static str, raw: &str) -> Result<serde_json::Value> {
+    serde_json::from_str(raw).map_err(|_| {
+        anyhow::Error::new(InvalidItemJson {
+            item_id: item_id.to_string(),
+            column,
+        })
+    })
+}
+
+/// Build a proposal's items in stored order, with evidence resolution
+/// against `sources` (spec §4.3). Flags and label classes are set later.
+pub fn build_items(
+    conn: &Connection,
+    proposal_id: &str,
+    sources: &[HarvestedSource],
+) -> Result<Vec<HarvestedItem>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, item_type, status, payload, edited_payload, evidence
+           FROM curated_proposal_items
+          WHERE proposal_id = ?1
+          ORDER BY rowid ASC",
+    )?;
+    let rows = stmt
+        .query_map([proposal_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut items = Vec::with_capacity(rows.len());
+    for (id, item_type, status, payload, edited, evidence) in rows {
+        let payload = parse_item_json(&id, "payload", &payload)?;
+        let edited_payload = edited
+            .map(|e| parse_item_json(&id, "edited_payload", &e))
+            .transpose()?;
+        let evidence = parse_item_json(&id, "evidence", &evidence)?;
+        let evidence_resolution: Vec<EvidenceResolution> = evidence_hashes(&evidence)
+            .iter()
+            .map(|h| resolve_evidence(h, sources))
+            .collect();
+        let current = evidence_current(&evidence_resolution);
+        items.push(HarvestedItem {
+            id,
+            item_type,
+            status,
+            payload,
+            edited_payload,
+            evidence,
+            system_flag: None,
+            label_class: None,
+            evidence_resolution,
+            evidence_current: current,
+        });
+    }
+    Ok(items)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1433,5 +1607,211 @@ mod tests {
             .map(|c| (c.position, c.text.as_str()))
             .collect();
         assert_eq!(got, [(0, "first"), (1, "second"), (2, "third")]);
+    }
+
+    // ---- Task 5: items, evidence resolution, evidence_current (§4.3) ----
+
+    /// A hash no chunk carries (16-byte hex, like `compute_chunk_hash`).
+    const NO_MATCH: &str = "00000000000000000000000000000bad";
+
+    fn items_of(conn: &Connection, id: &str) -> Vec<HarvestedItem> {
+        let sources = build_sources(conn, id).unwrap();
+        build_items(conn, id, &sources).unwrap()
+    }
+
+    /// One trigger doc + one item with `items`, rejected by the desk.
+    fn seed_one(conn: &mut Connection, id: &str, items: Vec<NewProposalItem>, doc: i64) {
+        let ent = format!("ent_{id}");
+        seed_entity(conn, &ent);
+        let decisions: Vec<(String, bool)> = items.iter().map(|i| (i.id.clone(), false)).collect();
+        seed_proposal(
+            conn,
+            PSeed {
+                id,
+                entity_id: Some(&ent),
+                sources: vec![(doc, ProposalSourceRole::Trigger)],
+                items,
+            },
+        );
+        let d: Vec<(&str, bool)> = decisions.iter().map(|(i, a)| (i.as_str(), *a)).collect();
+        resolve(conn, id, &d, Some(DESKTOP_REVIEWER), true, false);
+    }
+
+    #[test]
+    fn evidence_resolution_trigger_evidence_empty_unmatched() {
+        let (_d, _db, mut conn) = brain();
+        let (trig, ht) = seed_doc(&conn, "notes/t5_trig.md", &["t one", "t two"]);
+        let (ev, he) = seed_doc(&conn, "notes/t5_ev.md", &["e one"]);
+        seed_entity(&conn, "ent_t5");
+        seed_proposal(
+            &conn,
+            PSeed {
+                id: "p_t5",
+                entity_id: Some("ent_t5"),
+                sources: vec![
+                    (trig, ProposalSourceRole::Trigger),
+                    (ev, ProposalSourceRole::Evidence),
+                ],
+                items: vec![fact(
+                    "t5_f1",
+                    "four entries",
+                    &[&ht[1], &he[0], "", NO_MATCH],
+                )],
+            },
+        );
+        resolve(
+            &mut conn,
+            "p_t5",
+            &[("t5_f1", false)],
+            Some(DESKTOP_REVIEWER),
+            true,
+            false,
+        );
+        let items = items_of(&conn, "p_t5");
+        assert_eq!(items.len(), 1);
+        let got: Vec<(Option<usize>, Option<&str>, Option<i64>)> = items[0]
+            .evidence_resolution
+            .iter()
+            .map(|r| (r.source_index, r.role.as_deref(), r.chunk_position))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Some(0), Some("trigger"), Some(1)),
+                (Some(1), Some("evidence"), Some(0)),
+                (None, None, None),
+                (None, None, None),
+            ]
+        );
+        let hashes: Vec<&str> = items[0]
+            .evidence_resolution
+            .iter()
+            .map(|r| r.content_hash.as_str())
+            .collect();
+        assert_eq!(hashes, [ht[1].as_str(), he[0].as_str(), "", NO_MATCH]);
+        assert_eq!(items[0].evidence_current, Some(false));
+        assert_eq!(items[0].status, "rejected");
+        assert_eq!(items[0].item_type, "fact_add");
+        assert_eq!(items[0].payload["body"], "four entries");
+        assert_eq!(items[0].evidence.as_array().unwrap().len(), 4);
+        assert_eq!(items[0].system_flag, None);
+        assert_eq!(items[0].label_class, None);
+    }
+
+    #[test]
+    fn evidence_resolution_empty_hash_never_matches_empty_chunk_hash() {
+        let (_d, _db, mut conn) = brain();
+        let (doc, h) = seed_doc(&conn, "notes/t5_empty.md", &["hashed chunk"]);
+        // Seeding: a legacy chunk with the column default `''`.
+        conn.execute(
+            "INSERT INTO chunks (doc_id, chunk_text, position, content_hash) VALUES (?1, 'legacy', 1, '')",
+            [doc],
+        )
+        .unwrap();
+        seed_one(
+            &mut conn,
+            "p_t5e",
+            vec![
+                fact("t5e_f1", "empty hash", &[""]),
+                fact("t5e_f2", "real hash", &[&h[0]]),
+            ],
+            doc,
+        );
+        let items = items_of(&conn, "p_t5e");
+        let r = &items[0].evidence_resolution[0];
+        assert_eq!((r.source_index, r.chunk_position), (None, None));
+        assert_eq!(items[0].evidence_current, None);
+        assert_eq!(items[1].evidence_resolution[0].source_index, Some(0));
+        assert_eq!(items[1].evidence_current, Some(true));
+    }
+
+    #[test]
+    fn evidence_resolution_never_uses_chunk_id() {
+        let (_d, _db, mut conn) = brain();
+        let (doc, _) = seed_doc(&conn, "notes/t5_rowid.md", &["live chunk"]);
+        let chunk_id: i64 = conn
+            .query_row("SELECT id FROM chunks WHERE doc_id = ?1", [doc], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut item = fact("t5r_f1", "rowid only", &[NO_MATCH]);
+        item.evidence[0].chunk_id = Some(chunk_id);
+        seed_one(&mut conn, "p_t5r", vec![item], doc);
+        let items = items_of(&conn, "p_t5r");
+        assert_eq!(items[0].evidence[0]["chunk_id"], chunk_id);
+        assert_eq!(items[0].evidence_resolution[0].source_index, None);
+        assert_eq!(items[0].evidence_current, Some(false));
+    }
+
+    #[test]
+    fn evidence_current_false_after_chunk_hash_change() {
+        let (_d, _db, mut conn) = brain();
+        let (doc, h) = seed_doc(&conn, "notes/t5_change.md", &["original text"]);
+        seed_one(
+            &mut conn,
+            "p_t5c",
+            vec![fact("t5c_f1", "anchored", &[&h[0]])],
+            doc,
+        );
+        assert_eq!(items_of(&conn, "p_t5c")[0].evidence_current, Some(true));
+        // Seeding: a re-chunk after review replaces the chunk text, so the
+        // chunk hash changes (same raw chunk seeding as `seed_doc`).
+        let new_hash = tauri_app_lib::db::chunk_hash::compute_chunk_hash(
+            "edited text",
+            "notes/t5_change.md",
+            0,
+        );
+        conn.execute(
+            "UPDATE chunks SET chunk_text = 'edited text', content_hash = ?1 WHERE doc_id = ?2",
+            rusqlite::params![new_hash, doc],
+        )
+        .unwrap();
+        let items = items_of(&conn, "p_t5c");
+        assert_eq!(items[0].evidence_current, Some(false));
+        assert_eq!(items[0].evidence_resolution[0].source_index, None);
+    }
+
+    #[test]
+    fn evidence_current_none_when_all_hashes_empty() {
+        let (_d, _db, mut conn) = brain();
+        let (doc, _) = seed_doc(&conn, "notes/t5_none.md", &["text"]);
+        seed_one(
+            &mut conn,
+            "p_t5n",
+            vec![
+                fact("t5n_f1", "two empty", &["", ""]),
+                fact("t5n_f2", "no evidence", &[]),
+            ],
+            doc,
+        );
+        let items = items_of(&conn, "p_t5n");
+        assert_eq!(items[0].evidence_resolution.len(), 2);
+        assert_eq!(items[0].evidence_current, None);
+        assert!(items[1].evidence_resolution.is_empty());
+        assert_eq!(items[1].evidence_current, None);
+    }
+
+    #[test]
+    fn item_payload_invalid_json_errors_with_item_id() {
+        let (_d, _db, mut conn) = brain();
+        let (doc, h) = seed_doc(&conn, "notes/t5_bad.md", &["text"]);
+        seed_one(
+            &mut conn,
+            "p_t5b",
+            vec![fact("t5b_f1", "fine", &[&h[0]])],
+            doc,
+        );
+        // Raw SQL: the real API always stores serialized JSON, so a corrupt
+        // payload is a state it cannot reach (plan raw-SQL rule).
+        conn.execute(
+            "UPDATE curated_proposal_items SET payload = '{not json' WHERE id = 't5b_f1'",
+            [],
+        )
+        .unwrap();
+        let sources = build_sources(&conn, "p_t5b").unwrap();
+        let err = build_items(&conn, "p_t5b", &sources).unwrap_err();
+        let typed = err.downcast_ref::<InvalidItemJson>().expect("typed error");
+        assert_eq!(typed.item_id, "t5b_f1");
+        assert!(err.to_string().contains("t5b_f1"), "{err}");
     }
 }

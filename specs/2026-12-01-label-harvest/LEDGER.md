@@ -31,6 +31,12 @@ proposed readings, unchanged, and flags them for the controller:
 | 2 | tools-harvest; tools; clippy-tools | RED 7/7 failing (stub `todo!`), then tools-harvest 13/0; tools 407/0 (+7); clippy clean | 488 s gates | (see git log: task 2) |
 | 3 | tools-harvest; tools; clippy-tools | RED 9/9 (stub), then tools-harvest 22/0; tools 416/0 (+9); clippy clean. Seed helpers built: `brain`, `seed_doc`, `seed_entity`, `fact`, `seed_proposal`, `resolve`/`resolve_with_reason`, `pin_resolved`. Nit 4 applied: the NULL-reviewer `rejected` row is a reject-all resolve with `reviewed_by = None`. The NULL `partial` comes from the real auto-approve path (one fact unanchored at commit). | 546 s gates | (see git log: task 3) |
 | 4 | tools-harvest; tools; clippy-tools; rustfmt --check harvest.rs | RED/GREEN phase written by run 1 before external kill (see interruption note); gates run by the CONTROLLER: tools-harvest 25/0 (+3: `pack_sources_one_trigger_two_evidence_in_order`, `pack_deleted_source_has_no_chunks`, `pack_chunks_in_position_order`); tools full 419/0 (+3); clippy clean; rustfmt clean. | gates by controller (~8 min) | (see git log: task 4) |
+| 5 | tools-harvest; tools; clippy-tools; rustfmt --check harvest.rs | RED 6/6 failing (stub `todo!`), then tools-harvest 31/0 (+6); tools 425/0 (+6); clippy clean; rustfmt clean | 688 s gates (run 1c) | (see git log: task 5) |
+
+## Run 1c notes (continuation, Tasks 5-10)
+
+- Task 5: item order is `rowid` (stored insert order); the spec names none. An invalid `payload`, `edited_payload` or `evidence` column gives the typed `InvalidItemJson` error naming the item id. The corrupt-payload test uses raw SQL, commented: the real API always stores serialized JSON, so the state is unreachable through it.
+- Gate script `/tmp/ct-harvest-run2/gate.sh` (same pre-flight floor as the controller's script). The foreground tool cap is 600 s, so a full tools gate runs in the background and is awaited in the foreground; still one cargo process at a time.
 
 ## Interruption note (controller, 2026-12-01 ~10:00 EST)
 
