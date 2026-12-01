@@ -31,6 +31,7 @@ PROFILE='{"type":"external","model":"mongodb/voyage-code-4"}'
 ## Sweep (floor on raw cosine → hit@2, FP rate)
 
 ```
+floor  hit@2  fp_rate
 0.20   0.960   1.000
 0.21   0.960   1.000
 0.22   0.960   1.000

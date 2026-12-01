@@ -31,6 +31,7 @@ PROFILE='{"type":"external","model":"qwen/qwen3-embedding-8b"}'
 ## Sweep (floor on raw cosine → hit@2, FP rate)
 
 ```
+floor  hit@2  fp_rate
 0.20   0.980   1.000
 0.21   0.980   1.000
 0.22   0.980   1.000
@@ -110,3 +111,4 @@ PROFILE='{"type":"external","model":"qwen/qwen3-embedding-8b"}'
 - Chosen floor **0.69**, hit@2 **0.60**, FP **0.05** (n=100 relevant, 100 irrelevant). FP sits exactly on the ≤ 0.05 bar — with n=100 one probe moves FP by 0.01, so margin is zero (same shape as the 4b raw row).
 - qwen3-embedding-4b reference bars: 0.44 raw / 0.57 instr1 (`wisdom_match.rs` qwen3-4b rows, 2026-10-07).
 - **WISDOM_GATE_FLOORS row landed:** `("external:qwen/qwen3-embedding-8b", 0.69)` with dated comment.
+- **Operator contract (Errata E7, RESOLVED):** with this raw row landed, a never-activated brain on `qwen/qwen3-embedding-8b` gets a QUIET doctor while recall still abstains — instr1-stamped deposits become recallable only after the brain's instr1 scheme is activated (`activate_instr1`).

@@ -9,8 +9,9 @@
 //! - `external_qwen_qwen3-embedding-8b{,_instr1}/` — Task 6 OpenRouter pair
 //!   (floors 0.69 / 0.63, spec Errata E9)
 //!
-//! Composite replay pairs (same helper, projected keys): two-stage chunk-hop
-//! (0.65) and the activity two-stage restricted-cosine key.
+//! Composite floor tripwires — their OWN replay fns, NOT [`replay`] pairs:
+//! `replay_two_stage` (chunk-hop @ 0.65) and `replay_activity_two_stage`
+//! (activity two-stage restricted-cosine).
 #![cfg(feature = "slow-tests")]
 
 use rusqlite::params;

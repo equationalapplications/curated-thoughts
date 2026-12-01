@@ -31,6 +31,7 @@ PROFILE='{"type":"external","model":"mongodb/voyage-code-4"}'
 ## Sweep (floor on raw cosine → hit@2, FP rate)
 
 ```
+floor  hit@2  fp_rate
 0.20   0.910   0.940
 0.21   0.910   0.930
 0.22   0.910   0.920
@@ -109,4 +110,5 @@ PROFILE='{"type":"external","model":"mongodb/voyage-code-4"}'
 **RESULT: STOP (OD-2 bar miss on the paired scheme)** — raw met its bar exactly, but the paired instr1 scheme missed, so per spec §6/Errata E6 this is a stop:
 - Chosen floor **0.60**, hit@2 **0.44**, FP **0.05** (n=100 relevant, 100 irrelevant). Note: hit@2 0.44 sits exactly at the raw bar and FP exactly at the ≤ 0.05 bar — with n=100 one probe moves FP by 0.01, so margin is zero.
 - qwen3-embedding-4b reference bars: 0.44 raw / 0.57 instr1 (`wisdom_match.rs` qwen3-4b rows, 2026-10-07).
-- **NO row landed** (partial pass = stop per §6/E6): the paired instr1 run missed its 0.57 bar (`2026-11-30-wisdom-gate-external-mongodb-voyage-code-4-instr1.md`), and a raw-only pair would leave every instr1-stamped deposit unrecallable (§6 consequence). The committed freeze dir (`src-tauri/tests/fixtures/wisdom_gate_bench/external_mongodb_voyage-code-4/`) is evidence ONLY — NOT a floor source. Owner ruled 2026-12-01 (msg `1577268136477204552`): voyage-code-4 stays uncalibrated — NO rows; freeze dir + bench records kept as evidence (Errata E9, RESOLVED).
+- **NO row landed** (partial pass = stop per spec §6/Errata E6): the paired instr1 run missed its 0.57 bar (`2026-11-30-wisdom-gate-external-mongodb-voyage-code-4-instr1.md`), and a raw-only pair would leave every instr1-stamped deposit unrecallable (§6 consequence). The committed freeze dir (`src-tauri/tests/fixtures/wisdom_gate_bench/external_mongodb_voyage-code-4/`) is evidence ONLY — NOT a floor source. Owner ruled 2026-12-01 (msg `1577268136477204552`): voyage-code-4 stays uncalibrated — NO rows; freeze dir + bench records kept as evidence (Errata E9, RESOLVED).
+- **Operator contract (Errata E7, RESOLVED):** a landed floor row quiets the doctor warning on never-activated brains while recall still abstains — instr1-stamped deposits become recallable only after the brain's instr1 scheme is activated (`activate_instr1`). The qwen3-8b rows land under this contract; voyage lands none, so no voyage profile reaches the gate at all.

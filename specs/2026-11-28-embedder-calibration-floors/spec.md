@@ -1,7 +1,9 @@
 # Local embedder calibration floors (CT #356, lane 3)
 
-**Status:** Implemented (code tasks 1–5; calibration campaign = follow-up PR
-per Errata E1) — rev 2, owner-approved 2026-11-28 with explicit rulings
+**Status:** Implemented (code tasks 1–5 merged via PR #408; Task 6 executed via
+OpenRouter substitutions — floors landed in PR #417 per Errata E9; the
+default-profile campaign is deferred to issue #415) — rev 2, owner-approved
+2026-11-28 with explicit rulings
 OD-1..OD-4; rulings recorded verbatim in PR #408 comment and §9
 
 **Authority:** INTENT.md rule 7 and "How changes are made" step 4. Owner ruling
@@ -422,8 +424,11 @@ check reads the same config source that the brain uses
   active scheme) on fresh brains. The doctor/status warning in section 8 must not
   report "calibrated" on such a brain; it resolves the read scheme, so it warns
   correctly only while the brain's read-scheme key has NO floor row. Once a raw
-  row exists for that key — true from the 2026-11-30 external substitutions
-  (Errata E9) and later for the default profile via issue #415 — the warning goes
+  row exists for that key — true since 2026-10-07 for
+  `external:qwen/qwen3-embedding-4b` (its row plus the
+  `wisdom_floor_state_reports_calibrated_external` pin), from the 2026-11-30
+  external substitutions for the 8b pair (Errata E9), and later for the default
+  profile via issue #415 — the warning goes
   quiet and recall abstains until the owner runs `activate_instr1`. This is the
   E7 ruling's explicit operator contract (Errata E7, RESOLVED 2026-11-30): the
   never-activated-vs-skipped distinction would need brain-content inspection,
@@ -511,7 +516,8 @@ INTENT.md stays unchanged.
 
 ## Errata
 
-None yet for calibration numbers (Task 6's campaign records them here).
+Calibration numbers: recorded in **Errata E9** below (Task 6's campaign,
+2026-11-30; owner rulings through 2026-12-01).
 Implementation-phase amendments (T3 Opus r1 folds, 2026-11-29, head `5263f25d`):
 
 **E1. Task 6 deliverable split (owner ruling recorded).** §2 req 1 (a
@@ -681,14 +687,18 @@ table for the key itself. (Cross-reference initially mis-stated as §12 —
 corrected to §3 in this same errata item per the re-review.)
 
 **E9. TASK 6 EXECUTED VIA OPENROUTER SUBSTITUTION (owner rulings 2026-11-30,
-msgs `1577168708751859802` + model-selection reply, thread
+msgs `1577168708751859802` + model-selection reply (reply id not captured in
+lane records — thread 1576792477128589464), thread
 1576792477128589464).** E6's host/model premises changed by owner ruling: the
 route is OpenRouter INSTEAD of macbook-01/Ollama (the macbook-01 Axon HOLD of
 card `t_49005a62` stays active; the deterministic daemon-env failure needs a
 LaunchAgent bounce). OpenRouter serves NO nomic model (live catalog check
 2026-11-30: 40 embedding models, zero nomic), so OD-1's
 `local:nomic-embed-code` is unreachable via this route; the owner selected two
-substitutions, each run on both schemes (4 runs, §4.2 verbatim, `PROFILE =
+substitutions, each run on both schemes (4 runs per §4.2's recipe — command
+shape verbatim; the runs' `CARGO_TARGET_DIR` was the lane machine's shared
+cache seat, disclosed in the bench docs, not AGENTS.md's canonical build
+location; `PROFILE =
 {"type":"external","model":"<id>"}`, key resolved from `OPENROUTER_API_KEY`
 env only — never persisted):
 
@@ -736,7 +746,8 @@ unrecallable under that profile. Option (c) — a provider-native asymmetric
 query/document scheme — stays **deferred to backlog** unless demand arises;
 `local:nomic-embed-code[:instr1]` remains tracked separately pending the
 macbook-01 Ollama run (issue **#415**). PR #417 ships with the passing
-qwen3-embedding-8b pair (0.69 raw / 0.63 instr1) plus the E7 §8 amendment.
+qwen3-embedding-8b pair (0.69 raw / 0.63 instr1) plus the §9 OD-4 guarantee
+amendment (E7 ruling (a)).
 
 Also landed in this PR's commit: the §9 OD-4 guarantee sentence amended per the
 E7 ruling (a) (operator contract — see E7 RESOLVED), which the E6 E7-GATE

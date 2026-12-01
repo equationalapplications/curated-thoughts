@@ -99,7 +99,7 @@ pub const WISDOM_GATE_FLOORS: &[(&str, f32)] = &[
     // this floor — docs/benchmarks/2026-10-07-wisdom-gate-qwen3-embedding-4b.md.
     // Key form: <raw gate key>:instr1 (see embed_scheme::floor_key_for).
     ("external:qwen/qwen3-embedding-4b:instr1", 0.64),
-    // Calibrated 2026-11-30 (OpenRouter, Task 6 substitution pass, spec Errata E9):
+    // Calibrated 2026-11-30 (OpenRouter, Task 6 substitution pass, spec Errata E9 at specs/2026-11-28-embedder-calibration-floors/spec.md):
     // hit@2 0.60, FP 0.05 (exactly on the ≤0.05 bar — zero margin at n=100) — docs/benchmarks/2026-11-30-wisdom-gate-external-qwen-qwen3-embedding-8b.md
     ("external:qwen/qwen3-embedding-8b", 0.69),
     // instr1 scheme: hit@2 0.70, FP 0.04 — docs/benchmarks/2026-11-30-wisdom-gate-external-qwen-qwen3-embedding-8b-instr1.md
@@ -3227,6 +3227,17 @@ mod tests {
         assert_eq!(gate_model_key(&ext, None), "external:qwen3-embed");
         assert_eq!(gate_floor("stub:constant8"), Some(0.5));
         assert_eq!(gate_floor("external:qwen/qwen3-embedding-4b"), Some(0.70));
+        assert_eq!(gate_floor("external:qwen/qwen3-embedding-8b"), Some(0.69));
+        assert_eq!(
+            gate_floor("external:qwen/qwen3-embedding-8b:instr1"),
+            Some(0.63)
+        );
+        // Owner ruling (a) 2026-12-01 — spec Errata E9 (RESOLVED), in-repo at
+        // specs/2026-11-28-embedder-calibration-floors/spec.md: voyage-code-4
+        // stays UNCALIBRATED. These keys must never gain rows while the ruling
+        // stands; adding one fails this pin.
+        assert_eq!(gate_floor("external:mongodb/voyage-code-4"), None);
+        assert_eq!(gate_floor("external:mongodb/voyage-code-4:instr1"), None);
         assert_eq!(gate_floor("local:nomic-embed-code"), None);
     }
 
