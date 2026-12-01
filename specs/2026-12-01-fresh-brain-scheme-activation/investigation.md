@@ -1,11 +1,12 @@
 # Investigation — #414: fresh brains read `raw` while every writer stamps `instr1`
 
 **Date:** 2026-12-01
-**Status:** Investigation — Step 0a live repro DONE; Opus r1 + Fable r1 (T4 c1) adjudicated and folded; Fable delta cycle 2 next
+**Status:** Investigation — Step 0 CONVERGED (live repro + Opus r1 + Fable c1 REQUEST CHANGES folded + Fable c2 APPROVE; 3 residual one-line minors N1-N4 folded in r4). Next: Gate-1 spec authoring
 **Lane:** `lane-414-fresh-brain-scheme` (worktree `/mnt/kv-work/ct-414-scheme`, base `bb46486f`)
 **Issue:** equationalapplications/curated-thoughts#414 (OD-4 referral, parent spec `specs/2026-11-28-embedder-calibration-floors`)
 
 **Revision history**
+- r4 (2026-12-01): Fable c2 delta re-review ($4.91 / 8 turns, resumed session, `.hermes/step0/investigation-fable-c2.json`) — **VERDICT: APPROVE**; all 9 cycle-1 findings confirmed resolved, changed cites independently spot-checked, version-skew claim reproduced by the reviewer. Three residual one-line minors + nit folded here: N1 D pre-check contradiction fixed (drop "non-empty table" — the activation check itself flips an empty table, `activate_is_idempotent` `embed_scheme.rs:979-991`); N2 reachability sentence corrected (external-4b fresh brains have been able to hit this since V27 — the repro itself is a 4b brain on ct-3.22.0, pre-#417; #417 widened it to 8b and quieted the doctor there); N3 transcript evidence gap fixed (in-session status lines were captured truncated; full-status post-session snapshot appended to the transcript); N4 spec cite fixed to `spec.md:70-72`.
 - r3 (2026-12-01): Fable r1 ($4.21 / 55 turns, `.hermes/step0/investigation-fable-r1.json`, verdict REQUEST CHANGES, 0 BLOCKER / 2 MAJOR / 7 minor) — all findings verified against the live tree and folded: M1 A′ matrix cell corrected (V27's seed fires only at column-add, so A′ does NOT cover pre-fix empty brains — Opus r1's M2 reasoning was itself wrong there); M2 incoherence is NOT fresh-install-specific (clear-branch vault switch regenerates it — new matrix column + rewritten Q4 + candidate hooks); m1 Problem statement scoped per surface/profile (default profile is uncalibrated Local nomic); m2/m3 D-mechanics pinned (private fn, meta-key marker, steady-state pre-check); m4 migration claim scoped; m5 B-cell annotated; m6 cites fixed; m7 version skew resolved (scheme-path files identical v3.22.0→bb46486f). RESEARCH_REQUEST answered with receipts (inlined).
 - r2 (2026-12-01): Opus r1 ($0.67 / 17 turns) — M1 V27-backfill claim corrected (V27 stamps `raw`); M2 coverage mislabel fixed + A′ added (A′ reasoning since corrected by Fable M1); M3 B-hazard corrected + Direction D added; m1/m3/m4 cites and floor keys fixed; m5 RESEARCH_REQUEST answered.
 - r1 (2026-12-01): initial investigation with live repro.
@@ -51,9 +52,14 @@ which fail-closed cuts external generation for librarian synthesis — INTENT
 rule 11, verified at `librarian/synthesis.rs:285-341` (`build_llm_completer`:
 `Unconfigured` → `Ok(None)`, External gated on `effective_mode` /
 `allows_external_generation`); production brains that run synthesis have
-networking allowed. Production sidecar brain untouched. Full transcript:
+networking allowed). Production sidecar brain untouched. Full transcript:
 `/mnt/kv-work/scratch/tmp/ct414-repro/repro-table.txt` (exists on disk;
-supplied in the cycle-2 review context).
+supplied in the cycle-2 review context). Evidence note (Fable c2 N3): the
+in-session `scheme status` lines were captured truncated (active + raw only);
+the `instr1: 5` count was observed live during the repro session, and a FULL
+status snapshot from the same scratch brain is appended to the transcript
+post-session (post-activation, after one additional later synthesis →
+`instr1: 6`) — same class, count moves with librarian passes.
 
 **Version skew (Fable m7, resolved):** the repro ran on ct-3.22.0 while the
 code cites are against `bb46486f` (v3.24.1). `git diff --stat
@@ -174,14 +180,17 @@ history):
 At the #265 cutover, every live brain was an *existing* brain: an operator ran
 the sweep + activation as part of the migration, and V27's raw backfill + raw
 read seed were self-consistent until then. An empty-table-with-raw-seed brain
-has no operator in the loop and no raw rows to be consistent WITH — but the
-shape only became *reachable in normal operation* with the external floor
-calibration (#417, which lets a fresh external brain deposit end-to-end and
-quiets the doctor). The #415 default-profile campaign that would complete the
-default-install picture is DEFERRED and blocked on the macbook-01 LaunchAgent
-bounce (parent spec `spec.md:5,758` — r1 m1 correction); the floor row it
-would eventually add, `local:nomic-embed-code:instr1` as primary deliverable
-(`spec.md:66-70`), is what would make a fixed default install actually
+has no operator in the loop and no raw rows to be consistent WITH — and the
+shape has been reachable for external-profile fresh brains since V27 itself
+(the repro below is a 4b brain on ct-3.22.0, which predates #417 — Fable c2
+N2; 4b has carried both floor keys since 2026-10-07). What #417 changed is
+scope: it widened the calibrated-profile set (8b pair) and quieted the doctor
+on 8b raw-reading brains, making the silent state more likely to go unnoticed.
+The #415 default-profile campaign that would complete the default-install
+picture is DEFERRED and blocked on the macbook-01 LaunchAgent bounce (parent
+spec `spec.md:5,758` — r1 m1 correction); the floor row it would eventually
+add, `local:nomic-embed-code:instr1` as primary deliverable
+(`spec.md:70-72`), is what would make a fixed default install actually
 deliver. The class also regenerates on EXISTING brains via the clear-branch
 vault switch (Fable M2), so "new installs only" is not a bounded population.
 
@@ -232,8 +241,11 @@ created on current releases that already hold `instr1` rows and still read
   - An unconditional `BEGIN IMMEDIATE` + count on EVERY open breaks the
     steady-state rule V24/V27 follow (`connection.rs:1084-1085`; the
     unindexed-scan warning at :1103-1105) — D needs an unlocked pre-check
-    (read scheme `raw` + non-empty table + no marker) before taking the write
-    lock.
+    (read scheme `raw` + no marker; deliberately NOT "non-empty table" —
+    Fable c2 N1: the activation check flips an empty table without issue,
+    `activate_is_idempotent` `embed_scheme.rs:979-991`, and gating on a
+    non-empty table would leave fresh brains silent until the NEXT migrating
+    open after their first deposit) before taking the write lock.
   - **Marker semantics on `Refused` are UNSPECIFIED and matter** (Fable M2):
     if the marker is written even when the flip is refused, the clear-branch
     class is never rescued; if it is not written, D re-fires harmlessly every
@@ -325,9 +337,10 @@ the spec + owner.
    auto-activation direction (OD-4 referral) is not adjudicated here").
 2. **#415 scope:** parent spec `specs/2026-11-28-embedder-calibration-floors/
    spec.md` — calibration targets the default profile `local:nomic-embed-code`
-   with `:instr1` as "the primary deliverable" (:66-70) and a raw row in the
+   with `:instr1` as "the primary deliverable" (:70-72) and a raw row in the
    calibration table (:94); the campaign is currently deferred/blocked on the
-   macbook-01 LaunchAgent bounce (:5, :758).
+   macbook-01 LaunchAgent bounce (:5, :758); "primary deliverable" wording at
+   :70-72 (Fable c2 N4).
 3. **Transcript:** `/mnt/kv-work/scratch/tmp/ct414-repro/repro-table.txt`
    exists (the fresh-run table is reproduced verbatim in this doc); supplied
    in the cycle-2 review context.
