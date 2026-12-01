@@ -129,6 +129,7 @@ Implementer notes on spec conflicts (authority: spec > fix order):
 | R | Commit | RED | Gate (targeted) | Result | Wall |
 |---|---|---|---|---|---|
 | R7 | (see git log: R7) | `parse_count_is_utf8_safe` PANICS at the byte slice (`Zoë3 …`) | tools-harvest | 62/0 (59 lib + 3 bin; +1). `parse_count` finds the last non-digit with `char_indices().rev()` and steps `c.len_utf8()`. | 88 s RED + 148 s GREEN |
+| R9 | (see git log: R9) | `scope_id_errors_map_to_exit_contract` tightened to require status wording; FAILS on the single message | tools-harvest | 62/0, unchanged count. Messages keep the spec §4.1 phrase verbatim (see run 4 conflict note). | 79 s RED + 141 s GREEN |
 
 ## Stop note (run 2, 2026-12-01): disk floor — RESOLVED
 

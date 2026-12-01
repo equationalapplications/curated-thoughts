@@ -347,12 +347,19 @@ pub fn select_scope(conn: &Connection, filter: &Filter) -> Result<Vec<ProposalRo
             }
             match row.reviewed_by.as_deref() {
                 None => {
+                    // Spec §4.1 pins "auto-approved, no reviewer": every NULL
+                    // reviewer comes from an auto-approve path (§1.2). Run 4
+                    // R9: the wording also names the status.
+                    let what = if row.status == "rejected" {
+                        "was rejected with no reviewer recorded \
+                         (auto-approved, no reviewer; status rejected)"
+                    } else {
+                        "was auto-approved, no reviewer (status partial)"
+                    };
                     return Err(ScopeExit {
                         code: 1,
-                        message: format!(
-                            "harvest: proposal {id} was auto-approved, no reviewer; it is never harvested"
-                        ),
-                    })
+                        message: format!("harvest: proposal {id} {what}; it is never harvested"),
+                    });
                 }
                 Some(DESKTOP_REVIEWER) => {}
                 Some(_) if filter.include_agent_reviews => {}
@@ -1950,7 +1957,12 @@ mod tests {
         assert_eq!(err.code, 1);
         assert!(err.message.contains("approved"), "{}", err.message);
 
-        for id in ["p_auto_partial", "p_null_rejected"] {
+        // Spec §4.1 pins "auto-approved, no reviewer"; run 4 R9 adds the
+        // status-specific wording around it.
+        for (id, status_words) in [
+            ("p_auto_partial", "status partial"),
+            ("p_null_rejected", "rejected with no reviewer recorded"),
+        ] {
             let err = select_scope(&conn, &id_filter(&[id], true)).unwrap_err();
             assert_eq!(err.code, 1);
             assert!(
@@ -1958,6 +1970,7 @@ mod tests {
                 "{}",
                 err.message
             );
+            assert!(err.message.contains(status_words), "{}", err.message);
         }
 
         let err = select_scope(&conn, &id_filter(&["p_alice"], false)).unwrap_err();
