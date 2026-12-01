@@ -1218,7 +1218,7 @@ pub fn list_line(pack: &Pack) -> String {
 /// `<proposal_id>.json`; refuses an id that is not a plain file name.
 fn pack_file_name(id: &str) -> Result<String> {
     let name = format!("{id}.json");
-    if Path::new(&name).file_name() != Some(std::ffi::OsStr::new(&name)) || id.contains('/') {
+    if Path::new(&name).file_name() != Some(std::ffi::OsStr::new(&name)) {
         anyhow::bail!("harvest: proposal id {id} is not a plain file name");
     }
     Ok(name)

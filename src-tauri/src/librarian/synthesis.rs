@@ -8821,9 +8821,10 @@ mod tests {
                 // Fold JSON-escaped backslashes (`\\` in labels.json) so a
                 // Windows path is caught in either file.
                 let folded = text.to_lowercase().replace("\\\\", "\\");
-                let rule = if text.contains("/home/") {
+                // Run 5 nit: case-folded, like the Windows check.
+                let rule = if folded.contains("/home/") {
                     Some("absolute home path /home/")
-                } else if text.contains("/Users/") {
+                } else if folded.contains("/users/") {
                     Some("absolute home path /Users/")
                 } else if folded.contains("c:\\users\\") {
                     Some("absolute home path C:\\Users\\")
@@ -9596,6 +9597,16 @@ mod tests {
             let readme_only = tempfile::TempDir::new().unwrap();
             fs::write(readme_only.path().join("README.md"), "readme").unwrap();
             assert!(load_harvested(readme_only.path()).is_empty());
+        }
+
+        /// Run 5 nit: the `/home/` and `/Users/` checks are case-folded.
+        #[test]
+        fn leave_out_harvested_lint_home_paths_are_case_folded() {
+            for text in ["see /HOME/someone/x.md", "see /users/someone/x.md"] {
+                let doc = format!("{HV_DOC}\n{text}\n");
+                let err = lint_harvested("hv_009", &doc, "{}").expect_err(text);
+                assert!(err.contains("home path"), "{err}");
+            }
         }
 
         /// Run 5 R21: a RELATIVE `CT_HARVEST_JOURNAL` is refused with a clear
