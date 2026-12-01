@@ -211,7 +211,11 @@ Report drift for one hub, in three finding classes, per the areas spec
   budgeted in section 8 the way the parent spec budgeted `globset`), and it
   ALWAYS skips, even when not ignored: `.git/`,
   `.cargo-shared-target/` (AGENTS.md: the one canonical build dir, at the
-  repo root), `node_modules/`, `target/`, and the areas file itself. The
+  repo root), `node_modules/`, `target/`, dot-FILES (any basename starting
+  with `.` at any depth — owner ruling 2026-12-01, amended at the T5
+  review: dot-DIRECTORIES stay walked so a pattern like `.github/**` is
+  live, not dead; only the two listed dot-dirs are excluded), and the
+  areas file itself. The
   walk is capped: past the cap it stops and the report carries a
   `truncated: true` marker instead of running unbounded. Each enumerated
   path matches RELATIVE to the root, the §9.3 matching form.

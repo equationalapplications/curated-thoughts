@@ -260,11 +260,11 @@ fn inline_area_without_pattern_refuses() {
             "--yes",
         ]);
         assert_ne!(middle.status.code(), Some(0), "stderr={}", stderr(&middle));
-        assert!(
-            stderr(&middle).contains("has no --pattern"),
-            "stderr={}",
-            stderr(&middle)
-        );
+        let mid_err = stderr(&middle);
+        // T5 review m3 fold: pin that the refusal names the RIGHT area —
+        // `deploy` (first) is the one left with no pattern, not `docs`.
+        assert!(mid_err.contains("has no --pattern"), "stderr={mid_err}");
+        assert!(mid_err.contains("deploy"), "must name the refused area: {mid_err}");
         assert!(!areas_path.exists(), "nothing written");
     });
 }

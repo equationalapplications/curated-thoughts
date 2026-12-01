@@ -101,6 +101,13 @@ pub fn parse_areas_file(text: &str) -> Result<AreasFile> {
             bail!("area name must not be empty (quoted-empty key in areas file)");
         }
         let pats = v.as_sequence().context("area patterns must be a list")?;
+        // T5 review m1 fold: an EMPTY pattern list parses but can never
+        // match anything — refuse here so BOTH input forms refuse (the
+        // inline `--area` render refuses earlier with CLI wording; this is
+        // the engine backstop for `--stdin` bytes).
+        if pats.is_empty() {
+            bail!("area `{name}` has no patterns — every area needs at least one pattern");
+        }
         let mut ps = Vec::new();
         for p in pats {
             let pat = p
@@ -637,5 +644,17 @@ mod checkout_root_tests {
     fn checkout_root_returns_parent_dir_of_areas_file() {
         let root = checkout_root(Path::new("repo/.ct/areas.toml"));
         assert_eq!(root, PathBuf::from("repo/.ct"));
+    }
+
+    /// T5 review m1 fold: an EMPTY pattern list is a parse error — both
+    /// input forms (inline render + `--stdin` bytes) refuse an area that
+    /// can never match anything.
+    #[test]
+    fn parse_areas_file_refuses_empty_pattern_list() {
+        let err = parse_areas_file("areas:\n  docs: []\n").expect_err("empty list must refuse");
+        assert!(
+            err.to_string().contains("has no patterns"),
+            "err={err}"
+        );
     }
 }

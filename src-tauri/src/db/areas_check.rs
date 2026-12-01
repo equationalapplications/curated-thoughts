@@ -6,10 +6,11 @@
 //! `match_area` strips at match time, `hub_resolver.rs`), so a symlinked
 //! configured path agrees between finding (a) and matching. It honors
 //! `.gitignore` through the `ignore` crate and ALWAYS hard-skips, regardless
-//! of gitignore: any dot-entry (`.git/`, `.cargo-shared-target/`, the
-//! `.gitignore` file itself — repo plumbing, delegated owner default Q1
-//! 2026-12-01, vetoable at the T5 review), `node_modules/`, `target/`, and
-//! the areas file itself. Each path matches RELATIVE to the root.
+//! of gitignore: the dot-FILE entries (any basename starting with `.` —
+//! repo plumbing; owner ruling 2026-12-01, amended at the T5 review so
+//! dot-DIRECTORIES stay walked and `.github/**`-style patterns stay live),
+//! the dirs in `HARD_SKIP_DIRS`, and the areas file itself. Each path
+//! matches RELATIVE to the root.
 //!
 //! Finding (a): files matching NO area pattern. Finding (b): patterns
 //! matching NOTHING on disk (a pattern matching only ignored/skipped files
@@ -27,11 +28,12 @@ use crate::config::canonicalize_lenient;
 use crate::config::hub_resolver::{checkout_root, load_areas_file};
 
 /// Directories ALWAYS excluded from the walk, whether or not gitignored
-/// (spec §5.1a). Matched as a path component at any depth. Dot-entries are
-/// handled separately by the walk filter: any leading-`.` name (file OR
-/// directory, any depth) is repo plumbing and invisible to the walk — that
-/// subsumes `.git/` and `.cargo-shared-target/` here.
-const HARD_SKIP_DIRS: [&str; 2] = ["node_modules", "target"];
+/// (spec §5.1a). Matched as a path component at any depth. The two
+/// patterned-never dot-dirs (`.git`, `.cargo-shared-target`) are listed
+/// here explicitly because dot-DIRECTORIES otherwise stay walked (T5
+/// review M1: a `.github/**` pattern must stay live); dot-FILES are
+/// filtered separately as repo plumbing.
+const HARD_SKIP_DIRS: [&str; 4] = [".git", ".cargo-shared-target", "node_modules", "target"];
 
 /// Default walk cap (§5.1a): past the cap the walk stops and the report
 /// carries `truncated: true` — never unbounded.
@@ -108,16 +110,20 @@ pub fn areas_check_walk_capped(
             if e.depth() == 0 {
                 return true;
             }
-            // Delegated owner default (lane 4 Q1, 2026-12-01, vetoable at
-            // the T5 review): dot-entries are repo plumbing — invisible at
-            // ANY depth, file or directory. Prunes `.git/`, nested dot-dirs,
-            // and stray `.gitignore`/`.editorconfig` files wholesale.
+            // Delegated owner default (lane 4 Q1, 2026-12-01, amended after
+            // the T5 review M1): DOT-FILES are repo plumbing — invisible at
+            // any depth (`.gitignore`, `.editorconfig`, ...). DOT-DIRECTORIES
+            // are NOT skipped: a `.github/**` pattern must stay live (the
+            // walk feeds the dead-pattern check — pruning patterned dot-dirs
+            // made live patterns report dead while `match_area` still routed
+            // them). The two patterned-never dot-dirs keep explicit hard
+            // skips in HARD_SKIP_DIRS. Recorded in the §5.1a errata.
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
             if let Some(name) = e.file_name().to_str() {
-                if name.starts_with('.') {
+                if !is_dir && name.starts_with('.') {
                     return false;
                 }
             }
-            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
             if is_dir {
                 if let Some(name) = e.file_name().to_str() {
                     if HARD_SKIP_DIRS.contains(&name) {
@@ -292,8 +298,10 @@ mod tests {
         assert!(f.uncovered_files.is_empty(), "{:?}", f.uncovered_files);
     }
 
-    /// Test 5: the areas file itself is never uncovered (dotfile, walked
-    /// because `hidden(false)` — only the explicit skip covers it).
+    /// Test 5: the areas file itself is never uncovered. With the T5-review
+    /// M1 filter the dot-named `.ct-areas.yaml` is pruned as a dot-FILE
+    /// before the explicit areas-file skip is reached, so the explicit skip
+    /// is exercised separately by `non_dot_areas_file_explicitly_skipped`.
     #[test]
     fn areas_file_itself_not_uncovered() {
         let dir = tempfile::tempdir().unwrap();
@@ -304,6 +312,51 @@ mod tests {
                 .iter()
                 .any(|p| p.contains(".ct-areas.yaml")),
             "{:?}",
+            f.uncovered_files
+        );
+    }
+
+    /// T5 review m2 fold: a NON-dot areas-file name keeps the explicit
+    /// areas-file skip covered (the dot-file filter no longer pre-prunes
+    /// it, so this test actually exercises that skip path).
+    #[test]
+    fn non_dot_areas_file_explicitly_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("checkout");
+        std::fs::create_dir_all(checkout.join("src")).unwrap();
+        std::fs::write(checkout.join("src/a.rs"), b"x").unwrap();
+        let path = checkout.join("areas.yaml");
+        std::fs::write(&path, YAML_SRC_ONLY).unwrap();
+        let f = areas_check_walk(&path).unwrap();
+        assert!(
+            !f.uncovered_files.iter().any(|p| p.contains("areas.yaml")),
+            "{:?}",
+            f.uncovered_files
+        );
+    }
+
+    /// T5 review M1 fold: a pattern targeting a DOT-DIRECTORY is LIVE —
+    /// dot-DIRS stay walked (only dot-FILES are plumbing), so the walk and
+    /// `match_area` agree: the file under `.github/` is covered and the
+    /// `.github/**` pattern is NOT reported dead.
+    #[test]
+    fn dot_dir_pattern_live_not_dead() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "areas:\n  ci:\n    - \".github/**\"\n",
+            &[".github/workflows/x.yml"],
+            None,
+        );
+        let f = areas_check_walk(&path).unwrap();
+        assert!(
+            f.dead_patterns.is_empty(),
+            "dot-dir pattern must not be dead: {:?}",
+            f.dead_patterns
+        );
+        assert!(
+            f.uncovered_files.is_empty(),
+            "dot-dir file must be covered: {:?}",
             f.uncovered_files
         );
     }
