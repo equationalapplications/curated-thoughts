@@ -8589,7 +8589,6 @@ mod tests {
             decision: String,
             doc_hashes: Vec<String>,
             redacted: bool,
-            #[allow(dead_code)] // allow-listed provenance; not scored
             harvested_at: String,
             doc_sha256: String,
             labels_sha256: String,
@@ -8663,6 +8662,16 @@ mod tests {
             let doc_bytes = read("doc.md");
             let labels_bytes = read("labels.json");
             let meta_bytes = read("HARVESTED.json");
+            // Run 5 R20 (owner OQ-3): banned committed-file keys, checked
+            // before parsing so the lint names them.
+            for (file, bytes) in [
+                ("labels.json", &labels_bytes),
+                ("HARVESTED.json", &meta_bytes),
+            ] {
+                if let Err(msg) = lint_banned_keys(&name, file, bytes) {
+                    panic!("{msg}");
+                }
+            }
             let meta: HarvestedMeta = serde_json::from_slice(&meta_bytes).unwrap_or_else(|e| {
                 panic!("harvested fixture {name}: bad HARVESTED.json (allow-listed keys only): {e}")
             });
@@ -8682,6 +8691,22 @@ mod tests {
                 meta.decision == "rejected" || meta.decision == "partial",
                 "harvested fixture {name}: HARVESTED.json decision must be \"rejected\" or \"partial\""
             );
+            // Run 5 R20: `harvested_at` is a `YYYY-MM-DD` date; each
+            // `doc_hashes` entry has the `documents.hash` shape (sha256 hex).
+            assert!(
+                chrono::NaiveDate::parse_from_str(&meta.harvested_at, "%Y-%m-%d").is_ok(),
+                "harvested fixture {name}: HARVESTED.json harvested_at must be a YYYY-MM-DD date"
+            );
+            for hash in &meta.doc_hashes {
+                assert!(
+                    hash.len() == 64
+                        && hash
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                    "harvested fixture {name}: HARVESTED.json doc_hashes entries must be 64 \
+                     lowercase sha256 hex chars (documents.hash)"
+                );
+            }
             // Rule 7.
             assert!(
                 meta.redacted,
@@ -8815,6 +8840,36 @@ mod tests {
                 }
             }
             Ok(())
+        }
+
+        /// Run 5 R20 (owner OQ-3): keys no committed file may carry.
+        const BANNED_COMMITTED_KEYS: [&str; 3] = ["proposal_id", "doc_path", "reject_reason"];
+
+        /// Privacy lint, banned-key half: refuse any object key in
+        /// `BANNED_COMMITTED_KEYS`, at any depth. Unparsable JSON passes
+        /// here; the parse that follows fails loud on it.
+        fn lint_banned_keys(name: &str, file: &str, bytes: &[u8]) -> Result<(), String> {
+            fn find(v: &serde_json::Value) -> Option<&'static str> {
+                match v {
+                    serde_json::Value::Object(map) => BANNED_COMMITTED_KEYS
+                        .iter()
+                        .copied()
+                        .find(|k| map.contains_key(*k))
+                        .or_else(|| map.values().find_map(find)),
+                    serde_json::Value::Array(items) => items.iter().find_map(find),
+                    _ => None,
+                }
+            }
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+                return Ok(());
+            };
+            match find(&value) {
+                Some(key) => Err(format!(
+                    "harvested fixture {name}: {file} carries the banned key {key} \
+                     (privacy lint, owner OQ-3: no proposal_id, path or reason in a committed file)"
+                )),
+                None => Ok(()),
+            }
         }
 
         // ---- label-harvest replay core (spec §5.5) ----
@@ -9147,7 +9202,7 @@ mod tests {
                 "name": name,
                 "source": "harvested",
                 "decision": "partial",
-                "doc_hashes": ["dochash-test-0001"],
+                "doc_hashes": [sha256_hex("documents.hash test value")],
                 "redacted": true,
                 "harvested_at": "2026-12-01",
                 "doc_sha256": sha256_hex(doc),
@@ -9399,6 +9454,74 @@ mod tests {
             let text = fs::read_to_string(&journal).unwrap();
             assert!(!text.contains("stale"), "the stale run must be truncated");
             assert_eq!(text.lines().count(), 4, "exactly one run: 4 labels");
+        }
+
+        /// Run 5 R20 (owner OQ-3): the privacy lint refuses the banned
+        /// committed-file keys `proposal_id`, `doc_path`, `reject_reason` in
+        /// `labels.json` and `HARVESTED.json`; `harvested_at` parses as
+        /// `YYYY-MM-DD`; each `doc_hashes` entry has the `documents.hash`
+        /// shape (64 lowercase sha256 hex chars).
+        #[test]
+        fn leave_out_harvested_loader_validates_banned_keys_and_formats() {
+            type Edit = Box<dyn Fn(&mut serde_json::Value, &mut serde_json::Value)>;
+            let cases: Vec<(&str, Edit, &[&str])> = vec![
+                (
+                    "proposal_id in labels.json",
+                    Box::new(|l, _| l["labels"][0]["proposal_id"] = serde_json::json!("prop_1")),
+                    &["hv_001", "labels.json", "banned key", "proposal_id"],
+                ),
+                (
+                    "reject_reason in labels.json",
+                    Box::new(|l, _| l["reject_reason"] = serde_json::json!("dup")),
+                    &["hv_001", "labels.json", "banned key", "reject_reason"],
+                ),
+                (
+                    "proposal_id in HARVESTED.json",
+                    Box::new(|_, m| m["proposal_id"] = serde_json::json!("prop_1")),
+                    &["hv_001", "HARVESTED.json", "banned key", "proposal_id"],
+                ),
+                (
+                    "doc_path in HARVESTED.json",
+                    Box::new(|_, m| m["doc_path"] = serde_json::json!("notes/x.md")),
+                    &["hv_001", "HARVESTED.json", "banned key", "doc_path"],
+                ),
+                (
+                    "harvested_at not a date",
+                    Box::new(|_, m| m["harvested_at"] = serde_json::json!("2026/12/01")),
+                    &["hv_001", "harvested_at"],
+                ),
+                (
+                    "doc_hashes path-shaped",
+                    Box::new(|_, m| m["doc_hashes"] = serde_json::json!(["dochash:notes/x.md"])),
+                    &["hv_001", "doc_hashes"],
+                ),
+                (
+                    "doc_hashes uppercase hex",
+                    Box::new(|_, m| {
+                        m["doc_hashes"] = serde_json::json!([sha256_hex("x").to_uppercase()])
+                    }),
+                    &["hv_001", "doc_hashes"],
+                ),
+            ];
+            for (case, edit, needles) in cases {
+                let root = tempfile::TempDir::new().unwrap();
+                let mut labels = hv_labels();
+                let mut meta_patch = serde_json::json!({});
+                edit(&mut labels, &mut meta_patch);
+                write_harvested(root.path(), "hv_001", HV_DOC, &labels, |m| {
+                    for (k, v) in meta_patch.as_object().unwrap() {
+                        m[k] = v.clone();
+                    }
+                });
+                let msg = harvested_load_panic(root.path())
+                    .unwrap_or_else(|| panic!("case {case:?}: the loader must panic"));
+                for needle in needles {
+                    assert!(
+                        msg.contains(needle),
+                        "case {case:?}: {msg:?} must name {needle:?}"
+                    );
+                }
+            }
         }
 
         /// Run 4 R13: `HARVESTED.json` `name` must equal the fixture
