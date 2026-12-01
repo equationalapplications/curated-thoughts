@@ -2,10 +2,12 @@
 //! Recomputes hit@2 / FP through `wisdom_match_with_floor` from the vectors
 //! the calibration runs froze. Guards the CODE PATH, not the model.
 //!
-//! Two snapshots, one per read scheme:
-//! - `wisdom_gate/`          — raw scheme (cell A, floor 0.70)
-//! - `wisdom_gate_instr1/`   — instr1 scheme (spec-rev2 cell E: BOTH sides take
-//!   the byte-exact Qwen3 query instruction, floor 0.64)
+//! Four snapshots (each raw + instr1):
+//! - `wisdom_gate/`          — v1 qwen3-embedding-4b raw scheme (cell A, floor 0.70)
+//! - `wisdom_gate_instr1/`   — v1 qwen3-embedding-4b instr1 scheme (spec-rev2
+//!   cell E: BOTH sides take the byte-exact Qwen3 query instruction, floor 0.64)
+//! - `external_qwen_qwen3-embedding-8b{,_instr1}/` — Task 6 OpenRouter pair
+//!   (floors 0.69 / 0.63, spec Errata E9)
 #![cfg(feature = "slow-tests")]
 
 use rusqlite::params;

@@ -26,7 +26,7 @@ PROFILE='{"type":"external","model":"qwen/qwen3-embedding-8b"}' \
 - **Scheme text paths (instr1):** the byte-exact `QUERY_INSTRUCTION_PREFIX` is prepended to BOTH sides — doc: `Instruct: Given a web search query, retrieve relevant passages that answer the query
 Query:{title}\n\n{body}`, query: `Instruct: Given a web search query, retrieve relevant passages that answer the query
 Query:{query}` (`src-tauri/src/embed_scheme.rs`).
-- **Model-path property:** this instruction is Qwen3's native query-instruction format; for voyage-code-4 it is a FOREIGN prompt (measured as such). No per-subchunk re-aggregation (external path).
+- **Model-path property:** this instruction is Qwen3's native query-instruction format. No per-subchunk re-aggregation (external path).
 
 ## Sweep (floor on raw cosine → hit@2, FP rate)
 
