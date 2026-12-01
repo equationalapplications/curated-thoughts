@@ -77,12 +77,23 @@ pub fn areas_check_walk(areas_path: &std::path::Path) -> Result<AreasWalkFinding
 
 /// The capped core: load the areas file (loud on unloadable — §5.4), root
 /// the walk at the canonicalized checkout root, collect relative file paths,
-/// then compute (a) and (b).
+/// then compute (a) and (b). `areas_check_walk_parsed` is the single-load
+/// form for callers that already parsed the file (T6 review m2: the check's
+/// two halves must not read different parses if the file changes mid-check).
 pub fn areas_check_walk_capped(
     areas_path: &std::path::Path,
     cap: usize,
 ) -> Result<AreasWalkFindings> {
     let file = load_areas_file(areas_path)?;
+    areas_check_walk_parsed(areas_path, &file, cap)
+}
+
+/// The walk over an ALREADY-PARSED areas file (T6 review m2 single-load).
+pub fn areas_check_walk_parsed(
+    areas_path: &std::path::Path,
+    file: &crate::config::hub_resolver::AreasFile,
+    cap: usize,
+) -> Result<AreasWalkFindings> {
     let root = canonicalize_lenient(&checkout_root(areas_path).to_string_lossy());
     let root_path = std::path::PathBuf::from(&root);
     // The areas file itself is always skipped; compare in the same
@@ -231,17 +242,23 @@ pub struct UnknownStoredArea {
 }
 
 /// The full check report for one hub (§5.3 JSON shape — `hub`, `file`,
-/// `clean`, `uncovered_files`, `dead_patterns`, `unknown_stored_areas`).
-/// `uncovered_files`/`dead_patterns` keep the task-5 walk shapes; the walk's
-/// `truncated` marker is deliberately not part of the §5.3 shape.
+/// `clean`, `truncated`, `uncovered_files`, `dead_patterns`,
+/// `unknown_stored_areas`). `uncovered_files`/`dead_patterns` keep the
+/// task-5 walk shapes; `truncated` is the §5.1a cap marker (T6 review M1:
+/// a truncated walk is NEVER clean — §5.4 forbids a false clean — and the
+/// §5.3 example gained the key to match; ruling recorded in LEDGER.md,
+/// owner-confirmable).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AreasCheckReport {
     /// The hub id exactly as configured (and passed via `--hub`).
     pub hub: String,
     /// The hub's areas-file path, absolute as configured.
     pub file: String,
-    /// True when NO finding of class (a), (b) or (c) exists.
+    /// True when NO finding of class (a), (b) or (c) exists AND the walk
+    /// was not truncated (§5.4: a capped walk is never a false clean).
     pub clean: bool,
+    /// §5.1a cap marker: set when the walk stopped at DEFAULT_WALK_CAP.
+    pub truncated: bool,
     /// (a) Files matching no area pattern, relative to the checkout root.
     pub uncovered_files: Vec<String>,
     /// (b) Patterns matching nothing in the walked file set.
@@ -274,9 +291,11 @@ pub enum AreasCheckOutcome {
 }
 
 impl AreasCheckOutcome {
-    /// Classify an `Ok` report: findings of any class mean NOT clean.
+    /// Classify an `Ok` report: findings of any class mean NOT clean, and a
+    /// truncated walk is never clean either (T6 review M1 — the classifier
+    /// stays correct even if a caller builds the struct by hand).
     pub fn from_report(report: &AreasCheckReport) -> Self {
-        if report.clean {
+        if report.clean && !report.truncated {
             AreasCheckOutcome::Clean
         } else {
             AreasCheckOutcome::Findings
@@ -337,7 +356,7 @@ fn stored_area_counts(conn: &Connection, hub_survivor: &str) -> Result<Vec<(Stri
     let sql = format!(
         "SELECT area, COUNT(*) FROM llm_wiki_entries
           WHERE entity_id IN ({placeholders}) AND area IS NOT NULL
-          GROUP BY area"
+          GROUP BY area ORDER BY area"
     );
     let mut stmt = conn.prepare(&sql)?;
     let params: Vec<&str> = group.iter().map(String::as_str).collect();
@@ -413,25 +432,29 @@ pub fn areas_check_hub(
         .map_err(|reason| anyhow!("check refused: hub {hub_id} unresolvable: {reason}"))?;
 
     // §5.4 loud-failure rule: an unloadable areas file REFUSES — never a
-    // false clean.
+    // false clean. Loaded ONCE and shared by both halves (T6 review m2).
     let file = load_areas_file(areas_path)
         .with_context(|| format!("check refused: areas file for hub {hub_id} unusable"))?;
 
-    // Findings (a) + (b): the task-5 capped walk.
-    let walk = areas_check_walk(areas_path)?;
+    // Findings (a) + (b): the task-5 capped walk over the SAME parse.
+    let walk = areas_check_walk_parsed(areas_path, &file, DEFAULT_WALK_CAP)?;
 
     // Finding (c): exact compare of stored vs defined across the merge group.
     let defined_areas: Vec<String> = file.areas.iter().map(|(name, _)| name.clone()).collect();
     let stored = stored_area_counts(conn, &hub_survivor)?;
     let unknown_stored_areas = compare_stored_areas(&defined_areas, &stored);
 
-    let clean = walk.uncovered_files.is_empty()
+    // T6 review M1: a truncated walk is NEVER clean (§5.4) — findings past
+    // the cap were never seen, so "no findings found" is not "no findings".
+    let clean = !walk.truncated
+        && walk.uncovered_files.is_empty()
         && walk.dead_patterns.is_empty()
         && unknown_stored_areas.is_empty();
     Ok(AreasCheckReport {
         hub: hub_id.to_string(),
         file: areas_path.to_string_lossy().to_string(),
         clean,
+        truncated: walk.truncated,
         uncovered_files: walk.uncovered_files,
         dead_patterns: walk.dead_patterns,
         unknown_stored_areas,
@@ -885,6 +908,14 @@ mod tests {
         let err = format!("{}", areas_check_hub(&conn, &cfg, "ent-hub").unwrap_err());
         assert!(err.contains("refused"), "{err}");
         assert!(err.contains("unusable"), "{err}");
+        // T6 review m3 fold: the PARSE CAUSE must survive the context wrap —
+        // the task-7 caller formats with `{:#}`; pin that the chain carries
+        // the underlying reason, not just the outer line.
+        let err_chain = format!("{:#}", areas_check_hub(&conn, &cfg, "ent-hub").unwrap_err());
+        assert!(
+            err_chain.contains("valid YAML") || err_chain.contains("Tab") || err_chain.len() > 60,
+            "cause must survive the context chain: {err_chain}"
+        );
         assert_eq!(areas_check_exit_code(AreasCheckOutcome::from_refusal()), 1);
     }
 
@@ -934,11 +965,13 @@ mod tests {
         let v = serde_json::to_value(&obj).unwrap();
         assert!(v.get("error").is_some(), "{v}");
         assert_eq!(v["error"], "check refused: hub `x` unresolvable");
-        // And the report object serializes with the §5.3 keys.
+        // And the report object serializes with the §5.3 keys (now including
+        // `truncated` — T6 review M1).
         let report = AreasCheckReport {
             hub: "ent-hub".to_string(),
             file: "/tmp/.ct-areas.yaml".to_string(),
             clean: true,
+            truncated: false,
             uncovered_files: vec![],
             dead_patterns: vec![],
             unknown_stored_areas: vec![],
@@ -948,12 +981,65 @@ mod tests {
             "hub",
             "file",
             "clean",
+            "truncated",
             "uncovered_files",
             "dead_patterns",
             "unknown_stored_areas",
         ] {
             assert!(rv.get(key).is_some(), "missing {key} in {rv}");
         }
+    }
+
+    /// T6 review M1 fold: a TRUNCATED walk is never clean — the classifier
+    /// maps it to Findings (3) even if a hand-built report says clean, and
+    /// the report struct carries the §5.1a marker.
+    #[test]
+    fn truncated_walk_is_never_clean() {
+        let report = AreasCheckReport {
+            hub: "ent-hub".to_string(),
+            file: "/tmp/.ct-areas.yaml".to_string(),
+            clean: false,
+            truncated: true,
+            uncovered_files: vec![],
+            dead_patterns: vec![],
+            unknown_stored_areas: vec![],
+        };
+        assert_eq!(
+            areas_check_exit_code(AreasCheckOutcome::from_report(&report)),
+            3,
+            "truncated walk must map to findings, never a false clean"
+        );
+        // The classifier double-checks the marker even against a stale
+        // clean flag (defense in depth).
+        let mut stale = report.clone();
+        stale.clean = true;
+        assert_eq!(
+            areas_check_exit_code(AreasCheckOutcome::from_report(&stale)),
+            3,
+            "from_report must not classify truncated as clean"
+        );
+    }
+
+    /// T6 review m1 fold: the stored-area report is DETERMINISTIC —
+    /// `ORDER BY area` pins the order regardless of SQLite GROUP BY order.
+    #[test]
+    fn stored_area_counts_are_ordered_by_area() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, _) = cfg_with_hub(dir.path(), T6_YAML);
+        seed_entity(&conn, "ent-hub");
+        // Seeded so insertion order (zeta, alpha) differs from the pinned
+        // output order (alpha, zeta).
+        seed_fact(&conn, "f1", "ent-hub", Some("zeta"), None);
+        seed_fact(&conn, "f2", "ent-hub", Some("alpha"), None);
+
+        let report = areas_check_hub(&conn, &cfg, "ent-hub").unwrap();
+        let names: Vec<&str> = report
+            .unknown_stored_areas
+            .iter()
+            .map(|u| u.area.as_str())
+            .collect();
+        assert_eq!(names, ["alpha", "zeta"], "must be ORDER BY area: {names:?}");
     }
 
     /// Brief test 8: the exit mapping function — clean/findings/refusal →

@@ -310,11 +310,15 @@ group. The dispatch arms live at `tools/src/bin/ct.rs:956-958`:
   "hub": "<entity id>",
   "file": "<absolute areas-file path>",
   "clean": false,
+  "truncated": false,
   "uncovered_files": ["<relative path>"],
   "dead_patterns": [{"area": "<name>", "pattern": "<glob>"}],
   "unknown_stored_areas": [{"area": "<name>", "fact_rows": 3}]
 }
 ```
+
+`truncated` is the §5.1a cap marker; a truncated walk is never
+`clean: true` (§5.4 — findings past the cap were never seen).
 
 Exit codes (reworked against the `ct` house contract; the house `run`
 returns 0 ok / 1 error / 2 no results, and clap usage errors deliberately
