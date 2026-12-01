@@ -1,7 +1,7 @@
 # `label-harvest`: `ct proposals harvest` and the harvested leave-out corpus
 
 **Date:** 2026-12-01
-**Status:** Draft
+**Status:** Implemented
 **Branch:** harvest/label-loop
 **Priority:** P2 — lane-2 follow-up (IOC verdict r2 §2, §5). Non-gating. No ingest, recall or injection behavior changes.
 
@@ -35,6 +35,11 @@
   - **r12-OQ3** — committed `source` is exactly `"harvested"`; no `proposal_id` in any committed file (§5.2, §6.4).
   - **r12-OQ4** — agent-authored scrubbed drafts approved, gated on the owner's diff review (§5.4, §6.4).
   - **r12-OQ5** — human surfaces only by default (`reviewed_by = 'desktop-ui'`); new opt-in flag `--include-agent-reviews` (§1.2, §4.1, §4.4). New test §8.1 #33.
+- **Rev 5 (2026-12-01, implementation fold of the owner rulings, Discord msg 1577406439193059392).**
+  - The plan escalations E1-E3 are ratified as implemented and now live in the spec text: E1 and E2 in the §4.1 exit contract; E3, with the corrupt-config refinement, in §6.2 step 5.
+  - `agent_tier_review` is the fifth `not_promotable_reason` (§4.3), matching OQ-5.
+  - §6.4 records the `doc_hashes` confirmation-oracle trade-off.
+  - The `--out` refusal of an existing pack stays (§4.4): a silent overwrite could clobber manual scrubbing in progress in an `--out` pack.
 
 ## 1. Problem
 
@@ -212,6 +217,9 @@ Exit codes follow the `ct` contract (`tools/src/write.rs:44-45`):
 | `--out` path guard refuses (§6.2) | 1, before the database opens |
 | A pack file already exists in `--out` | 1, nothing written |
 | A required schema object is missing (§4.2) | 1, message names the object |
+| `--since` is not a valid `YYYY-MM-DD` date | 1, message names the value and the `YYYY-MM-DD` form; checked before the database opens |
+
+Several `--id` values are all checked before any output. The first failing id, in argument order, sets the exit code and the message.
 
 ### 4.2 Read-only open
 
@@ -248,7 +256,7 @@ struct Pack {
     reconciliation: Reconciliation,
     promotable: bool,
     not_promotable_reason: Option<String>,
-    // "unreconciled_commit_rejects" | "no_live_trigger" | "no_fact_items" | "no_trigger_evidence"
+    // "agent_tier_review" | "unreconciled_commit_rejects" | "no_live_trigger" | "no_fact_items" | "no_trigger_evidence"
 }
 
 struct Reconciliation {
@@ -321,7 +329,7 @@ Field rules:
   - **Effect.** In an unreconciled pack, every rejected `fact_add` and `fact_update` item gets `label_class = None`. The pack gets `promotable: false` with `unreconciled_commit_rejects`.
 - **`label_class`** is the harvester's suggestion. It is `None` when `system_flag` is set, or when the item is a rejected fact item in an unreconciled pack. Otherwise a rejected `fact_add` or `fact_update` item gets `leave_out`. An accepted `fact_add` or `fact_update` item gets `keep`. Every other item gets `None`.
 - **`evidence_current`** warns the author that the source changed after review. It is `true` when every entry with a non-empty `content_hash` resolved. It is `false` when one such entry did not resolve. It is `None` when no entry has a non-empty `content_hash`.
-- **`promotable`** is `true` only when all four conditions hold. The first failed condition, in this order, sets `not_promotable_reason`:
+- **`promotable`** is `false` with `agent_tier_review` for a pack from an agent-tier review: any `reviewed_by` other than `desktop-ui`, which only `--include-agent-reviews` exports (§4.1, owner OQ-5). This is checked first. For a desktop review, `promotable` is `true` only when all four conditions hold. The first failed condition, in this order, sets `not_promotable_reason`:
   1. `reconciliation.reconciled` is `true` (`unreconciled_commit_rejects`).
   2. A live trigger source exists (`no_live_trigger`).
   3. At least one item has a `label_class` (`no_fact_items`).
@@ -458,7 +466,7 @@ The guard runs before the database opens:
 2. Refuse `DIR` when its not-yet-existing tail contains a `..` component.
 3. Find the nearest existing ancestor of `DIR`. Canonicalize it, which resolves symlinks.
 4. Walk from that ancestor to the filesystem root. Refuse when any directory on the walk holds an entry named `.git`. The entry may be a directory or a file; a worktree uses a file.
-5. Read the configured vault path (`VaultConfig::get_vault_path`, `src-tauri/src/vault/config.rs:78`). Refuse when `DIR` is inside the canonical vault root. A pack inside the vault would be ingested as a new document.
+5. Read the configured vault path (`VaultConfig::get_vault_path`, `src-tauri/src/vault/config.rs:78`). Refuse when `DIR` is inside the canonical vault root. A pack inside the vault would be ingested as a new document. When no vault path is configured (no config file, or none set in it), this step has nothing to refuse, and steps 1-4 still run. When the config file exists but cannot be read, the guard refuses: it cannot verify that `DIR` is outside the vault.
 
 The refusal message names the rule and the offending ancestor. The guard applies to every git working tree, not only this repository. The vault is a git repository too.
 
@@ -479,6 +487,7 @@ The refusal message names the rule and the offending ancestor. The guard applies
 - The owner reviews every promotion diff before merge.
 - An agent may author a scrubbed fixture draft (owner OQ-4). No fixture commits to git before the owner has reviewed its diff.
 - No committed file carries a `proposal_id`. `HARVESTED.json` `source` is exactly `"harvested"` (owner OQ-3). The `proposal_id` lives only in the untracked `--out` pack.
+- `doc_hashes` reveal no text but act as a confirmation oracle: anyone who holds a candidate document can hash it and confirm that it was a fixture's source; the owner accepts this trade-off for provenance pinning (ruling 2026-12-01).
 
 ## 7. Data flow and error handling
 
