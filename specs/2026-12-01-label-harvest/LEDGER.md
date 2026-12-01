@@ -35,6 +35,7 @@ proposed readings, unchanged, and flags them for the controller:
 | 6 | tools-harvest; tools; clippy-tools; rustfmt --check harvest.rs | RED 6/6 failing (stub `todo!`), then tools-harvest 37/0 (+6); tools 431/0 (+6); clippy clean; rustfmt clean | 471 s gates | (see git log: task 6) |
 | 7 | tools-harvest; tools; clippy-tools; rustfmt --check harvest.rs | RED 6/6 failing (stub `todo!`; run 1c before the disk stop), then after the controller resume: tools-harvest 43/0 (+6); tools 437/0 (+6); clippy clean; rustfmt clean | 450 s gates | (see git log: task 7) |
 | 8 | tools-harvest; tools; clippy-tools; rustfmt --check harvest.rs | RED 6/6 failing (stub `todo!`: 5 new + #18 moved to `build_pack`), then tools-harvest 48/0 (+5); tools 442/0 (+5); clippy clean; rustfmt clean | 467 s gates | (see git log: task 8) |
+| 9 | tools-harvest; tools; clippy-tools; rustfmt --check harvest.rs | RED 8/8 failing (stub `todo!`), then tools-harvest 56/0 (+8); tools 450/0 (+8); clippy clean; rustfmt clean | 494 s gates | (see git log: task 9) |
 
 ## Run 1c notes (continuation, Tasks 5-10)
 
@@ -50,6 +51,8 @@ Run 1c stopped cleanly at the Task 6 boundary (4c2a8e83, pushed). Before the Tas
 **Resumed** by controller order: the controller cleared this lane's `debug/incremental` cache; `/mnt/kv-work` showed 33450 MiB free at resume.
 - Task 7: reconciliation `paired` with a repeated or uncountable phrase sets that count to `None` and the pack unreconciled. The repeated-phrase test reaches the state through a real event, by putting the phrase twice in the entity name, which the summary embeds.
 - Task 8: `promotable_false_when_zero_sources` deletes the only source document AFTER the resolve through the real `delete_document`, so no deleted-sources row exists: zero sources (plan: `insert_proposal` refuses zero sources).
+- Task 9: the vault root for guard step 5 is read as `ct.rs` reads it (`get_vault_path().ok().flatten()`): an unreadable config, like an unconfigured one, leaves step 5 nothing to refuse (E3 reading); steps 1-4 still run. `--list` prints `-` for a NULL `resolved_at` (unreachable for a resolved proposal). A proposal id that is not a plain file name is refused before any write. Packs are pretty-printed JSON, created with `create_new` (0600 on Unix); `DIR` is created only when absent (0700 on Unix).
+- Disk: `/mnt/kv-work` fell from 33450 MiB at resume to 31295 MiB after the Task 9 gates (the incremental cache rebuilding).
 
 ## Interruption note (controller, 2026-12-01 ~10:00 EST)
 

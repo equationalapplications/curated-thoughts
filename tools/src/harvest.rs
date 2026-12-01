@@ -973,6 +973,207 @@ pub fn build_pack(conn: &Connection, row: &ProposalRow) -> Result<Pack> {
     })
 }
 
+/// `--list` or `--out DIR` (spec §4.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    List,
+    Out(PathBuf),
+}
+
+/// Everything `ct proposals harvest` parsed.
+#[derive(Debug, Clone)]
+pub struct HarvestOpts {
+    pub mode: Mode,
+    pub filter: Filter,
+}
+
+fn yn(b: bool) -> &'static str {
+    if b {
+        "y"
+    } else {
+        "n"
+    }
+}
+
+/// One `--list` line: the 13 tab-separated columns of spec §4.4. No path,
+/// no text, no reason text and no `reviewed_by` value.
+pub fn list_line(pack: &Pack) -> String {
+    let resolved = pack
+        .resolved_at
+        .and_then(|s| chrono::DateTime::<chrono::Utc>::from_timestamp(s, 0))
+        .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(|| "-".to_string());
+    let kind = if pack.reviewed_by.as_deref() == Some(DESKTOP_REVIEWER) {
+        "desktop"
+    } else {
+        "other"
+    };
+    let live = pack.sources.iter().filter(|s| !s.deleted).count();
+    let deleted = pack.sources.len() - live;
+    let class = |c: &str| {
+        pack.items
+            .iter()
+            .filter(|i| i.label_class.as_deref() == Some(c))
+            .count()
+    };
+    let flagged = pack
+        .items
+        .iter()
+        .filter(|i| i.system_flag.is_some())
+        .count();
+    let unverifiable = pack
+        .items
+        .iter()
+        .filter(|i| i.system_flag.as_deref() == Some(FLAG_UNVERIFIABLE))
+        .count();
+    [
+        pack.proposal_id.clone(),
+        pack.status.clone(),
+        resolved,
+        kind.to_string(),
+        yn(pack.reject_reason.is_some()).to_string(),
+        live.to_string(),
+        deleted.to_string(),
+        class("leave_out").to_string(),
+        class("keep").to_string(),
+        flagged.to_string(),
+        unverifiable.to_string(),
+        pack.reconciliation.event.clone(),
+        yn(pack.promotable).to_string(),
+    ]
+    .join("\t")
+}
+
+/// `<proposal_id>.json`; refuses an id that is not a plain file name.
+fn pack_file_name(id: &str) -> Result<String> {
+    let name = format!("{id}.json");
+    if Path::new(&name).file_name() != Some(std::ffi::OsStr::new(&name)) || id.contains('/') {
+        anyhow::bail!("harvest: proposal id {id} is not a plain file name");
+    }
+    Ok(name)
+}
+
+#[cfg(unix)]
+fn create_out_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
+#[cfg(not(unix))]
+fn create_out_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
+}
+
+fn write_pack_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
+/// Run `ct proposals harvest` (spec §4, §7). Returns the exit code; refusals
+/// and scope exits print to stderr. Order: path guard (`--out` only), open
+/// the snapshot, schema gate, scope, build every pack, pre-check every
+/// target file, then write the files or print the list.
+pub fn run(
+    opts: &HarvestOpts,
+    db_path: &Path,
+    config_path: &Path,
+    cwd: &Path,
+    out: &mut dyn std::io::Write,
+) -> Result<i32> {
+    // 1. The guard runs before the database opens. Vault read is config
+    //    only, as `ct.rs` reads it for the MCP context; unconfigured or
+    //    unreadable means step 5 has nothing to refuse (plan E3).
+    let out_dir = match &opts.mode {
+        Mode::List => None,
+        Mode::Out(dir) => {
+            let vault = tauri_app_lib::vault::VaultConfig::new(config_path.to_path_buf())
+                .get_vault_path()
+                .ok()
+                .flatten()
+                .map(PathBuf::from);
+            match check_out_dir(dir, cwd, vault.as_deref()) {
+                Ok(target) => Some(target),
+                Err(refusal) => {
+                    eprintln!("{refusal}");
+                    return Ok(1);
+                }
+            }
+        }
+    };
+
+    // 2-3. Read-only open and schema gate.
+    let conn = open_snapshot(db_path)?;
+    if let Err(missing) = schema_gate(&conn) {
+        eprintln!("{missing}");
+        return Ok(1);
+    }
+
+    // 4-5. Scope and packs inside one snapshot.
+    let scoped = with_snapshot(&conn, |c| match select_scope(c, &opts.filter) {
+        Err(exit) => Ok(Err(exit)),
+        Ok(rows) => rows
+            .iter()
+            .map(|row| build_pack(c, row))
+            .collect::<Result<Vec<_>>>()
+            .map(Ok),
+    })?;
+    let packs = match scoped {
+        Ok(packs) => packs,
+        Err(exit) => {
+            eprintln!("{}", exit.message);
+            return Ok(exit.code);
+        }
+    };
+
+    let Some(dir) = out_dir else {
+        for pack in &packs {
+            writeln!(out, "{}", list_line(pack))?;
+        }
+        return Ok(0);
+    };
+
+    // 6. Pre-check every target before writing anything.
+    let mut targets = Vec::with_capacity(packs.len());
+    for pack in &packs {
+        let name = pack_file_name(&pack.proposal_id)?;
+        let path = dir.join(&name);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            eprintln!("harvest: pack file {name} already exists in --out; nothing written");
+            return Ok(1);
+        }
+        targets.push((name, path));
+    }
+
+    // 7. Write.
+    if !dir.exists() {
+        create_out_dir(&dir).with_context(|| format!("create --out {}", dir.display()))?;
+    }
+    for (pack, (name, path)) in packs.iter().zip(&targets) {
+        let bytes = serde_json::to_vec_pretty(pack)?;
+        write_pack_file(path, &bytes).with_context(|| format!("write pack {name}"))?;
+        writeln!(
+            out,
+            "{}\t{}\t{}",
+            pack.proposal_id,
+            name,
+            yn(pack.promotable)
+        )?;
+    }
+    Ok(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2980,5 +3181,257 @@ mod tests {
             reason(&pack_of(&conn, "p_two")),
             (false, Some("no_fact_items"))
         );
+    }
+
+    // ---- Task 9: --list / --out output and the orchestrator (§4.4) ----
+
+    /// `run` against `db` with no vault configured. Returns the exit code
+    /// and stdout.
+    fn run_mode(db: &Path, mode: Mode, filter: Filter) -> (i32, String) {
+        let cfg = TempDir::new().unwrap();
+        let opts = HarvestOpts { mode, filter };
+        let mut buf = Vec::new();
+        let code = run(
+            &opts,
+            db,
+            &cfg.path().join("config.json"),
+            cfg.path(),
+            &mut buf,
+        )
+        .unwrap();
+        (code, String::from_utf8(buf).unwrap())
+    }
+
+    fn list(db: &Path, filter: Filter) -> (i32, String) {
+        run_mode(db, Mode::List, filter)
+    }
+
+    fn fields(line: &str) -> Vec<&str> {
+        line.split('\t').collect()
+    }
+
+    #[test]
+    fn list_line_has_thirteen_tab_fields() {
+        let (_d, db, mut conn) = brain();
+        seed_trig_ev(&mut conn, "p_ln", true);
+        pin_resolution(&conn, "p_ln", T);
+        drop(conn);
+        let (code, stdout) = list(&db, Filter::default());
+        assert_eq!(code, 0);
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            fields(lines[0]),
+            [
+                "p_ln",
+                "rejected",
+                "2023-11-14T22:13:20Z",
+                "desktop",
+                "n",
+                "2",
+                "0",
+                "2",
+                "0",
+                "0",
+                "0",
+                "paired",
+                "y"
+            ]
+        );
+    }
+
+    #[test]
+    fn list_output_leaks_no_path_text_reason_or_reviewer() {
+        let (_d, db, mut conn) = brain();
+        let (doc, h) = seed_doc(&conn, "notes/private_path.md", &["private chunk text"]);
+        seed_entity(&conn, "ent_leak");
+        seed_proposal(
+            &conn,
+            PSeed {
+                id: "p_leak",
+                entity_id: Some("ent_leak"),
+                sources: vec![(doc, ProposalSourceRole::Trigger)],
+                items: vec![fact("leak_f", "a private fact body", &[&h[0]])],
+            },
+        );
+        resolve_with_reason(
+            &mut conn,
+            "p_leak",
+            &[("leak_f", false)],
+            Some(DESKTOP_REVIEWER),
+            true,
+            false,
+            Some("secret reason text"),
+        );
+        seed_rejected(&mut conn, "p_acct", Some("alice"));
+        pin_resolved(&conn, "p_leak", 1);
+        pin_resolved(&conn, "p_acct", 2);
+        drop(conn);
+        for filter in [Filter::default(), agent_filter()] {
+            let (code, stdout) = list(&db, filter);
+            assert_eq!(code, 0);
+            assert!(fields(stdout.lines().next().unwrap())[4] == "y");
+            for needle in [
+                "notes/",
+                ".md",
+                "private chunk",
+                "private fact",
+                "secret reason",
+                DESKTOP_REVIEWER,
+            ] {
+                assert!(!stdout.contains(needle), "{needle} leaked: {stdout}");
+            }
+            assert!(!stdout.replace("p_acct", "").contains("alice"), "{stdout}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn out_writes_one_pack_per_proposal_with_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, db, mut conn) = brain();
+        seed_rejected(&mut conn, "p_oa", Some(DESKTOP_REVIEWER));
+        seed_rejected(&mut conn, "p_ob", Some(DESKTOP_REVIEWER));
+        pin_resolved(&conn, "p_oa", 1);
+        pin_resolved(&conn, "p_ob", 2);
+        drop(conn);
+        let (_root_guard, root) = clean_root();
+        let dir = root.join("packs");
+        let (code, stdout) = run_mode(&db, Mode::Out(dir.clone()), Filter::default());
+        assert_eq!(code, 0);
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["p_oa.json", "p_ob.json"]);
+        for name in &names {
+            let path = dir.join(name);
+            assert_eq!(mode(&path), 0o600, "{name}");
+            let pack: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(pack["pack_version"], 1);
+            assert_eq!(
+                format!("{}.json", pack["proposal_id"].as_str().unwrap()),
+                *name
+            );
+        }
+        let lines: Vec<Vec<&str>> = stdout.lines().map(fields).collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(&lines[0][..2], ["p_oa", "p_oa.json"]);
+        assert_eq!(&lines[1][..2], ["p_ob", "p_ob.json"]);
+        assert!(lines
+            .iter()
+            .all(|l| l.len() == 3 && (l[2] == "y" || l[2] == "n")));
+    }
+
+    #[test]
+    fn out_existing_pack_writes_nothing() {
+        let (_d, db, mut conn) = brain();
+        seed_rejected(&mut conn, "p_xa", Some(DESKTOP_REVIEWER));
+        seed_rejected(&mut conn, "p_xb", Some(DESKTOP_REVIEWER));
+        drop(conn);
+        let (_root_guard, root) = clean_root();
+        let dir = root.join("packs");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("p_xb.json"), "keep me").unwrap();
+        let (code, stdout) = run_mode(&db, Mode::Out(dir.clone()), Filter::default());
+        assert_eq!(code, 1);
+        assert!(stdout.is_empty());
+        assert!(!dir.join("p_xa.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("p_xb.json")).unwrap(),
+            "keep me"
+        );
+    }
+
+    #[test]
+    fn harvest_list_and_out_keep_db_bytes_identical() {
+        let (_d, db, mut conn) = brain();
+        seed_trig_ev(&mut conn, "p_ro", true);
+        drop(conn);
+        let before = std::fs::read(&db).unwrap();
+        let version = user_version(&db);
+        assert_eq!(list(&db, Filter::default()).0, 0);
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        assert_eq!(user_version(&db), version);
+        let (_root_guard, root) = clean_root();
+        let (code, _) = run_mode(&db, Mode::Out(root.join("packs")), Filter::default());
+        assert_eq!(code, 0);
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        assert_eq!(user_version(&db), version);
+    }
+
+    #[test]
+    fn list_and_out_omit_null_reviewer_proposals() {
+        let (_d, db, mut conn) = brain();
+        seed_null_reviewer_pair(&mut conn);
+        seed_rejected(&mut conn, "p_desk", Some(DESKTOP_REVIEWER));
+        drop(conn);
+        for filter in [Filter::default(), agent_filter()] {
+            let (code, stdout) = list(&db, filter.clone());
+            assert_eq!(code, 0);
+            let ids: Vec<&str> = stdout.lines().map(|l| fields(l)[0]).collect();
+            assert_eq!(ids, ["p_desk"]);
+            let (_root_guard, root) = clean_root();
+            let dir = root.join("packs");
+            assert_eq!(run_mode(&db, Mode::Out(dir.clone()), filter).0, 0);
+            let names: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(names, ["p_desk.json"]);
+        }
+    }
+
+    #[test]
+    fn list_unverifiable_column_counts_items() {
+        let (_d, db, mut conn) = brain();
+        let (doc, h) = seed_doc(&conn, "notes/t9_unv.md", &["unv text"]);
+        seed_one(
+            &mut conn,
+            "p_lu",
+            vec![
+                fact("lu_1", "empty hash one", &[""]),
+                fact("lu_2", "no evidence", &[]),
+                fact("lu_3", "anchored", &[&h[0]]),
+            ],
+            doc,
+        );
+        drop(conn);
+        let (code, stdout) = list(&db, Filter::default());
+        assert_eq!(code, 0);
+        let f = fields(stdout.lines().next().unwrap());
+        assert_eq!((f[7], f[9], f[10]), ("1", "2", "2"));
+    }
+
+    #[test]
+    fn list_include_agent_reviews_shows_other_kind() {
+        let (_d, db, mut conn) = brain();
+        seed_three_reviewers(&mut conn);
+        drop(conn);
+        let (_, stdout) = list(&db, Filter::default());
+        let rows: Vec<(String, String)> = stdout
+            .lines()
+            .map(|l| (fields(l)[0].to_string(), fields(l)[3].to_string()))
+            .collect();
+        assert_eq!(rows, [("p_desk".to_string(), "desktop".to_string())]);
+        let (_, stdout) = list(&db, agent_filter());
+        let rows: Vec<(&str, &str)> = stdout
+            .lines()
+            .map(|l| (fields(l)[0], fields(l)[3]))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("p_desk", "desktop"),
+                ("p_alice", "other"),
+                ("p_tessera", "other")
+            ]
+        );
+        let scrubbed = stdout.replace("p_alice", "").replace("p_tessera", "");
+        assert!(!scrubbed.contains("alice") && !scrubbed.contains("tessera"));
     }
 }
