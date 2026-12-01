@@ -724,6 +724,20 @@ qwen3 RAW bar — consistent with the instruction prefix being a FOREIGN prompt
 for voyage-code-4 (§4.4 model-path property), unlike the qwen3 family where it
 is native.
 
+**Voyage-code-4 RESOLVED — owner ruling (a), 2026-12-01 (msg
+`1577268136477204552`, thread 1576792477128589464):** `mongodb/voyage-code-4`
+stays uncalibrated — NO floor rows added; its freeze vectors and bench records
+stay committed as empirical evidence only. Voyage hit **0.44** on BOTH schemes
+(**0.00 lift** from the `instr1` text prefix, failing the 0.57 instr1 bar),
+indicating Voyage expects native asymmetric `input_type` (`query`/`document`)
+handling rather than `instr1`'s inline instruction prefix. Shipping a raw-only
+**0.60** row is **rejected per §6/E6** because instr1-stamped deposits would be
+unrecallable under that profile. Option (c) — a provider-native asymmetric
+query/document scheme — stays **deferred to backlog** unless demand arises;
+`local:nomic-embed-code[:instr1]` remains tracked separately pending the
+macbook-01 Ollama run (issue **#415**). PR #417 ships with the passing
+qwen3-embedding-8b pair (0.69 raw / 0.63 instr1) plus the E7 §8 amendment.
+
 Also landed in this PR's commit: the §9 OD-4 guarantee sentence amended per the
 E7 ruling (a) (operator contract — see E7 RESOLVED), which the E6 E7-GATE
 bullet required to land with rows (satisfied: it is model-agnostic and covers
