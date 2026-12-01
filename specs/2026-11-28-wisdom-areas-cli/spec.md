@@ -648,3 +648,8 @@ the in-flight LEDGER carrying them is deleted in the same cleanup commit.
    (exit 3), and text mode now says WHY (T7 review M1: marker line +
    summary suffix). The owner may prefer a refusal (exit 1) instead — a
    one-line change in `areas_check_hub`.
+4. **Symlinked areas-file target — `set` replaces the link.** Write-to-temp
+   + rename does not follow symlinks: a symlinked areas file is REPLACED by
+   a regular file, so a dotfiles-managed areas file must be re-linked after
+   `set`. Owner-confirmable; follow-the-link or refuse-on-symlink are the
+   alternatives.

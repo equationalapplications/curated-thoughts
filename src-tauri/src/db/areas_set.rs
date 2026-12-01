@@ -514,7 +514,9 @@ fn overlap_warnings(
 /// write failure (e.g. unwritable directory) removes the temp sibling and
 /// leaves the OLD file intact; a rename failure also removes the temp
 /// sibling and leaves the old file intact. fs writes go ONLY to the target
-/// file + its temp sibling.
+/// file + its temp sibling. An existing target's permissions are carried
+/// over (best-effort); a symlinked target is REPLACED by a regular file
+/// (rename does not follow links — spec §13 erratum 4).
 fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
@@ -547,6 +549,15 @@ fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     if let Err(e) = staged {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
+    }
+    // T3 cycle-1 fold 3a: the temp sibling is created with default
+    // permissions, so replacing an existing target would silently lose its
+    // mode (e.g. 0600 -> 0644). Copy the target's permissions onto the temp
+    // file before the rename. BEST-EFFORT: a target that does not exist yet,
+    // or any failure reading/applying its permissions, proceeds with the
+    // defaults — a perms problem must never become a set refusal.
+    if let Ok(meta) = std::fs::metadata(path) {
+        let _ = std::fs::set_permissions(&tmp, meta.permissions());
     }
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
@@ -1094,6 +1105,41 @@ mod tests {
         let err = format!("{}", result.unwrap_err());
         assert!(!err.is_empty(), "{err}");
         assert_eq!(std::fs::read(&target).unwrap(), old.as_bytes(), "old bytes must survive");
+    }
+
+    /// T3 cycle-1 fold 3a: an existing target's permission bits survive a
+    /// forced overwrite (the temp sibling is created with default perms and
+    /// would otherwise silently replace e.g. 0600 with 0644 via the rename).
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_preserves_existing_target_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(".ct-areas.yaml");
+        std::fs::write(&target, "old\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        atomic_write(&target, b"new\n").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new\n");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "target mode preserved across replace: {mode:o}");
+    }
+
+    /// T3 cycle-1 fold 3b (spec §13 erratum 4): a SYMLINKED target is
+    /// REPLACED by a regular file (rename over the link; the link is not
+    /// followed) — the link's former destination is left untouched.
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_replaces_symlinked_target_with_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.yaml");
+        std::fs::write(&real, "real\n").unwrap();
+        let link = dir.path().join(".ct-areas.yaml");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        atomic_write(&link, b"new\n").unwrap();
+        let meta = std::fs::symlink_metadata(&link).unwrap();
+        assert!(meta.file_type().is_file(), "link replaced by a regular file");
+        assert_eq!(std::fs::read(&link).unwrap(), b"new\n");
+        assert_eq!(std::fs::read(&real).unwrap(), b"real\n", "old destination untouched");
     }
 
     /// Test 6 (Decision 5): an unregistered hub WITHOUT the path parameter
