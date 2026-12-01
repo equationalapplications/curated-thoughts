@@ -8773,7 +8773,208 @@ mod tests {
             Ok(())
         }
 
+        // ---- label-harvest replay core (spec §5.5) ----
+
+        /// Harvest journal location (spec §5.5). Never `CT_GATE_JOURNAL`.
+        const HARVEST_JOURNAL_ENV: &str = "CT_HARVEST_JOURNAL";
+
+        /// `CT_HARVEST_JOURNAL` (absolute), else
+        /// `<temp>/ct-harvest-journal.jsonl`. Deliberately NOT
+        /// `Journal::from_env()`, which reads the gate journal variable.
+        fn harvest_journal() -> Journal {
+            Journal::new(
+                std::env::var(HARVEST_JOURNAL_ENV)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| std::env::temp_dir().join("ct-harvest-journal.jsonl")),
+            )
+        }
+
+        /// One label's replay result; `result` is the gate vocabulary
+        /// (`hit` / `miss` / `error`).
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct HarvestedLabelResult {
+            fixture: String,
+            label: String,
+            class: String,
+            result: &'static str,
+        }
+
+        /// Keep hits / keep labels, leave-out restatements / leave-out
+        /// labels, and errors (labels whose fixture errored).
+        #[derive(Debug, Clone, Default, PartialEq, Eq)]
+        struct HarvestedTally {
+            keep_hits: usize,
+            keep_labels: usize,
+            leave_hits: usize,
+            leave_labels: usize,
+            errors: usize,
+        }
+
+        impl HarvestedTally {
+            fn add(&mut self, class: &str, result: &str) {
+                let hit = result == UnitOutcome::Hit.as_str();
+                if class == "keep" {
+                    self.keep_labels += 1;
+                    self.keep_hits += usize::from(hit);
+                } else {
+                    self.leave_labels += 1;
+                    self.leave_hits += usize::from(hit);
+                }
+                self.errors += usize::from(result == UnitOutcome::Error.as_str());
+            }
+        }
+
+        /// The replay report: per label, per fixture and in total. It
+        /// carries no rate and gates nothing.
+        #[derive(Debug)]
+        struct HarvestedReport {
+            labels: Vec<HarvestedLabelResult>,
+            per_fixture: Vec<(String, HarvestedTally)>,
+            total: HarvestedTally,
+        }
+
+        /// Replay core: each fixture runs through the existing `run_one` on
+        /// its own fresh in-memory database, seeded at
+        /// `harvested/<name>.md`; each label is scored with `phrases_hit`
+        /// over that fixture's fact bodies. One journal line per label,
+        /// `fixture` = `key` = `<name>#<label id>` (a per-fixture key would
+        /// collapse labels under the last-line-per-key rule). A failure is
+        /// the result `error` for that fixture's labels; the run continues.
+        /// The core only appends; the entry truncates (Task 14).
+        fn replay_harvested_core(
+            fixtures: &[HarvestedFixture],
+            completer: &dyn LlmCompleter,
+            journal: &Journal,
+            watermark_model: &str,
+        ) -> HarvestedReport {
+            let mut report = HarvestedReport {
+                labels: Vec::new(),
+                per_fixture: Vec::new(),
+                total: HarvestedTally::default(),
+            };
+            for hf in fixtures {
+                // Fresh capture per fixture: `raw` stays "" when nothing
+                // was captured (for example on a provider error).
+                let raw = RawCaptureCompleter {
+                    inner: completer,
+                    last_raw: Mutex::new(String::new()),
+                };
+                let fix = Fixture {
+                    name: hf.name.clone(),
+                    path: format!("harvested/{}.md", hf.name),
+                    body: hf.body.clone(),
+                    key_phrases: vec![],
+                };
+                let bodies = open_in_memory()
+                    .map_err(|e| format!("open_in_memory failed for {}: {e:#}", hf.name))
+                    .and_then(|mut conn| {
+                        run_one(&mut conn, &fix, &raw, watermark_model).map(|(_, b)| b)
+                    });
+                if let Err(e) = &bodies {
+                    eprintln!("[leave_out_harvested] fixture {} errored: {e}", hf.name);
+                }
+                let raw_text = raw.last_raw.lock().unwrap().clone();
+                let mut tally = HarvestedTally::default();
+                for label in &hf.labels {
+                    let result = match &bodies {
+                        Ok(b) if phrases_hit(b, &label.key_phrases) => UnitOutcome::Hit,
+                        Ok(_) => UnitOutcome::Miss,
+                        Err(_) => UnitOutcome::Error,
+                    }
+                    .as_str();
+                    let unit = format!("{}#{}", hf.name, label.id);
+                    journal.append(&JournalLine {
+                        ts: chrono::Utc::now().to_rfc3339(),
+                        arm: "b".to_string(),
+                        run: 1,
+                        fixture: unit.clone(),
+                        key: unit,
+                        result: result.to_string(),
+                        raw: raw_text.clone(),
+                    });
+                    tally.add(&label.class, result);
+                    report.total.add(&label.class, result);
+                    report.labels.push(HarvestedLabelResult {
+                        fixture: hf.name.clone(),
+                        label: label.id.clone(),
+                        class: label.class.clone(),
+                        result,
+                    });
+                }
+                report.per_fixture.push((hf.name.clone(), tally));
+            }
+            report
+        }
+
         // ---- label-harvest test helpers (temp corpora only) ----
+
+        /// Deterministic stub: when the user prompt contains a marker it
+        /// emits that marker's fact bodies (`Some`) or fails (`None`);
+        /// otherwise it emits an empty batch. The failure text is not
+        /// retryable, so the retry wrapper surfaces it at once.
+        struct ScriptedFactsCompleter {
+            rules: Vec<(&'static str, Option<Vec<&'static str>>)>,
+        }
+
+        impl LlmCompleter for ScriptedFactsCompleter {
+            fn complete(&self, _system: &str, user: &str) -> Result<String> {
+                for (marker, bodies) in &self.rules {
+                    if !user.contains(marker) {
+                        continue;
+                    }
+                    let Some(bodies) = bodies else {
+                        return Err(anyhow::anyhow!("stub provider failure for {marker}"));
+                    };
+                    let facts: Vec<serde_json::Value> = bodies
+                        .iter()
+                        .map(|b| {
+                            serde_json::json!({
+                                "op": "add",
+                                "target_id": null,
+                                "body": b,
+                                "tags": [],
+                                "confidence": "inferred",
+                                "evidence": ["C1"]
+                            })
+                        })
+                        .collect();
+                    return Ok(serde_json::json!({
+                        "proposals": [{
+                            "target": {"new": {"name": "Harvested Replay", "type": "concept"}},
+                            "reasoning": "unit-test stub",
+                            "facts": facts,
+                            "edges": [],
+                            "tasks": []
+                        }]
+                    })
+                    .to_string());
+                }
+                Ok(serde_json::json!({ "proposals": [] }).to_string())
+            }
+        }
+
+        const HV_DOC_2: &str = "The deploy runs on Friday afternoons.\n\n\
+             The index is rebuilt every night.\n";
+
+        fn hv_labels_2() -> serde_json::Value {
+            serde_json::json!({ "labels": [
+                { "id": "L1", "class": "leave_out", "key_phrases": ["the deploy runs on friday"] },
+                { "id": "L2", "class": "keep", "key_phrases": ["the index is rebuilt every night"] }
+            ]})
+        }
+
+        /// The two-fixture temp corpus used by the replay tests.
+        fn two_fixture_corpus() -> (tempfile::TempDir, Vec<HarvestedFixture>) {
+            let root = tempfile::TempDir::new().unwrap();
+            write_harvested(root.path(), "hv_001", HV_DOC, &hv_labels(), |_| {});
+            write_harvested(root.path(), "hv_002", HV_DOC_2, &hv_labels_2(), |_| {});
+            let fixtures = load_harvested(root.path());
+            (root, fixtures)
+        }
+
+        fn journal_lines_at(path: &Path) -> Vec<JournalLine> {
+            Journal::new(path.to_path_buf()).lines()
+        }
 
         /// Write one `hv_*` fixture into `root`. `meta_edit` may mutate the
         /// `HARVESTED.json` object after the sha256 values are computed.
@@ -8847,6 +9048,148 @@ mod tests {
                 assert!(f.name.starts_with("hv_"), "{}: fixture name", f.name);
                 assert!(!f.labels.is_empty(), "{}: no labels", f.name);
             }
+        }
+
+        /// Spec §8.2 #25: the replay core with a deterministic stub scores
+        /// each label, tallies per fixture and in total, journals one line
+        /// per label into `CT_HARVEST_JOURNAL`, never touches the gate
+        /// journal, and turns a provider failure into `error` without a
+        /// panic. Runs inside `with_scratch_brain` (`run_one` auto-approves,
+        /// which resolves brain paths).
+        #[test]
+        fn leave_out_harvested_replay_core_scores_with_stub() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let gate_journal = tmp.path().join("gate-journal.jsonl");
+            let j1 = tmp.path().join("harvest-1.jsonl");
+            let j2 = tmp.path().join("harvest-2.jsonl");
+            let (_corpus, fixtures) = two_fixture_corpus();
+            let scoring = ScriptedFactsCompleter {
+                rules: vec![
+                    (
+                        "shared target directory",
+                        Some(vec!["The build keeps one shared target directory."]),
+                    ),
+                    (
+                        "deploy runs",
+                        Some(vec!["The deploy runs on Friday afternoons."]),
+                    ),
+                ],
+            };
+            let report = temp_env::with_vars(
+                [
+                    (HARVEST_JOURNAL_ENV, Some(j1.to_str().unwrap())),
+                    (JOURNAL_ENV, Some(gate_journal.to_str().unwrap())),
+                ],
+                || {
+                    with_scratch_brain(|| {
+                        replay_harvested_core(&fixtures, &scoring, &harvest_journal(), "test-model")
+                    })
+                },
+            );
+            let got: Vec<(String, String, &str)> = report
+                .labels
+                .iter()
+                .map(|r| (r.fixture.clone(), r.label.clone(), r.result))
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    ("hv_001".to_string(), "L1".to_string(), "miss"),
+                    ("hv_001".to_string(), "L2".to_string(), "hit"),
+                    ("hv_002".to_string(), "L1".to_string(), "hit"),
+                    ("hv_002".to_string(), "L2".to_string(), "miss"),
+                ]
+            );
+            let one = |keep_hits, leave_hits| HarvestedTally {
+                keep_hits,
+                keep_labels: 1,
+                leave_hits,
+                leave_labels: 1,
+                errors: 0,
+            };
+            assert_eq!(
+                report.per_fixture,
+                [
+                    ("hv_001".to_string(), one(1, 0)),
+                    ("hv_002".to_string(), one(0, 1))
+                ]
+            );
+            assert_eq!(
+                report.total,
+                HarvestedTally {
+                    keep_hits: 1,
+                    keep_labels: 2,
+                    leave_hits: 1,
+                    leave_labels: 2,
+                    errors: 0,
+                }
+            );
+            let lines = journal_lines_at(&j1);
+            let units: Vec<(&str, &str, &str, &str, usize)> = lines
+                .iter()
+                .map(|l| {
+                    (
+                        l.fixture.as_str(),
+                        l.key.as_str(),
+                        l.result.as_str(),
+                        l.arm.as_str(),
+                        l.run,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                units,
+                [
+                    ("hv_001#L1", "hv_001#L1", "miss", "b", 1),
+                    ("hv_001#L2", "hv_001#L2", "hit", "b", 1),
+                    ("hv_002#L1", "hv_002#L1", "hit", "b", 1),
+                    ("hv_002#L2", "hv_002#L2", "miss", "b", 1),
+                ]
+            );
+            assert!(
+                lines.iter().all(|l| l.raw.contains("\"proposals\"")),
+                "raw carries the captured completer output"
+            );
+            assert!(
+                !gate_journal.exists(),
+                "the gate journal must stay untouched"
+            );
+
+            // A failing stub: that fixture's labels are `error`, the run
+            // continues to the next fixture, nothing panics.
+            let failing = ScriptedFactsCompleter {
+                rules: vec![
+                    ("shared target directory", None),
+                    (
+                        "deploy runs",
+                        Some(vec!["The deploy runs on Friday afternoons."]),
+                    ),
+                ],
+            };
+            let report = temp_env::with_vars(
+                [
+                    (HARVEST_JOURNAL_ENV, Some(j2.to_str().unwrap())),
+                    (JOURNAL_ENV, Some(gate_journal.to_str().unwrap())),
+                ],
+                || {
+                    with_scratch_brain(|| {
+                        replay_harvested_core(&fixtures, &failing, &harvest_journal(), "test-model")
+                    })
+                },
+            );
+            let results: Vec<&str> = report.labels.iter().map(|r| r.result).collect();
+            assert_eq!(results, ["error", "error", "hit", "miss"]);
+            assert_eq!(report.total.errors, 2);
+            assert_eq!(report.per_fixture[0].1.errors, 2);
+            assert_eq!(report.per_fixture[1].1.errors, 0);
+            let lines = journal_lines_at(&j2);
+            assert_eq!(lines.len(), 4, "one journal line per label");
+            assert_eq!(lines[0].result, "error");
+            assert_eq!(lines[0].raw, "", "nothing captured on an error");
+            assert!(
+                !gate_journal.exists(),
+                "the gate journal must stay untouched"
+            );
         }
 
         /// Spec §8.2 #24: home paths and an email address, each in `doc.md`
