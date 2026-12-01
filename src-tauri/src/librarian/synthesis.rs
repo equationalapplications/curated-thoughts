@@ -8699,6 +8699,12 @@ mod tests {
                 );
                 let normed: Vec<String> = label.key_phrases.iter().map(|p| normalize(p)).collect();
                 for (i, a) in normed.iter().enumerate() {
+                    // Run 3 R2: "" is a substring of every body, so an empty
+                    // phrase would pass rule 3 and always hit.
+                    assert!(
+                        !a.is_empty(),
+                        "harvested fixture {name} label {id}: empty or whitespace-only key phrase"
+                    );
                     assert!(
                         !normed[i + 1..].contains(a),
                         "harvested fixture {name} label {id}: duplicate key phrase {a:?} after normalization"
@@ -9567,6 +9573,24 @@ mod tests {
             write_harvested(root.path(), "hv_001", &doc, &hv_labels(), |_| {});
             let msg = harvested_load_panic(root.path()).expect("the loader must run the lint");
             assert!(msg.contains("hv_001") && msg.contains("email"), "{msg:?}");
+        }
+
+        /// Run 3 R2 (review S2): an empty or whitespace-only key phrase
+        /// normalizes to "", which is a substring of every body and makes
+        /// `phrases_hit` always hit; the loader refuses it, naming the
+        /// fixture and the label.
+        #[test]
+        fn leave_out_harvested_loader_rejects_empty_phrase() {
+            let root = tempfile::TempDir::new().unwrap();
+            let labels = serde_json::json!({ "labels": [
+                { "id": "L1", "class": "leave_out", "key_phrases": ["the cache was warm"] },
+                { "id": "L2", "class": "leave_out", "key_phrases": [" \n\t "] }
+            ]});
+            write_harvested(root.path(), "hv_001", HV_DOC, &labels, |_| {});
+            let msg = harvested_load_panic(root.path()).expect("an empty phrase must be refused");
+            for needle in ["hv_001", "L2", "empty"] {
+                assert!(msg.contains(needle), "{msg:?} must name {needle:?}");
+            }
         }
 
         /// Spec §8.2 #23: one temp corpus per case; each panic names the
