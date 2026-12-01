@@ -1,6 +1,8 @@
 //! `ct wisdom areas check` — findings (a) + (b): the capped, gitignore-aware
-//! walk (spec §5.1a–5.1b, lane 4 task 5). Finding (c), report structs and
-//! exit-code mapping are task 6 — nothing here reads the database.
+//! walk (spec §5.1a–5.1b, lane 4 task 5) and finding (c): the stored-area
+//! exact compare over the hub's merge group (spec §5.1c, lane 4 task 6),
+//! plus the `Serialize` report structs (§5.3) and the exit-code mapping
+//! (clean/findings/refusal → 0/3/1).
 //!
 //! The walk roots at `canonicalize_lenient(checkout_root)` (the same form
 //! `match_area` strips at match time, `hub_resolver.rs`), so a symlinked
@@ -20,12 +22,18 @@
 //! not un-cover: a file matched by two areas is covered (first-match-wins
 //! assigns it).
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
+use rusqlite::Connection;
+use serde::Serialize;
 
 use crate::config::canonicalize_lenient;
-use crate::config::hub_resolver::{checkout_root, load_areas_file};
+use crate::config::hub_resolver::{
+    checkout_root, configured_survivors, detect_collision, live_survivor, load_areas_file,
+};
+use crate::config::WisdomConfig;
+use crate::db::entities::{cluster_ids, in_placeholders};
 
 /// Directories ALWAYS excluded from the walk, whether or not gitignored
 /// (spec §5.1a). Matched as a path component at any depth (nested `.git/`
@@ -41,7 +49,7 @@ const HARD_SKIP_DIRS: [&str; 4] = [".git", ".cargo-shared-target", "node_modules
 pub const DEFAULT_WALK_CAP: usize = 50_000;
 
 /// One dead pattern (finding (b)), reported per area name with its pattern.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DeadPattern {
     /// The area name exactly as spelled in the file.
     pub area: String,
@@ -196,6 +204,237 @@ pub fn areas_check_walk_capped(
         uncovered_files,
         dead_patterns,
         truncated,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Task 6 — finding (c), report structs (§5.3), exit-code mapping (§5.3/§6)
+// ---------------------------------------------------------------------------
+
+/// One stored-area finding (c) (§5.1c): a stored `llm_wiki_entries.area`
+/// value across the hub's merge group that is NOT byte-equal to any area
+/// defined by the hub's areas file. `fact_rows` counts ALL rows with that
+/// stored value, INCLUDING soft-deleted ones (`deleted_at` is not filtered —
+/// the remedy `areas rename` rewrites all rows, so count and remedy agree).
+/// `case_only` is true when a defined area differs from the stored value by
+/// ASCII case only (`Deploy` stored vs `deploy` defined) — the §6.6 compare
+/// is EXACT, so such a value never delivers in SCOPED mode and rename cannot
+/// reach it; the label makes the remedy obvious.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnknownStoredArea {
+    /// The stored area value, byte-exact as stored.
+    pub area: String,
+    /// Rows carrying the value across the merge group (soft-deleted included).
+    pub fact_rows: i64,
+    /// A defined area matches ignoring ASCII case (case-only mismatch).
+    pub case_only: bool,
+}
+
+/// The full check report for one hub (§5.3 JSON shape — `hub`, `file`,
+/// `clean`, `uncovered_files`, `dead_patterns`, `unknown_stored_areas`).
+/// `uncovered_files`/`dead_patterns` keep the task-5 walk shapes; the walk's
+/// `truncated` marker is deliberately not part of the §5.3 shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AreasCheckReport {
+    /// The hub id exactly as configured (and passed via `--hub`).
+    pub hub: String,
+    /// The hub's areas-file path, absolute as configured.
+    pub file: String,
+    /// True when NO finding of class (a), (b) or (c) exists.
+    pub clean: bool,
+    /// (a) Files matching no area pattern, relative to the checkout root.
+    pub uncovered_files: Vec<String>,
+    /// (b) Patterns matching nothing in the walked file set.
+    pub dead_patterns: Vec<DeadPattern>,
+    /// (c) Stored areas not byte-equal to any defined area, with row counts.
+    pub unknown_stored_areas: Vec<UnknownStoredArea>,
+}
+
+/// The refusal/error object printed by the caller in JSON mode (§5.3): every
+/// refusal and self-detected runtime failure becomes `Ok(1)` with one of
+/// these on stdout — never an `Err` to the dispatcher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AreasCheckError {
+    pub error: String,
+}
+
+/// Build the JSON refusal object for one refusal/error message (§5.3).
+pub fn areas_check_error_object(message: &str) -> AreasCheckError {
+    AreasCheckError {
+        error: message.to_string(),
+    }
+}
+
+/// The three check outcomes (§5.3): refusal, findings, clean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AreasCheckOutcome {
+    Clean,
+    Findings,
+    Refusal,
+}
+
+impl AreasCheckOutcome {
+    /// Classify an `Ok` report: findings of any class mean NOT clean.
+    pub fn from_report(report: &AreasCheckReport) -> Self {
+        if report.clean {
+            AreasCheckOutcome::Clean
+        } else {
+            AreasCheckOutcome::Findings
+        }
+    }
+
+    /// Every refusal and self-detected failure (unconfigured + surfaced drop
+    /// diagnostic, unknown hub, unloadable file, schema too old, collision,
+    /// dead hub, missing `brain.db`, config load failure) maps here; the
+    /// task-7 caller catches it and returns `Ok(1)` with the JSON error
+    /// object — never an `Err` to the dispatcher (§5.3).
+    pub fn from_refusal() -> Self {
+        AreasCheckOutcome::Refusal
+    }
+}
+
+/// The exit-code mapping (§5.3): clean → 0, findings → 3, refusal → 1.
+/// 3 avoids the house meanings of 1 (error) and 2 (no results) so a crash
+/// can never masquerade as drift.
+pub fn areas_check_exit_code(outcome: AreasCheckOutcome) -> i32 {
+    match outcome {
+        AreasCheckOutcome::Clean => 0,
+        AreasCheckOutcome::Findings => 3,
+        AreasCheckOutcome::Refusal => 1,
+    }
+}
+
+/// The upgrade hint carried by the pre-V30 refusal (§6.4): `check` never
+/// migrates; the brain is upgraded by a normal `ct`/desktop open.
+const UPGRADE_HINT: &str =
+    "run `ct` (or the desktop app) once to migrate the brain — areas check never migrates";
+
+/// Refuse on a pre-V30 brain (§6.4): without the `area` column finding (c)
+/// cannot run. A plain PRAGMA probe — no migration, no write; the task-7
+/// caller opens the database READ-ONLY so this path cannot migrate either.
+pub fn require_area_column(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(llm_wiki_entries)")?;
+    let columns: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !columns.iter().any(|c| c == "area") {
+        bail!(
+            "check refused: brain schema is too old (pre-V30): \
+             `llm_wiki_entries.area` is missing — {UPGRADE_HINT}"
+        );
+    }
+    Ok(())
+}
+
+/// The stored-area counts for one hub survivor's merge group (§5.1c):
+/// `SELECT area, COUNT(*) FROM llm_wiki_entries WHERE entity_id IN (<group>)
+/// AND area IS NOT NULL GROUP BY area` — the `areas_rename.rs` merge-group
+/// precedent (`in_placeholders` + `params_from_iter` over `cluster_ids`).
+/// NO `deleted_at` filter: counts include soft-deleted rows.
+fn stored_area_counts(conn: &Connection, hub_survivor: &str) -> Result<Vec<(String, i64)>> {
+    let group = cluster_ids(conn, hub_survivor)?;
+    let placeholders = in_placeholders(&group);
+    let sql = format!(
+        "SELECT area, COUNT(*) FROM llm_wiki_entries
+          WHERE entity_id IN ({placeholders}) AND area IS NOT NULL
+          GROUP BY area"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let params: Vec<&str> = group.iter().map(String::as_str).collect();
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(params), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// The EXACT byte-equal compare (§5.1c / §6.6): a stored value is unknown
+/// unless a defined area equals it BYTE-FOR-BYTE (plain `TEXT`
+/// BINARY-collation precedents: SCOPED `e.area = :band`, rename
+/// `WHERE area = ?1`). A case-only mismatch IS a finding, labeled as such.
+pub fn compare_stored_areas(
+    defined_areas: &[String],
+    stored: &[(String, i64)],
+) -> Vec<UnknownStoredArea> {
+    stored
+        .iter()
+        .filter(|(stored_area, _)| !defined_areas.iter().any(|d| d == stored_area))
+        .map(|(stored_area, fact_rows)| UnknownStoredArea {
+            area: stored_area.clone(),
+            fact_rows: *fact_rows,
+            case_only: defined_areas
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(stored_area)),
+        })
+        .collect()
+}
+
+/// Run the full check for one hub: the refusal ladder (§6 — schema too old,
+/// unconfigured key, collision, dead/unresolvable hub, unloadable file,
+/// each `bail!`-ing a message the task-7 caller catches into `Ok(1)` with a
+/// JSON error object), then the walk (findings a+b) and the stored-area
+/// compare (finding c). Read-only everywhere.
+pub fn areas_check_hub(
+    conn: &Connection,
+    cfg: &WisdomConfig,
+    hub_id: &str,
+) -> Result<AreasCheckReport> {
+    // §6.4 first: nothing downstream can run without the `area` column, and
+    // probing FIRST keeps the pre-V30 refusal deterministic (no fact reads).
+    require_area_column(conn)?;
+
+    // Selector is the CONFIGURED KEY, named directly — the rename precedent
+    // (no path resolution, no fuzzy lookup); the error lists ALL keys.
+    let Some((_, areas_path)) = cfg.areas_paths.iter().find(|(id, _)| id == hub_id) else {
+        let keys = if cfg.areas_paths.is_empty() {
+            "(none configured)".to_string()
+        } else {
+            cfg.areas_paths
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        bail!(
+            "check refused: hub `{hub_id}` is not a configured wisdom.areas_paths key; \
+             configured keys: {keys}"
+        );
+    };
+
+    // §3.3 / §6.5: a same-survivor collision fails the whole block closed.
+    let survivors = configured_survivors(conn, cfg);
+    if let Some(reason) = detect_collision(&survivors) {
+        bail!("check refused: configured hubs collide: {reason}");
+    }
+
+    // §6.6: dead/unresolvable hub refuses (the ONE chain walk + liveness rule).
+    let hub_survivor = live_survivor(conn, hub_id)
+        .map_err(|reason| anyhow!("check refused: hub {hub_id} unresolvable: {reason}"))?;
+
+    // §5.4 loud-failure rule: an unloadable areas file REFUSES — never a
+    // false clean.
+    let file = load_areas_file(areas_path)
+        .with_context(|| format!("check refused: areas file for hub {hub_id} unusable"))?;
+
+    // Findings (a) + (b): the task-5 capped walk.
+    let walk = areas_check_walk(areas_path)?;
+
+    // Finding (c): exact compare of stored vs defined across the merge group.
+    let defined_areas: Vec<String> = file.areas.iter().map(|(name, _)| name.clone()).collect();
+    let stored = stored_area_counts(conn, &hub_survivor)?;
+    let unknown_stored_areas = compare_stored_areas(&defined_areas, &stored);
+
+    let clean = walk.uncovered_files.is_empty()
+        && walk.dead_patterns.is_empty()
+        && unknown_stored_areas.is_empty();
+    Ok(AreasCheckReport {
+        hub: hub_id.to_string(),
+        file: areas_path.to_string_lossy().to_string(),
+        clean,
+        uncovered_files: walk.uncovered_files,
+        dead_patterns: walk.dead_patterns,
+        unknown_stored_areas,
     })
 }
 
@@ -472,5 +711,274 @@ mod tests {
         let f = areas_check_walk(&path).unwrap();
         assert!(f.uncovered_files.is_empty(), "{:?}", f.uncovered_files);
         assert!(f.dead_patterns.is_empty(), "{:?}", f.dead_patterns);
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 6 — finding (c), report structs, exit-code mapping (§5.1c, §5.3–5.4)
+    // -----------------------------------------------------------------------
+
+    use crate::db::connection::open_in_memory;
+    use rusqlite::OpenFlags;
+
+    /// Scratch db fixture (issue-#178 tripwire: NEVER the live brain, never
+    /// `~/.brain` — in-memory + tempdir only), mirroring the `areas_rename.rs`
+    /// / `areas_set.rs` test patterns.
+    fn seed_entity(conn: &Connection, id: &str) {
+        conn.execute(
+            "INSERT INTO curated_entities (id, name, entity_type, summary, created_at, updated_at)
+             VALUES (?1, ?1, 'concept', 'summary', 100, 100)",
+            [id],
+        )
+        .unwrap();
+    }
+
+    fn seed_fact(
+        conn: &Connection,
+        id: &str,
+        entity_id: &str,
+        area: Option<&str>,
+        deleted_at: Option<i64>,
+    ) {
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (
+                id, entity_id, title, body, tags, confidence, source_type,
+                source_hash, source_ref, created_at, updated_at, last_accessed_at,
+                access_count, deleted_at, embedding_blob, embedding, area
+             ) VALUES (?1, ?2, ?1, ?1, '[]', 'inferred', 'librarian_inferred',
+                       NULL, NULL, 100, 100, NULL, 0, ?3, NULL, NULL, ?4)",
+            rusqlite::params![id, entity_id, deleted_at, area],
+        )
+        .unwrap();
+    }
+
+    fn merge(conn: &Connection, loser: &str, survivor: &str) {
+        conn.execute(
+            "INSERT INTO entity_redirects (entity_id, merged_into, created_at)
+             VALUES (?1, ?2, 1)",
+            rusqlite::params![loser, survivor],
+        )
+        .unwrap();
+    }
+
+    /// WisdomConfig pointing `ent-hub` at a real areas file under `dir`.
+    fn cfg_with_hub(dir: &std::path::Path, areas_yaml: &str) -> (WisdomConfig, std::path::PathBuf) {
+        let checkout = dir.join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let path = checkout.join(".ct-areas.yaml");
+        std::fs::write(&path, areas_yaml).unwrap();
+        let cfg = WisdomConfig {
+            areas_paths: vec![("ent-hub".to_string(), path.clone())],
+            org_entity_id: None,
+        };
+        (cfg, path)
+    }
+
+    const T6_YAML: &str = "areas:\n  deploy:\n    - \"src/**\"\n  docs:\n    - \"docs/**\"\n";
+
+    /// Brief test 1: a stored unknown area is reported with its row count.
+    #[test]
+    fn stored_unknown_area_counted_with_row_count() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, _) = cfg_with_hub(dir.path(), T6_YAML);
+        seed_entity(&conn, "ent-hub");
+        seed_entity(&conn, "ent-loser");
+        merge(&conn, "ent-loser", "ent-hub");
+        seed_fact(&conn, "f1", "ent-hub", Some("ghost"), None);
+        seed_fact(&conn, "f2", "ent-hub", Some("ghost"), None);
+        seed_fact(&conn, "f3", "ent-hub", Some("ghost"), None);
+        // A loser-keyed row inside the merge group counts too (the rename
+        // merge-group expansion precedent).
+        seed_fact(&conn, "f4", "ent-loser", Some("ghost"), None);
+        seed_fact(&conn, "f5", "ent-hub", Some("deploy"), None);
+        // An unrelated group's stale value is NOT this hub's finding.
+        seed_entity(&conn, "ent-other");
+        seed_fact(&conn, "f6", "ent-other", Some("ghost"), None);
+
+        let report = areas_check_hub(&conn, &cfg, "ent-hub").unwrap();
+        assert_eq!(
+            report.unknown_stored_areas,
+            vec![UnknownStoredArea {
+                area: "ghost".to_string(),
+                fact_rows: 4,
+                case_only: false,
+            }]
+        );
+        assert!(!report.clean);
+    }
+
+    /// Brief test 2 (§5.1c): `Deploy` stored vs `deploy` defined IS a
+    /// finding — the compare is EXACT byte-equal — labeled case-only.
+    #[test]
+    fn case_only_mismatch_is_a_finding_labeled_case_only() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, _) = cfg_with_hub(dir.path(), T6_YAML);
+        seed_entity(&conn, "ent-hub");
+        seed_fact(&conn, "f1", "ent-hub", Some("Deploy"), None);
+
+        let report = areas_check_hub(&conn, &cfg, "ent-hub").unwrap();
+        assert_eq!(report.unknown_stored_areas.len(), 1);
+        let u = &report.unknown_stored_areas[0];
+        assert_eq!(u.area, "Deploy");
+        assert_eq!(u.fact_rows, 1);
+        assert!(u.case_only, "case-only mismatch must carry the label");
+        assert!(!report.clean);
+    }
+
+    /// Brief test 3 (§5.1c): soft-deleted rows are counted — NO
+    /// `deleted_at` filter (the remedy `areas rename` rewrites all rows).
+    #[test]
+    fn soft_deleted_rows_are_counted() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, _) = cfg_with_hub(dir.path(), T6_YAML);
+        seed_entity(&conn, "ent-hub");
+        seed_fact(&conn, "f-live", "ent-hub", Some("ghost"), None);
+        seed_fact(&conn, "f-dead", "ent-hub", Some("ghost"), Some(200));
+
+        let report = areas_check_hub(&conn, &cfg, "ent-hub").unwrap();
+        assert_eq!(report.unknown_stored_areas.len(), 1);
+        assert_eq!(report.unknown_stored_areas[0].fact_rows, 2);
+    }
+
+    /// Brief test 4: a clean hub produces `clean: true` and maps to exit 0.
+    #[test]
+    fn clean_hub_clean_true_and_maps_to_zero() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, path) = cfg_with_hub(dir.path(), T6_YAML);
+        std::fs::create_dir_all(path.parent().unwrap().join("src")).unwrap();
+        seed_entity(&conn, "ent-hub");
+        seed_fact(&conn, "f1", "ent-hub", Some("deploy"), None);
+
+        let report = areas_check_hub(&conn, &cfg, "ent-hub").unwrap();
+        assert!(report.clean, "{report:?}");
+        assert!(report.uncovered_files.is_empty());
+        assert!(report.dead_patterns.is_empty());
+        assert!(report.unknown_stored_areas.is_empty());
+        assert_eq!(
+            areas_check_exit_code(AreasCheckOutcome::from_report(&report)),
+            0
+        );
+    }
+
+    /// Brief test 5 (§5.4): an unloadable areas file REFUSES (exit 1) —
+    /// never a false clean.
+    #[test]
+    fn unloadable_areas_file_refuses_never_clean() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, path) = cfg_with_hub(dir.path(), T6_YAML);
+        seed_entity(&conn, "ent-hub");
+        seed_fact(&conn, "f1", "ent-hub", Some("deploy"), None);
+        // Sabotage the file: malformed YAML (tab-indent breaks the parser).
+        std::fs::write(&path, "areas:\n\tdeploy: [\n").unwrap();
+
+        let err = format!("{}", areas_check_hub(&conn, &cfg, "ent-hub").unwrap_err());
+        assert!(err.contains("refused"), "{err}");
+        assert!(err.contains("unusable"), "{err}");
+        assert_eq!(areas_check_exit_code(AreasCheckOutcome::from_refusal()), 1);
+    }
+
+    /// Brief test 6 (§6.4): a pre-V30 db refuses with the upgrade hint and
+    /// the db file's bytes are untouched (read-only open, never migrates).
+    #[test]
+    fn pre_v30_db_refuses_with_upgrade_hint_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("brain.db");
+        // A minimal PRE-V30 schema: `llm_wiki_entries` WITHOUT the `area`
+        // column. Built by hand on a raw connection (no migrations run).
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE llm_wiki_entries (
+                     id TEXT PRIMARY KEY, entity_id TEXT, deleted_at INTEGER);
+                 CREATE TABLE curated_entities (
+                     id TEXT PRIMARY KEY, name TEXT, entity_type TEXT,
+                     summary TEXT, deleted_at INTEGER, created_at INTEGER,
+                     updated_at INTEGER);
+                 CREATE TABLE entity_redirects (
+                     entity_id TEXT, merged_into TEXT, created_at INTEGER);",
+            )
+            .unwrap();
+        }
+        let before = std::fs::read(&db_path).unwrap();
+
+        let ro = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let (cfg, _) = cfg_with_hub(dir.path(), T6_YAML);
+        let err = format!("{}", areas_check_hub(&ro, &cfg, "ent-hub").unwrap_err());
+        assert!(err.contains("refused"), "{err}");
+        assert!(err.contains("too old"), "{err}");
+        assert!(
+            err.contains("never migrates"),
+            "must carry the upgrade hint: {err}"
+        );
+
+        let after = std::fs::read(&db_path).unwrap();
+        assert_eq!(before, after, "pre-V30 db file bytes untouched");
+    }
+
+    /// Brief test 7 (§5.3): the refusal JSON error object shape — an object
+    /// carrying `error`.
+    #[test]
+    fn refusal_json_error_object_has_error_key() {
+        let obj = areas_check_error_object("check refused: hub `x` unresolvable");
+        let v = serde_json::to_value(&obj).unwrap();
+        assert!(v.get("error").is_some(), "{v}");
+        assert_eq!(v["error"], "check refused: hub `x` unresolvable");
+        // And the report object serializes with the §5.3 keys.
+        let report = AreasCheckReport {
+            hub: "ent-hub".to_string(),
+            file: "/tmp/.ct-areas.yaml".to_string(),
+            clean: true,
+            uncovered_files: vec![],
+            dead_patterns: vec![],
+            unknown_stored_areas: vec![],
+        };
+        let rv = serde_json::to_value(&report).unwrap();
+        for key in [
+            "hub",
+            "file",
+            "clean",
+            "uncovered_files",
+            "dead_patterns",
+            "unknown_stored_areas",
+        ] {
+            assert!(rv.get(key).is_some(), "missing {key} in {rv}");
+        }
+    }
+
+    /// Brief test 8: the exit mapping function — clean/findings/refusal →
+    /// 0/3/1.
+    #[test]
+    fn exit_mapping_clean_findings_refusal() {
+        assert_eq!(areas_check_exit_code(AreasCheckOutcome::Clean), 0);
+        assert_eq!(areas_check_exit_code(AreasCheckOutcome::Findings), 3);
+        assert_eq!(areas_check_exit_code(AreasCheckOutcome::Refusal), 1);
+    }
+
+    /// Brief test 9: the case-only label is NOT applied to a genuinely
+    /// different name (`Staging` stored vs `deploy`/`docs` defined).
+    #[test]
+    fn case_only_label_not_applied_to_genuinely_different_name() {
+        let defined = vec!["deploy".to_string(), "docs".to_string()];
+        let out = compare_stored_areas(
+            &defined,
+            &[("Staging".to_string(), 4), ("Deploy".to_string(), 2)],
+        );
+        assert_eq!(
+            out.len(),
+            2,
+            "both stored values are unknown (exact compare)"
+        );
+        let staging = out.iter().find(|u| u.area == "Staging").unwrap();
+        assert_eq!(staging.fact_rows, 4);
+        assert!(
+            !staging.case_only,
+            "a genuinely different name is not case-only"
+        );
+        let deploy = out.iter().find(|u| u.area == "Deploy").unwrap();
+        assert!(deploy.case_only);
     }
 }
