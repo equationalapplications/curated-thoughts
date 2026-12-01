@@ -311,8 +311,9 @@ mod tests {
     }
 
     /// T5 review m2 fold: a NON-dot areas-file name keeps the explicit
-    /// areas-file skip covered (the dot-file filter no longer pre-prunes
-    /// it, so this test actually exercises that skip path).
+    /// areas-file skip covered — no dot-file filter involved (the T5 delta
+    /// M1 revert removed it entirely), so this exercises the explicit skip
+    /// path for a name the filter-class reasoning would never touch.
     #[test]
     fn non_dot_areas_file_explicitly_skipped() {
         let dir = tempfile::tempdir().unwrap();
@@ -351,6 +352,48 @@ mod tests {
             f.uncovered_files.is_empty(),
             "dot-dir file must be covered: {:?}",
             f.uncovered_files
+        );
+    }
+
+    /// T5 delta m1 fold: the symlink exclusion is PINNED, not just
+    /// commented — with `follow_links(false)` a symlink's file_type is
+    /// neither dir nor file, so symlinked files are never enumerated.
+    /// Consequences (both asserted): a symlink is never reported uncovered,
+    /// and a pattern matching ONLY a symlink is reported dead even though
+    /// `match_area` would route that path — a KNOWN walk/matcher exclusion
+    /// (open question logged in LEDGER.md alongside the dot-file one).
+    #[test]
+    fn symlinked_files_not_enumerated() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Case 1: the symlink is NOT an uncovered finding.
+        let path = fixture(dir.path(), YAML_SRC_ONLY, &["src/a.rs"], None);
+        std::os::unix::fs::symlink(
+            "src/a.rs",
+            path.parent().unwrap().join("lnk.txt"),
+        )
+        .unwrap();
+        let f = areas_check_walk(&path).unwrap();
+        assert!(f.uncovered_files.is_empty(), "{:?}", f.uncovered_files);
+
+        // Case 2: a pattern matching ONLY the symlink is dead.
+        let dir2 = tempfile::tempdir().unwrap();
+        let path2 = fixture(
+            dir2.path(),
+            "areas:\n  l:\n    - \"lnk.txt\"\n",
+            &["src/a.rs"],
+            None,
+        );
+        std::os::unix::fs::symlink(
+            "src/a.rs",
+            path2.parent().unwrap().join("lnk.txt"),
+        )
+        .unwrap();
+        let f2 = areas_check_walk(&path2).unwrap();
+        assert!(
+            !f2.dead_patterns.is_empty(),
+            "symlink-only pattern reports dead (documented exclusion): {:?}",
+            f2.dead_patterns
         );
     }
 
