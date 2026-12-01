@@ -969,10 +969,15 @@ pub struct Pack {
     pub items: Vec<HarvestedItem>,
     pub reconciliation: Reconciliation,
     pub promotable: bool,
-    /// `unreconciled_commit_rejects` | `no_live_trigger` | `no_fact_items` |
-    /// `no_trigger_evidence`.
+    /// `agent_tier_review` (run 4 R16) | `unreconciled_commit_rejects` |
+    /// `no_live_trigger` | `no_fact_items` | `no_trigger_evidence`.
     pub not_promotable_reason: Option<String>,
 }
+
+/// `not_promotable_reason` for a pack from an agent-tier review (run 4
+/// R16; spec §4.1 "must not be promoted"). Checked before the four §4.3
+/// conditions.
+pub const AGENT_TIER_REVIEW: &str = "agent_tier_review";
 
 pub const PACK_VERSION: u32 = 1;
 
@@ -1024,7 +1029,14 @@ pub fn build_pack_with(
     classify_items(conn, &mut items, wiki)?;
     let reconciliation = reconcile(conn, row, &items)?;
     apply_reconciliation(&mut items, &reconciliation);
-    let reason = not_promotable_reason(&reconciliation, &sources, &items);
+    // Run 4 R16 (spec §4.1): a fixture built from an agent-tier review must
+    // never be promoted. The scope never exports a NULL reviewer, so any
+    // reviewer other than the desktop desk is agent tier. Checked first.
+    let reason = if row.reviewed_by.as_deref() != Some(DESKTOP_REVIEWER) {
+        Some(AGENT_TIER_REVIEW)
+    } else {
+        not_promotable_reason(&reconciliation, &sources, &items)
+    };
     Ok(Pack {
         pack_version: PACK_VERSION,
         proposal_id: row.id.clone(),
@@ -3938,5 +3950,39 @@ mod tests {
             "src-tauri/src/proposals_api.rs no longer holds `{line}`; update \
              harvest::DESKTOP_REVIEWER and the default scope with it"
         );
+    }
+
+    // ---- Run 4 R16: agent-tier reviews are never promotable ----
+
+    /// R16 (spec §4.1): a fixture built from an agent-tier review must not
+    /// be promoted. With `--include-agent-reviews` the pack is exported for
+    /// inspection, but `promotable` is false with `agent_tier_review`, and
+    /// `--list` prints `n`. The desktop sibling stays promotable.
+    #[test]
+    fn agent_tier_review_pack_is_not_promotable() {
+        let (_d, db, mut conn) = brain();
+        // Pin each resolution right after its own resolve (the pin targets
+        // the latest event).
+        seed_rejected(&mut conn, "p_desk_r16", Some(DESKTOP_REVIEWER));
+        pin_resolution(&conn, "p_desk_r16", T);
+        seed_rejected(&mut conn, "p_agent_r16", Some("alice"));
+        pin_resolution(&conn, "p_agent_r16", T + 10);
+        let desk = build_pack(&conn, &row_of(&conn, "p_desk_r16")).unwrap();
+        assert!(desk.promotable, "{:?}", desk.not_promotable_reason);
+        let agent = build_pack(&conn, &row_of(&conn, "p_agent_r16")).unwrap();
+        assert!(!agent.promotable);
+        assert_eq!(
+            agent.not_promotable_reason.as_deref(),
+            Some("agent_tier_review")
+        );
+        drop(conn);
+        let (code, stdout) = list(&db, agent_filter());
+        assert_eq!(code, 0);
+        let lines: Vec<Vec<&str>> = stdout.lines().map(fields).collect();
+        assert_eq!(lines.len(), 2, "{stdout}");
+        let by_id = |id: &str| lines.iter().find(|l| l[0] == id).unwrap().clone();
+        assert_eq!(by_id("p_desk_r16")[12], "y", "{stdout}");
+        assert_eq!(by_id("p_agent_r16")[3], "other", "{stdout}");
+        assert_eq!(by_id("p_agent_r16")[12], "n", "{stdout}");
     }
 }
