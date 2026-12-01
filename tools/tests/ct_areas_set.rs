@@ -876,3 +876,92 @@ fn relative_file_path_refuses() {
         );
     });
 }
+
+// ---- T3 cycle-1 fold 2: registered hub + `--file` reaches the engine ----
+
+/// `--hub <REGISTERED hub> --file <other path>` is the RE-POINT problem and
+/// must surface the engine's re-point refusal — NOT the shell's
+/// "parent directory … does not exist" pre-check (which only applies to
+/// paths the engine would actually write).
+#[test]
+fn reprefuse_registered_hub_with_file_refuses_repoint() {
+    with_seeded_brain(|| {
+        let (guard, areas_path) = fixture_config_with_hub();
+        let elsewhere = guard.path().join("nonexistent-dir/x.yaml");
+        let before = std::fs::read(
+            PathBuf::from(std::env::var("CURATED_BRAIN_DIR").unwrap()).join("config.json"),
+        )
+        .unwrap();
+        let out = run_ct_stdin(
+            &[
+                "wisdom",
+                "areas",
+                "set",
+                "--hub",
+                "ent-hub",
+                "--stdin",
+                "--yes",
+                "--file",
+                elsewhere.to_str().unwrap(),
+            ],
+            VALID_YAML,
+        );
+        assert_eq!(out.status.code(), Some(1), "stderr={}", stderr(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains("refusing to re-point"),
+            "names the RE-POINT problem: {err}"
+        );
+        assert!(
+            !err.contains("parent directory"),
+            "must not surface the parent-dir pre-check: {err}"
+        );
+        assert!(!areas_path.exists() && !elsewhere.exists(), "nothing written");
+        assert_eq!(
+            std::fs::read(
+                PathBuf::from(std::env::var("CURATED_BRAIN_DIR").unwrap()).join("config.json")
+            )
+            .unwrap(),
+            before,
+            "config untouched"
+        );
+    });
+}
+
+/// A configured key + `--file` at the SAME path is not a re-point and not a
+/// registration: the areas file is written and `config.json` is
+/// byte-unchanged (the "no config write" case).
+#[test]
+fn registered_hub_file_same_path_writes_no_config() {
+    with_seeded_brain(|| {
+        let (_guard, areas_path) = fixture_config_with_hub();
+        let config_path =
+            PathBuf::from(std::env::var("CURATED_BRAIN_DIR").unwrap()).join("config.json");
+        let before = std::fs::read(&config_path).unwrap();
+        let out = run_ct_stdin(
+            &[
+                "wisdom",
+                "areas",
+                "set",
+                "--hub",
+                "ent-hub",
+                "--stdin",
+                "--yes",
+                "--file",
+                areas_path.to_str().unwrap(),
+            ],
+            VALID_YAML,
+        );
+        assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        assert_eq!(
+            std::fs::read(&areas_path).unwrap(),
+            VALID_YAML.as_bytes(),
+            "areas file written verbatim"
+        );
+        assert_eq!(
+            std::fs::read(&config_path).unwrap(),
+            before,
+            "config.json byte-unchanged (no registration write)"
+        );
+    });
+}

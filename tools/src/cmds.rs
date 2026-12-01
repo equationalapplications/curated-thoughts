@@ -2791,30 +2791,33 @@ pub fn wisdom_areas_set_cmd(cli: AreasSetCli<'_>) -> Result<i32> {
     // directory is missing, NAMING the directory — the engine's atomic-write
     // io error does not carry the path, so the shell surfaces it here before
     // the engine runs (same refusal semantics, better text).
-    if let Some(file_path) = file {
-        let p = std::path::Path::new(file_path);
-        if p.is_absolute() {
-            if let Some(parent) = p.parent() {
-                if !parent.exists() {
-                    anyhow::bail!(
-                        "set refused: parent directory {} does not exist",
-                        parent.display()
-                    );
-                }
-            }
-        }
-    } else if let Some((_, configured)) = cfg
+    // T3 cycle-1 fold 2: the pre-check applies only to a path the engine
+    // would actually WRITE. A hub that is already a configured
+    // `wisdom.areas_paths` key + a DIFFERENT `--file` is the engine's
+    // re-point refusal (never re-point a registered hub) — that real
+    // problem must not be masked by a parent-dir complaint about the
+    // rejected path, so the pre-check is skipped there and the engine speaks.
+    let configured = cfg
         .wisdom
         .as_ref()
         .and_then(|w| w.areas_paths.iter().find(|(id, _)| id == hub))
-    {
-        if let Some(parent) = configured.parent() {
-            if !parent.exists() {
-                anyhow::bail!(
-                    "set refused: parent directory {} does not exist",
-                    parent.display()
-                );
-            }
+        .map(|(_, p)| p.as_path());
+    let write_target: Option<&std::path::Path> = match (file, configured) {
+        // Unregistered hub + absolute `--file`: registration target.
+        (Some(f), None) => Some(std::path::Path::new(f)).filter(|p| p.is_absolute()),
+        // Registered hub + `--file` at the SAME path: writes the configured path.
+        (Some(f), Some(c)) if std::path::Path::new(f) == c => Some(c),
+        // Registered hub + a different `--file`: engine re-point refusal.
+        (Some(_), Some(_)) => None,
+        // No `--file`: the configured path (if any) is the target.
+        (None, c) => c,
+    };
+    if let Some(parent) = write_target.and_then(std::path::Path::parent) {
+        if !parent.exists() {
+            anyhow::bail!(
+                "set refused: parent directory {} does not exist",
+                parent.display()
+            );
         }
     }
 
