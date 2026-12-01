@@ -1609,18 +1609,29 @@ pub(crate) fn run_synthesis_with_completer(
 /// Fold T3-1d m4: guidance load diagnostics print ONCE per process, not
 /// once per document — every document of an ingest under a malformed
 /// config resolves the same broken guidance, and repeating the identical
-/// line per document drowned the log. The once-latch is a process-wide
-/// static; the helper is a free `pub(crate)` fn so the print-once contract
-/// is assertable via the child-re-exec stderr harness (see the
+/// line per document drowned the log. dm4 (Fable delta c2): the latch is
+/// KEYED on the diagnostic identity (its code + message — the message
+/// carries the offending key where one exists), so a later DIFFERENT
+/// diagnostic still prints in the same process instead of being suppressed
+/// by the first one forever. The once-latch is a process-wide static; the
+/// helper is a free `pub(crate)` fn so the print-once contract is
+/// assertable via the child-re-exec stderr harness (see the
 /// `guidance_load_diagnostics_print_exactly_once` test).
 pub(crate) fn emit_guidance_load_diagnostics_once(
     source_path: &str,
     diagnostics: &[crate::config::GuidanceDiagnostic],
 ) {
-    static GUIDANCE_DIAG_PRINTED: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
+    static GUIDANCE_DIAG_PRINTED: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashSet<String>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
     for d in diagnostics {
-        if !GUIDANCE_DIAG_PRINTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        // Key = code + message (the offending key lives in the message).
+        let key = format!("{}|{}", d.code, d.message);
+        let mut printed = GUIDANCE_DIAG_PRINTED.lock().unwrap_or_else(|e| {
+            // A panicked holder must not silence diagnostics forever.
+            e.into_inner()
+        });
+        if printed.insert(key) {
             eprintln!("[librarian] guidance resolution for {source_path}: {} {}", d.code, d.message);
         }
     }
@@ -5768,6 +5779,7 @@ mod tests {
 
                 let (doc_id, chunk_id) =
                     seed_doc_and_chunk(&conn, &typed_path_str, "Gamma deploy notes for the runbook");
+                let _ = (doc_id, chunk_id);
                 seed_entity_with_fact(&conn, "ent-gamma", "Gamma", "fact-g1");
                 let json = serde_json::json!({
                     "proposals": [{
@@ -5892,7 +5904,7 @@ mod tests {
         // the embed profile; scope them AWAY from the live ~/.brain (the
         // parity run must never touch the real config/db).
         let dir_a = machine_a.path().to_string_lossy().into_owned();
-        let dir_b = machine_b.path().to_string_lossy().into_owned();
+        let _dir_b = machine_b.path().to_string_lossy().into_owned();
         temp_env::with_vars(
             [
                 ("CURATED_BRAIN_DIR", Some(dir_a.as_str())),
@@ -5982,27 +5994,34 @@ mod tests {
     /// Child-only env latch for the m6 re-exec harness.
     const T3_1B_M6_CHILD_ENV: &str = "T3_1B_M6_OOV_CHILD";
 
-    /// Fold T3-1d m4: two guidance resolutions over the same malformed
-    /// config (two "documents") must produce ONE diagnostic line, not two —
-    /// the once-latch in `emit_guidance_load_diagnostics_once`. Same
-    /// child-re-exec stderr harness as the m6 test above (libtest
-    /// intercepts `eprintln!` in-process, so the child arm runs with a real
-    /// fd 2 under `--nocapture`).
+    /// Fold T3-1d m4 (extended by dm4, Fable delta c2): two guidance
+    /// resolutions carrying the SAME diagnostic over a malformed config
+    /// (two "documents") must produce ONE diagnostic line, not two — and a
+    /// LATER DIFFERENT diagnostic must still print in the same process (the
+    /// pre-dm4 unkeyed `AtomicBool` latch suppressed every later code for
+    /// process life). Same child-re-exec stderr harness as the m6 test
+    /// above (libtest intercepts `eprintln!` in-process, so the child arm
+    /// runs with a real fd 2 under `--nocapture`).
     #[test]
     fn guidance_load_diagnostics_print_exactly_once() {
-        // ── child arm: two resolution passes, stderr = real fd 2 ──
+        // ── child arm: three resolution passes, stderr = real fd 2 ──
         let mod_path = module_path!();
         let crate_prefix = concat!(env!("CARGO_CRATE_NAME"), "::");
         let mod_no_crate = mod_path.strip_prefix(crate_prefix).unwrap_or(mod_path);
         let filter =
             format!("{mod_no_crate}::guidance_load_diagnostics_print_exactly_once");
         if std::env::var(T3_1D_M4_CHILD_ENV).as_deref() == Ok("1") {
-            let diags = vec![crate::config::GuidanceDiagnostic {
+            let tie = vec![crate::config::GuidanceDiagnostic {
                 code: "guidance_tie".to_string(),
                 message: "two folders tie for this document".to_string(),
             }];
-            emit_guidance_load_diagnostics_once("/vault/doc-a.md", &diags);
-            emit_guidance_load_diagnostics_once("/vault/doc-b.md", &diags);
+            let malformed = vec![crate::config::GuidanceDiagnostic {
+                code: "guidance_malformed".to_string(),
+                message: "folders entry \"bad\" dropped".to_string(),
+            }];
+            emit_guidance_load_diagnostics_once("/vault/doc-a.md", &tie);
+            emit_guidance_load_diagnostics_once("/vault/doc-b.md", &tie);
+            emit_guidance_load_diagnostics_once("/vault/doc-c.md", &malformed);
             return;
         }
 
@@ -6021,20 +6040,28 @@ mod tests {
             "child arm must pass, stderr: {stderr} stdout: {}",
             String::from_utf8_lossy(&out.stdout)
         );
+        // Same diagnostic twice = ONE line; the different code = a SECOND
+        // line (dm4: the keyed latch must not suppress it).
         assert_eq!(
             stderr.matches(needle).count(),
-            1,
-            "exactly ONE guidance diagnostic line per process expected, got: {stderr:?}"
+            2,
+            "expected exactly TWO guidance diagnostic lines (one per distinct diagnostic), got: {stderr:?}"
         );
         // The once-latch keeps the FIRST document's line; the second pass
-        // (a different source_path) must not append its own.
+        // of the SAME diagnostic (a different source_path) must not append
+        // its own.
         assert!(
             stderr.contains("/vault/doc-a.md"),
-            "the surviving line is the first document's: {stderr:?}"
+            "the surviving tie line is the first document's: {stderr:?}"
         );
         assert!(
             !stderr.contains("/vault/doc-b.md"),
-            "the second resolution must not print its own line: {stderr:?}"
+            "the second resolution of the SAME diagnostic must not print its own line: {stderr:?}"
+        );
+        // dm4: the later DIFFERENT diagnostic still prints.
+        assert!(
+            stderr.contains("/vault/doc-c.md") && stderr.contains("guidance_malformed"),
+            "a later DIFFERENT diagnostic must print in the same process: {stderr:?}"
         );
     }
 

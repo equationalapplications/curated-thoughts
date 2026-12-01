@@ -77,8 +77,9 @@ ct librarian set --tier 'src=chunks-only' \
 ```
 
 Prefixes match **literally** (deepest prefix wins) — no globs. `ct librarian
-set` refuses any prefix containing `*`, `?` or `[`: a glob can never match
-anything.
+set` refuses any prefix containing `*` (a glob can never match anything). A
+prefix containing `?` or `[` is accepted with a warning that it will match
+literally — those characters match themselves, never a character class.
 
 ### `attribution_kind:` is NOT deposit `kind:`
 

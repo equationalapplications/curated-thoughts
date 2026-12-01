@@ -2562,8 +2562,13 @@ impl BrainConfig {
                 if let Some(gobj) = lg.as_object() {
                     for k in gobj.keys() {
                         if k != "default" && k != "folders" {
+                            // dm6 (Fable delta c2): the diagnostic is honest
+                            // about the consequence — an unknown sub-key is
+                            // dropped in memory and the next config write
+                            // persists the block WITHOUT it (preserved-
+                            // guidance stays deferred to the backlog).
                             report.diagnostics.push(format!(
-                                "ingest.librarian_guidance unknown sub-key {k:?} ignored (expected \"default\" or \"folders\") ({GUIDANCE_UNKNOWN_KEY_CODE})"
+                                "ingest.librarian_guidance unknown sub-key {k:?} ignored (expected \"default\" or \"folders\") and will be removed on the next config write ({GUIDANCE_UNKNOWN_KEY_CODE})"
                             ));
                         }
                     }
@@ -2602,7 +2607,18 @@ impl BrainConfig {
                                         }
                                     }
                                 }
-                                if let Some(fm) = gobj.get("folders") {
+                                // dm5 (Fable delta c2): `"folders": null`
+                                // mirrors the top-level
+                                // `librarian_guidance: null` handling (m2)
+                                // — ABSENT, not malformed. The filter
+                                // matches the m2 idiom above; without it,
+                                // null fell through `HashMap`'s failed
+                                // deserialize into the wholly-non-object
+                                // arm, emitted a guidance_malformed
+                                // diagnostic and froze the whole `ingest`
+                                // block via `raw_ingest` though nothing
+                                // was wrong.
+                                if let Some(fm) = gobj.get("folders").filter(|v| !v.is_null()) {
                                     match serde_json::from_value::<
                                         std::collections::HashMap<String, String>,
                                     >(fm.clone())
@@ -5400,6 +5416,50 @@ mod tests {
         );
     }
 
+    /// dm5 (Fable delta c2): `"folders": null` inside `librarian_guidance`
+    /// is treated as an EMPTY map (mirroring the top-level null handling),
+    /// not malformed — loads clean with NO diagnostics, guidance resolves
+    /// from `default`, and the `raw_ingest` freeze marker is NOT set.
+    #[test]
+    fn lenient_null_folders_is_empty_not_malformed() {
+        let text = brain_config_json(
+            r#"{"librarian_guidance":{"default":"x","folders":null}}"#,
+        );
+        let report = BrainConfig::load_lenient_from_str(&text).unwrap();
+        assert!(
+            report.diagnostics.is_empty(),
+            "null folders must produce NO diagnostics, got {:?}",
+            report.diagnostics
+        );
+        let g = report
+            .config
+            .ingest
+            .librarian_guidance
+            .as_ref()
+            .expect("guidance with null folders must still load");
+        assert_eq!(g.default.as_deref(), Some("x"));
+        assert!(
+            g.folders.is_empty(),
+            "null folders must load as an empty map, got {:?}",
+            g.folders
+        );
+        // Guidance resolves from `default` for every path — no refusal.
+        for path in ["a/doc.md", "deep/nested/doc.md", "elsewhere/doc.md"] {
+            let r = report.config.ingest.guidance_for_path(path, None);
+            assert_eq!(
+                r.guidance.as_deref(),
+                Some("x"),
+                "{path} must resolve guidance from default, got {:?}",
+                r.guidance
+            );
+            assert!(r.diagnostics.is_empty(), "{path}: {:?}", r.diagnostics);
+        }
+        assert!(
+            report.config.raw_ingest.is_none(),
+            "null folders must NOT freeze the ingest block via raw_ingest"
+        );
+    }
+
     /// m1 (Q3, spec :143): a malformed guidance entry must yield a LOUD load
     /// diagnostic naming the `guidance_malformed` code, keep the good keys
     /// beside it, AND per-document resolution must refuse ALL guidance (the
@@ -5505,6 +5565,12 @@ mod tests {
         assert!(
             hits[0].contains("\"defalut\""),
             "must name the unknown sub-key: {}",
+            hits[0]
+        );
+        // dm6 (Fable delta c2): the diagnostic states the write consequence.
+        assert!(
+            hits[0].contains("will be removed on the next config write"),
+            "the unknown-sub-key diagnostic must state it is removed on the next config write: {}",
             hits[0]
         );
         // The valid siblings still apply — nothing else changed.

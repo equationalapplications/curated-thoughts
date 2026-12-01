@@ -60,7 +60,9 @@ pub struct WisdomDepositParams {
     /// Optional statement kind (deposit-kind-guidance spec §A.1). Must be
     /// one of `rule`, `decision`, `lesson`, `trap`
     /// ([`crate::wisdom_match::KIND_VOCAB`]) or the deposit fails at the
-    /// door; absent means untyped.
+    /// door; absent means untyped. dm2 (Fable delta c2): an empty or
+    /// whitespace-only value degrades to absent at the door (the reader and
+    /// commit path already treat empty as absent; MCP callers send `""`).
     #[serde(default)]
     pub kind: Option<String>,
 }
@@ -1005,7 +1007,7 @@ pub async fn dispatch_wisdom_deposit_awaiting_kick(
 
 async fn deposit_inner(
     ctx: &ToolDispatchContext,
-    p: WisdomDepositParams,
+    mut p: WisdomDepositParams,
 ) -> Result<(Value, Option<KickHandle>)> {
     let vault = vault_dir(ctx)?;
     let rel = p.path.replace('\\', "/");
@@ -1027,8 +1029,16 @@ async fn deposit_inner(
     }
     // Door validation (deposit-kind-guidance spec §A.2): a kind outside
     // KIND_VOCAB fails the deposit BEFORE any file exists. Absent = untyped.
+    // dm2 (Fable delta c2): empty/whitespace-only `kind` degrades to ABSENT
+    // before the vocabulary check — the reader (`deposit_kind_from_content`)
+    // and the commit path already treat empty as absent, and MCP callers
+    // send `""`; the door's three-way split (refuse "" / treat-absent /
+    // refuse-vocab) is narrowed to two-way. A real out-of-vocab value still
+    // fails the deposit (mirrors the `repo_path` empty-degrades convention).
     if let Some(k) = &p.kind {
-        if !crate::wisdom_match::KIND_VOCAB.contains(&k.as_str()) {
+        if k.trim().is_empty() {
+            p.kind = None;
+        } else if !crate::wisdom_match::KIND_VOCAB.contains(&k.as_str()) {
             bail!(
                 "invalid kind {:?} (must be one of: {})",
                 k,
@@ -2769,6 +2779,45 @@ mod tests {
                 !refused_path.exists(),
                 "no file may exist after a refused deposit"
             );
+        });
+    }
+
+    /// dm2 (Fable delta c2): an empty/whitespace-only `kind` degrades to
+    /// ABSENT at the door — the deposit ingests untyped (no refusal), the
+    /// rendered file has NO kind line (byte-identical to the untyped
+    /// renderer), and a real out-of-vocab value still fails (pinned by
+    /// `invalid_kind_is_refused_before_any_file_exists` above).
+    #[test]
+    fn empty_kind_degrades_to_absent_at_the_door() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dir.path().to_owned();
+        let dir_for_env = dir.clone();
+        with_brain(&dir_for_env, || async move {
+            let ctx = wisdom_ctx(&dir);
+            for empty in ["", "   "] {
+                let out = dispatch_wisdom_deposit(
+                    &ctx,
+                    WisdomDepositParams {
+                        repo_path: None,
+                        path: format!("immutable-source-files/agents/empty-kind-{empty}.md"),
+                        title: "x".into(),
+                        body: "y".into(),
+                        tags: None,
+                        attribution: None,
+                        kind: Some(empty.into()),
+                    },
+                )
+                .await
+                .expect("an empty/whitespace kind must NOT refuse the deposit");
+                let _ = out;
+                let written =
+                    dir.join(format!("immutable-source-files/agents/empty-kind-{empty}.md"));
+                let text = std::fs::read_to_string(&written).unwrap();
+                assert!(
+                    !text.contains("kind:"),
+                    "a degraded-empty kind must render untyped (no kind line), got:\n{text}"
+                );
+            }
         });
     }
 

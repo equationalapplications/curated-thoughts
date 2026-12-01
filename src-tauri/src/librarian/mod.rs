@@ -534,10 +534,12 @@ pub(crate) fn deposit_hub_from_content(content: &str) -> Option<String> {
 /// The raw `kind:` frontmatter key of a deposit note (spec §A.4 — HAND-WRITTEN
 /// by the deposit carrier). Gated FIRST on the deposit path: a `kind:` in a
 /// note OUTSIDE the deposit directory never types a fact (INTENT rule 1 — the
-/// Active Librarian is the sole writer of brain facts). Absent, non-string,
-/// empty, or out-of-vocab (matched exactly against [`crate::wisdom_match::
-/// KIND_VOCAB`], no case folding or trimming beyond the shared parse
-/// convention) → None; the out-of-vocab case prints ONE log line.
+/// Active Librarian is the sole writer of brain facts). Absent → None
+/// silently. Present but unusable — non-string shape (number, bool, null,
+/// list) or empty — or out-of-vocab (matched exactly against
+/// [`crate::wisdom_match::KIND_VOCAB`], no case folding or trimming beyond
+/// the shared parse convention) → None, with ONE log line naming the
+/// offending shape/value (spec §A.4: "ignored AND logged").
 pub(crate) fn deposit_kind_from_content(path: &str, content: &str) -> Option<String> {
     if !crate::vault::safe_path::is_deposit_path(path) {
         return None;
@@ -556,7 +558,25 @@ pub(crate) fn deposit_kind_from_content(path: &str, content: &str) -> Option<Str
                 None
             }
         }
-        _ => None,
+        // dm3 (Fable delta c2): the `_ => None` arm was SILENT, but spec §A.4
+        // says a `kind:` that cannot type a fact is "ignored AND logged".
+        // Same one-log-line convention as the out-of-vocab arm above; name
+        // the offending shape; the fact stays untyped. (Absent — the key
+        // simply not being there — stays silent: nothing is being ignored.)
+        Some(other) => {
+            let shape = match other {
+                crate::okf::types::OkfFrontmatterValue::String(_) => "an empty string",
+                crate::okf::types::OkfFrontmatterValue::Number(_) => "a number",
+                crate::okf::types::OkfFrontmatterValue::Bool(_) => "a boolean",
+                crate::okf::types::OkfFrontmatterValue::Null => "null",
+                crate::okf::types::OkfFrontmatterValue::StringList(_) => "a list",
+            };
+            eprintln!(
+                "[librarian] deposit kind is {shape}, not a non-empty string; ignored and logged (spec §A.4); leaving fact untyped ({path})"
+            );
+            None
+        }
+        None => None,
     }
 }
 
@@ -1208,5 +1228,26 @@ mod tests {
             Some("trap".to_string()),
             "BOM and surrounding whitespace must be trimmed from the kind value"
         );
+    }
+
+    /// (e) dm3 (Fable delta c2): a NON-STRING `kind:` value (here a YAML
+    /// list) is ignored AND logged (spec §A.4) — None (fact stays untyped)
+    /// plus exactly ONE `[librarian]` log line naming the offending shape.
+    /// Log-line count is verified by inspection like sibling test (b): this
+    /// test mod has no child-re-exec stderr harness; the same eprintln
+    /// convention as the out-of-vocab arm is used verbatim.
+    #[test]
+    fn deposit_kind_ignores_non_string_value_with_one_log_line() {
+        assert_eq!(
+            super::deposit_kind_from_content(
+                "immutable-source-files/agents/agent-a/note.md",
+                "---\nkind:\n  - rule\n  - trap\n---\nbody\n",
+            ),
+            None,
+            "a non-string kind must not type the fact"
+        );
+        // The single eprintln is `[librarian] deposit kind is a list, not a
+        // non-empty string; ignored and logged (spec §A.4); leaving fact
+        // untyped (<path>)`.
     }
 }

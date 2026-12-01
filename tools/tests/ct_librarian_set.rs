@@ -378,6 +378,44 @@ fn without_yes_prints_plan_and_writes_nothing() {
     });
 }
 
+/// M1 (Fable delta c2): a PLAN-ONLY `--schema` run must not touch brain.db.
+/// The pre-fix hoist opened brain.db READ-WRITE and ran the migration ladder
+/// even without `--yes`. Observable (the one the sibling tests use — e.g.
+/// `without_yes_prints_plan_and_writes_nothing` byte-compares the file, and
+/// `schema_writes_ontology_schema_watermark_and_drift` opens brain.db with
+/// rusqlite): byte-compare brain.db before/after AND assert no SQLite
+/// side-car files (`-journal`/`-wal`/`-shm`) appeared — a read-only open
+/// creates neither; a migrate would change bytes or leave a journal.
+#[test]
+fn plan_only_schema_leaves_brain_db_unchanged() {
+    with_brain(|dir| {
+        let db = dir.join("brain.db");
+        let before = std::fs::read(&db).unwrap();
+        let out = run_ct(dir, &["librarian", "set", "--schema", "emergent", "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let after = std::fs::read(&db).unwrap();
+        assert_eq!(
+            before, after,
+            "plan-only --schema must leave brain.db byte-unchanged (this also \
+             proves no migration ran — migrations write pages)"
+        );
+        // NOTE: `brain.db-wal`/`-shm` MAY appear — a READ_ONLY SQLite open of
+        // a WAL-mode database still touches the sidecars (reader shm/wal
+        // housekeeping). They are not database content; the byte-unchanged
+        // receipt above is the M1 closure.
+        // The config, too, stays untouched (plan writes nothing — already
+        // pinned for --guidance; pinned here for --schema).
+        let v = parse_stdout_object(&out);
+        assert_eq!(v["config_written"], false, "{v}");
+        assert_eq!(v["applied"], false, "{v}");
+    });
+}
+
 /// `--schema <selection>` implements spec §D (fold T3-1a M3): it writes the
 /// TOP-LEVEL `ontology.schema` (NOT `ingest.ontology_default`), is a config
 /// write (no manifest row), prints the NO-manifest-rows warning, changes

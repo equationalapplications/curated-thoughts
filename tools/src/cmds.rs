@@ -967,9 +967,12 @@ pub fn librarian_set_run(
     // computed BEFORE the plan-only early return so BOTH surfaces carry it:
     // the plan JSON gets the same `"warning"` key (null when none) and the
     // human plan path eprints it, exactly like the applied path. The
-    // computation is a read-only DB open (row count only); the write-side
-    // config mutation stays below the plan return so a plan still writes
-    // nothing.
+    // computation is a READ-ONLY DB open (row count only — M1, Fable delta
+    // c2: the old hoist used `open_rw` + `migrate_open_db` even on the plan
+    // path, writing to brain.db without `--yes`); the write-side config
+    // mutation stays below the plan return so a plan still writes nothing,
+    // and the migration now runs ONLY on the apply path (below), never on a
+    // plan.
     use tauri_app_lib::ontology_config::{OntologyConfigBlock, OntologySelection};
     let mut schema_warning: Option<String> = None;
     let mut schema_parsed: Option<OntologySelection> = None;
@@ -977,17 +980,28 @@ pub fn librarian_set_run(
         let parsed: OntologySelection = serde_json::from_value(serde_json::json!(selection))
             .unwrap_or_else(|e| unreachable!("--schema validated above: {e}"));
         let brain = crate::write::resolve()?;
-        let conn = crate::write::open_rw(&brain)?;
-        // Same migration-free-open caveat as ontology_set_run: a one-shot
-        // CLI entry point may be the first thing to open a bumped schema.
-        tauri_app_lib::db::connection::migrate_open_db(&conn, brain.paths.db_path.parent())?;
-        if tauri_app_lib::db::ontology_set::manifest_row_count(&conn)? == 0 {
+        // Read-only handle for the row count (merge-duplicates precedent,
+        // cmds.rs merge_duplicates_run): no migration, no write side effects
+        // — a plan-only run must leave brain.db byte-unchanged.
+        let ro = crate::write::open_ro(&brain)?;
+        if tauri_app_lib::db::ontology_set::manifest_row_count(&ro)? == 0 {
             let warning = "this brain has NO manifest rows — the gate SKIPs until \
                  the wiki engine seeds `tier_fact` (open the app once; CT cannot \
                  create it, §1.6); the write below is recorded but gates nothing yet"
                 .to_string();
             eprintln!("warning: {warning}");
             schema_warning = Some(warning);
+        }
+        if yes {
+            // Migration lives on the APPLY path only: a one-shot CLI entry
+            // point may be the first thing to open a bumped schema, but a
+            // plan must not run it (M1). The handle is dropped immediately —
+            // the apply path's only DB work is this migration.
+            let conn = crate::write::open_rw(&brain)?;
+            tauri_app_lib::db::connection::migrate_open_db(
+                &conn,
+                brain.paths.db_path.parent(),
+            )?;
         }
         schema_parsed = Some(parsed);
     }
