@@ -47,7 +47,8 @@ fn wisdom_gate_floor_still_holds_instr1() {
 // calibrated on both schemes via OpenRouter; freeze dirs follow the
 // sanitized-key convention. (voyage-code-4 ran the same pass but its instr1
 // scheme missed the OD-2 hit@2 bar, so per the stop rule its freeze dirs are
-// committed as evidence only — no rows, no replays — until the owner rules.)
+// committed as evidence only — no rows, no replays. Owner ruled 2026-12-01
+// (spec Errata E9, RESOLVED): voyage-code-4 stays uncalibrated.)
 
 #[test]
 fn wisdom_gate_floor_still_holds_qwen3_8b_raw() {
