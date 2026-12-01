@@ -8880,12 +8880,21 @@ mod tests {
         /// `CT_HARVEST_JOURNAL` (absolute), else
         /// `<temp>/ct-harvest-journal.jsonl`. Deliberately NOT
         /// `Journal::from_env()`, which reads the gate journal variable.
-        fn harvest_journal() -> Journal {
-            Journal::new(
-                std::env::var(HARVEST_JOURNAL_ENV)
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|_| std::env::temp_dir().join("ct-harvest-journal.jsonl")),
-            )
+        /// Run 5 R21: a relative value is refused; it would land the
+        /// raw-completer journal inside the git working tree.
+        fn harvest_journal() -> std::result::Result<Journal, String> {
+            let path = match std::env::var(HARVEST_JOURNAL_ENV) {
+                Ok(v) => PathBuf::from(v),
+                Err(_) => std::env::temp_dir().join("ct-harvest-journal.jsonl"),
+            };
+            if !path.is_absolute() {
+                return Err(format!(
+                    "{HARVEST_JOURNAL_ENV} must be an absolute path (got {}); a relative path \
+                     would write the raw-completer journal inside the working tree",
+                    path.display()
+                ));
+            }
+            Ok(Journal::new(path))
         }
 
         /// One label's replay result; `result` is the gate vocabulary
@@ -9050,7 +9059,7 @@ mod tests {
             with_scratch_brain(|| -> std::result::Result<HarvestedReport, String> {
                 // Run 4 R8: truncate first, so a failed completer build
                 // never leaves the previous run's lines in the journal.
-                let journal = harvest_journal();
+                let journal = harvest_journal()?;
                 fs::write(&journal.path, "").map_err(|e| {
                     format!("truncate harvest journal {}: {e}", journal.path.display())
                 })?;
@@ -9311,7 +9320,12 @@ mod tests {
                 ],
                 || {
                     with_scratch_brain(|| {
-                        replay_harvested_core(&fixtures, &stub, &harvest_journal(), "test-model")
+                        replay_harvested_core(
+                            &fixtures,
+                            &stub,
+                            &harvest_journal().unwrap(),
+                            "test-model",
+                        )
                     })
                 },
             );
@@ -9584,6 +9598,31 @@ mod tests {
             assert!(load_harvested(readme_only.path()).is_empty());
         }
 
+        /// Run 5 R21: a RELATIVE `CT_HARVEST_JOURNAL` is refused with a clear
+        /// message before anything is written (a relative path would land
+        /// the raw-completer journal inside the git working tree).
+        #[test]
+        fn leave_out_harvested_relative_journal_is_refused() {
+            let rel = "ct-harvest-relative-journal-r21.jsonl";
+            let (_corpus, fixtures) = two_fixture_corpus();
+            let out = temp_env::with_vars([(HARVEST_JOURNAL_ENV, Some(rel))], || {
+                replay_in_scratch(
+                    &fixtures,
+                    || Ok(Box::new(EmptyProposalCompleter) as Box<dyn LlmCompleter>),
+                    &|_| {},
+                )
+            });
+            // Never leave a stray file in the working tree, even on RED.
+            let created = Path::new(rel).exists();
+            let _ = fs::remove_file(rel);
+            assert!(!created, "a relative journal path must not be written");
+            let err = out.expect_err("a relative CT_HARVEST_JOURNAL must be refused");
+            assert!(
+                err.contains(HARVEST_JOURNAL_ENV) && err.contains("absolute"),
+                "{err}"
+            );
+        }
+
         /// Run 4 R8: the journal is truncated BEFORE the completer is built,
         /// so a run whose completer fails to build still leaves the file
         /// holding exactly one run (here: none), never the previous run.
@@ -9663,7 +9702,12 @@ mod tests {
                 ],
                 || {
                     with_scratch_brain(|| {
-                        replay_harvested_core(&fixtures, &scoring, &harvest_journal(), "test-model")
+                        replay_harvested_core(
+                            &fixtures,
+                            &scoring,
+                            &harvest_journal().unwrap(),
+                            "test-model",
+                        )
                     })
                 },
             );
@@ -9754,7 +9798,12 @@ mod tests {
                 ],
                 || {
                     with_scratch_brain(|| {
-                        replay_harvested_core(&fixtures, &failing, &harvest_journal(), "test-model")
+                        replay_harvested_core(
+                            &fixtures,
+                            &failing,
+                            &harvest_journal().unwrap(),
+                            "test-model",
+                        )
                     })
                 },
             );
