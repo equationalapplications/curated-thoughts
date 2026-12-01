@@ -2895,9 +2895,10 @@ pub fn wisdom_areas_set_cmd(cli: AreasSetCli<'_>) -> Result<i32> {
 pub fn wisdom_areas_check_cmd(hub: &str, json: bool) -> Result<i32> {
     // A caught refusal (§5.3): the JSON error object goes to STDOUT in JSON
     // mode; the refusal text goes to stderr in text mode. Always Ok(1).
-    // Fully-qualified paths: a nested fn item never sees the enclosing fn's
-    // local `use` declarations (nested items do not capture them), so the
-    // engine paths are spelled out.
+    // Fully-qualified engine paths are a style choice, not a requirement:
+    // a nested fn item DOES resolve the enclosing block's `use`
+    // declarations (items are order-independent — verified by rustc probe,
+    // T7 delta review m1); only local `let` bindings are invisible to it.
     fn refused(json: bool, message: &str) -> Result<i32> {
         if json {
             crate::paths::print_json(
@@ -3087,13 +3088,29 @@ mod tests {
             text.contains("check: 2 finding(s), walk truncated"),
             "summary carries the truncation suffix: {text}"
         );
-        // A clean, UNtruncated report carries no marker at all.
-        let clean = AreasCheckReport {
-            clean: true,
-            truncated: false,
-            ..report
+        // T7 delta review m2: the ZERO-findings truncated case is the one
+        // that motivated M1 — plain text would read `check: 0 finding(s)`
+        // next to an exit 3. Pin exactly that shape.
+        let zero = AreasCheckReport {
+            uncovered_files: vec![],
+            dead_patterns: vec![],
+            unknown_stored_areas: vec![],
+            ..report.clone()
         };
-        let text = render_check_text(&clean);
+        let text = render_check_text(&zero);
+        assert!(
+            text.contains("check: 0 finding(s), walk truncated"),
+            "zero-findings truncated summary: {text}"
+        );
+        // An UNtruncated findings report carries no marker at all (T7 delta
+        // review m3: renamed + clean:false — the engine never produces a
+        // `clean: true` report that carries findings).
+        let untruncated = AreasCheckReport {
+            clean: false,
+            truncated: false,
+            ..report.clone()
+        };
+        let text = render_check_text(&untruncated);
         assert!(!text.contains("truncated"), "no marker when untruncated: {text}");
         assert!(text.contains("check: 2 finding(s)"), "text={text}");
     }
