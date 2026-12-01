@@ -527,8 +527,9 @@ fn refuse_case_only_duplicates(areas: &[(String, Vec<String>)]) -> Result<()> {
 /// (first match in file order still wins; overlap is legal). One line per
 /// (area-a, area-b, pattern-of-a) for every pattern of `a` that matches a
 /// file also matched by `b`; dedup via `BTreeSet` so many overlapping files
-/// still yield ONE line per triple. Truncation at the default cap is IGNORED
-/// (a warning pass, not a report). A missing checkout (nothing on disk to
+/// still yield ONE line per triple. Truncation at the default cap is
+/// surfaced as ONE trailing note (never a silent drop — delta review
+/// minor #3) but is not a refusal. A missing checkout (nothing on disk to
 /// overlap) yields no warnings; a failed walk degrades to one explicit
 /// "skipped" line — never a silent drop, never a refusal.
 fn overlap_warnings(
@@ -540,8 +541,11 @@ fn overlap_warnings(
     if !root.is_dir() || areas.len() < 2 {
         return Vec::new();
     }
-    // Per area, per pattern: the compiled matcher (the patterns already
-    // passed `parse_areas_file`; a failure here degrades like a walk failure).
+    // Per area, per pattern: the compiled matcher. Defensive recompile —
+    // the patterns already passed `parse_areas_file` (this is the third
+    // compile alongside parse and check's finding (b) — delta review
+    // minor #4 notes it is intentional hardening for direct callers); a
+    // failure here degrades like a walk failure.
     let mut compiled: Vec<Vec<(&str, GlobSet)>> = Vec::with_capacity(areas.len());
     for (_, patterns) in areas {
         let mut per_area = Vec::with_capacity(patterns.len());
@@ -560,11 +564,11 @@ fn overlap_warnings(
         }
         compiled.push(per_area);
     }
-    let files = match super::areas_check::walk_checkout_files(
+    let (files, truncated) = match super::areas_check::walk_checkout_files(
         target,
         super::areas_check::DEFAULT_WALK_CAP,
     ) {
-        Ok((files, _truncated)) => files,
+        Ok((files, truncated)) => (files, truncated),
         Err(e) => {
             return vec![format!(
                 "warning: overlap detection skipped — checkout walk failed: {e:#}"
@@ -596,14 +600,26 @@ fn overlap_warnings(
                 let (a, b) = (&areas[i].0, &areas[j].0);
                 for pat in pats_a {
                     if seen.insert((a.clone(), b.clone(), (*pat).to_string())) {
+                        // Delta review minor #2: the line must not claim
+                        // area `b` matches THIS pattern — `b` often matches
+                        // the same file through a different pattern. State
+                        // the overlap from `a`'s pattern outward.
                         out.push(format!(
-                            "warning: pattern `{pat}` is matched by both areas `{a}` and \
-                             `{b}` — first match in file order wins (overlap is legal)"
+                            "warning: files matched by pattern `{pat}` of area \
+                             `{a}` are also matched by area `{b}` — first match \
+                             in file order wins (overlap is legal)"
                         ));
                     }
                 }
             }
         }
+    }
+    if truncated {
+        out.push(format!(
+            "warning: overlap detection covered only the first {} files — overlaps \
+             beyond the walk cap are not reported",
+            files.len()
+        ));
     }
     out
 }

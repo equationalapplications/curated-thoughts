@@ -566,7 +566,7 @@ fn walk_based_overlap_warns_for_distinct_patterns_on_one_file() {
             assert_eq!(out.status.code(), Some(0), "yes={yes} stderr={}", stderr(&out));
             let so = stdout(&out);
             assert!(
-                so.contains("warning: pattern `docs/**/*.md` is matched by both areas `guides` and `named`"),
+                so.contains("warning: files matched by pattern `docs/**/*.md` of area `guides` are also matched by area `named`"),
                 "yes={yes} stdout={so}"
             );
         }

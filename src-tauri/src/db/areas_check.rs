@@ -105,6 +105,13 @@ pub(crate) fn walk_checkout_files(
     // The areas file itself is always skipped; compare in the same
     // canonicalized form the walk produces.
     let areas_file_abs = canonicalize_lenient(&areas_path.to_string_lossy());
+    // Delta review minor #1: the cap guard lives HERE, in the shared
+    // pub(crate) walk — a `cap = 0` caller must error, not silently get an
+    // empty "truncated" walk (the guard previously sat only in the check
+    // wrapper, so the `set` overlap pass bypassed it).
+    if cap == 0 {
+        bail!("walk cap must be at least 1");
+    }
 
     // Capped, gitignore-aware walk. Hard skips apply as a filter entry so a
     // skipped DIRECTORY prunes its whole subtree before it is descended.
@@ -192,9 +199,6 @@ pub(crate) fn areas_check_walk_parsed(
     // Finding (b) compiles each pattern SEPARATELY, in FILE ORDER, from
     // `AreasFile.areas` — matching only, not resolution.
     let mut pattern_sets: Vec<(String, String, GlobSet)> = Vec::new();
-    if cap == 0 {
-        bail!("walk cap must be at least 1");
-    }
     for (name, patterns) in &file.areas {
         for p in patterns {
             let g = Glob::new(p)
