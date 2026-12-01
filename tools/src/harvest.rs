@@ -6,7 +6,8 @@
 //! private text and must never enter git (spec §6).
 
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use chrono::NaiveDate;
+use rusqlite::{Connection, OptionalExtension};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -227,6 +228,176 @@ pub fn check_out_dir(
         }
     }
     Ok(target)
+}
+
+/// `reviewed_by` stamp of the desktop desk (human surface, owner OQ-5).
+///
+/// Hard-coded: the source constant lives in the private `mod proposals_api`
+/// (`src-tauri/src/proposals_api.rs:21`, `src-tauri/src/lib.rs:33`), so it
+/// cannot be imported. Keep the two in step on any rename.
+pub const DESKTOP_REVIEWER: &str = "desktop-ui";
+
+/// `--id` / `--since` / `--include-agent-reviews` (spec §4.1).
+#[derive(Debug, Clone, Default)]
+pub struct Filter {
+    pub ids: Vec<String>,
+    pub since: Option<NaiveDate>,
+    pub include_agent_reviews: bool,
+}
+
+/// One in-scope `curated_proposals` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposalRow {
+    pub id: String,
+    pub status: String,
+    pub created_at: i64,
+    pub resolved_at: Option<i64>,
+    pub reviewed_by: Option<String>,
+    /// `None` when absent or empty (spec §4.3).
+    pub reject_reason: Option<String>,
+    pub entity_id: Option<String>,
+}
+
+/// A scope outcome that ends the run: exit code + message (spec §4.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeExit {
+    pub code: i32,
+    pub message: String,
+}
+
+/// Columns of `ProposalRow`, in order.
+const ROW_COLUMNS: &str =
+    "id, status, created_at, resolved_at, reviewed_by, reject_reason, entity_id";
+
+fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalRow> {
+    let reason: Option<String> = r.get(5)?;
+    Ok(ProposalRow {
+        id: r.get(0)?,
+        status: r.get(1)?,
+        created_at: r.get(2)?,
+        resolved_at: r.get(3)?,
+        reviewed_by: r.get(4)?,
+        reject_reason: reason.filter(|s| !s.is_empty()),
+        entity_id: r.get(6)?,
+    })
+}
+
+fn db_exit(e: impl fmt::Display) -> ScopeExit {
+    ScopeExit {
+        code: 1,
+        message: format!("harvest: reading curated_proposals failed: {e}"),
+    }
+}
+
+/// `resolved_at` lower bound for `--since`: 00:00:00 UTC of the date.
+fn since_epoch(date: NaiveDate) -> i64 {
+    date.and_hms_opt(0, 0, 0)
+        .expect("midnight is a valid time")
+        .and_utc()
+        .timestamp()
+}
+
+/// Select the proposals in scope (spec §4.1).
+///
+/// Default: `status IN ('rejected','partial') AND reviewed_by = 'desktop-ui'`.
+/// With `include_agent_reviews`: `reviewed_by IS NOT NULL`. Order:
+/// `resolved_at ASC, id ASC`. `--id` values are all checked before any
+/// output; the first failing id in argument order sets the exit (plan E2).
+pub fn select_scope(conn: &Connection, filter: &Filter) -> Result<Vec<ProposalRow>, ScopeExit> {
+    let mut rows = Vec::new();
+    if !filter.ids.is_empty() {
+        let mut seen = std::collections::HashSet::new();
+        for id in &filter.ids {
+            if !seen.insert(id.as_str()) {
+                continue;
+            }
+            let row = conn
+                .query_row(
+                    &format!("SELECT {ROW_COLUMNS} FROM curated_proposals WHERE id = ?1"),
+                    [id],
+                    read_row,
+                )
+                .optional()
+                .map_err(db_exit)?;
+            let Some(row) = row else {
+                return Err(ScopeExit {
+                    code: crate::write::EXIT_NO_RESULTS,
+                    message: format!("harvest: no proposal with id {id}"),
+                });
+            };
+            if row.status != "rejected" && row.status != "partial" {
+                return Err(ScopeExit {
+                    code: 1,
+                    message: format!(
+                        "harvest: proposal {id} has status {}; only rejected or partial proposals are harvested",
+                        row.status
+                    ),
+                });
+            }
+            match row.reviewed_by.as_deref() {
+                None => {
+                    return Err(ScopeExit {
+                        code: 1,
+                        message: format!(
+                            "harvest: proposal {id} was auto-approved, no reviewer; it is never harvested"
+                        ),
+                    })
+                }
+                Some(DESKTOP_REVIEWER) => {}
+                Some(_) if filter.include_agent_reviews => {}
+                Some(_) => {
+                    return Err(ScopeExit {
+                        code: 1,
+                        message: format!(
+                            "harvest: proposal {id} was reviewed outside the desktop desk (agent tier); \
+                             pass --include-agent-reviews to inspect it (never promote it)"
+                        ),
+                    })
+                }
+            }
+            rows.push(row);
+        }
+        rows.sort_by(|a, b| (a.resolved_at, &a.id).cmp(&(b.resolved_at, &b.id)));
+        return Ok(rows);
+    }
+
+    let reviewer = if filter.include_agent_reviews {
+        "reviewed_by IS NOT NULL"
+    } else {
+        "reviewed_by = ?1"
+    };
+    let since = filter.since.map(since_epoch);
+    let since_sql = match (since, filter.include_agent_reviews) {
+        (None, _) => "",
+        (Some(_), false) => " AND resolved_at >= ?2",
+        (Some(_), true) => " AND resolved_at >= ?1",
+    };
+    let sql = format!(
+        "SELECT {ROW_COLUMNS} FROM curated_proposals
+         WHERE status IN ('rejected','partial') AND {reviewer}{since_sql}
+         ORDER BY resolved_at ASC, id ASC"
+    );
+    let mut params: Vec<rusqlite::types::Value> = Vec::new();
+    if !filter.include_agent_reviews {
+        params.push(DESKTOP_REVIEWER.to_string().into());
+    }
+    if let Some(s) = since {
+        params.push(s.into());
+    }
+    let mut stmt = conn.prepare(&sql).map_err(db_exit)?;
+    let found = stmt
+        .query_map(rusqlite::params_from_iter(params), read_row)
+        .map_err(db_exit)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(db_exit)?;
+    rows.extend(found);
+    if rows.is_empty() {
+        return Err(ScopeExit {
+            code: crate::write::EXIT_NO_RESULTS,
+            message: "harvest: no proposal in scope matches the filters".to_string(),
+        });
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -505,5 +676,508 @@ mod tests {
         let msg = refusal(Path::new("gone/../p"), &root, None).to_string();
         assert!(msg.contains("no-dotdot-tail"), "{msg}");
         assert!(msg.contains(&root.display().to_string()), "{msg}");
+    }
+
+    // ---- Task 3: seed helpers (reused by every later task) ----
+
+    use tauri_app_lib::db::commit::{resolve_proposal, ResolveOptions};
+    use tauri_app_lib::db::proposals::{
+        insert_proposal, ItemDecision, ItemDecisionKind, NewProposal, NewProposalItem,
+        NewProposalSource, ProposalKind, ProposalSourceRole, StoredEvidenceChunk,
+    };
+
+    /// Scratch brain plus a read-write seed connection with foreign keys on,
+    /// so `ON DELETE CASCADE` fires as in the app.
+    fn brain() -> (TempDir, PathBuf, Connection) {
+        let (dir, db) = scratch_brain();
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        (dir, db, conn)
+    }
+
+    /// One `documents` row plus its chunks, with real chunk hashes. Returns
+    /// the doc id and the hashes in position order.
+    fn seed_doc(conn: &Connection, path: &str, chunks: &[&str]) -> (i64, Vec<String>) {
+        conn.execute(
+            "INSERT INTO documents (path, hash, tier, status) VALUES (?1, ?2, 'user_doc', 'indexed')",
+            rusqlite::params![path, format!("dochash:{path}")],
+        )
+        .unwrap();
+        let doc_id = conn.last_insert_rowid();
+        let mut hashes = Vec::new();
+        for (pos, text) in chunks.iter().enumerate() {
+            let hash = tauri_app_lib::db::chunk_hash::compute_chunk_hash(text, path, pos);
+            conn.execute(
+                "INSERT INTO chunks (doc_id, chunk_text, position, content_hash) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![doc_id, text, pos as i64, hash],
+            )
+            .unwrap();
+            hashes.push(hash);
+        }
+        (doc_id, hashes)
+    }
+
+    /// A real `curated_entities` row: a proposal's `entity_id` must name one.
+    fn seed_entity(conn: &Connection, id: &str) {
+        conn.execute(
+            "INSERT INTO curated_entities (id, name, entity_type, summary, created_at, updated_at)
+             VALUES (?1, ?1, 'concept', '', 0, 0)",
+            [id],
+        )
+        .unwrap();
+    }
+
+    fn evidence(hashes: &[&str]) -> Vec<StoredEvidenceChunk> {
+        hashes
+            .iter()
+            .map(|h| StoredEvidenceChunk {
+                chunk_id: None,
+                content_hash: (*h).to_string(),
+                quote: String::new(),
+                start_line: None,
+                end_line: None,
+                source_kind: None,
+            })
+            .collect()
+    }
+
+    fn fact(id: &str, body: &str, hashes: &[&str]) -> NewProposalItem {
+        NewProposalItem {
+            id: id.into(),
+            item_type: "fact_add".into(),
+            target_id: None,
+            payload: serde_json::json!({ "body": body }),
+            evidence: evidence(hashes),
+        }
+    }
+
+    struct PSeed<'a> {
+        id: &'a str,
+        entity_id: Option<&'a str>,
+        sources: Vec<(i64, ProposalSourceRole)>,
+        items: Vec<NewProposalItem>,
+    }
+
+    /// Insert a pending proposal through the real `insert_proposal`. The kind
+    /// is explicit: `update_entity` with an entity, as synthesis writes for a
+    /// fact proposal on a known entity (`synthesis.rs` `NewProposal`).
+    fn seed_proposal(conn: &Connection, spec: PSeed<'_>) {
+        let proposal = NewProposal {
+            id: spec.id.into(),
+            kind: if spec.entity_id.is_some() {
+                ProposalKind::UpdateEntity
+            } else {
+                ProposalKind::NewEntity
+            },
+            entity_id: spec.entity_id.map(str::to_string),
+            proposed_name: Some(format!("name-{}", spec.id)),
+            proposed_type: None,
+            reasoning: None,
+            model: "test-model".into(),
+        };
+        let sources: Vec<NewProposalSource> = spec
+            .sources
+            .iter()
+            .map(|(doc_id, role)| NewProposalSource {
+                doc_id: *doc_id,
+                role: *role,
+            })
+            .collect();
+        insert_proposal(conn, &proposal, &spec.items, &sources).unwrap();
+    }
+
+    /// Resolve through the real `resolve_proposal`. `decisions` maps an item
+    /// id to accept (`true`) or reject (`false`); an absent item counts as
+    /// rejected by the commit (`commit.rs`).
+    fn resolve(
+        conn: &mut Connection,
+        id: &str,
+        decisions: &[(&str, bool)],
+        reviewed_by: Option<&str>,
+        human_surface: bool,
+        auto_approve: bool,
+    ) {
+        resolve_with_reason(
+            conn,
+            id,
+            decisions,
+            reviewed_by,
+            human_surface,
+            auto_approve,
+            None,
+        );
+    }
+
+    fn resolve_with_reason(
+        conn: &mut Connection,
+        id: &str,
+        decisions: &[(&str, bool)],
+        reviewed_by: Option<&str>,
+        human_surface: bool,
+        auto_approve: bool,
+        reject_reason: Option<&str>,
+    ) {
+        let decisions: Vec<ItemDecision> = decisions
+            .iter()
+            .map(|(item, accept)| ItemDecision {
+                item_id: (*item).into(),
+                decision: if *accept {
+                    ItemDecisionKind::Accept
+                } else {
+                    ItemDecisionKind::Reject
+                },
+                edited_payload: None,
+            })
+            .collect();
+        resolve_proposal(
+            conn,
+            id,
+            &decisions,
+            reject_reason,
+            ResolveOptions {
+                auto_approve,
+                human_surface,
+                reviewed_by: reviewed_by.map(str::to_string),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    /// Raw SQL for time (plan exception): `resolve_proposal` takes its clock
+    /// from `now_timestamps()`, so a test pins `resolved_at` after the real
+    /// resolve.
+    fn pin_resolved(conn: &Connection, id: &str, secs: i64) {
+        conn.execute(
+            "UPDATE curated_proposals SET resolved_at = ?1 WHERE id = ?2",
+            rusqlite::params![secs, id],
+        )
+        .unwrap();
+    }
+
+    /// A one-source, one-entity proposal `id` with two anchored fact items
+    /// `{id}_f1`, `{id}_f2`. Returns the item ids.
+    fn seed_simple(conn: &Connection, id: &str) -> (String, String) {
+        let (doc, h) = seed_doc(
+            conn,
+            &format!("notes/{id}.md"),
+            &[
+                &format!("{id} first paragraph"),
+                &format!("{id} second paragraph"),
+            ],
+        );
+        let ent = format!("ent_{id}");
+        seed_entity(conn, &ent);
+        let (f1, f2) = (format!("{id}_f1"), format!("{id}_f2"));
+        seed_proposal(
+            conn,
+            PSeed {
+                id,
+                entity_id: Some(&ent),
+                sources: vec![(doc, ProposalSourceRole::Trigger)],
+                items: vec![
+                    fact(&f1, &format!("{id} fact one"), &[&h[0]]),
+                    fact(&f2, &format!("{id} fact two"), &[&h[1]]),
+                ],
+            },
+        );
+        (f1, f2)
+    }
+
+    /// `seed_simple` resolved with every item rejected by `reviewer`.
+    fn seed_rejected(conn: &mut Connection, id: &str, reviewer: Option<&str>) {
+        let (f1, f2) = seed_simple(conn, id);
+        resolve(
+            conn,
+            id,
+            &[(&f1, false), (&f2, false)],
+            reviewer,
+            reviewer == Some(DESKTOP_REVIEWER),
+            false,
+        );
+    }
+
+    fn scope_ids(conn: &Connection, filter: &Filter) -> Vec<String> {
+        select_scope(conn, filter)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect()
+    }
+
+    fn agent_filter() -> Filter {
+        Filter {
+            include_agent_reviews: true,
+            ..Default::default()
+        }
+    }
+
+    // ---- Task 3: scope query and filters (spec §4.1) ----
+
+    #[test]
+    fn scope_excludes_approved_pending_superseded() {
+        let (_d, _db, mut conn) = brain();
+        seed_rejected(&mut conn, "p_rej", Some(DESKTOP_REVIEWER));
+        let (a1, a2) = seed_simple(&conn, "p_app");
+        resolve(
+            &mut conn,
+            "p_app",
+            &[(&a1, true), (&a2, true)],
+            Some(DESKTOP_REVIEWER),
+            true,
+            false,
+        );
+        seed_simple(&conn, "p_pend");
+        // Superseded through the real API: a second pending update_entity
+        // proposal on the same entity and trigger supersedes the first.
+        let (doc, h) = seed_doc(&conn, "notes/sup.md", &["sup paragraph"]);
+        seed_entity(&conn, "ent_sup");
+        for id in ["p_sup_old", "p_sup_new"] {
+            seed_proposal(
+                &conn,
+                PSeed {
+                    id,
+                    entity_id: Some("ent_sup"),
+                    sources: vec![(doc, ProposalSourceRole::Trigger)],
+                    items: vec![fact(&format!("{id}_f"), "sup fact", &[&h[0]])],
+                },
+            );
+        }
+        let statuses: Vec<String> = ["p_app", "p_pend", "p_sup_old"]
+            .iter()
+            .map(|id| {
+                conn.query_row(
+                    "SELECT status FROM curated_proposals WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            })
+            .collect();
+        assert_eq!(statuses, ["approved", "pending", "superseded"]);
+        assert_eq!(scope_ids(&conn, &Filter::default()), ["p_rej"]);
+        assert_eq!(scope_ids(&conn, &agent_filter()), ["p_rej"]);
+    }
+
+    fn seed_three_reviewers(conn: &mut Connection) {
+        seed_rejected(conn, "p_desk", Some(DESKTOP_REVIEWER));
+        seed_rejected(conn, "p_alice", Some("alice"));
+        seed_rejected(conn, "p_tessera", Some("tessera"));
+        pin_resolved(conn, "p_desk", 1_000);
+        pin_resolved(conn, "p_alice", 1_001);
+        pin_resolved(conn, "p_tessera", 1_002);
+    }
+
+    #[test]
+    fn scope_default_is_desktop_ui_only() {
+        let (_d, _db, mut conn) = brain();
+        seed_three_reviewers(&mut conn);
+        assert_eq!(scope_ids(&conn, &Filter::default()), ["p_desk"]);
+    }
+
+    #[test]
+    fn scope_include_agent_reviews_widens_to_non_null() {
+        let (_d, _db, mut conn) = brain();
+        seed_three_reviewers(&mut conn);
+        assert_eq!(
+            scope_ids(&conn, &agent_filter()),
+            ["p_desk", "p_alice", "p_tessera"]
+        );
+    }
+
+    /// The two NULL-reviewer rows #16 names: a `partial` from the real
+    /// auto-approve path (accept-all, one fact unanchored at commit) and a
+    /// `rejected` from a reject-all resolve with `reviewed_by = None`.
+    fn seed_null_reviewer_pair(conn: &mut Connection) {
+        let (doc, h) = seed_doc(conn, "notes/auto.md", &["auto paragraph"]);
+        seed_entity(conn, "ent_auto");
+        seed_proposal(
+            conn,
+            PSeed {
+                id: "p_auto_partial",
+                entity_id: Some("ent_auto"),
+                sources: vec![(doc, ProposalSourceRole::Trigger)],
+                items: vec![
+                    fact("auto_f1", "auto anchored fact", &[&h[0]]),
+                    fact(
+                        "auto_f2",
+                        "auto unanchored fact",
+                        &["0000000000000000deadbeefdeadbeef"],
+                    ),
+                ],
+            },
+        );
+        resolve(
+            conn,
+            "p_auto_partial",
+            &[("auto_f1", true), ("auto_f2", true)],
+            None,
+            false,
+            true,
+        );
+        seed_rejected(conn, "p_null_rejected", None);
+        for (id, status) in [
+            ("p_auto_partial", "partial"),
+            ("p_null_rejected", "rejected"),
+        ] {
+            let (got, rb): (String, Option<String>) = conn
+                .query_row(
+                    "SELECT status, reviewed_by FROM curated_proposals WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((got.as_str(), rb), (status, None), "{id}");
+        }
+    }
+
+    #[test]
+    fn scope_never_includes_null_reviewer() {
+        let (_d, _db, mut conn) = brain();
+        seed_null_reviewer_pair(&mut conn);
+        seed_rejected(&mut conn, "p_desk", Some(DESKTOP_REVIEWER));
+        assert_eq!(scope_ids(&conn, &Filter::default()), ["p_desk"]);
+        assert_eq!(scope_ids(&conn, &agent_filter()), ["p_desk"]);
+    }
+
+    fn utc_midnight(date: NaiveDate) -> i64 {
+        date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp()
+    }
+
+    #[test]
+    fn scope_since_keeps_utc_midnight_and_later() {
+        let (_d, _db, mut conn) = brain();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let midnight = utc_midnight(day);
+        seed_rejected(&mut conn, "p_before", Some(DESKTOP_REVIEWER));
+        seed_rejected(&mut conn, "p_at", Some(DESKTOP_REVIEWER));
+        pin_resolved(&conn, "p_before", midnight - 1);
+        pin_resolved(&conn, "p_at", midnight);
+        let filter = Filter {
+            since: Some(day),
+            ..Default::default()
+        };
+        assert_eq!(scope_ids(&conn, &filter), ["p_at"]);
+    }
+
+    #[test]
+    fn scope_orders_by_resolved_at_then_id() {
+        let (_d, _db, mut conn) = brain();
+        for id in ["p_b", "p_a", "p_c"] {
+            seed_rejected(&mut conn, id, Some(DESKTOP_REVIEWER));
+        }
+        pin_resolved(&conn, "p_b", 5_000);
+        pin_resolved(&conn, "p_a", 5_000);
+        pin_resolved(&conn, "p_c", 4_995);
+        assert_eq!(scope_ids(&conn, &Filter::default()), ["p_c", "p_a", "p_b"]);
+    }
+
+    #[test]
+    fn scope_empty_reject_reason_is_none() {
+        let (_d, _db, mut conn) = brain();
+        for (id, reason) in [("p_empty", ""), ("p_reason", "restates the source")] {
+            let (f1, f2) = seed_simple(&conn, id);
+            resolve_with_reason(
+                &mut conn,
+                id,
+                &[(&f1, false), (&f2, false)],
+                Some(DESKTOP_REVIEWER),
+                true,
+                false,
+                Some(reason),
+            );
+        }
+        pin_resolved(&conn, "p_empty", 1);
+        pin_resolved(&conn, "p_reason", 2);
+        let rows = select_scope(&conn, &Filter::default()).unwrap();
+        assert_eq!(rows[0].reject_reason, None);
+        assert_eq!(
+            rows[1].reject_reason.as_deref(),
+            Some("restates the source")
+        );
+    }
+
+    fn id_filter(ids: &[&str], include_agent_reviews: bool) -> Filter {
+        Filter {
+            ids: ids.iter().map(|s| s.to_string()).collect(),
+            since: None,
+            include_agent_reviews,
+        }
+    }
+
+    #[test]
+    fn scope_id_errors_map_to_exit_contract() {
+        let (_d, _db, mut conn) = brain();
+        seed_rejected(&mut conn, "p_desk", Some(DESKTOP_REVIEWER));
+        seed_rejected(&mut conn, "p_alice", Some("alice"));
+        let (a1, a2) = seed_simple(&conn, "p_app");
+        resolve(
+            &mut conn,
+            "p_app",
+            &[(&a1, true), (&a2, true)],
+            Some(DESKTOP_REVIEWER),
+            true,
+            false,
+        );
+        seed_null_reviewer_pair(&mut conn);
+
+        let err = select_scope(&conn, &id_filter(&["p_nope"], false)).unwrap_err();
+        assert_eq!(err.code, 2);
+        assert!(err.message.contains("p_nope"), "{}", err.message);
+
+        let err = select_scope(&conn, &id_filter(&["p_app"], false)).unwrap_err();
+        assert_eq!(err.code, 1);
+        assert!(err.message.contains("approved"), "{}", err.message);
+
+        for id in ["p_auto_partial", "p_null_rejected"] {
+            let err = select_scope(&conn, &id_filter(&[id], true)).unwrap_err();
+            assert_eq!(err.code, 1);
+            assert!(
+                err.message.contains("auto-approved, no reviewer"),
+                "{}",
+                err.message
+            );
+        }
+
+        let err = select_scope(&conn, &id_filter(&["p_alice"], false)).unwrap_err();
+        assert_eq!(err.code, 1);
+        assert!(
+            err.message.contains("--include-agent-reviews"),
+            "{}",
+            err.message
+        );
+        assert!(
+            !err.message.replace("p_alice", "").contains("alice"),
+            "names no account: {}",
+            err.message
+        );
+        let ok = select_scope(&conn, &id_filter(&["p_alice"], true)).unwrap();
+        assert_eq!(ok[0].id, "p_alice");
+
+        // E2: every id is checked before output; the first failing id in
+        // argument order sets the code and the message.
+        let err =
+            select_scope(&conn, &id_filter(&["p_desk", "p_nope", "p_app"], false)).unwrap_err();
+        assert_eq!(err.code, 2);
+        assert!(err.message.contains("p_nope"), "{}", err.message);
+        let err = select_scope(&conn, &id_filter(&["p_app", "p_nope"], false)).unwrap_err();
+        assert_eq!(err.code, 1);
+
+        let ok = select_scope(&conn, &id_filter(&["p_desk"], false)).unwrap();
+        assert_eq!(ok.len(), 1);
+    }
+
+    #[test]
+    fn scope_empty_result_is_exit_2() {
+        let (_d, _db, mut conn) = brain();
+        let err = select_scope(&conn, &Filter::default()).unwrap_err();
+        assert_eq!(err.code, 2);
+        seed_rejected(&mut conn, "p_old", Some(DESKTOP_REVIEWER));
+        pin_resolved(&conn, "p_old", 10);
+        let filter = Filter {
+            since: NaiveDate::from_ymd_opt(2026, 1, 1),
+            ..Default::default()
+        };
+        assert_eq!(select_scope(&conn, &filter).unwrap_err().code, 2);
     }
 }
