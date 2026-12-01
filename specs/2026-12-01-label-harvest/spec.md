@@ -9,6 +9,20 @@
 **Owner directives:** five directives, 2026-12-01 (Discord msgs 1577276056162017479 + 1577276065800396964). This draft replaces the rejected draft. §2 maps each directive to the section that resolves it.
 **Cite base:** every `file:line` below was read on disk on this branch (base `262517a0`).
 
+## Revision history
+
+- **Rev 1 (2026-12-01, cycle 1).** Full rewrite after the owner rejected the first draft. Resolves owner directives 1-5.
+- **Rev 2 (2026-12-01, cycle 2).** Folds the Opus r2 verdict (REQUEST CHANGES):
+  - **r2-B1** — scope is `reviewed_by IS NOT NULL` (§1.2, §4.1). The pack marks commit-side rejections `system_duplicate` or `system_unanchored` with `label_class = None` (§4.3). §1.2 states that `partial` covers commit-side rejections. New OQ-5 (agent-tier reviewers). New tests §8.1 #15-#18.
+  - **r2-M1** — the replay builds the completer and calls every `run_one` inside `with_scratch_brain` (§5.5). New test §8.2 #21.
+  - **r2-M2** — the pack records per-item evidence resolution to source and chunk (§4.3). `promotable` requires a labelled item whose evidence resolves into the live trigger source (§4.3, §5.4). New tests §8.1 #19-#20.
+  - **r2-m1** — the harvest sets a 5 s busy timeout after `open_ro` (§4.2, §7).
+  - **r2-m2** — the optional-trigger cite moves to the DDL default (§1.4).
+  - **r2-m3** — the schema gate checks `sqlite_master` and `pragma_table_info`, not `user_version` (§4.2).
+  - **r2-m4** — the path guard states the dotfiles-home effect and the workaround (§6.2).
+  - **r2-m5** — an empty `content_hash` never counts as a match (§4.3).
+  - **r2-m6** — §2 marks directive 5 "resolved pending OQ-2".
+
 ## 1. Problem
 
 The label-harvesting loop turns the owner's review decisions into benchmark fixtures with prepared answers. The rejected draft fed those decisions into the wrong benchmark. This section states which benchmark the decisions measure.
@@ -33,12 +47,36 @@ The label-harvesting loop turns the owner's review decisions into benchmark fixt
 - An item's status is `pending`, `accepted` or `rejected` (`src-tauri/src/db/okf_ddl.rs:260-261`).
 - `resolve_proposal` writes `rejected` per item (`src-tauri/src/db/commit.rs:3241`, `:3250`, `:3322`). It writes `accepted` per item (`commit.rs:3312-3315`).
 - The proposal status is `rejected` when no item is accepted, and `partial` when the decisions are mixed (`commit.rs:2857-2865`). The same update stores `resolved_at`, `reject_reason` and `reviewed_by` (`commit.rs:2767-2769`).
-- A rejected item is a fact the Librarian must not have proposed from that source. That is a negative extraction label: a must-not-restate expectation.
-- An accepted item on a `partial` proposal is a positive extraction label: a must-keep expectation from the same source.
+- A rejected item that a reviewer rejected is a fact the Librarian must not have proposed from that source. That is a negative extraction label: a must-not-restate expectation.
+- An item that a reviewer accepted on a `partial` proposal is a positive extraction label: a must-keep expectation from the same source.
 
-Two limits apply to these labels:
+**Item status is not always a reviewer decision.** `resolve_proposal` also writes `rejected` when the commit itself drops an item (`commit.rs:3319-3324`):
 
-- The desktop rejection rejects every item of the proposal (`src-tauri/src/proposals_api.rs:213-220`). It records no reason (`proposals_api.rs:227`). A `rejected` proposal therefore gives coarse labels; a `partial` proposal gives per-item labels.
+- `fact_add` whose normalized body equals a live fact body in the entity's redirect cluster: `FactAddOutcome::Duplicate` (`commit.rs:1649-1677`, `:3267-3270`).
+- `fact_add` whose evidence anchors no live chunk: `FactAddOutcome::SkippedUnanchored` (`commit.rs:1693-1698`, `:3271-3275`).
+- `summary_update` with `Conflict` or `SkippedSilent` (`commit.rs:3283-3290`).
+- `edge_add` dropped by the vocabulary gate (`commit.rs:3294-3300`).
+- An item absent from the decision set (`commit.rs:3238-3244`). The reviewing surface sent no decision for it.
+
+`fact_update` is never rejected by the commit; it is applied or the transaction fails (`commit.rs:3278-3279`). So a **`partial` proposal covers commit-side rejections as well as reviewer choices.** A reviewer who accepts every item still gets `partial` when one item is a duplicate (`commit.rs:2857-2865`). The CLI accept-all path loads every item as Accept (`src-tauri/src/db/proposals_review.rs:157-160`), so every rejected item there is a commit-side rejection.
+
+**Auto-approval has no reviewer.** Synthesis auto-approves its own proposals: it accepts every item with `auto_approve: true` and no `reviewed_by` (`src-tauri/src/librarian/synthesis.rs:1392-1425`). Its commit-side rejections still produce `partial` or `rejected` statuses. No person is involved.
+
+**Who sets `reviewed_by`:**
+
+| Surface | `reviewed_by` | `human_surface` |
+|---|---|---|
+| Desktop desk approve and reject | `desktop-ui` (`proposals_api.rs:21`, `:173`, `:237`) | `true` (`proposals_api.rs:169`, `:233`) |
+| Desktop `resolve_proposal_cmd`, explicit auto-approve | `NULL` (`proposals_api.rs:90-96`) | `false` |
+| Desktop legacy review shim | `desktop-ui` (`src-tauri/src/db/review_shim.rs:223`, `:258`) | `false` |
+| CLI `ct proposals review` | OS account, else `cli-operator` (`tools/src/cmds.rs:2355-2357`) | `false` (`proposals_review.rs:168-172`) |
+| Librarian auto-approval | `NULL` (`synthesis.rs:1411-1424`) | `false` |
+
+No MCP tool calls the review functions on this branch. A search of `tools/src` finds `review_approve_with_profile` and `review_reject` only in `cmds.rs`. The brain stores no `human_surface` flag for a rejection. The harvest can see only the `reviewed_by` string. The value `desktop-ui` does not prove a human surface, because the legacy shim also writes it.
+
+Two more limits apply to labels:
+
+- The desktop rejection rejects every item of the proposal (`src-tauri/src/proposals_api.rs:213-220`). It records no reason (`proposals_api.rs:227`). The CLI rejection records the fixed text "Rejected during review" (`proposals_review.rs:37`). A `rejected` proposal therefore gives coarse labels; a `partial` proposal gives per-item labels.
 - Only `fact_add` and `fact_update` bodies are scored (`synthesis.rs:6730-6732`). Other item types give no label.
 
 ### 1.3 The corpus lacks real-shaped documents
@@ -48,7 +86,8 @@ Every leave-out fixture is one or two sentences and cites its record in-text (`d
 ### 1.4 Source and text storage facts
 
 - A proposal links to N source documents. `curated_proposal_sources` has the key `(proposal_id, doc_id)` and `role IN ('trigger','evidence')` (`okf_ddl.rs:265-270`).
-- The trigger source is optional: `trigger_doc_id(sources)` returns an `Option` (`src-tauri/src/db/proposals.rs:331`).
+- A trigger row is optional. The `role` column defaults to `'evidence'` (`okf_ddl.rs:268`), so a stored proposal can have no trigger source.
+- Item evidence is a JSON array of `StoredEvidenceChunk` entries: `chunk_id`, `content_hash`, `quote`, line range (`src-tauri/src/db/proposals.rs:53-64`).
 - A deleted document cascades its source row away (`okf_ddl.rs:267`). Only `doc_path`, `doc_hash` and `role` survive, in `curated_proposal_deleted_sources` (`src-tauri/src/db/schema.rs:475-480`).
 - `documents` holds `path` and `hash` but no text (`schema.rs:31-40`). Text lives in `chunks.chunk_text`, ordered by `position` (`schema.rs:42-47`). Each chunk has a `content_hash` (`schema.rs:160`).
 - `reviewed_by` is a V21 column (`schema.rs:466`).
@@ -61,11 +100,11 @@ Every leave-out fixture is one or two sentences and cites its record in-text (`d
 
 | Directive | Resolution |
 |---|---|
-| 1. Wrong benchmark target | §3: option (a). Harvested fixtures join a new leave-out realism corpus. No retrieval fixture is built. |
+| 1. Wrong benchmark target | §3: option (a). Harvested fixtures join a new leave-out realism corpus. No retrieval fixture is built. Only reviewer decisions become labels (§1.2, §4.3). |
 | 2. Git privacy boundary | §6: the `--out` path guard, no-commit rule, scrub-before-promotion rule, `HARVESTED.json` key allow-list. |
 | 3. 1:N sources | §4.3: `sources: Vec<HarvestedSource>`; §5.2: `doc_hashes: Vec<String>`. |
 | 4. Read-only open, CLI ergonomics | §4.1, §4.2: `open_ro` (`SQLITE_OPEN_READ_ONLY`), no migration; `--list` `conflicts_with` `--out`; `--id`, `--since`. |
-| 5. Drop `-- --harvested` | §8.3: only standard libtest flags. §8.4 explains the `--lib` filter form. |
+| 5. Drop `-- --harvested` | Resolved pending OQ-2. §8.3: only standard libtest flags. §8.4 explains why the form is `--lib` with a filter, not `--test`. |
 
 ## 3. Approach
 
@@ -73,9 +112,10 @@ Every leave-out fixture is one or two sentences and cites its record in-text (`d
 
 Recommendation: directive 1 option (a). The harvest serves only the extraction benchmark.
 
-- `ct proposals harvest` exports resolved proposals with status `rejected` or `partial`.
-- A rejected fact item becomes a candidate **leave-out label** (must not restate).
-- An accepted fact item on a `partial` proposal becomes a candidate **keep label** (must keep).
+- `ct proposals harvest` exports resolved proposals with status `rejected` or `partial` and a non-null `reviewed_by`.
+- A reviewer-rejected fact item becomes a candidate **leave-out label** (must not restate).
+- A reviewer-accepted fact item on a `partial` proposal becomes a candidate **keep label** (must keep).
+- A commit-side rejection never becomes a label (§4.3).
 - The author scrubs the source text and promotes a fixture into a new corpus, `src-tauri/tests/fixtures/leave_out_harvested/`.
 - An opt-in live replay scores that corpus with the leave-out gate's own matcher. The replay never gates.
 
@@ -134,7 +174,8 @@ Rules:
 
 - The user must give exactly one of `--list` and `--out`. Clap rejects both or neither.
 - `--id` and `--since` filter both modes. They conflict with each other, so each filter has one reading.
-- Scope is `curated_proposals.status IN ('rejected','partial')`. Other statuses are never exported.
+- Scope is `curated_proposals.status IN ('rejected','partial') AND reviewed_by IS NOT NULL`. Other proposals are never exported. The `reviewed_by` filter excludes Librarian auto-approval and explicit desktop auto-approval (§1.2).
+- Until the owner rules on OQ-5, the scope includes every non-null reviewer. Agent-tier reviewers are included.
 - Order is `resolved_at` ascending, then `id` ascending.
 
 Exit codes follow the `ct` contract (`tools/src/write.rs:44-45`):
@@ -145,16 +186,25 @@ Exit codes follow the `ct` contract (`tools/src/write.rs:44-45`):
 | No proposal in scope matches the filters | 2, nothing written |
 | `--id` names an unknown proposal | 2 |
 | `--id` names a proposal with another status | 1, message names the status |
+| `--id` names a proposal with a null `reviewed_by` | 1, message says "auto-approved, no reviewer" |
 | `--out` path guard refuses (§6.2) | 1, before the database opens |
 | A pack file already exists in `--out` | 1, nothing written |
-| Schema too old (§4.2) | 1 |
+| A required schema object is missing (§4.2) | 1, message names the object |
 
 ### 4.2 Read-only open
 
 - The command must open the database with `cli_common::open_ro`. That calls `open_brain_readonly` with `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` (`tools/src/write.rs:48-50`; `src-tauri/src/retrieval/mod.rs:156-165`).
 - The command must never call `migrate_brain_db` or any schema function. Precedent: the dry-run path of `areas rename` (`tools/src/cmds.rs:2615-2627`).
+- `open_ro` sets no busy timeout (`retrieval/mod.rs:156-165`). Only `open_rw` sets one (`tools/src/write.rs:63-72`). The harvest must call `conn.busy_timeout(5 s)` right after `open_ro`. Precedent: `tools/src/bin/export_okf_bundle.rs:76`.
 - All reads run inside one `BEGIN DEFERRED` snapshot. Precedent: `tools/src/bin/export_okf_bundle.rs:81`.
-- The command needs V21 (`reviewed_by`), the deleted-sources table (`schema.rs:475`) and `chunks.content_hash` (`schema.rs:160`). If one is absent, the command exits 1. The message tells the user to open the app once. The command never migrates to fix it.
+
+**Schema gate.** The command checks each object it reads by name. It never reads `user_version` or `schema_version` for this check:
+
+- The table `curated_proposal_deleted_sources` must exist in `sqlite_master`. Its DDL is idempotent and runs on every `migrate()`; V23 is only a stamp (`schema.rs:469-474`). A version number can therefore disagree with the table's presence.
+- `pragma_table_info('curated_proposals')` must list `reviewed_by` (V21, `schema.rs:466`).
+- `pragma_table_info('chunks')` must list `content_hash` (V9, `schema.rs:159-160`).
+
+If one check fails, the command exits 1 and names the missing object. The message tells the user to open the app once. The command never migrates to fix it.
 
 ### 4.3 Pack format
 
@@ -173,7 +223,8 @@ struct Pack {
     doc_hashes: Vec<String>,           // one per source, same order
     items: Vec<HarvestedItem>,
     promotable: bool,
-    not_promotable_reason: Option<String>, // "no_live_trigger" | "no_fact_items"
+    not_promotable_reason: Option<String>,
+    // "no_live_trigger" | "no_fact_items" | "no_trigger_evidence"
 }
 
 struct HarvestedSource {
@@ -194,9 +245,18 @@ struct HarvestedItem {
     status: String,                    // "accepted" | "rejected" | "pending"
     payload: serde_json::Value,
     edited_payload: Option<serde_json::Value>,
-    evidence: serde_json::Value,
+    evidence: serde_json::Value,       // stored array, verbatim
+    system_flag: Option<String>,       // "system_duplicate" | "system_unanchored" | None
     label_class: Option<String>,       // "leave_out" | "keep" | None
+    evidence_resolution: Vec<EvidenceResolution>, // one per evidence entry, same order
     evidence_current: Option<bool>,
+}
+
+struct EvidenceResolution {
+    content_hash: String,              // copied from the entry; may be ""
+    source_index: Option<usize>,       // index into Pack.sources; None = unresolved
+    role: Option<String>,              // role of that source
+    chunk_position: Option<i64>,       // position of the matched chunk
 }
 ```
 
@@ -205,14 +265,26 @@ Field rules:
 - **Source order.** Live trigger sources come first, then live evidence sources, each by `doc_id` ascending. Deleted sources come last, by `deleted_at` ascending.
 - **Live sources** come from `curated_proposal_sources` joined to `documents`. Chunks come from `chunks` by `position` ascending.
 - **Deleted sources** come from `curated_proposal_deleted_sources`. They carry no chunks.
-- **`label_class`** is the harvester's suggestion. A rejected `fact_add` or `fact_update` item gets `leave_out`. An accepted `fact_add` or `fact_update` item gets `keep`. Every other item gets `None`.
-- **`evidence_current`** warns the author that the source changed after review. It is `true` when each evidence entry with a non-empty `content_hash` matches a chunk of a live source. It is `false` when one entry does not match. It is `None` when no entry has a `content_hash`.
-- **`promotable`** is `false` when no live trigger source exists (`no_live_trigger`). It is also `false` when no item has a `label_class` (`no_fact_items`).
+- **Hash matching.** An empty `content_hash` never counts as a match, on either side. `chunks.content_hash` defaults to `''`, and the unique index excludes `''` (`schema.rs:160`, `:165-166`). Many chunks can carry `''`, so an empty match would pair unrelated text.
+- **`evidence_resolution`** records where each evidence entry points. The harvest compares the entry's non-empty `content_hash` with the chunks of the proposal's live sources, in source order. The first match sets `source_index`, `role` and `chunk_position`. An entry with an empty hash, or no match, stays unresolved. The harvest never resolves by `chunk_id`: a rowid can be reused after a re-chunk (`commit.rs:683-688`).
+- **`system_flag`** marks a commit-side rejection (§1.2). It applies only to a `rejected` `fact_add` item:
+  - `system_duplicate`: the item body, normalized, equals the normalized body of any `llm_wiki_entries` row in the brain. Normalization trims and collapses whitespace, as `normalize_fact_body` does (`commit.rs:2165-2169`). The harvest re-implements that one-line rule, because the function is private.
+  - `system_unanchored`: no evidence entry has a non-empty `content_hash` that matches any chunk in the brain. This mirrors the hash path of `evidence_has_live_chunk` (`commit.rs:680-700`).
+- The `system_duplicate` check is deliberately wider than the commit check. The commit scopes to the entity cluster and to live rows (`commit.rs:1660-1671`). The harvest matches every row in the brain, deleted or not. A wider match only drops a candidate label; it never invents one. A side effect: a reviewer-rejected item that restates an existing fact also gets the flag and is dropped.
+- The brain stores no marker for an item absent from the decision set (`commit.rs:3238-3244`). The harvest cannot tell it apart from a Reject. It counts as a reviewer decision.
+- Other commit-side rejections (`summary_update`, `edge_add`) need no flag. Their item types never get a `label_class`.
+- **`label_class`** is the harvester's suggestion. It is `None` when `system_flag` is set. Otherwise a rejected `fact_add` or `fact_update` item gets `leave_out`. An accepted `fact_add` or `fact_update` item gets `keep`. Every other item gets `None`.
+- **`evidence_current`** warns the author that the source changed after review. It is `true` when every entry with a non-empty `content_hash` resolved. It is `false` when one such entry did not resolve. It is `None` when no entry has a non-empty `content_hash`.
+- **`promotable`** is `true` only when all three conditions hold. The first failed condition sets `not_promotable_reason`:
+  1. A live trigger source exists (`no_live_trigger`).
+  2. At least one item has a `label_class` (`no_fact_items`).
+  3. At least one item with a `label_class` has an evidence entry that resolves into a live trigger source (`no_trigger_evidence`). The fixture body comes from the trigger source (§5.4), so only those labels can have phrases in it.
 
 ### 4.4 Output
 
-- `--list` prints one tab-separated line per proposal: `id`, `status`, `resolved_at` (RFC 3339 UTC), reason present (`y`/`n`), live sources, deleted sources, leave-out candidates, keep candidates, `promotable` (`y`/`n`).
-- `--list` prints no document path, no text and no reason text. Agent transcripts capture terminal output.
+- `--list` prints one tab-separated line per proposal: `id`, `status`, `resolved_at` (RFC 3339 UTC), reviewer kind, reason present (`y`/`n`), live sources, deleted sources, leave-out candidates, keep candidates, system-flagged items, `promotable` (`y`/`n`).
+- Reviewer kind is `desktop` when `reviewed_by = 'desktop-ui'` and `other` otherwise. It supports the OQ-5 ruling without printing an account name.
+- `--list` prints no document path, no text, no reason text and no `reviewed_by` value. Agent transcripts capture terminal output.
 - `--out` prints one line per pack: `id`, the pack file name, `promotable`.
 - `--out` creates `DIR` when it is absent. On Unix, `DIR` gets mode `0700` and each pack gets mode `0600`.
 - Before it writes, `--out` checks every target file. If one exists, the command writes nothing and exits 1.
@@ -289,8 +361,8 @@ The **author** is the person or agent who builds a harvested fixture. The owner 
 2. Run `ct proposals harvest --out <DIR> --id <PROPOSAL_ID>`. `DIR` must be outside every git working tree (§6.2).
 3. Read the pack. Build `doc.md` from the chunks of the first live trigger source, in `position` order.
 4. Scrub `doc.md`. Remove names, emails, paths, account names and any content the owner marks private.
-5. Write the labels. Start from `label_class`. For a leave-out label, choose phrases from `doc.md` that the rejected item body restates.
-6. Drop a candidate when no phrase survives the scrub. Drop a candidate when `evidence_current` is `false` and the text changed.
+5. Write the labels. Use only items with a `label_class` and no `system_flag`. Prefer items with an `evidence_resolution` entry whose `role` is `trigger`. For a leave-out label, choose phrases from `doc.md` that the rejected item body restates.
+6. Drop a candidate when no phrase survives the scrub. Drop a candidate whose evidence resolves only into evidence sources and whose phrases are absent from `doc.md`. Drop a candidate when `evidence_current` is `false` and the text changed. Never invent a phrase that `doc.md` does not hold.
 7. Write `HARVESTED.json`. Copy `doc_hashes` from the pack. Compute both sha256 values.
 8. Copy the `hv_NNN/` directory into the corpus. Run the deterministic tests (§8.2).
 9. Open a promotion PR. The owner reviews the full diff of `doc.md` and `labels.json` before merge.
@@ -306,6 +378,11 @@ The **replay** is a new `#[ignore]` test, `leave_out_harvested_live_replay`, ins
 - It uses the pinned gate model (`synthesis.rs:6207`) and the arm (b) prompt, `Arm::NewRules`: the shipped prompt without host guidance.
 - It runs once per invocation. It does not run arms (a) or (c).
 - Each fixture runs in its own fresh in-memory database through `run_one` (`synthesis.rs:6752-6783`). The seeded document path is `harvested/<name>.md`.
+- **Scratch brain (issue #178).** The replay must build the completer and call every `run_one` inside one `with_scratch_brain` closure (`synthesis.rs:6230-6256`), as the gate does (`synthesis.rs:7437-7444`). Reasons:
+  - `build_llm_completer` reads the brain config.
+  - `run_one` passes `auto_approve = true` (`synthesis.rs:6775`). The auto-approve path resolves brain paths for the embed profile and the deposit tier (`synthesis.rs:1408-1410`, `:1422`).
+  - Outside the closure those paths resolve to the live `~/.brain`.
+- The closure sets `CURATED_BRAIN_DIR` to a scratch directory and asserts that resolution lands there (`synthesis.rs:6238-6252`). The replay must never set `CT_ALLOW_LIVE_BRAIN`. The test-build guard then stays armed (`src-tauri/src/retrieval/mod.rs:64-72`, `:84-98`).
 - It scores each label with `phrases_hit` over that fixture's fact bodies (`synthesis.rs:6524-6527`).
 - It reports, per fixture and in total: keep hits / keep labels, leave-out restatements / leave-out labels, and errors.
 - It asserts no rate. It never gates a release.
@@ -337,6 +414,8 @@ The guard runs before the database opens:
 5. Read the configured vault path (`VaultConfig::get_vault_path`, `src-tauri/src/vault/config.rs:78`). Refuse when `DIR` is inside the canonical vault root. A pack inside the vault would be ingested as a new document.
 
 The refusal message names the rule and the offending ancestor. The guard applies to every git working tree, not only this repository. The vault is a git repository too.
+
+**Dotfiles home (intended).** Some users keep their home directory as a dotfiles git repository. For them, step 4 refuses every path under `$HOME`. This effect is intended: a pack under such a home is one `git add` away from a commit. The refusal message names the workaround: choose a directory outside every git tree, for example under `/tmp` or on another volume. The command has no flag that disables the guard.
 
 ### 6.3 No-commit rule
 
@@ -371,8 +450,10 @@ report + CT_HARVEST_JOURNAL   (no gate decision)
 | Failure | Behavior |
 |---|---|
 | `--out` inside a git tree or the vault | Exit 1 before the database opens. Nothing written. |
-| Schema older than required | Exit 1 with "open the app once to migrate". No migration. |
-| Database busy | 5 s busy timeout. Then exit 1. |
+| A schema object is missing (§4.2) | Exit 1, names the object, says "open the app once to migrate". No migration. |
+| Database busy | The harvest sets a 5 s busy timeout after `open_ro` (§4.2). After 5 s, exit 1. |
+| Rejected `fact_add` is a commit-side rejection | `system_flag` set, `label_class = None`. |
+| No labelled item resolves into the trigger source | Pack written, `promotable: false`, `no_trigger_evidence`. |
 | Proposal with zero sources | Pack written, `promotable: false`, `no_live_trigger`. |
 | Trigger document deleted | Source has `deleted: true` and no chunks. `promotable: false`. |
 | Item payload is not valid JSON | Exit 1, message names the item id. |
@@ -390,27 +471,34 @@ Each test seeds a scratch database through `migrate_brain_db` on a temp file. No
 
 1. A `rejected` proposal with one trigger and two evidence sources gives `sources.len() == 3` and `doc_hashes.len() == 3`, in the §4.3 order.
 2. A deleted source from `curated_proposal_deleted_sources` gives `deleted: true` and no chunks. A deleted trigger gives `promotable: false`.
-3. A `partial` proposal gives `keep` for accepted fact items, `leave_out` for rejected fact items, and `None` for an `edge_add` item.
+3. A `partial` proposal with a non-null `reviewed_by` gives `keep` for accepted fact items, `leave_out` for reviewer-rejected fact items with no `system_flag`, and `None` for an `edge_add` item.
 4. Proposals with status `approved`, `pending` or `superseded` are never exported.
 5. An empty `reject_reason` becomes `None`.
 6. `--id` with an unknown id exits 2. `--id` with an `approved` proposal exits 1.
 7. `--since` keeps proposals resolved at or after 00:00 UTC of the date and drops earlier ones.
 8. Clap refuses `--list --out`, neither flag, and `--id` with `--since`.
 9. The path guard refuses: a `.git` directory ancestor, a `.git` file ancestor, a symlink into such a tree, a path inside the vault root, and a `..` tail. It accepts a plain temp directory.
-10. Read-only proof: the database file bytes and `PRAGMA user_version` are identical before and after `--list` and `--out`.
-11. A pre-V21 schema exits 1, and the file bytes stay identical.
+10. Read-only proof: the database file bytes and `PRAGMA user_version` are identical before and after `--list` and `--out`. The harvest connection reports `PRAGMA busy_timeout` = 5000.
+11. Schema gate: a database without `curated_proposals.reviewed_by` exits 1 and names the column. A database without `curated_proposal_deleted_sources` exits 1 and names the table. Both checks use `sqlite_master` and `pragma_table_info`. A `user_version` stamp that disagrees with the objects does not change the outcome. The file bytes stay identical in each case.
 12. An existing pack file exits 1 and writes no pack.
-13. `--list` output holds no source path and no chunk text.
+13. `--list` output holds no source path, no chunk text and no `reviewed_by` value.
 14. A changed chunk `content_hash` gives `evidence_current: false`.
+15. **Duplicate-rejected item (r2-B1).** A `partial` proposal, reviewed by `desktop-ui`, holds a rejected `fact_add` whose body equals an existing `llm_wiki_entries` body up to whitespace. The pack gives it `system_flag = system_duplicate` and `label_class = None`. A reviewer-rejected sibling with a new body keeps `leave_out`.
+16. **Auto-approved proposal (r2-B1).** A `partial` proposal and a `rejected` proposal, both with `reviewed_by` NULL, never appear in `--list` or `--out`. `--id` on either exits 1.
+17. **Unanchored item (r2-B1).** A rejected `fact_add` whose evidence hashes match no chunk gives `system_flag = system_unanchored` and `label_class = None`.
+18. **Accept-all partial (r2-B1).** A proposal resolved through `review_approve` with every item accepted, where one `fact_add` is a duplicate, harvests with zero `leave_out` candidates.
+19. **Evidence resolution (r2-M2).** An item with one entry hashed to a trigger chunk, one to an evidence-source chunk, one with an empty hash and one with no match gives four `EvidenceResolution` rows: `trigger`, `evidence`, unresolved, unresolved. A source chunk whose `content_hash` is `''` never matches an entry whose hash is `''`.
+20. **Promotable rule (r2-M2).** A proposal whose only labelled item resolves into an evidence source gives `promotable: false` with `no_trigger_evidence`. Adding one labelled item that resolves into the trigger gives `promotable: true`.
 
 ### 8.2 Lib crate (`mod leave_out_extraction`, normal suite, no provider)
 
-15. `leave_out_harvested_fixtures_are_well_formed` loads the committed corpus and enforces §5.3. It passes with zero fixtures.
-16. Loader rejection tests on temp corpora: a sha256 mismatch, an unknown `HARVESTED.json` key (`doc_path`), `redacted: false`, a phrase not in the body, cross-class phrase containment, and zero leave-out labels.
-17. The lint rejects an absolute home path (`/home/`, `/Users/`, `C:\Users\`) and an email address in `doc.md` or `labels.json`.
-18. The replay core with the deterministic stub completer scores each label correctly. The test proves that the gate journal path stays untouched.
-19. `leave_out_harvested_live_replay` skips without `CT_LIVE_LLM`.
-20. The existing gate tests pass unchanged. `load_fixtures` (`synthesis.rs:6556-6630`) stays byte-identical.
+21. **Live brain untouched (r2-M1).** The test points `CURATED_BRAIN_DIR` at a sentinel directory holding a sentinel `config.json` and `brain.db`. It runs the replay core with the stub completer on one temp fixture. The sentinel files stay byte-identical. Every brain path resolved inside the run lands in the scratch directory. `CT_ALLOW_LIVE_BRAIN` stays unset.
+22. `leave_out_harvested_fixtures_are_well_formed` loads the committed corpus and enforces §5.3. It passes with zero fixtures.
+23. Loader rejection tests on temp corpora: a sha256 mismatch, an unknown `HARVESTED.json` key (`doc_path`), `redacted: false`, a phrase not in the body, cross-class phrase containment, and zero leave-out labels.
+24. The lint rejects an absolute home path (`/home/`, `/Users/`, `C:\Users\`) and an email address in `doc.md` or `labels.json`.
+25. The replay core with the deterministic stub completer scores each label correctly. The test proves that the gate journal path stays untouched.
+26. `leave_out_harvested_live_replay` skips without `CT_LIVE_LLM`.
+27. The existing gate tests pass unchanged. `load_fixtures` (`synthesis.rs:6556-6630`) stays byte-identical.
 
 ### 8.3 Commands
 
@@ -443,7 +531,7 @@ This change alters no ingest, reconcile, recall or injection behavior. No INTENT
 
 - **Rule 1.** Harvest reads only. The replay writes only to its own in-memory database.
 - **Rule 6.** Phrase matching scores the replay. No model judges.
-- **Step 5 (live brain).** Harvest opens the live brain read-only, as `ct proposals list` and `show` do (`ct.rs:1185-1215`). It never migrates and never writes. Every test uses a scratch database.
+- **Step 5 (live brain).** Harvest opens the live brain read-only, as `ct proposals list` and `show` do (`ct.rs:1185-1215`). It never migrates and never writes. The replay runs every brain-path resolution inside `with_scratch_brain` (§5.5), and test #21 proves it. Every test uses a scratch database.
 - **Rule 11.** A pack is a copy of memory outside the brain. The command names it, writes it with restricted modes, and keeps it out of git. Erase does not chase it, the same as OKF exports.
 
 ## 10. Files touched
@@ -464,6 +552,8 @@ No change to the schema, `commit.rs`, `proposals_api.rs`, `leave_out/`, or any `
 - Replay arms (a) and (c), repeat runs, and journal resume or reuse.
 - A reason field in the desktop rejection (`proposals_api.rs:227` passes `None`).
 - Keep labels from a reason such as "lost a needed fact". No item carries the missing fact.
+- A stored `human_surface` flag on proposals (OQ-5 option (iii)). It needs a schema change.
+- Exact recovery of commit-side rejections. The brain keeps no per-item rejection cause. The `system_flag` rules (§4.3) are a conservative reconstruction. A fact purged after the commit leaves no trace, so its duplicate item keeps its candidate label; the owner's promotion review is the last check.
 
 ## 12. Open questions for the owner
 
@@ -471,3 +561,7 @@ No change to the schema, `commit.rs`, `proposals_api.rs`, `leave_out/`, or any `
 - **OQ-2.** Confirm the `--lib … leave_out_harvested_live_replay -- --ignored --nocapture` form (§8.4). The alternative widens synthesis visibility for a `--test` target.
 - **OQ-3.** Confirm that `source: harvested:<proposal_id>` may enter git. A proposal id is a brain-local random id. The alternative is `source: harvested` with no reference.
 - **OQ-4.** Confirm that an agent may author a fixture (§5.4) when the owner reviews the promotion diff. The alternative is owner-only authoring.
+- **OQ-5 (r2-B1).** Do decisions from agent-tier reviewers count as owner labels? An agent-tier review resolves with `human_surface: false` (`proposals_review.rs:168-172`). Examples are the CLI review loop and the desktop legacy shim (§1.2). The brain stores no `human_surface` flag on a rejection. The harvest sees only the `reviewed_by` string, and `desktop-ui` does not prove a human surface. Options:
+  - (i) Keep every non-null reviewer. This is the default until the ruling (§4.1).
+  - (ii) Keep only `reviewed_by = 'desktop-ui'`. This drops CLI reviews but still admits legacy-shim decisions.
+  - (iii) Record `human_surface` on the proposal row in a separate spec, then filter on it. That needs a schema change, which this spec excludes.
