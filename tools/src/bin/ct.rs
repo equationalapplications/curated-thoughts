@@ -1,7 +1,8 @@
 use anyhow::{bail, Result};
-use clap::{Parser, Subcommand};
+use clap::{ArgGroup, Parser, Subcommand};
 use curated_thoughts_tools::cli_common::{self, print_json, redact_home};
 use serde_json::json;
+use std::path::PathBuf;
 
 /// `ct` — headless CLI for Curated Thoughts brains.
 #[derive(Parser)]
@@ -292,6 +293,28 @@ enum ProposalsCmd {
     /// reviewed_by; rejects record a reason. Nothing commits without an
     /// explicit y — the human verification gate.
     Review,
+    /// Export resolved proposals (status rejected or partial) as label packs.
+    /// Read-only: opens brain.db with SQLITE_OPEN_READ_ONLY, never migrates.
+    #[command(group(ArgGroup::new("mode").required(true).args(["list", "out"])))]
+    Harvest {
+        /// Print one summary line per proposal. No paths, no text.
+        #[arg(long, conflicts_with = "out")]
+        list: bool,
+        /// Write one pack per proposal into DIR. DIR must be outside every
+        /// git working tree and outside the vault (spec §6.2).
+        #[arg(long, value_name = "DIR", conflicts_with = "list")]
+        out: Option<PathBuf>,
+        /// Only this proposal. Repeatable.
+        #[arg(long = "id", value_name = "PROPOSAL_ID", conflicts_with = "since")]
+        ids: Vec<String>,
+        /// Also export agent-tier reviews (any non-null reviewed_by other than
+        /// desktop-ui). For inspection only; never the default (owner OQ-5).
+        #[arg(long)]
+        include_agent_reviews: bool,
+        /// Only proposals with resolved_at at or after 00:00 UTC on this date.
+        #[arg(long, value_name = "YYYY-MM-DD", conflicts_with = "ids")]
+        since: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -868,6 +891,13 @@ fn run(cmd: Cmd) -> Result<i32> {
                 cli_common::proposals_review_cmd()?;
                 Ok(0)
             }
+            ProposalsCmd::Harvest {
+                list: _,
+                out,
+                ids,
+                include_agent_reviews,
+                since,
+            } => proposals_harvest(out, ids, include_agent_reviews, since),
         },
         Cmd::Ingest {
             yes,
@@ -1182,6 +1212,50 @@ fn run(cmd: Cmd) -> Result<i32> {
 
 /// `ct proposals list` — pending proposals, oldest first. Empty list is the
 /// no-results case (exit 2), matching search/recall.
+/// `ct proposals harvest` (spec §4). `--since` is parsed before anything
+/// opens (plan E1); the `--out` path guard runs inside `harvest::run` before
+/// the database opens. Clap guarantees exactly one of `--list` / `--out`.
+fn proposals_harvest(
+    out: Option<PathBuf>,
+    ids: Vec<String>,
+    include_agent_reviews: bool,
+    since: Option<String>,
+) -> Result<i32> {
+    use curated_thoughts_tools::harvest;
+    let since = match since {
+        None => None,
+        Some(raw) => match chrono::NaiveDate::parse_from_str(&raw, "%Y-%m-%d") {
+            Ok(date) => Some(date),
+            Err(_) => {
+                eprintln!("harvest: --since {raw:?} is not a date; use YYYY-MM-DD");
+                return Ok(1);
+            }
+        },
+    };
+    let brain = cli_common::resolve()?;
+    let cwd = std::env::current_dir()?;
+    let opts = harvest::HarvestOpts {
+        mode: match out {
+            Some(dir) => harvest::Mode::Out(dir),
+            None => harvest::Mode::List,
+        },
+        filter: harvest::Filter {
+            ids,
+            since,
+            include_agent_reviews,
+        },
+    };
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    harvest::run(
+        &opts,
+        &brain.paths.db_path,
+        &brain.paths.config_path,
+        &cwd,
+        &mut lock,
+    )
+}
+
 fn proposals_list(json_mode: bool) -> Result<i32> {
     let brain = cli_common::resolve()?;
     let conn = cli_common::open_ro(&brain)?;
@@ -1652,5 +1726,83 @@ mod tests {
             Ct::try_parse_from(["ct", "evidence", "re-anchor"]).is_ok(),
             "re-anchor without --yes must parse (dry-run default)"
         );
+    }
+
+    #[test]
+    fn harvest_requires_exactly_one_of_list_out() {
+        let both = ["ct", "proposals", "harvest", "--list", "--out", "/tmp/x"];
+        assert!(
+            Ct::try_parse_from(both).is_err(),
+            "--list --out must be refused"
+        );
+        assert!(
+            Ct::try_parse_from(["ct", "proposals", "harvest"]).is_err(),
+            "neither flag must be refused"
+        );
+        assert!(Ct::try_parse_from(["ct", "proposals", "harvest", "--list"]).is_ok());
+        assert!(Ct::try_parse_from(["ct", "proposals", "harvest", "--out", "/tmp/x"]).is_ok());
+    }
+
+    #[test]
+    fn harvest_id_conflicts_with_since() {
+        let both = [
+            "ct",
+            "proposals",
+            "harvest",
+            "--list",
+            "--id",
+            "a",
+            "--since",
+            "2026-12-01",
+        ];
+        assert!(
+            Ct::try_parse_from(both).is_err(),
+            "--id with --since must be refused"
+        );
+        assert!(Ct::try_parse_from(["ct", "proposals", "harvest", "--list", "--id", "a"]).is_ok());
+        assert!(Ct::try_parse_from([
+            "ct",
+            "proposals",
+            "harvest",
+            "--out",
+            "/tmp/x",
+            "--since",
+            "2026-12-01"
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn harvest_id_is_repeatable_and_agent_flag_combines() {
+        let parsed = Ct::try_parse_from([
+            "ct",
+            "proposals",
+            "harvest",
+            "--list",
+            "--id",
+            "a",
+            "--id",
+            "b",
+            "--include-agent-reviews",
+        ])
+        .expect("repeatable --id with --include-agent-reviews must parse");
+        let Cmd::Proposals {
+            cmd:
+                ProposalsCmd::Harvest {
+                    list,
+                    out,
+                    ids,
+                    include_agent_reviews,
+                    since,
+                },
+        } = parsed.cmd
+        else {
+            unreachable!("expected ProposalsCmd::Harvest");
+        };
+        assert!(list);
+        assert_eq!(out, None);
+        assert_eq!(ids, ["a", "b"]);
+        assert!(include_agent_reviews);
+        assert_eq!(since, None);
     }
 }

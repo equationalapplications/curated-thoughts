@@ -36,6 +36,7 @@ proposed readings, unchanged, and flags them for the controller:
 | 7 | tools-harvest; tools; clippy-tools; rustfmt --check harvest.rs | RED 6/6 failing (stub `todo!`; run 1c before the disk stop), then after the controller resume: tools-harvest 43/0 (+6); tools 437/0 (+6); clippy clean; rustfmt clean | 450 s gates | (see git log: task 7) |
 | 8 | tools-harvest; tools; clippy-tools; rustfmt --check harvest.rs | RED 6/6 failing (stub `todo!`: 5 new + #18 moved to `build_pack`), then tools-harvest 48/0 (+5); tools 442/0 (+5); clippy clean; rustfmt clean | 467 s gates | (see git log: task 8) |
 | 9 | tools-harvest; tools; clippy-tools; rustfmt --check harvest.rs | RED 8/8 failing (stub `todo!`), then tools-harvest 56/0 (+8); tools 450/0 (+8); clippy clean; rustfmt clean | 494 s gates | (see git log: task 9) |
+| 10 | tools; clippy-tools; then lib ONCE | RED: clap tests fail to compile (no `Harvest` variant), then the 3 `ct` clap tests pass; tools 453/0 (+3; tools-harvest filter 59/0); clippy clean; harvest.rs rustfmt clean, `ct.rs` new hunks rustfmt-clean (2 diffs at base remain, untouched). lib: 2045 pass / 1 fail / 1 ignored, identical to the Task 0 baseline (the env-only `ddl_compat` failure, no `node_modules`). Smoke on a scratch brain: OK (see notes). | 346 s tools gates + 211 s lib | (see git log: task 10) |
 
 ## Run 1c notes (continuation, Tasks 5-10)
 
@@ -53,6 +54,8 @@ Run 1c stopped cleanly at the Task 6 boundary (4c2a8e83, pushed). Before the Tas
 - Task 8: `promotable_false_when_zero_sources` deletes the only source document AFTER the resolve through the real `delete_document`, so no deleted-sources row exists: zero sources (plan: `insert_proposal` refuses zero sources).
 - Task 9: the vault root for guard step 5 is read as `ct.rs` reads it (`get_vault_path().ok().flatten()`): an unreadable config, like an unconfigured one, leaves step 5 nothing to refuse (E3 reading); steps 1-4 still run. `--list` prints `-` for a NULL `resolved_at` (unreachable for a resolved proposal). A proposal id that is not a plain file name is refused before any write. Packs are pretty-printed JSON, created with `create_new` (0600 on Unix); `DIR` is created only when absent (0700 on Unix).
 - Disk: `/mnt/kv-work` fell from 33450 MiB at resume to 31295 MiB after the Task 9 gates (the incremental cache rebuilding).
+- Task 10: `ProposalsCmd::Harvest` is verbatim spec §4.1 (adds `use clap::ArgGroup` and `use std::path::PathBuf`). Dispatch: `--since` is parsed first (E1: exit 1, names the value and `YYYY-MM-DD`), then `cli_common::resolve()`, then `harvest::run` with locked stdout. `resolve()` only stats `brain.db` and opens nothing, so the guard still runs before the database opens.
+- Task 10 smoke (scratch `CURATED_BRAIN_DIR` under `/tmp`, migrated through `ct wisdom status`): `--list` exits 2 on the empty brain; `--out` exits 2 and writes nothing; `--out ./packs-smoke` inside the worktree exits 1 and names `/mnt/kv-work/ct-label-harvest` + `.git` (nothing created); `--since 2026-13-01` exits 1. An unmigrated brain exits 1 naming `curated_proposals`. Scratch dirs removed.
 
 ## Interruption note (controller, 2026-12-01 ~10:00 EST)
 
