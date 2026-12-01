@@ -1273,10 +1273,28 @@ fn write_pack_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         // Run 5 R17: publish with a hard link, which fails with
         // `AlreadyExists` instead of replacing, so a pack that appeared after
         // the pre-check (e.g. manual scrubbing) is never clobbered.
-        std::fs::hard_link(&tmp, path)
+        std::fs::hard_link(&tmp, path).map_err(describe_publish_error)
     })();
     let _ = std::fs::remove_file(&tmp);
     written
+}
+
+/// Name the cause of a failed hard-link publish (run 6 R23). `AlreadyExists`
+/// passes through for the existing-pack refusal; any other failure (a
+/// filesystem without hard links, a cross-device link) keeps its kind, so it
+/// still fails closed, but says plainly why.
+fn describe_publish_error(e: std::io::Error) -> std::io::Error {
+    if e.kind() == std::io::ErrorKind::AlreadyExists {
+        return e;
+    }
+    std::io::Error::new(
+        e.kind(),
+        format!(
+            "cannot publish the pack with a hard link ({e}); the --out filesystem must support \
+             hard links (FAT/exFAT and some network mounts do not). Choose a directory on a \
+             local POSIX filesystem, for example under /tmp"
+        ),
+    )
 }
 
 /// Publish every pack in order (run 5 R18). When pack k fails, the packs
@@ -4370,5 +4388,25 @@ mod tests {
         assert_eq!(refusal.ancestor, vault);
         assert!(refusal.to_string().contains("canonical-ancestor"));
         assert!(!target.exists());
+    }
+
+    // ---- Run 6 R23: a hard-link publish failure names its cause ----
+
+    /// R23 (T4-5): a hard-link failure other than `AlreadyExists` (a
+    /// filesystem without hard links — FAT/exFAT, some network mounts, which
+    /// return EPERM — or a cross-device link) names the cause plainly; it
+    /// stays an error (fail closed). `AlreadyExists` passes through
+    /// unchanged for the R17 refusal.
+    #[test]
+    fn publish_error_names_missing_hard_link_support() {
+        for raw in [1, 18] {
+            // EPERM (FAT/exFAT link), EXDEV (cross-device)
+            let e = describe_publish_error(std::io::Error::from_raw_os_error(raw));
+            let msg = e.to_string();
+            assert!(msg.contains("hard link"), "{msg}");
+            assert!(msg.contains("filesystem"), "{msg}");
+        }
+        let e = describe_publish_error(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
     }
 }
