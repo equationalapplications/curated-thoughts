@@ -136,6 +136,10 @@ pub(crate) fn areas_check_walk_parsed(
         // file_type is neither dir nor file, so symlinked files are not
         // enumerated and symlinked dirs are not descended.
         .follow_links(false)
+        // CR#19: sort siblings by path so WHICH files the cap keeps is
+        // stable across readdir order. (The T4 fold already made the
+        // `truncated` flag order-independent; this stabilizes the sample.)
+        .sort_by_file_path(|a, b| a.cmp(b))
         .filter_entry(|e| {
             if e.depth() == 0 {
                 return true;
@@ -758,6 +762,23 @@ mod tests {
         let exact = areas_check_walk_capped(&path, 3).unwrap();
         assert!(!exact.truncated, "cap 3 over 3 files must NOT truncate");
         assert!(exact.uncovered_files.is_empty());
+    }
+
+    /// CR#19: the capped sample is the path-sorted prefix, not readdir
+    /// order — files are created in reverse order and the cap keeps the
+    /// lexicographically first.
+    #[test]
+    fn capped_sample_is_path_sorted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            YAML_SRC_ONLY,
+            &["c.txt", "b.txt", "a.txt"],
+            None,
+        );
+        let f = areas_check_walk_capped(&path, 2).unwrap();
+        assert!(f.truncated);
+        assert_eq!(f.uncovered_files, ["a.txt", "b.txt"], "{:?}", f.uncovered_files);
     }
 
     /// Test 9 (§3.2): overlap does not un-cover — a file matched by two
