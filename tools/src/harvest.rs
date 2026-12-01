@@ -890,6 +890,89 @@ pub fn apply_reconciliation(items: &mut [HarvestedItem], rec: &Reconciliation) {
     }
 }
 
+/// The raw export of one proposal (spec §4.3). Holds private text: a pack
+/// must never enter git (spec §6).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Pack {
+    /// Always `PACK_VERSION`.
+    pub pack_version: u32,
+    pub proposal_id: String,
+    /// `rejected` | `partial`.
+    pub status: String,
+    pub created_at: i64,
+    pub resolved_at: Option<i64>,
+    /// Local pack only; never promoted.
+    pub reviewed_by: Option<String>,
+    /// `None` when absent or empty.
+    pub reject_reason: Option<String>,
+    /// Directive 3: 1:N, never flat.
+    pub sources: Vec<HarvestedSource>,
+    /// One per source, same order.
+    pub doc_hashes: Vec<String>,
+    pub items: Vec<HarvestedItem>,
+    pub reconciliation: Reconciliation,
+    pub promotable: bool,
+    /// `unreconciled_commit_rejects` | `no_live_trigger` | `no_fact_items` |
+    /// `no_trigger_evidence`.
+    pub not_promotable_reason: Option<String>,
+}
+
+pub const PACK_VERSION: u32 = 1;
+
+/// The first failed promotion condition, in spec order (§4.3).
+fn not_promotable_reason(
+    rec: &Reconciliation,
+    sources: &[HarvestedSource],
+    items: &[HarvestedItem],
+) -> Option<&'static str> {
+    if !rec.reconciled {
+        return Some("unreconciled_commit_rejects");
+    }
+    if !sources.iter().any(|s| s.role == "trigger" && !s.deleted) {
+        return Some("no_live_trigger");
+    }
+    let mut labelled = items.iter().filter(|i| i.label_class.is_some()).peekable();
+    if labelled.peek().is_none() {
+        return Some("no_fact_items");
+    }
+    // Resolution only ever points into a live source, so a `trigger` role
+    // here is a live trigger.
+    let trigger_evidence = labelled.any(|i| {
+        i.evidence_resolution
+            .iter()
+            .any(|r| r.role.as_deref() == Some("trigger"))
+    });
+    if !trigger_evidence {
+        return Some("no_trigger_evidence");
+    }
+    None
+}
+
+/// Assemble one pack: sources, items, flags, reconciliation, promotable.
+pub fn build_pack(conn: &Connection, row: &ProposalRow) -> Result<Pack> {
+    let sources = build_sources(conn, &row.id)?;
+    let mut items = build_items(conn, &row.id, &sources)?;
+    classify_items(conn, &mut items, &wiki_bodies(conn)?)?;
+    let reconciliation = reconcile(conn, row, &items)?;
+    apply_reconciliation(&mut items, &reconciliation);
+    let reason = not_promotable_reason(&reconciliation, &sources, &items);
+    Ok(Pack {
+        pack_version: PACK_VERSION,
+        proposal_id: row.id.clone(),
+        status: row.status.clone(),
+        created_at: row.created_at,
+        resolved_at: row.resolved_at,
+        reviewed_by: row.reviewed_by.clone(),
+        reject_reason: row.reject_reason.clone(),
+        doc_hashes: doc_hashes(&sources),
+        sources,
+        items,
+        reconciliation,
+        promotable: reason.is_none(),
+        not_promotable_reason: reason.map(str::to_string),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2247,7 +2330,7 @@ mod tests {
         );
     }
 
-    /// #18 through the item builder; Task 8 moves it to `build_pack`.
+    /// #18 through `build_pack` (moved from the item builder in Task 8).
     #[test]
     fn accept_all_partial_has_zero_leave_out() {
         let (_d, _db, mut conn) = brain();
@@ -2268,7 +2351,7 @@ mod tests {
         );
         tauri_app_lib::db::proposals_review::review_approve(&mut conn, "p_aa", "alice").unwrap();
         assert_eq!(status_of(&conn, "p_aa"), "partial");
-        let items = classified(&conn, "p_aa");
+        let items = pack_of(&conn, "p_aa").items;
         let leave_out = items
             .iter()
             .filter(|i| i.label_class.as_deref() == Some("leave_out"))
@@ -2725,5 +2808,177 @@ mod tests {
             ("paired", Some(1), 1)
         );
         assert!(rec.reconciled);
+    }
+
+    // ---- Task 8: Pack, promotable, not_promotable_reason (§4.3) ----
+
+    fn pack_of(conn: &Connection, id: &str) -> Pack {
+        build_pack(conn, &row_of(conn, id)).unwrap()
+    }
+
+    fn edge_item(id: &str) -> NewProposalItem {
+        NewProposalItem {
+            id: id.into(),
+            item_type: "edge_add".into(),
+            target_id: None,
+            payload: serde_json::json!({ "target": "ent_other", "relation": "related_to" }),
+            evidence: vec![],
+        }
+    }
+
+    /// A trigger + evidence proposal whose trigger is deleted through the
+    /// real `delete_document` while pending (Task 4 seeding order), then
+    /// resolved reject-all by the desk.
+    fn seed_deleted_trigger(conn: &mut Connection, id: &str, items: Vec<NewProposalItem>) {
+        let tp = format!("notes/{id}_trig.md");
+        let (trig, _) = seed_doc(conn, &tp, &[&format!("{id} trig")]);
+        let (ev, _) = seed_doc(conn, &format!("notes/{id}_ev.md"), &[&format!("{id} ev")]);
+        let ent = format!("ent_{id}");
+        seed_entity(conn, &ent);
+        let decisions: Vec<(String, bool)> = items.iter().map(|i| (i.id.clone(), false)).collect();
+        seed_proposal(
+            conn,
+            PSeed {
+                id,
+                entity_id: Some(&ent),
+                sources: vec![
+                    (trig, ProposalSourceRole::Trigger),
+                    (ev, ProposalSourceRole::Evidence),
+                ],
+                items,
+            },
+        );
+        let tx = conn.transaction().unwrap();
+        tauri_app_lib::db::queries::delete_document(&tx, &tp).unwrap();
+        tx.commit().unwrap();
+        let d: Vec<(&str, bool)> = decisions.iter().map(|(i, a)| (i.as_str(), *a)).collect();
+        resolve(conn, id, &d, Some(DESKTOP_REVIEWER), true, false);
+    }
+
+    fn reason(pack: &Pack) -> (bool, Option<&str>) {
+        (pack.promotable, pack.not_promotable_reason.as_deref())
+    }
+
+    #[test]
+    fn promotable_false_when_trigger_deleted() {
+        let (_d, _db, mut conn) = brain();
+        seed_deleted_trigger(&mut conn, "p_dt", vec![fact("dt_f", "a fact", &[NO_MATCH])]);
+        let pack = pack_of(&conn, "p_dt");
+        assert!(pack.reconciliation.reconciled);
+        assert!(pack
+            .sources
+            .iter()
+            .any(|s| s.role == "trigger" && s.deleted));
+        assert_eq!(reason(&pack), (false, Some("no_live_trigger")));
+    }
+
+    #[test]
+    fn promotable_false_when_zero_sources() {
+        let (_d, _db, mut conn) = brain();
+        let (doc, h) = seed_doc(&conn, "notes/t8_zero.md", &["zero text"]);
+        seed_one(
+            &mut conn,
+            "p_zero",
+            vec![fact("zero_f", "a fact", &[&h[0]])],
+            doc,
+        );
+        // `insert_proposal` refuses zero sources; deleting the only source
+        // document after the resolve leaves none at all (no deleted row).
+        let tx = conn.transaction().unwrap();
+        tauri_app_lib::db::queries::delete_document(&tx, "notes/t8_zero.md").unwrap();
+        tx.commit().unwrap();
+        let pack = pack_of(&conn, "p_zero");
+        assert!(pack.sources.is_empty());
+        assert!(pack.doc_hashes.is_empty());
+        assert_eq!(reason(&pack), (false, Some("no_live_trigger")));
+    }
+
+    /// A trigger + evidence proposal with the given fact items, rejected.
+    fn seed_trig_ev(conn: &mut Connection, id: &str, with_trigger_label: bool) {
+        let (trig, ht) = seed_doc(conn, &format!("notes/{id}_t.md"), &[&format!("{id} t")]);
+        let (ev, he) = seed_doc(conn, &format!("notes/{id}_e.md"), &[&format!("{id} e")]);
+        let ent = format!("ent_{id}");
+        seed_entity(conn, &ent);
+        let mut items = vec![fact(
+            &format!("{id}_ev"),
+            &format!("{id} ev fact"),
+            &[&he[0]],
+        )];
+        if with_trigger_label {
+            items.push(fact(
+                &format!("{id}_tr"),
+                &format!("{id} tr fact"),
+                &[&ht[0]],
+            ));
+        }
+        let decisions: Vec<(String, bool)> = items.iter().map(|i| (i.id.clone(), false)).collect();
+        seed_proposal(
+            conn,
+            PSeed {
+                id,
+                entity_id: Some(&ent),
+                sources: vec![
+                    (trig, ProposalSourceRole::Trigger),
+                    (ev, ProposalSourceRole::Evidence),
+                ],
+                items,
+            },
+        );
+        let d: Vec<(&str, bool)> = decisions.iter().map(|(i, a)| (i.as_str(), *a)).collect();
+        resolve(conn, id, &d, Some(DESKTOP_REVIEWER), true, false);
+    }
+
+    #[test]
+    fn promotable_requires_trigger_evidence() {
+        let (_d, _db, mut conn) = brain();
+        seed_trig_ev(&mut conn, "p_ev_only", false);
+        seed_trig_ev(&mut conn, "p_ev_tr", true);
+        let only = pack_of(&conn, "p_ev_only");
+        assert_eq!(only.items[0].label_class.as_deref(), Some("leave_out"));
+        assert_eq!(
+            only.items[0].evidence_resolution[0].role.as_deref(),
+            Some("evidence")
+        );
+        assert_eq!(reason(&only), (false, Some("no_trigger_evidence")));
+        let both = pack_of(&conn, "p_ev_tr");
+        assert_eq!(reason(&both), (true, None));
+        assert_eq!(both.pack_version, 1);
+        assert_eq!(both.doc_hashes.len(), 2);
+    }
+
+    #[test]
+    fn promotable_false_when_no_fact_items() {
+        let (_d, _db, mut conn) = brain();
+        let (doc, _) = seed_doc(&conn, "notes/t8_edge.md", &["edge text"]);
+        seed_one(&mut conn, "p_edge", vec![edge_item("edge_1")], doc);
+        let pack = pack_of(&conn, "p_edge");
+        assert!(pack.reconciliation.reconciled);
+        assert_eq!(reason(&pack), (false, Some("no_fact_items")));
+    }
+
+    #[test]
+    fn promotable_reason_order_is_fixed() {
+        let (_d, _db, mut conn) = brain();
+        // Fails all four: unreconciled (event moved away), deleted trigger,
+        // no labelled item.
+        seed_deleted_trigger(&mut conn, "p_all", vec![edge_item("all_e")]);
+        pin_resolved(&conn, "p_all", T);
+        pin_last_event(&conn, (T + 10) * 1000);
+        let pack = pack_of(&conn, "p_all");
+        assert_eq!(pack.reconciliation.event, "missing");
+        assert_eq!(reason(&pack), (false, Some("unreconciled_commit_rejects")));
+        // Reconciled; fails the last three.
+        seed_deleted_trigger(&mut conn, "p_three", vec![edge_item("three_e")]);
+        assert_eq!(
+            reason(&pack_of(&conn, "p_three")),
+            (false, Some("no_live_trigger"))
+        );
+        // Live trigger; fails the last two.
+        let (doc, _) = seed_doc(&conn, "notes/t8_two.md", &["two text"]);
+        seed_one(&mut conn, "p_two", vec![edge_item("two_e")], doc);
+        assert_eq!(
+            reason(&pack_of(&conn, "p_two")),
+            (false, Some("no_fact_items"))
+        );
     }
 }

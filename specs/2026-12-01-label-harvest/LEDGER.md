@@ -34,6 +34,7 @@ proposed readings, unchanged, and flags them for the controller:
 | 5 | tools-harvest; tools; clippy-tools; rustfmt --check harvest.rs | RED 6/6 failing (stub `todo!`), then tools-harvest 31/0 (+6); tools 425/0 (+6); clippy clean; rustfmt clean | 688 s gates (run 1c) | (see git log: task 5) |
 | 6 | tools-harvest; tools; clippy-tools; rustfmt --check harvest.rs | RED 6/6 failing (stub `todo!`), then tools-harvest 37/0 (+6); tools 431/0 (+6); clippy clean; rustfmt clean | 471 s gates | (see git log: task 6) |
 | 7 | tools-harvest; tools; clippy-tools; rustfmt --check harvest.rs | RED 6/6 failing (stub `todo!`; run 1c before the disk stop), then after the controller resume: tools-harvest 43/0 (+6); tools 437/0 (+6); clippy clean; rustfmt clean | 450 s gates | (see git log: task 7) |
+| 8 | tools-harvest; tools; clippy-tools; rustfmt --check harvest.rs | RED 6/6 failing (stub `todo!`: 5 new + #18 moved to `build_pack`), then tools-harvest 48/0 (+5); tools 442/0 (+5); clippy clean; rustfmt clean | 467 s gates | (see git log: task 8) |
 
 ## Run 1c notes (continuation, Tasks 5-10)
 
@@ -48,6 +49,7 @@ Run 1c stopped cleanly at the Task 6 boundary (4c2a8e83, pushed). Before the Tas
 
 **Resumed** by controller order: the controller cleared this lane's `debug/incremental` cache; `/mnt/kv-work` showed 33450 MiB free at resume.
 - Task 7: reconciliation `paired` with a repeated or uncountable phrase sets that count to `None` and the pack unreconciled. The repeated-phrase test reaches the state through a real event, by putting the phrase twice in the entity name, which the summary embeds.
+- Task 8: `promotable_false_when_zero_sources` deletes the only source document AFTER the resolve through the real `delete_document`, so no deleted-sources row exists: zero sources (plan: `insert_proposal` refuses zero sources).
 
 ## Interruption note (controller, 2026-12-01 ~10:00 EST)
 
