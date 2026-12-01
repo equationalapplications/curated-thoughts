@@ -959,10 +959,22 @@ fn not_promotable_reason(
 }
 
 /// Assemble one pack: sources, items, flags, reconciliation, promotable.
+/// Loads the wiki bodies itself; `run` loads them once per run and calls
+/// `build_pack_with` (run 3 R5).
 pub fn build_pack(conn: &Connection, row: &ProposalRow) -> Result<Pack> {
+    build_pack_with(conn, row, &wiki_bodies(conn)?)
+}
+
+/// `build_pack` with the `llm_wiki_entries` bodies (`wiki_bodies`) loaded
+/// once by the caller, so a run over N proposals reads them once.
+pub fn build_pack_with(
+    conn: &Connection,
+    row: &ProposalRow,
+    wiki: &std::collections::HashSet<String>,
+) -> Result<Pack> {
     let sources = build_sources(conn, &row.id)?;
     let mut items = build_items(conn, &row.id, &sources)?;
-    classify_items(conn, &mut items, &wiki_bodies(conn)?)?;
+    classify_items(conn, &mut items, wiki)?;
     let reconciliation = reconcile(conn, row, &items)?;
     apply_reconciliation(&mut items, &reconciliation);
     let reason = not_promotable_reason(&reconciliation, &sources, &items);
@@ -1151,11 +1163,14 @@ pub fn run(
     // 4-5. Scope and packs inside one snapshot.
     let scoped = with_snapshot(&conn, |c| match select_scope(c, &opts.filter) {
         Err(exit) => Ok(Err(exit)),
-        Ok(rows) => rows
-            .iter()
-            .map(|row| build_pack(c, row))
-            .collect::<Result<Vec<_>>>()
-            .map(Ok),
+        Ok(rows) => {
+            // Run 3 R5: the wiki bodies load once per run, inside the snapshot.
+            let wiki = wiki_bodies(c)?;
+            rows.iter()
+                .map(|row| build_pack_with(c, row, &wiki))
+                .collect::<Result<Vec<_>>>()
+                .map(Ok)
+        }
     })?;
     let packs = match scoped {
         Ok(packs) => packs,
