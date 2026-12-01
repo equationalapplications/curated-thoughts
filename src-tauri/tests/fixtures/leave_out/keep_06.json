@@ -1,0 +1,9 @@
+{
+  "class": "keep",
+  "key_phrases": [
+    "ignores merge commits when scoring",
+    "never trigger a version bump",
+    "merge commits",
+    "version bump"
+  ]
+}

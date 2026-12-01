@@ -340,6 +340,12 @@ fn generate_summary_inner(
     // degrades to `absent` (the `note_declares_no_wisdom` reader precedent):
     // UNSCOPED synthesis, never an ingest refusal.
     let deposit_hub = read_deposit_hub_content(conn, source_path, note_content.as_deref());
+    // Spec §A.4/§A.5: the deposit's hand-written `kind:` — parsed from the
+    // SAME single content read the hub path uses (m5-lite). Out-of-vocab /
+    // non-deposit paths degrade to None inside the parser.
+    let deposit_kind = note_content
+        .as_deref()
+        .and_then(|c| deposit_kind_from_content(source_path, c));
     let areas = load_areas_vocab(conn);
     // §6.6: the §6.7 NULL-stamp exemption is keyed on CONFIGURATION, not on
     // the loaded vocabulary — a configured hub whose areas file failed to
@@ -433,6 +439,7 @@ fn generate_summary_inner(
                 watermark_model.as_str(),
                 force,
                 deposit_hub.as_deref(),
+                deposit_kind.as_deref(),
                 &areas,
                 areas_configured,
             )
@@ -449,6 +456,7 @@ fn generate_summary_inner(
                 vault_root,
                 force,
                 deposit_hub.as_deref(),
+                deposit_kind.as_deref(),
                 &areas,
             )
         }
@@ -520,6 +528,55 @@ pub(crate) fn deposit_hub_from_content(content: &str) -> Option<String> {
             Some(s.trim().to_string())
         }
         _ => None,
+    }
+}
+
+/// The raw `kind:` frontmatter key of a deposit note (spec §A.4 — HAND-WRITTEN
+/// by the deposit carrier). Gated FIRST on the deposit path: a `kind:` in a
+/// note OUTSIDE the deposit directory never types a fact (INTENT rule 1 — the
+/// Active Librarian is the sole writer of brain facts). Absent → None
+/// silently. Present but unusable — non-string shape (number, bool, null,
+/// list) or empty — or out-of-vocab (matched exactly against
+/// [`crate::wisdom_match::KIND_VOCAB`], no case folding or trimming beyond
+/// the shared parse convention) → None, with ONE log line naming the
+/// offending shape/value (spec §A.4: "ignored AND logged").
+pub(crate) fn deposit_kind_from_content(path: &str, content: &str) -> Option<String> {
+    if !crate::vault::safe_path::is_deposit_path(path) {
+        return None;
+    }
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let (fm, _) = crate::okf::frontmatter::parse_frontmatter(content);
+    match fm.fields.get("kind") {
+        Some(crate::okf::types::OkfFrontmatterValue::String(s)) if !s.trim().is_empty() => {
+            let kind = s.trim().to_string();
+            if crate::wisdom_match::KIND_VOCAB.contains(&kind.as_str()) {
+                Some(kind)
+            } else {
+                // One-log-line convention: loud stderr like the module's
+                // other load-side diagnostics; the fact stays untyped.
+                eprintln!("[librarian] deposit kind '{kind}' not in KIND_VOCAB; leaving fact untyped ({path})");
+                None
+            }
+        }
+        // dm3 (Fable delta c2): the `_ => None` arm was SILENT, but spec §A.4
+        // says a `kind:` that cannot type a fact is "ignored AND logged".
+        // Same one-log-line convention as the out-of-vocab arm above; name
+        // the offending shape; the fact stays untyped. (Absent — the key
+        // simply not being there — stays silent: nothing is being ignored.)
+        Some(other) => {
+            let shape = match other {
+                crate::okf::types::OkfFrontmatterValue::String(_) => "an empty string",
+                crate::okf::types::OkfFrontmatterValue::Number(_) => "a number",
+                crate::okf::types::OkfFrontmatterValue::Bool(_) => "a boolean",
+                crate::okf::types::OkfFrontmatterValue::Null => "null",
+                crate::okf::types::OkfFrontmatterValue::StringList(_) => "a list",
+            };
+            eprintln!(
+                "[librarian] deposit kind is {shape}, not a non-empty string; ignored and logged (spec §A.4); leaving fact untyped ({path})"
+            );
+            None
+        }
+        None => None,
     }
 }
 
@@ -1115,5 +1172,82 @@ mod tests {
                 "an unresolved hub must NOT tick wisdom_unconfigured"
             );
         });
+    }
+
+    // Task 2 (lane2-deposit-kind-guidance): `deposit_kind_from_content` —
+    // hand-written deposit files carry `kind:` (spec §A.4).
+
+    /// (a) A vocab `kind:` on a DEPOSIT path parses to Some(value).
+    #[test]
+    fn deposit_kind_parses_vocab_value_on_deposit_path() {
+        assert_eq!(
+            super::deposit_kind_from_content(
+                "immutable-source-files/agents/agent-a/rule.md",
+                "---\nkind: rule\n---\nbody\n",
+            ),
+            Some("rule".to_string())
+        );
+    }
+
+    /// (b) A `kind:` OUTSIDE the vocab is ignored: None, fact stays untyped,
+    /// and exactly ONE `[librarian]` log line is emitted to stderr.
+    #[test]
+    fn deposit_kind_ignores_out_of_vocab_value_on_deposit_path() {
+        assert_eq!(
+            super::deposit_kind_from_content(
+                "immutable-source-files/agents/agent-a/note.md",
+                "---\nkind: book\n---\nbody\n",
+            ),
+            None,
+            "an out-of-vocab kind must not type the fact"
+        );
+        // Log line verified by inspection: the function prints one
+        // `[librarian] deposit kind ...` eprintln for this case.
+    }
+
+    /// (c) A `kind:` on a NON-deposit path never types the fact — the path
+    /// gate fires before any frontmatter read (INTENT rule 1).
+    #[test]
+    fn deposit_kind_gates_on_deposit_path() {
+        assert_eq!(
+            super::deposit_kind_from_content("notes/foo.md", "---\nkind: rule\n---\nbody\n"),
+            None,
+            "kind: outside the deposit tree must not type a fact"
+        );
+    }
+
+    /// (d) A BOM-prefixed, whitespace-padded kind value on a DEPOSIT path
+    /// still yields the trimmed value — pins the shared trim convention.
+    #[test]
+    fn deposit_kind_trims_bom_and_whitespace_on_deposit_path() {
+        assert_eq!(
+            super::deposit_kind_from_content(
+                "immutable-source-files/agents/agent-a/rule.md",
+                "\u{feff}---\nkind:  trap \n---\nbody"
+            ),
+            Some("trap".to_string()),
+            "BOM and surrounding whitespace must be trimmed from the kind value"
+        );
+    }
+
+    /// (e) dm3 (Fable delta c2): a NON-STRING `kind:` value (here a YAML
+    /// list) is ignored AND logged (spec §A.4) — None (fact stays untyped)
+    /// plus exactly ONE `[librarian]` log line naming the offending shape.
+    /// Log-line count is verified by inspection like sibling test (b): this
+    /// test mod has no child-re-exec stderr harness; the same eprintln
+    /// convention as the out-of-vocab arm is used verbatim.
+    #[test]
+    fn deposit_kind_ignores_non_string_value_with_one_log_line() {
+        assert_eq!(
+            super::deposit_kind_from_content(
+                "immutable-source-files/agents/agent-a/note.md",
+                "---\nkind:\n  - rule\n  - trap\n---\nbody\n",
+            ),
+            None,
+            "a non-string kind must not type the fact"
+        );
+        // The single eprintln is `[librarian] deposit kind is a list, not a
+        // non-empty string; ignored and logged (spec §A.4); leaving fact
+        // untyped (<path>)`.
     }
 }

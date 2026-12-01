@@ -442,7 +442,7 @@ pub fn ontology_set_run(
              gate entirely) — nothing was written"
         );
     }
-    let dir_key = dir.map(validated_folder_key).transpose()?;
+    let dir_key = dir.map(|d| validated_folder_key(d, "--dir")).transpose()?;
 
     let paths = retrieval::resolve_brain_paths();
     if !paths.db_path.exists() {
@@ -560,48 +560,64 @@ fn mode_str(mode: tauri_app_lib::config::OntologyMode) -> String {
     }
 }
 
-/// Validate and normalize a `--dir` prefix into the `folder_ontology` key
-/// that will be written. An absolute path or an unmatchable key (empty,
-/// leading `./`, `.`/`..` segments) would be written INERT — the resolver
-/// skips it, so the folder the user meant to mark stays gated (the D8
-/// harm) while the command reports success.
-fn validated_folder_key(prefix: &str) -> Result<String> {
+/// Validate and normalize a `--dir`/`--tier` prefix into a folder-map key.
+/// An absolute path or an unmatchable key (empty, leading `./`, `.`/`..`
+/// segments) would be written INERT — the resolver skips it, so the folder
+/// the user meant to mark stays gated (the D8 harm) while the command
+/// reports success. `flag` is the flag the caller actually used (`--dir`
+/// for guidance/ontology prefixes, `--tier` for tiers) so the refusal names
+/// it (fold T3-1a m5). Fold T3-1d m3: only `*` is REFUSED — a `*` folder
+/// prefix can never match a real path key (prefixes match LITERALLY,
+/// deepest prefix wins), so writing one would silently gate nothing.
+/// `?` and `[` only draw a one-line stderr warning: they are suspicious but
+/// a folder literally named `a?` or `a[b` is a real (if unusual) key, and
+/// refusing it broke `ct ontology set --dir '[Archive]'` on genuine
+/// literal-named folders.
+fn validated_folder_key(prefix: &str, flag: &str) -> Result<String> {
     use tauri_app_lib::config::{key_is_matchable, normalize_key};
+    if prefix.contains('*') {
+        bail!(
+            "{flag} {prefix:?} contains `*` — folder prefixes match \
+             literally (deepest prefix wins), so a glob can never match \
+             anything; pass the plain prefix (e.g. `src`) — nothing was written"
+        );
+    }
+    if prefix.chars().any(|c| matches!(c, '?' | '[')) {
+        eprintln!(
+            "note: {flag} {prefix:?} contains a glob-like character (`?` or `[`) — \
+             matching is literal, so only a folder literally named {prefix:?} matches"
+        );
+    }
     let looks_absolute = std::path::Path::new(prefix).is_absolute()
         || prefix.starts_with('/')
         || prefix.starts_with('\\')
         || prefix.as_bytes().get(1) == Some(&b':');
     if looks_absolute || !key_is_matchable(prefix) {
         bail!(
-            "--dir {prefix:?} is not a vault-relative folder prefix (e.g. `ops` or \
+            "{flag} {prefix:?} is not a vault-relative folder prefix (e.g. `ops` or \
              `notes/work`; no leading `/`, `./`, `.` or `..` segments) — nothing was written"
         );
     }
     Ok(normalize_key(prefix))
 }
 
-/// Write the config-side mode target: `None` → `ingest.ontology_default`,
+/// Shared IN-MEMORY mutation step (M-2 fold): the ONE code path that edits a
+/// `BrainConfig`'s ontology mode target — `None` → `ingest.ontology_default`,
 /// `Some(key)` → the `ingest.folder_ontology` map (spec §2.11). `key` is
 /// already normalized ([`validated_folder_key`]); any existing key that
 /// normalizes to the same prefix is REPLACED, never left beside it — two
-/// such keys are a tie the heal pass and this command refuse to interpret.
+/// such keys are a tie the heal pass refuses to interpret.
 ///
-/// Loads with [`BrainConfig::load`] (not `load_lenient`): its fallback keeps
-/// generation/embedding/privacy blocks this binary cannot parse verbatim
-/// through the write, where `load_lenient` would reset them to defaults.
-fn write_config_mode(
-    paths: &retrieval::BrainPaths,
+/// It performs NO I/O: both [`ontology_set_run`] (via
+/// [`write_config_mode`]) and `librarian_set_run --schema` call this, then
+/// each does exactly ONE [`BrainConfig::write`] — a combined invocation can
+/// never leave a half-applied config behind.
+fn apply_config_mode(
+    cfg: &mut tauri_app_lib::config::BrainConfig,
     key: Option<&str>,
     mode: tauri_app_lib::config::OntologyMode,
-) -> Result<()> {
-    use tauri_app_lib::config::{normalize_key, BrainConfig};
-    let mut cfg = if paths.config_path.exists() {
-        BrainConfig::load(paths).map_err(|e| {
-            anyhow::anyhow!("load brain config {}: {e}", paths.config_path.display())
-        })?
-    } else {
-        BrainConfig::default()
-    };
+) {
+    use tauri_app_lib::config::normalize_key;
     match key {
         Some(key) => {
             cfg.ingest
@@ -611,13 +627,539 @@ fn write_config_mode(
         }
         None => cfg.ingest.ontology_default = Some(mode),
     }
+}
+
+/// Load → [`apply_config_mode`] → ONE write. Loads with
+/// [`BrainConfig::load`] (not `load_lenient`): its fallback keeps
+/// generation/embedding/privacy blocks this binary cannot parse verbatim
+/// through the write, where `load_lenient` would reset them to defaults.
+fn write_config_mode(
+    paths: &retrieval::BrainPaths,
+    key: Option<&str>,
+    mode: tauri_app_lib::config::OntologyMode,
+) -> Result<()> {
+    use tauri_app_lib::config::BrainConfig;
+    let mut cfg = if paths.config_path.exists() {
+        BrainConfig::load(paths).map_err(|e| {
+            anyhow::anyhow!("load brain config {}: {e}", paths.config_path.display())
+        })?
+    } else {
+        BrainConfig::default()
+    };
+    apply_config_mode(&mut cfg, key, mode);
     cfg.write(paths)?;
     Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// Wiki merge-duplicates (spec 2026-10-03 §2.7 / R2.7.1)
+// `ct librarian set` (spec 2026-11-28-deposit-kind-guidance §D)
 // ---------------------------------------------------------------------------
+
+/// One guidance entry in the `ct librarian set` output: length, source and a
+/// hash — NEVER the text (privacy rule, spec §D + §Privacy).
+#[derive(serde::Serialize)]
+struct GuidanceEntryOut {
+    /// `default` or `folders:<normalized key>`.
+    target: String,
+    /// `text`, `file:<path>`, or `cleared`.
+    source: String,
+    /// UTF-16 code units of the written text (0 when cleared) — the same
+    /// unit the §C cap counts.
+    length: usize,
+    /// SHA-256 (hex) of the written text; `None` when cleared. A hash is
+    /// NOT the text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hash: Option<String>,
+}
+
+/// Flag bundle for [`librarian_set_run`] (kept as a struct: the flag
+/// surface is 8-wide and clippy's `too_many_arguments` binds this writer to
+/// the same discipline as its siblings).
+pub struct LibrarianSetArgs<'a> {
+    pub guidance: Option<&'a str>,
+    pub guidance_file: Option<&'a str>,
+    pub dir: Option<&'a str>,
+    pub clear: bool,
+    pub tiers: &'a [String],
+    pub schema: Option<&'a str>,
+    pub json: bool,
+    pub yes: bool,
+}
+
+/// `ct librarian set` body (spec §D, test-plan 11). One command sets
+/// Librarian guidance (`--guidance`/`--guidance-file`, optionally scoped to
+/// a folder with `--dir`), clears it (`--clear`), writes `folder_tiers`
+/// (`--tier`, repeatable) and selects the ontology schema (`--schema`,
+/// spec §D fold T3-1a M3: writes top-level `ontology.schema` — the same
+/// target the Desktop `set_ontology_selection` writer uses — under the
+/// SAME one-writer discipline as [`ontology_set_run`], so two writers
+/// cannot drift).
+///
+/// MUST rules (spec §D): every value is validated BEFORE the first write;
+/// any refusal leaves config.json byte-unchanged; a degraded or tied config
+/// refuses exactly like [`ontology_set_run`] (r3-M3 /
+/// `ontology_degraded_or_tied`); prefixes go through
+/// [`validated_folder_key`]; the ONLY write path is [`BrainConfig::write`];
+/// no diagnostic ever echoes guidance text (length + source only).
+///
+/// `--yes` confirms the write; without it the plan is printed and nothing
+/// is written. Empty/whitespace-only guidance counts as unset (spec §C)
+/// and is refused as a no-op.
+pub fn librarian_set_run(
+    LibrarianSetArgs {
+        guidance,
+        guidance_file,
+        dir,
+        clear,
+        tiers,
+        schema,
+        json,
+        yes,
+    }: LibrarianSetArgs<'_>,
+) -> Result<i32> {
+    use tauri_app_lib::config::{
+        normalize_key, BrainConfig, GUIDANCE_TOO_LONG_CODE, IngestTier,
+        LIBRARIAN_GUIDANCE_MAX_UTF16_UNITS,
+    };
+    // UTF-16 code units — the unit the §C cap counts (Q4).
+    let units = |s: &str| -> usize { s.chars().map(char::len_utf16).sum() };
+
+    // ---- validation: everything that can refuse runs before any write ----
+    if guidance.is_some() && guidance_file.is_some() {
+        bail!("--guidance and --guidance-file are mutually exclusive — one text source per invocation");
+    }
+    if clear && (guidance.is_some() || guidance_file.is_some()) {
+        bail!("--clear cannot be combined with --guidance/--guidance-file — one intent per invocation");
+    }
+    let schema = match schema {
+        None => None,
+        Some(
+            s @ ("schema-org" | "schema-software-org" | "emergent" | "off"),
+        ) => Some(s.to_string()),
+        Some(other) => bail!(
+            "--schema must be `schema-org`, `schema-software-org`, `emergent` or \
+             `off`, got {other:?}"
+        ),
+    };
+    let dir_key = dir.map(|d| validated_folder_key(d, "--dir")).transpose()?;
+    let mut tier_pairs: Vec<(String, IngestTier)> = Vec::new();
+    for spec in tiers {
+        let Some((prefix, value)) = spec.rsplit_once('=') else {
+            bail!("--tier must be <prefix>=<full|chunks-only|none>, got {spec:?}");
+        };
+        let tier = match value {
+            "full" => IngestTier::Full,
+            "chunks-only" => IngestTier::ChunksOnly,
+            "none" => IngestTier::None,
+            other => bail!(
+                "--tier value must be `full`, `chunks-only` or `none`, got {other:?}"
+            ),
+        };
+        let key = validated_folder_key(prefix, "--tier")?;
+        if tier_pairs
+            .iter()
+            .any(|(existing, _)| normalize_key(existing) == normalize_key(&key))
+        {
+            bail!(
+                "two --tier prefixes normalize to the same key {key:?} — that would write a tie; one entry per prefix"
+            );
+        }
+        tier_pairs.push((key, tier));
+    }
+
+    // Text form resolution. Empty/whitespace-only counts as unset (§C) and
+    // is refused as a no-op; the diagnostic carries length + source, never
+    // the text.
+    let mut guidance_out: Option<(String, String)> = None; // (trimmed text, source)
+    match (guidance, guidance_file) {
+        (Some(text), _) => {
+            let text = text.trim();
+            if text.is_empty() {
+                eprintln!(
+                    "refusing: --guidance is empty or whitespace-only — counts as unset \
+                     (0 units, source text); nothing was written"
+                );
+                return Ok(1);
+            }
+            guidance_out = Some((text.to_string(), "text".to_string()));
+        }
+        (_, Some(path)) => {
+            let raw = std::fs::read_to_string(path)
+                .with_context(|| format!("read --guidance-file {path}"))?;
+            let text = raw.trim();
+            if text.is_empty() {
+                eprintln!(
+                    "refusing: --guidance-file {path} holds only whitespace — counts as \
+                     unset (0 units, source file:{path}); nothing was written"
+                );
+                return Ok(1);
+            }
+            guidance_out = Some((text.to_string(), format!("file:{path}")));
+        }
+        (None, None) => {}
+    }
+    if dir.is_some() && guidance_out.is_none() && !clear {
+        bail!("--dir scopes a guidance text (--guidance/--guidance-file) or a --clear — pass one of them");
+    }
+    if guidance_out.is_none() && !clear && tier_pairs.is_empty() && schema.is_none() {
+        bail!("nothing to set — pass --guidance/--guidance-file, --clear, --tier, or --schema");
+    }
+
+    let paths = retrieval::resolve_brain_paths();
+    if !paths.db_path.exists() {
+        bail!(
+            "brain.db not found at {} — run ingest first",
+            paths.db_path.display()
+        );
+    }
+    // Degraded/tied-config refusal, detected exactly as `ontology_set_run`
+    // detects it (same policy loader, same predicates) — spec §D binds the
+    // two verbs to one refuse behavior.
+    let policy = tauri_app_lib::config::ingest_policy_for_db(paths.db_path.to_str());
+    let ties = tauri_app_lib::config::ontology_ties(&policy.tiers);
+    if policy.ontology_degraded_state().is_degraded() || !ties.is_empty() {
+        let detail = if policy.ontology_degraded_state().is_degraded() {
+            "the brain config loaded DEGRADED (dropped ontology keys)".to_string()
+        } else {
+            format!(
+                "folder_ontology has ambiguous (same-normalized-key) entries: {}",
+                ties.iter()
+                    .map(|(k, _)| k.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        eprintln!(
+            "refusing: {detail} — fix the config before running \
+             `ct librarian set` (r3-M3 / ontology_degraded_or_tied)"
+        );
+        return Ok(1);
+    }
+
+    // Degraded-INGEST refusal (fold T3-1a M1): the lenient loader parks the
+    // on-disk `ingest` value in `raw_ingest` when it had to drop malformed
+    // keys (e.g. `librarian_guidance: {"default": 7}`), and
+    // `BrainConfig::write` then leaves the WHOLE on-disk ingest block
+    // untouched (config/mod.rs `raw_ingest` guard). Writing through that
+    // config would print `wrote:`/`config_written: true` while the ingest
+    // keys this command targets were never persisted — refuse and name the
+    // fact instead. Checked on the LENIENT load (the strict `load` used by
+    // writers falls back to the lenient parse, so the same malformed value
+    // surfaces here, not as a strict-load error).
+    if paths.config_path.exists() {
+        let lenient = tauri_app_lib::config::BrainConfig::load_lenient(&paths)
+            .map_err(|e| anyhow::anyhow!("load brain config {}: {e}", paths.config_path.display()))?;
+        if lenient.config.raw_ingest.is_some() {
+            eprintln!(
+                "refusing: the ingest block loaded DEGRADED (malformed keys were \
+                 dropped and the on-disk block is preserved verbatim) — a write \
+                 here would skip the whole ingest block while reporting success; \
+                 fix or remove the malformed keys by hand first, then rerun"
+            );
+            return Ok(1);
+        }
+    }
+
+    // Load with `BrainConfig::load` (not `load_lenient`) for the same
+    // reason `write_config_mode` does; the degraded check above has already
+    // refused a config that cannot load strictly.
+    let mut cfg = if paths.config_path.exists() {
+        BrainConfig::load(&paths)
+            .map_err(|e| anyhow::anyhow!("load brain config {}: {e}", paths.config_path.display()))?
+    } else {
+        BrainConfig::default()
+    };
+
+    // Assembled-cap check (Q4): a written folder value plus the existing
+    // default must each fit; the joined text is joined at resolution time
+    // with one newline.
+    if let Some((text, _)) = &guidance_out {
+        if units(text) > LIBRARIAN_GUIDANCE_MAX_UTF16_UNITS {
+            eprintln!(
+                "refusing: guidance value is {} UTF-16 units, over the \
+                 {}-unit cap (code {GUIDANCE_TOO_LONG_CODE}); all guidance refused \
+                 (not truncated); nothing was written",
+                units(text),
+                LIBRARIAN_GUIDANCE_MAX_UTF16_UNITS
+            );
+            return Ok(1);
+        }
+        if dir_key.is_some() {
+            if let Some(default) = cfg
+                .ingest
+                .librarian_guidance
+                .as_ref()
+                .and_then(|g| g.default.as_deref().map(str::trim))
+                .filter(|t| !t.is_empty())
+            {
+                let assembled = units(default) + 1 + units(text);
+                if assembled > LIBRARIAN_GUIDANCE_MAX_UTF16_UNITS {
+                    eprintln!(
+                        "refusing: default ({units_d} units) + folder value ({units_f} units) \
+                         assemble to {assembled} UTF-16 units, over the {}-unit cap \
+                         (code {GUIDANCE_TOO_LONG_CODE}); nothing was written",
+                        LIBRARIAN_GUIDANCE_MAX_UTF16_UNITS,
+                        units_d = units(default),
+                        units_f = units(text),
+                    );
+                    return Ok(1);
+                }
+            }
+        } else {
+            // Symmetric check (m-2 fold): a NEW default must also fit with
+            // every EXISTING folder value, or resolution time would refuse
+            // what write time accepted.
+            if let Some(g) = cfg.ingest.librarian_guidance.as_ref() {
+                for (k, value) in &g.folders {
+                    let Some(value) = Some(value.trim()).filter(|t| !t.is_empty()) else {
+                        continue;
+                    };
+                    let assembled = units(text) + 1 + units(value);
+                    if assembled > LIBRARIAN_GUIDANCE_MAX_UTF16_UNITS {
+                        eprintln!(
+                            "refusing: default ({units_d} units) + folder {k:?} value \
+                             ({units_f} units) assemble to {assembled} UTF-16 units, \
+                             over the {}-unit cap (code {GUIDANCE_TOO_LONG_CODE}); \
+                             nothing was written",
+                            LIBRARIAN_GUIDANCE_MAX_UTF16_UNITS,
+                            units_d = units(text),
+                            units_f = units(value),
+                        );
+                        return Ok(1);
+                    }
+                }
+            }
+        }
+    }
+
+    // Plan output entries (no --yes prints the same shape, applied=false).
+    let mut entries: Vec<GuidanceEntryOut> = Vec::new();
+    if let Some((text, source)) = &guidance_out {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(text.as_bytes());
+        entries.push(GuidanceEntryOut {
+            target: dir_key
+                .as_deref()
+                .map(|k| format!("folders:{k}"))
+                .unwrap_or_else(|| "default".to_string()),
+            source: source.clone(),
+            length: units(text),
+            hash: Some(hex::encode(h.finalize())),
+        });
+    }
+    if clear {
+        entries.push(GuidanceEntryOut {
+            // m-3 ruling: `--clear` WITHOUT `--dir` removes ALL librarian
+            // guidance (default AND every folder entry) and says so; with
+            // `--dir` it removes only that folder's entry.
+            target: dir_key
+                .as_deref()
+                .map(|k| format!("folders:{k}"))
+                .unwrap_or_else(|| "all".to_string()),
+            source: "cleared".to_string(),
+            length: 0,
+            hash: None,
+        });
+    }
+
+    // n-1 (cycle-2): warning parity. The NO-manifest-rows warning is
+    // computed BEFORE the plan-only early return so BOTH surfaces carry it:
+    // the plan JSON gets the same `"warning"` key (null when none) and the
+    // human plan path eprints it, exactly like the applied path. The
+    // computation is a READ-ONLY DB open (row count only — M1, Fable delta
+    // c2: the old hoist used `open_rw` + `migrate_open_db` even on the plan
+    // path, writing to brain.db without `--yes`); the write-side config
+    // mutation stays below the plan return so a plan still writes nothing,
+    // and the migration now runs ONLY on the apply path (below), never on a
+    // plan.
+    use tauri_app_lib::ontology_config::{OntologyConfigBlock, OntologySelection};
+    let mut schema_warning: Option<String> = None;
+    let mut schema_parsed: Option<OntologySelection> = None;
+    if let Some(selection) = &schema {
+        let parsed: OntologySelection = serde_json::from_value(serde_json::json!(selection))
+            .unwrap_or_else(|e| unreachable!("--schema validated above: {e}"));
+        let brain = crate::write::resolve()?;
+        // Read-only handle for the row count (merge-duplicates precedent,
+        // cmds.rs merge_duplicates_run): no migration, no write side effects
+        // — a plan-only run must leave brain.db byte-unchanged.
+        let ro = crate::write::open_ro(&brain)?;
+        if tauri_app_lib::db::ontology_set::manifest_row_count(&ro)? == 0 {
+            let warning = "this brain has NO manifest rows — the gate SKIPs until \
+                 the wiki engine seeds `tier_fact` (open the app once; CT cannot \
+                 create it, §1.6); the write below is recorded but gates nothing yet"
+                .to_string();
+            eprintln!("warning: {warning}");
+            schema_warning = Some(warning);
+        }
+        if yes {
+            // Migration lives on the APPLY path only: a one-shot CLI entry
+            // point may be the first thing to open a bumped schema, but a
+            // plan must not run it (M1). The handle is dropped immediately —
+            // the apply path's only DB work is this migration.
+            let conn = crate::write::open_rw(&brain)?;
+            tauri_app_lib::db::connection::migrate_open_db(
+                &conn,
+                brain.paths.db_path.parent(),
+            )?;
+        }
+        schema_parsed = Some(parsed);
+    }
+
+    if !yes {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "applied": false,
+                    "config_written": false,
+                    "guidance": entries,
+                    "tiers": tier_pairs
+                        .iter()
+                        .map(|(k, t)| (k.clone(), serde_json::to_value(t).unwrap()))
+                        .collect::<serde_json::Map<String, serde_json::Value>>(),
+                    "schema": schema,
+                    "warning": &schema_warning,
+                }))?
+            );
+        } else {
+            for e in &entries {
+                if e.source == "cleared" && e.target == "all" {
+                    println!("plan: removed all librarian guidance");
+                } else {
+                    println!(
+                        "plan: guidance {} — {} units (source {})",
+                        e.target, e.length, e.source
+                    );
+                }
+            }
+            for (k, t) in &tier_pairs {
+                println!("plan: tier {k} = {t:?}");
+            }
+            if let Some(s) = &schema {
+                println!(
+                    "plan: schema {s} — writes top-level ontology.schema (enters \
+                     the ontology drift watermark unless `ingest.ontology_default` \
+                     is set; spec §D)"
+                );
+            }
+            println!("plan only — pass --yes to write");
+        }
+        return Ok(0);
+    }
+
+    // `--schema` implements spec §D (fold T3-1a M3): it selects the
+    // ontology schema and writes TOP-LEVEL `ontology.schema` — the same
+    // target `set_ontology_selection` (Desktop settings) writes via
+    // `BrainConfig::replace_ontology`, and the input the rung-3 resolver +
+    // `ontology_config_watermark_hash` read LIVE when `ontology_default` is
+    // absent (spec §D: the write enters the watermark and fires a drift
+    // report; docs must say so). The DEFECT this replaces routed the
+    // selection into `ingest.ontology_default` via `apply_config_mode`,
+    // which Q5 never approved. The shared surface with `ontology_set_run`
+    // is the one-writer discipline: same refuse predicates above, same
+    // `validated_folder_key`, same single `BrainConfig::load` → mutate →
+    // ONE `BrainConfig::write` — no second writer path (M-2 fold; stdout
+    // carries ONLY the JSON object when `--json` is set, M-1 fold).
+    //
+    // In-memory mirror of `replace_ontology`'s degrade-clearing steps
+    // (clear `raw_ontology`, purge a parked `preserved_keys["ontology"]`)
+    // so an unparseable on-disk ontology block is REPLACED by the
+    // deliberate change instead of preserved over it by the write guard.
+    // `schema` was validated to the four real `OntologySelection` values
+    // above; NO-manifest-rows warning fires like `ontology_set_run`.
+    // The warning + manifest read for the deliberate schema change were
+    // hoisted ABOVE the plan-only return (n-1 parity); only the write-side
+    // in-memory mirror of `replace_ontology`'s degrade-clearing steps
+    // happens here — after the plan path has already returned, so a plan
+    // still writes nothing.
+    if let Some(parsed) = schema_parsed {
+        cfg.raw_ontology = None;
+        if let Some(pk) = cfg.preserved_keys.as_mut() {
+            if let Some(map) = pk.as_object_mut() {
+                map.remove("ontology");
+            }
+        }
+        cfg.ontology = OntologyConfigBlock {
+            schema: Some(parsed),
+        };
+    }
+
+    // Apply guidance/tier edits and write ONCE via BrainConfig::write.
+    match (&guidance_out, clear) {
+        (Some((text, _)), false) => {
+            let g = cfg.ingest.librarian_guidance.get_or_insert_with(Default::default);
+            match &dir_key {
+                Some(key) => {
+                    g.folders
+                        .retain(|existing, _| normalize_key(existing) != *key);
+                    g.folders.insert(key.clone(), text.clone());
+                }
+                None => g.default = Some(text.clone()),
+            }
+        }
+        (None, true) => {
+            match &dir_key {
+                Some(key) => {
+                    if let Some(g) = cfg.ingest.librarian_guidance.as_mut() {
+                        g.folders.retain(|existing, _| normalize_key(existing) != *key);
+                        if g.default.is_none() && g.folders.is_empty() {
+                            cfg.ingest.librarian_guidance = None;
+                        }
+                    }
+                }
+                None => cfg.ingest.librarian_guidance = None,
+            }
+        }
+        _ => {}
+    }
+    for (key, tier) in &tier_pairs {
+        cfg.ingest
+            .folder_tiers
+            .retain(|existing, _| normalize_key(existing) != *key);
+        cfg.ingest.folder_tiers.insert(key.clone(), *tier);
+    }
+    cfg.write(&paths)?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "applied": true,
+                "config_written": true,
+                "guidance": entries,
+                "tiers": tier_pairs
+                    .iter()
+                    .map(|(k, t)| (k.clone(), serde_json::to_value(t).unwrap()))
+                    .collect::<serde_json::Map<String, serde_json::Value>>(),
+                "schema": schema,
+                "warning": schema_warning,
+            }))?
+        );
+    } else {
+        for e in &entries {
+            if e.source == "cleared" && e.target == "all" {
+                println!("wrote: removed all librarian guidance");
+            } else {
+                println!(
+                    "wrote: guidance {} — {} units (source {})",
+                    e.target, e.length, e.source
+                );
+            }
+        }
+        for (k, t) in &tier_pairs {
+            println!("wrote: tier {k} = {t:?}");
+        }
+        if let Some(s) = &schema {
+            println!(
+                "wrote: schema {s} — top-level ontology.schema (enters the \
+                 ontology drift watermark unless `ingest.ontology_default` is \
+                 set; spec §D)"
+            );
+        }
+    }
+    Ok(0)
+}
 
 /// `ct wiki merge-duplicates` body (spec R2.7.1: REPORT first, destructive
 /// pass behind `--yes`). The one-time merge command over the Task 6 library

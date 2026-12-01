@@ -339,6 +339,49 @@ enum LibrarianCmd {
         #[arg(long)]
         force: bool,
     },
+    /// Set Librarian guidance, folder tiers, or the ontology schema (spec
+    /// 2026-11-28-deposit-kind-guidance §D). Validates every value BEFORE it
+    /// writes anything; a refusal leaves config.json byte-unchanged; a
+    /// degraded or tied config refuses exactly like `ct ontology set`.
+    /// Privacy: guidance goes to the generation provider on every call —
+    /// hold no secrets in it. Diagnostics print length + source, never text.
+    Set {
+        /// Brain-wide guidance text (trimmed; empty/whitespace-only counts
+        /// as unset and is refused as a no-op).
+        #[arg(long)]
+        guidance: Option<String>,
+        /// Read the guidance text from a UTF-8 file (trimmed). Same
+        /// validation as `--guidance`.
+        #[arg(long, value_name = "PATH")]
+        guidance_file: Option<String>,
+        /// Vault-relative folder prefix: scope the text form to a
+        /// per-folder entry, or (with --clear) remove that folder's entry.
+        #[arg(long)]
+        dir: Option<String>,
+        /// Remove guidance — brain-wide, or per-folder with --dir.
+        #[arg(long)]
+        clear: bool,
+        /// `<prefix>=<full|chunks-only|none>`; repeatable. Writes
+        /// `ingest.folder_tiers` through the same key validation as
+        /// `folder_ontology`.
+        #[arg(long = "tier", value_name = "PREFIX=TIER", action = clap::ArgAction::Append)]
+        tiers: Vec<String>,
+        /// Ontology schema selection (`schema-org`|`schema-software-org`|
+        /// `emergent`|`off`). Writes top-level `ontology.schema` — the same
+        /// target the Desktop settings writer uses, one writer discipline
+        /// shared with `ct ontology set`. Note: this write DOES enter
+        /// `ontology_config_watermark_hash` when `ontology_default` is
+        /// absent and fires a drift report on the next pass.
+        #[arg(long)]
+        schema: Option<String>,
+        /// Print the resulting settings: length, source and a hash per
+        /// guidance entry — NEVER the text.
+        #[arg(long)]
+        json: bool,
+        /// Confirm the write; without it only the plan is printed.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -399,6 +442,10 @@ enum WisdomCmd {
         /// against the current directory.
         #[arg(long = "repo-path")]
         repo_path: Option<String>,
+        /// Optional statement kind (rule|decision|lesson|trap); rendered as a
+        /// `kind:` frontmatter key. Absent means untyped.
+        #[arg(long)]
+        kind: Option<String>,
         /// Confirm the write.
         #[arg(long)]
         yes: bool,
@@ -628,6 +675,7 @@ fn wisdom_deposit_cmd(
     body: &str,
     tags: &[String],
     repo_path: Option<&str>,
+    kind: Option<&str>,
     yes: bool,
 ) -> Result<i32> {
     use tauri_app_lib::wisdom_deposit::{
@@ -651,6 +699,7 @@ fn wisdom_deposit_cmd(
             tags: (!tags.is_empty()).then(|| tags.to_vec()),
             attribution: None,
             repo_path,
+            kind: kind.map(str::to_string),
         },
     ))?;
     println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -839,6 +888,27 @@ fn run(cmd: Cmd) -> Result<i32> {
         }
         Cmd::Librarian { cmd } => match cmd {
             LibrarianCmd::Run { yes, force } => librarian_run_cmd(yes, force),
+            LibrarianCmd::Set {
+                guidance,
+                guidance_file,
+                dir,
+                clear,
+                tiers,
+                schema,
+                json,
+                yes,
+            } => curated_thoughts_tools::cmds::librarian_set_run(
+                curated_thoughts_tools::cmds::LibrarianSetArgs {
+                    guidance: guidance.as_deref(),
+                    guidance_file: guidance_file.as_deref(),
+                    dir: dir.as_deref(),
+                    clear,
+                    tiers: &tiers,
+                    schema: schema.as_deref(),
+                    json,
+                    yes,
+                },
+            ),
         },
         Cmd::Wisdom { cmd } => match cmd {
             WisdomCmd::Deposit {
@@ -847,8 +917,17 @@ fn run(cmd: Cmd) -> Result<i32> {
                 body,
                 tags,
                 repo_path,
+                kind,
                 yes,
-            } => wisdom_deposit_cmd(&path, &title, &body, &tags, repo_path.as_deref(), yes),
+            } => wisdom_deposit_cmd(
+                &path,
+                &title,
+                &body,
+                &tags,
+                repo_path.as_deref(),
+                kind.as_deref(),
+                yes,
+            ),
             WisdomCmd::Status { path, json } => wisdom_status_cmd(&path, json),
             WisdomCmd::ProposeSupersession {
                 target_ref,

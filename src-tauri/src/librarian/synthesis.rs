@@ -161,6 +161,13 @@ struct HttpLlmCompleter {
 /// Historical default; overridable via `generation.timeout_secs` in brain config.
 const DEFAULT_LLM_TIMEOUT_SECS: u64 = 600;
 
+/// Brain-guidance section framing (Task 6 §C): the exact bytes
+/// `build_system_prompt` wraps guidance in. ONE owner — the leave-out
+/// arm-(c) test harness injects through the same consts, so a production
+/// format change cannot silently desynchronize it.
+pub(crate) const GUIDANCE_SECTION_OPEN: &str = "\n\n--- Brain guidance ---\n";
+pub(crate) const GUIDANCE_SECTION_CLOSE: &str = "\n--- End brain guidance ---";
+
 impl LlmCompleter for HttpLlmCompleter {
     fn complete(&self, system: &str, user: &str) -> Result<String> {
         let client = reqwest::blocking::Client::builder()
@@ -684,7 +691,9 @@ const SYNTHESIS_SYSTEM_PROMPT_BASE_SUMMARIZE: &str =
              - For updates/archives, target_id must be a fact_id from CANDIDATE ENTITIES.\n\
              - existing_id must be from CANDIDATE ENTITIES.\n\
              - In summarize mode: only summary_update — leave facts, edges, tasks as empty arrays.\n\
-             - Contradictions with existing facts: propose fact_update or fact_archive+fact_add with reasoning (not in summarize mode).";
+             - Contradictions with existing facts: propose fact_update or fact_archive+fact_add with reasoning (not in summarize mode).\n\
+             - Memory leaves out what a better record already holds, and points to that record.\n\
+             - Would an agent act differently knowing this?";
 
 const SYNTHESIS_SYSTEM_PROMPT_BASE_SYNTHESIZE: &str =
             "You are a knowledge librarian. Analyze the document and emit structured JSON proposals for facts, edges, tasks, and optional summary updates. \
@@ -700,7 +709,9 @@ const SYNTHESIS_SYSTEM_PROMPT_BASE_SYNTHESIZE: &str =
              - For fact update/archive, target_id must be a fact_id from CANDIDATE ENTITIES.\n\
              - existing_id must be from CANDIDATE ENTITIES.\n\
              - Edge endpoints: \"self\" = this proposal's target entity; new_name refs sibling proposals in the same run.\n\
-             - Do not modify ANCHOR TRUTH chunks; contradictions become fact_update or fact_archive proposals with reasoning.";
+             - Do not modify ANCHOR TRUTH chunks; contradictions become fact_update or fact_archive proposals with reasoning.\n\
+             - Memory leaves out what a better record already holds, and points to that record.\n\
+             - Would an agent act differently knowing this?";
 
 /// Build the synthesis system prompt for `mode`.
 ///
@@ -736,6 +747,7 @@ fn build_system_prompt(
     edge_vocabulary_by_target: &BTreeMap<String, Vec<String>>,
     node_vocabulary: &[&str],
     areas_by_hub: &AreasVocab,
+    guidance: Option<&str>,
 ) -> String {
     let mut prompt = String::from(match mode {
         SynthesisMode::Summarize => SYNTHESIS_SYSTEM_PROMPT_BASE_SUMMARIZE,
@@ -801,6 +813,21 @@ fn build_system_prompt(
         for (hub, names) in areas_by_hub {
             prompt.push_str(&format!("\nFor {hub}: areas = {}.", names.join(", ")));
         }
+    }
+    // Task 6 (spec §C, Q1): brain guidance, Synthesize mode ONLY. Summarize
+    // never receives the section, even when guidance is present. The text is
+    // emitted VERBATIM (no `{{...}}` expansion, no truncation — the cap was
+    // enforced at resolution in the ingest policy); the empty-after-trim gate
+    // only decides presence, it does not alter the bytes.
+    if matches!(mode, SynthesisMode::Synthesize)
+        && guidance.is_some_and(|g| !g.trim().is_empty())
+    {
+        prompt.push_str(&format!(
+            "{}{}{}",
+            GUIDANCE_SECTION_OPEN,
+            guidance.unwrap_or_default(),
+            GUIDANCE_SECTION_CLOSE
+        ));
     }
     prompt
 }
@@ -968,6 +995,34 @@ fn collect_sources(
     }
     sources
 }
+/// Spec §A.7: the ONE lost-kind diagnostic message — Some exactly when a
+/// deposit declared a `kind` AND its synthesis yielded a `fact_update` (the
+/// declared kind cannot reach that row; Q8 settles that updates keep the
+/// existing okf_type). Pure so the once-only rule is testable; the caller
+/// prints the message at most once per synthesis run. The message names the
+/// deposit source path and the targeted entry ids so a batch-ingest operator
+/// can act on it (fold m-1).
+pub(crate) fn lost_kind_diagnostic(
+    deposit_kind: Option<&str>,
+    yielded_update: bool,
+    source_path: &str,
+    updated_ids: &[&str],
+) -> Option<String> {
+    let kind = deposit_kind?;
+    if yielded_update {
+        Some(format!(
+            "deposit kind '{kind}' is not applied to fact updates (updates keep the row's existing type) for {source_path} (updated entries: {})",
+            if updated_ids.is_empty() {
+                "none".to_string()
+            } else {
+                updated_ids.join(", ")
+            }
+        ))
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_llm_output(
     raw: &LlmSynthesisOutput,
@@ -1383,6 +1438,7 @@ pub fn run_synthesis(
     vault_root: Option<&Path>,
     force: bool,
     deposit_hub: Option<&str>,
+    deposit_kind: Option<&str>,
     areas: &AreasVocab,
 ) -> Result<()> {
     let completer = build_llm_completer(model)?
@@ -1408,6 +1464,7 @@ pub fn run_synthesis(
         watermark_model.as_str(),
         force,
         deposit_hub,
+        deposit_kind,
         areas,
         areas_configured,
     )
@@ -1543,9 +1600,41 @@ pub(crate) fn run_synthesis_with_completer(
         watermark_model,
         force,
         None,
+        None,
         &BTreeMap::new(),
         false,
     )
+}
+
+/// Fold T3-1d m4: guidance load diagnostics print ONCE per process, not
+/// once per document — every document of an ingest under a malformed
+/// config resolves the same broken guidance, and repeating the identical
+/// line per document drowned the log. dm4 (Fable delta c2): the latch is
+/// KEYED on the diagnostic identity (its code + message — the message
+/// carries the offending key where one exists), so a later DIFFERENT
+/// diagnostic still prints in the same process instead of being suppressed
+/// by the first one forever. The once-latch is a process-wide static; the
+/// helper is a free `pub(crate)` fn so the print-once contract is
+/// assertable via the child-re-exec stderr harness (see the
+/// `guidance_load_diagnostics_print_exactly_once` test).
+pub(crate) fn emit_guidance_load_diagnostics_once(
+    source_path: &str,
+    diagnostics: &[crate::config::GuidanceDiagnostic],
+) {
+    static GUIDANCE_DIAG_PRINTED: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashSet<String>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    for d in diagnostics {
+        // Key = code + message (the offending key lives in the message).
+        let key = format!("{}|{}", d.code, d.message);
+        let mut printed = GUIDANCE_DIAG_PRINTED.lock().unwrap_or_else(|e| {
+            // A panicked holder must not silence diagnostics forever.
+            e.into_inner()
+        });
+        if printed.insert(key) {
+            eprintln!("[librarian] guidance resolution for {source_path}: {} {}", d.code, d.message);
+        }
+    }
 }
 
 /// Scoped form of [`run_synthesis_with_completer`] (Task 6, spec §6):
@@ -1566,6 +1655,7 @@ pub(crate) fn run_synthesis_areas_with_completer(
     watermark_model: &str,
     force: bool,
     deposit_hub: Option<&str>,
+    deposit_kind: Option<&str>,
     areas: &AreasVocab,
     areas_configured: bool,
 ) -> Result<()> {
@@ -1683,7 +1773,30 @@ pub(crate) fn run_synthesis_areas_with_completer(
     } else {
         BTreeMap::new()
     };
-    let system = build_system_prompt(mode, &vocab, &vocab_by_target, &node_vocab, &areas_by_hub);
+    // Task 6 (spec §C): resolve the Librarian guidance ONCE per document via
+    // the Task 5 policy route — the same cached `IngestPolicy` the tier gate
+    // uses, so the configured vault root makes absolute `source_path` values
+    // resolve. No guidance (empty-after-trim, tie refusal, cap refusal, no
+    // config) degrades to today's prompt, byte-identical.
+    let guidance_resolution = crate::config::ingest_policy_for_db(conn.path())
+        .guidance_for(source_path, vault_root);
+    // Fold T3-1d m4: the load-diagnostic line fires ONCE per process, not
+    // once per document — every document of an ingest with a malformed
+    // config resolves the same broken guidance and would otherwise repeat
+    // the identical line per document. The helper is a free fn so the
+    // print-once contract is unit-testable via the child-re-exec harness.
+    emit_guidance_load_diagnostics_once(
+        source_path,
+        &guidance_resolution.diagnostics,
+    );
+    let system = build_system_prompt(
+        mode,
+        &vocab,
+        &vocab_by_target,
+        &node_vocab,
+        &areas_by_hub,
+        guidance_resolution.guidance.as_deref(),
+    );
     let user = format!("Document to analyze:\n\n{truncated}");
 
     let raw = match call_llm_with_retry(completer, &system, &user) {
@@ -1694,7 +1807,7 @@ pub(crate) fn run_synthesis_areas_with_completer(
         }
     };
 
-    let (validated, dropped) = match parse_and_validate(
+    let (mut validated, dropped) = match parse_and_validate(
         &raw,
         mode,
         &candidates,
@@ -1715,6 +1828,38 @@ pub(crate) fn run_synthesis_areas_with_completer(
     // never lost silently. Still not committed.
     for reason in &dropped {
         eprintln!("[librarian] synthesis drop for {source_path}: {reason}");
+    }
+
+    // Spec §A.5/§A.8: the deposit's ONE declared kind stamps EVERY validated
+    // fact_add payload, AFTER the builder ran. The model never emits the kind
+    // (a model-returned `kind` is dropped by the builder); only the deposit
+    // frontmatter types a fact. Mirrors §6(i) — the value rides the payload;
+    // commit binds it verbatim.
+    let yield_update = validated
+        .iter()
+        .any(|p| p.items.iter().any(|i| i.item_type == "fact_update"));
+    if let Some(kind) = deposit_kind {
+        for prop in &mut validated {
+            for item in &mut prop.items {
+                if item.item_type == "fact_add" {
+                    item.payload["kind"] = serde_json::Value::String(kind.to_string());
+                }
+            }
+        }
+    }
+    // Spec §A.7: a declared kind on a deposit whose synthesis yields an
+    // UPDATE is lost (Q8 — updates keep the row's existing okf_type). Report
+    // it ONCE; never change the row. The message names the deposit and the
+    // targeted entry ids (already carried by the validated items) so a batch
+    // operator can act on it (fold m-1).
+    let updated_ids: Vec<&str> = validated
+        .iter()
+        .flat_map(|p| p.items.iter())
+        .filter(|i| i.item_type == "fact_update")
+        .filter_map(|i| i.target_id.as_deref())
+        .collect();
+    if let Some(msg) = lost_kind_diagnostic(deposit_kind, yield_update, source_path, &updated_ids) {
+        eprintln!("[librarian] {msg}");
     }
 
     if validated.is_empty() {
@@ -2048,12 +2193,124 @@ mod tests {
     use crate::db::queries::{insert_chunk, upsert_document};
     use std::sync::atomic::Ordering;
 
+    // ---- Task 4 freeze: pre-rule golden prompt bases --------------------
+    // Byte-exact copies of the two prompt bases BEFORE the Task 4 leave-out
+    // rule was appended. These are the benchmark's old-prompts arm and must
+    // NEVER be regenerated after the rule lands.
+    const GOLDEN_PRE_RULE_SUMMARIZE: &str =
+            "You are a knowledge librarian. Analyze the document and emit structured JSON proposals for entity summary updates only. \
+             Output ONLY valid JSON matching the schema — no markdown fences, no commentary.\n\n\
+             Schema:\n\
+             {\"proposals\":[{\"target\":{\"existing_id\":\"...\"}|{\"new\":{\"name\":\"...\",\"type\":\"person|project|concept|...\"}},\
+             \"reasoning\":\"one paragraph why\",\"summary_update\":\"full replacement prose or null\",\"facts\":[],\"edges\":[],\"tasks\":[]}]}\n\n\
+             Rules:\n\
+             - Chunks are labeled [C1]..[Cn]; cite them in evidence arrays as \"C3\", \"C7\", etc.\n\
+             - For updates/archives, target_id must be a fact_id from CANDIDATE ENTITIES.\n\
+             - existing_id must be from CANDIDATE ENTITIES.\n\
+             - In summarize mode: only summary_update — leave facts, edges, tasks as empty arrays.\n\
+             - Contradictions with existing facts: propose fact_update or fact_archive+fact_add with reasoning (not in summarize mode).";
+
+    const GOLDEN_PRE_RULE_SYNTHESIZE: &str =
+            "You are a knowledge librarian. Analyze the document and emit structured JSON proposals for facts, edges, tasks, and optional summary updates. \
+             Output ONLY valid JSON matching the schema — no markdown fences, no commentary.\n\n\
+             Schema:\n\
+             {\"proposals\":[{\"target\":{\"existing_id\":\"...\"}|{\"new\":{\"name\":\"...\",\"type\":\"person|project|concept|...\"}},\
+             \"reasoning\":\"one paragraph why\",\"summary_update\":\"full replacement prose or null\",\
+             \"facts\":[{\"op\":\"add|update|archive\",\"target_id\":null,\"area\":\"area name copied exactly from the target hub's areas list (hub targets only; omit otherwise)\",\"body\":\"...\",\"tags\":[],\"confidence\":\"certain|inferred\",\"evidence\":[\"C3\"]}],\
+             \"edges\":[{\"source\":\"self\"|{\"existing_id\":\"...\"}|{\"new_name\":\"...\"},\"target\":\"self\"|{\"existing_id\":\"...\"}|{\"new_name\":\"...\"},\"edge_type\":\"...\"}],\
+             \"tasks\":[{\"description\":\"...\",\"evidence\":[\"C2\"]}]}]}\n\n\
+             Rules:\n\
+             - Chunks are labeled [C1]..[Cn]; cite them in evidence arrays.\n\
+             - For fact update/archive, target_id must be a fact_id from CANDIDATE ENTITIES.\n\
+             - existing_id must be from CANDIDATE ENTITIES.\n\
+             - Edge endpoints: \"self\" = this proposal's target entity; new_name refs sibling proposals in the same run.\n\
+             - Do not modify ANCHOR TRUTH chunks; contradictions become fact_update or fact_archive proposals with reasoning.";
+
+    /// The two lines the leave-out rule appends (spec §B, ruling #343/1:
+    /// unconditional in CT, both bases).
+    const RULE_LINE: &str =
+        "Memory leaves out what a better record already holds, and points to that record.";
+    const FILTER_QUESTION_LINE: &str = "Would an agent act differently knowing this?";
+
+    /// Exact bytes the rule adds: two new last bullets on the Rules list.
+    fn rule_suffix() -> String {
+        format!("\n- {}\n- {}", RULE_LINE, FILTER_QUESTION_LINE)
+    }
+
+    #[test]
+    fn golden_pre_rule_freeze_matches_live_summarize() {
+        // Golden is the PRE-rule base; live = golden + the two rule lines.
+        // The golden itself is never regenerated.
+        assert_eq!(
+            SYNTHESIS_SYSTEM_PROMPT_BASE_SUMMARIZE.strip_suffix(&rule_suffix()),
+            Some(GOLDEN_PRE_RULE_SUMMARIZE)
+        );
+    }
+
+    #[test]
+    fn golden_pre_rule_freeze_matches_live_synthesize() {
+        assert_eq!(
+            SYNTHESIS_SYSTEM_PROMPT_BASE_SYNTHESIZE.strip_suffix(&rule_suffix()),
+            Some(GOLDEN_PRE_RULE_SYNTHESIZE)
+        );
+    }
+
+    #[test]
+    fn leave_out_rule_sentence_in_synthesize_base() {
+        assert!(
+            SYNTHESIS_SYSTEM_PROMPT_BASE_SYNTHESIZE.contains(RULE_LINE),
+            "rule sentence must be present character-for-character in the SYNTHESIZE base"
+        );
+    }
+
+    #[test]
+    fn leave_out_rule_sentence_in_summarize_base() {
+        assert!(
+            SYNTHESIS_SYSTEM_PROMPT_BASE_SUMMARIZE.contains(RULE_LINE),
+            "rule sentence must be present character-for-character in the SUMMARIZE base"
+        );
+    }
+
+    #[test]
+    fn pre_rule_to_live_diff_is_exactly_the_two_rule_lines_summarize() {
+        let suffix = rule_suffix();
+        assert_eq!(
+            SYNTHESIS_SYSTEM_PROMPT_BASE_SUMMARIZE.len(),
+            GOLDEN_PRE_RULE_SUMMARIZE.len() + suffix.len(),
+            "live SUMMARIZE base must be golden plus exactly the two rule lines (byte count)"
+        );
+        assert_eq!(
+            SYNTHESIS_SYSTEM_PROMPT_BASE_SUMMARIZE,
+            format!("{}{}", GOLDEN_PRE_RULE_SUMMARIZE, suffix),
+            "live SUMMARIZE base must equal golden with exactly the two rule lines appended (nothing else moves)"
+        );
+    }
+
+    #[test]
+    fn pre_rule_to_live_diff_is_exactly_the_two_rule_lines_synthesize() {
+        let suffix = rule_suffix();
+        assert_eq!(
+            SYNTHESIS_SYSTEM_PROMPT_BASE_SYNTHESIZE.len(),
+            GOLDEN_PRE_RULE_SYNTHESIZE.len() + suffix.len(),
+            "live SYNTHESIZE base must be golden plus exactly the two rule lines (byte count)"
+        );
+        assert_eq!(
+            SYNTHESIS_SYSTEM_PROMPT_BASE_SYNTHESIZE,
+            format!("{}{}", GOLDEN_PRE_RULE_SYNTHESIZE, suffix),
+            "live SYNTHESIZE base must equal golden with exactly the two rule lines appended (nothing else moves)"
+        );
+    }
+
     struct MockCompleter {
         responses: Vec<String>,
         call: std::sync::atomic::AtomicUsize,
         /// System prompts as actually sent, in call order — the only way to
         /// assert on prompt construction through the real call path.
         systems: std::sync::Mutex<Vec<String>>,
+        /// User prompts as actually sent, in call order — lets tests prove
+        /// a string stays out of the grounding context through the real
+        /// call path.
+        users: std::sync::Mutex<Vec<String>>,
     }
 
     impl MockCompleter {
@@ -2062,6 +2319,7 @@ mod tests {
                 responses,
                 call: std::sync::atomic::AtomicUsize::new(0),
                 systems: std::sync::Mutex::new(Vec::new()),
+                users: std::sync::Mutex::new(Vec::new()),
             }
         }
 
@@ -2073,11 +2331,21 @@ mod tests {
                 .cloned()
                 .expect("completer was never called")
         }
+
+        fn last_user(&self) -> String {
+            self.users
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .expect("completer was never called")
+        }
     }
 
     impl LlmCompleter for MockCompleter {
-        fn complete(&self, system: &str, _user: &str) -> Result<String> {
+        fn complete(&self, system: &str, user: &str) -> Result<String> {
             self.systems.lock().unwrap().push(system.to_string());
+            self.users.lock().unwrap().push(user.to_string());
             let idx = self.call.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.responses
                 .get(idx)
@@ -3693,6 +3961,7 @@ mod tests {
             &BTreeMap::new(),
             &[],
             &BTreeMap::new(),
+            None,
         );
         assert!(
             prompt.contains("depends_on") && prompt.contains("owned_by"),
@@ -3706,7 +3975,7 @@ mod tests {
 
     #[test]
     fn system_prompt_without_vocabulary_is_unchanged_shape() {
-        let prompt = build_system_prompt(SynthesisMode::Synthesize, &[], &BTreeMap::new(), &[], &BTreeMap::new());
+        let prompt = build_system_prompt(SynthesisMode::Synthesize, &[], &BTreeMap::new(), &[], &BTreeMap::new(), None);
         assert!(
             !prompt.contains("ONLY the following edge_type"),
             "an empty vocabulary must not emit a closed-vocabulary clause"
@@ -3974,6 +4243,7 @@ mod tests {
             "test-model",
             false,
             Some("ent-alpha"),
+            None,
             &areas,
             true,
         )
@@ -4055,6 +4325,7 @@ mod tests {
             "test-model",
             false,
             Some("ent-alpha"),
+            None,
             &areas,
             true,
         );
@@ -4142,6 +4413,7 @@ mod tests {
             "test-model",
             false,
             Some("ent-mixed"),
+            None,
             &areas,
             true,
         );
@@ -4289,6 +4561,294 @@ mod tests {
             fact.payload.get("area").and_then(|v| v.as_str()),
             Some("deploy"),
             "area must ride the fact_add payload"
+        );
+    }
+
+    /// §A.5/§A.8: the deposit's declared kind stamps EVERY fact_add payload
+    /// the synthesis builds from that deposit (multi-fact included); the
+    /// model never emits the kind.
+    #[test]
+    fn deposit_kind_stamps_every_fact_add_payload() {
+        let mut conn = open_in_memory().unwrap();
+        let (doc_id, chunk_id) = seed_doc_and_chunk(
+            &conn,
+            "/vault/immutable-source-files/alpha-deploy.md",
+            "Alpha deploy notes for the runbook",
+        );
+        seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
+        let areas = BTreeMap::new();
+        // TWO fact_adds on one proposal — §A.8: both get the deposit's one kind.
+        let json = serde_json::json!({
+            "proposals": [{
+                "target": { "existing_id": "ent-alpha" },
+                "reasoning": "Because",
+                "facts": [
+                    {
+                        "op": "add",
+                        "body": "First derived fact.",
+                        "tags": [],
+                        "evidence": []
+                    },
+                    {
+                        "op": "add",
+                        "body": "Second derived fact.",
+                        "tags": [],
+                        "evidence": []
+                    }
+                ],
+                "edges": [],
+                "tasks": []
+            }]
+        })
+        .to_string();
+        let mock = MockCompleter::new(vec![json]);
+        let chunks = vec![ChunkRow {
+            id: chunk_id,
+            entity_id: "tier_working::abc".into(),
+            text: "Alpha deploy notes for the runbook".into(),
+            symbol_name: None,
+            start_line: 1,
+            end_line: 3,
+            tier: "user_doc".into(),
+            path: "/vault/immutable-source-files/alpha-deploy.md".into(),
+        }];
+
+        run_synthesis_areas_with_completer(
+            &mut conn,
+            "/vault/immutable-source-files/alpha-deploy.md",
+            &chunks,
+            doc_id,
+            SynthesisMode::Synthesize,
+            false,
+            None,
+            &mock,
+            "test-model",
+            false,
+            None,
+            Some("rule"),
+            &areas,
+            false,
+        )
+        .unwrap();
+
+        let mut stmt = conn
+            .prepare("SELECT payload FROM curated_proposal_items WHERE item_type = 'fact_add'")
+            .unwrap();
+        let payloads: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(payloads.len(), 2, "both derived facts landed");
+        for p in &payloads {
+            let v: serde_json::Value = serde_json::from_str(p).unwrap();
+            assert_eq!(
+                v.get("kind").and_then(|k| k.as_str()),
+                Some("rule"),
+                "every fact_add carries the deposit's kind: {p}"
+            );
+        }
+    }
+
+    /// Test-plan 3: a stub model returning `kind: rule` in its fact JSON on
+    /// an UNTYPED deposit yields NULL — the builder drops the model's kind;
+    /// only the deposit frontmatter types a fact.
+    #[test]
+    fn stub_model_kind_is_dropped_untyped_deposit_yields_null() {
+        let mut conn = open_in_memory().unwrap();
+        let (doc_id, chunk_id) = seed_doc_and_chunk(
+            &conn,
+            "/vault/immutable-source-files/alpha-deploy.md",
+            "Alpha deploy notes for the runbook",
+        );
+        seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
+        let areas = BTreeMap::new();
+        let json = serde_json::json!({
+            "proposals": [{
+                "target": { "existing_id": "ent-alpha" },
+                "reasoning": "Because",
+                "facts": [{
+                    "op": "add",
+                    "body": "Model claims a kind.",
+                    "tags": [],
+                    "evidence": [],
+                    "kind": "rule"
+                }],
+                "edges": [],
+                "tasks": []
+            }]
+        })
+        .to_string();
+        let mock = MockCompleter::new(vec![json]);
+        let chunks = vec![ChunkRow {
+            id: chunk_id,
+            entity_id: "tier_working::abc".into(),
+            text: "Alpha deploy notes for the runbook".into(),
+            symbol_name: None,
+            start_line: 1,
+            end_line: 3,
+            tier: "user_doc".into(),
+            path: "/vault/immutable-source-files/alpha-deploy.md".into(),
+        }];
+
+        run_synthesis_areas_with_completer(
+            &mut conn,
+            "/vault/immutable-source-files/alpha-deploy.md",
+            &chunks,
+            doc_id,
+            SynthesisMode::Synthesize,
+            false,
+            None,
+            &mock,
+            "test-model",
+            false,
+            None,
+            None,
+            &areas,
+            false,
+        )
+        .unwrap();
+
+        let mut stmt = conn
+            .prepare("SELECT payload FROM curated_proposal_items WHERE item_type = 'fact_add'")
+            .unwrap();
+        let payloads: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(payloads.len(), 1);
+        let v: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
+        assert!(
+            v.get("kind").is_none(),
+            "a model-returned kind must be dropped on an untyped deposit: {}",
+            payloads[0]
+        );
+    }
+
+    /// §A.7 lost-kind diagnostic: the pure helper fires exactly one message
+    /// only when the deposit declared a kind AND synthesis yielded an update.
+    #[test]
+    fn lost_kind_diagnostic_fires_once_for_declared_kind_on_update() {
+        let msg = super::lost_kind_diagnostic(
+            Some("rule"),
+            true,
+            "deposits/west.md",
+            &["e-1", "e-2"],
+        );
+        assert!(
+            msg.is_some(),
+            "declared kind + update ⇒ exactly one diagnostic"
+        );
+        let msg = msg.unwrap();
+        assert!(
+            msg.contains("rule"),
+            "the diagnostic names the lost kind: {msg}"
+        );
+        assert!(
+            msg.contains("deposits/west.md"),
+            "the diagnostic names the deposit source path: {msg}"
+        );
+        assert!(
+            msg.contains("e-1") && msg.contains("e-2"),
+            "the diagnostic names the updated entry ids: {msg}"
+        );
+        assert!(
+            msg.lines().count() == 1,
+            "the diagnostic stays ONE line: {msg}"
+        );
+        assert!(
+            super::lost_kind_diagnostic(Some("rule"), true, "deposits/west.md", &[])
+                .unwrap()
+                .contains("(updated entries: none)"),
+            "no known ids still names the entry slot: {msg}"
+        );
+        assert_eq!(
+            super::lost_kind_diagnostic(Some("rule"), false, "deposits/west.md", &["e-1"]),
+            None,
+            "no update ⇒ no diagnostic"
+        );
+        assert_eq!(
+            super::lost_kind_diagnostic(None, true, "deposits/west.md", &["e-1"]),
+            None,
+            "untyped deposit ⇒ no diagnostic"
+        );
+    }
+
+    /// §A.7: a declared kind on a deposit whose synthesis yields an UPDATE
+    /// does not reach the update payload — the row keeps its existing type.
+    #[test]
+    fn deposit_kind_never_rides_a_fact_update_payload() {
+        let mut conn = open_in_memory().unwrap();
+        let (doc_id, chunk_id) = seed_doc_and_chunk(
+            &conn,
+            "/vault/immutable-source-files/alpha-deploy.md",
+            "Alpha deploy notes for the runbook",
+        );
+        seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
+        let areas = BTreeMap::new();
+        let json = serde_json::json!({
+            "proposals": [{
+                "target": { "existing_id": "ent-alpha" },
+                "reasoning": "Because",
+                "facts": [{
+                    "op": "update",
+                    "target_id": "fact-a1",
+                    "body": "An updated body.",
+                    "tags": [],
+                    "evidence": []
+                }],
+                "edges": [],
+                "tasks": []
+            }]
+        })
+        .to_string();
+        let mock = MockCompleter::new(vec![json]);
+        let chunks = vec![ChunkRow {
+            id: chunk_id,
+            entity_id: "tier_working::abc".into(),
+            text: "Alpha deploy notes for the runbook".into(),
+            symbol_name: None,
+            start_line: 1,
+            end_line: 3,
+            tier: "user_doc".into(),
+            path: "/vault/immutable-source-files/alpha-deploy.md".into(),
+        }];
+
+        run_synthesis_areas_with_completer(
+            &mut conn,
+            "/vault/immutable-source-files/alpha-deploy.md",
+            &chunks,
+            doc_id,
+            SynthesisMode::Synthesize,
+            false,
+            None,
+            &mock,
+            "test-model",
+            false,
+            None,
+            Some("lesson"),
+            &areas,
+            false,
+        )
+        .unwrap();
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload FROM curated_proposal_items WHERE item_type = 'fact_update'",
+            )
+            .unwrap();
+        let payloads: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(payloads.len(), 1);
+        let v: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
+        assert!(
+            v.get("kind").is_none(),
+            "the kind never rides an update payload (Q8): {}",
+            payloads[0]
         );
     }
 
@@ -4659,6 +5219,7 @@ mod tests {
             &BTreeMap::new(),
             &[],
             &areas_by_hub,
+            None,
         );
         assert!(
             prompt.to_lowercase().contains("only through the fact"),
@@ -4671,6 +5232,841 @@ mod tests {
             "§11.1 attach sentence missing:\n{prompt}"
         );
     }
+
+    /// Task 6 (spec §C, test-plan 7): the marked brain-guidance section
+    /// appears EXACTLY once, AFTER the vocabulary/areas clauses, in
+    /// Synthesize mode only.
+    #[test]
+    fn brain_guidance_section_appears_once_after_vocabulary_clauses() {
+        let areas_by_hub: AreasVocab =
+            [("ent-hub".to_string(), vec!["deploy".to_string()])].into_iter().collect();
+        let prompt = build_system_prompt(
+            SynthesisMode::Synthesize,
+            &["depends_on", "owned_by"],
+            &BTreeMap::new(),
+            &["rule"],
+            &areas_by_hub,
+            Some("Answer like a curator."),
+        );
+        assert_eq!(prompt.matches("--- Brain guidance ---").count(), 1,
+            "section open marker must appear exactly once:\n{prompt}");
+        assert_eq!(prompt.matches("--- End brain guidance ---").count(), 1,
+            "section close marker must appear exactly once:\n{prompt}");
+        assert!(
+            prompt.contains("Use ONLY the following edge_type values")
+                && prompt.contains("exactly as written: rule")
+                && prompt.contains("For ent-hub: areas = deploy."),
+            "vocabulary and areas clauses must still be present:\n{prompt}"
+        );
+        let vocab_idx = prompt.find("Use ONLY the following edge_type values").unwrap();
+        let areas_idx = prompt.find("For ent-hub: areas = deploy.").unwrap();
+        let open_idx = prompt.find("--- Brain guidance ---").unwrap();
+        assert!(
+            vocab_idx < open_idx && areas_idx < open_idx,
+            "the guidance section must come after the vocabulary and areas clauses"
+        );
+        assert!(
+            prompt.strip_suffix("--- End brain guidance ---").is_some(),
+            "the section must be the last thing in the prompt:\n{prompt}"
+        );
+    }
+
+    /// Q1: Summarize NEVER receives the section, even with guidance present.
+    /// The loop includes a NON-EMPTY value so the emptiness gate is not what
+    /// the test leans on; the byte-equality assert below pins the MODE gate —
+    /// with guidance present the Summarize prompt is still exactly the
+    /// pre-change bytes, so deleting the `Synthesize` arm in
+    /// `build_system_prompt` fails this test.
+    #[test]
+    fn summarize_mode_never_receives_brain_guidance() {
+        for guidance in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("Answer like a curator."),
+        ] {
+            let prompt = build_system_prompt(
+                SynthesisMode::Summarize,
+                &[],
+                &BTreeMap::new(),
+                &[],
+                &BTreeMap::new(),
+                guidance,
+            );
+            assert!(
+                !prompt.contains("Brain guidance"),
+                "Summarize must never carry the section (guidance {guidance:?}):\n{prompt}"
+            );
+        }
+        // MODE gate, proven by byte equality with guidance PRESENT.
+        assert_eq!(
+            build_system_prompt(
+                SynthesisMode::Summarize,
+                &[],
+                &BTreeMap::new(),
+                &[],
+                &BTreeMap::new(),
+                Some("Answer like a curator."),
+            ),
+            format!("{}{}", GOLDEN_PRE_RULE_SUMMARIZE, rule_suffix()),
+            "Summarize with non-empty guidance must be byte-identical to the pre-change prompt (mode gate)"
+        );
+    }
+
+    /// test-plan 7: `{{...}}` passes through verbatim — no placeholder
+    /// expansion, no formatting.
+    #[test]
+    fn brain_guidance_passes_through_verbatim_placeholders() {
+        let guidance = "Watch for {{project}} traps; keep {{area}} untouched.";
+        let prompt = build_system_prompt(
+            SynthesisMode::Synthesize,
+            &[],
+            &BTreeMap::new(),
+            &[],
+            &BTreeMap::new(),
+            Some(guidance),
+        );
+        assert!(
+            prompt.contains(guidance),
+            "guidance bytes must appear verbatim:\n{prompt}"
+        );
+    }
+
+    /// test-plan 5: with None (or empty-after-trim) guidance the prompt is
+    /// byte-identical to the pre-change function — pinned against Task 4's
+    /// frozen golden + the two rule lines (never regenerated).
+    #[test]
+    fn brain_guidance_none_is_byte_identical_to_pre_change_prompt() {
+        let args = (
+            SynthesisMode::Synthesize,
+            Vec::<&str>::new(),
+            BTreeMap::<String, Vec<String>>::new(),
+            Vec::<&str>::new(),
+            BTreeMap::<String, Vec<String>>::new(),
+        );
+        for guidance in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                build_system_prompt(args.0, &args.1, &args.2, &args.3, &args.4, guidance),
+                format!("{}{}", GOLDEN_PRE_RULE_SYNTHESIZE, rule_suffix()),
+                "no-guidance SYNTHESIZE prompt must be byte-identical (guidance {guidance:?})"
+            );
+            assert_eq!(
+                build_system_prompt(SynthesisMode::Summarize, &args.1, &args.2, &args.3, &args.4, guidance),
+                format!("{}{}", GOLDEN_PRE_RULE_SUMMARIZE, rule_suffix()),
+                "no-guidance SUMMARIZE prompt must be byte-identical (guidance {guidance:?})"
+            );
+        }
+    }
+
+    /// test-plan 7's last clause, driven through the REAL production path:
+    /// `run_synthesis_areas_with_completer` resolves guidance from the brain
+    /// config, so the run carries a canary that must appear EXACTLY ONCE in
+    /// the captured system prompt (the marked section) and ZERO times in the
+    /// user message, which carries the grounding corpus.
+    #[test]
+    fn brain_guidance_never_enters_the_grounding_corpus() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("config.json"),
+            r#"{"ingest":{"librarian_guidance":{"default":"CORPUSCANARY guidance text"}}}"#,
+        )
+        .unwrap();
+        let db_path = tmp.path().join("brain.db");
+        let mut conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+        let (doc_id, chunk_id) = seed_doc_and_chunk(
+            &conn,
+            "/vault/immutable-source-files/alpha-deploy.md",
+            "Alpha deploy notes for the runbook",
+        );
+        seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
+        let areas = areas_vocab(&[("ent-alpha", &["deploy"])]);
+        let json = serde_json::json!({ "proposals": [] }).to_string();
+        let mock = MockCompleter::new(vec![json]);
+        let chunks = vec![ChunkRow {
+            id: chunk_id,
+            entity_id: "tier_working::abc".into(),
+            text: "Alpha deploy notes for the runbook".into(),
+            symbol_name: None,
+            start_line: 1,
+            end_line: 3,
+            tier: "user_doc".into(),
+            path: "/vault/immutable-source-files/alpha-deploy.md".into(),
+        }];
+
+        run_synthesis_areas_with_completer(
+            &mut conn,
+            "/vault/immutable-source-files/alpha-deploy.md",
+            &chunks,
+            doc_id,
+            SynthesisMode::Synthesize,
+            false,
+            None,
+            &mock,
+            "test-model",
+            false,
+            Some("ent-alpha"),
+            None,
+            &areas,
+            true,
+        )
+        .unwrap();
+
+        let canary = "CORPUSCANARY guidance text";
+        let system = mock.last_system();
+        let user = mock.last_user();
+        assert_eq!(
+            system.matches(canary).count(),
+            1,
+            "guidance may appear exactly once (inside the marked section):\n{system}"
+        );
+        assert!(
+            !user.contains(canary),
+            "the user message (grounding corpus) must never carry the guidance text:\n{user}"
+        );
+        assert!(
+            user.contains("Alpha deploy notes for the runbook"),
+            "the user message must carry the assembled chunk context:\n{user}"
+        );
+    }
+
+    // ---- Task 9 fold T3-1b: m1 (Q3 prompt semantics) + M5 (spec tests ----
+    // ---- 2 and 14) + m6 (out-of-vocab log line) --------------------------
+
+    /// m1 (Q3, spec :143): a MALFORMED guidance entry must fall back to the
+    /// built-in prompt for the affected document — never to `default` — with
+    /// a loud `guidance_malformed` diagnostic, while the good keys beside
+    /// the bad one are still kept in the parsed config (test-plan 10).
+    /// Driven through the REAL production route: config.json beside
+    /// brain.db → `ingest_policy_for_db` → `guidance_for` →
+    /// `build_system_prompt`, byte-compared against the frozen pre-rule
+    /// golden + the two rule lines (the no-guidance built-in prompt).
+    #[test]
+    fn malformed_guidance_prompt_equals_builtin_prompt() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("config.json"),
+            r#"{"ingest":{"librarian_guidance":{"default":"BADGUIDANCE default","folders":{"good/":"BADGUIDANCE folder","bad/":7}}}}"#,
+        )
+        .unwrap();
+        let db_path = tmp.path().join("brain.db");
+        let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+
+        // Good keys beside the bad one are KEPT in the parsed config.
+        let policy = crate::config::ingest_policy_for_db(conn.path());
+        let g = policy
+            .tiers
+            .librarian_guidance
+            .as_ref()
+            .expect("salvageable guidance parts must be kept");
+        assert_eq!(g.default.as_deref(), Some("BADGUIDANCE default"));
+        assert_eq!(
+            g.folders.get("good/").map(String::as_str),
+            Some("BADGUIDANCE folder")
+        );
+        assert!(!g.folders.contains_key("bad/"));
+
+        // The document under the malformed prefix gets NO guidance, with the
+        // exact guidance_malformed code on the resolution diagnostic.
+        let res = policy.guidance_for("/vault/immutable-source-files/bad/doc.md", None);
+        assert!(
+            res.guidance.is_none(),
+            "Q3: built-in prompt applies, got {:?}",
+            res.guidance
+        );
+        assert_eq!(res.diagnostics.len(), 1);
+        assert_eq!(res.diagnostics[0].code, crate::config::GUIDANCE_MALFORMED_CODE);
+
+        // The prompt for that document is byte-identical to the no-guidance
+        // built-in prompt (guidance None ⇒ the pinned golden bytes).
+        assert_eq!(
+            build_system_prompt(
+                SynthesisMode::Synthesize,
+                &[],
+                &BTreeMap::new(),
+                &[],
+                &BTreeMap::new(),
+                res.guidance.as_deref(),
+            ),
+            format!("{}{}", GOLDEN_PRE_RULE_SYNTHESIZE, rule_suffix()),
+            "a malformed guidance entry must yield the built-in prompt for that document"
+        );
+    }
+
+    /// Spec test-plan 2 (Kind to row), end to end: a deposit whose bytes say
+    /// `kind: trap` ingests through the REAL synthesis → auto-approve commit
+    /// path to `okf_type = 'trap'`; `ct recall` (pinned through
+    /// `recall_item`, the ONE builder recall renders with) and `ct wisdom
+    /// brief` (pinned through `build_brief_at`) return `kind: trap`; an
+    /// untyped deposit stays NULL with no kind on either surface.
+    #[test]
+    fn spec_test_2_kind_to_row_typed_deposit_ingests_to_okf_type() {
+        let brain_tmp = tempfile::TempDir::new().unwrap();
+        let brain = brain_tmp.path().to_string_lossy().into_owned();
+        // Redirect the brain dir (issue #178): the run must not resolve the
+        // live ~/.brain or an inherited config.
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+            ],
+            || {
+                let mut conn = open_in_memory().unwrap();
+
+                // ── typed arm: kind: trap ──
+                let deposit_path = "/vault/immutable-source-files/agents/alpha-trap.md";
+                let deposit_bytes =
+                    "---\nkind: trap\ntitle: Alpha trap\n---\nAlpha deploy notes for the runbook\n";
+                let deposit_kind =
+                    crate::librarian::deposit_kind_from_content(deposit_path, deposit_bytes);
+                assert_eq!(deposit_kind.as_deref(), Some("trap"));
+
+                let (doc_id, chunk_id) = seed_doc_and_chunk(
+                    &conn,
+                    deposit_path,
+                    "Alpha deploy notes for the runbook",
+                );
+                seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
+                let json = serde_json::json!({
+                    "proposals": [{
+                        "target": { "existing_id": "ent-alpha" },
+                        "reasoning": "Because",
+                        "facts": [{
+                            "op": "add",
+                            "body": "Derived trap fact.",
+                            "tags": [],
+                            "evidence": ["C1"]
+                        }],
+                        "edges": [],
+                        "tasks": []
+                    }]
+                })
+                .to_string();
+                let mock = MockCompleter::new(vec![json]);
+                let chunks = vec![ChunkRow {
+                    id: chunk_id,
+                    entity_id: "tier_working::abc".into(),
+                    text: "Alpha deploy notes for the runbook".into(),
+                    symbol_name: None,
+                    start_line: 1,
+                    end_line: 3,
+                    tier: "user_doc".into(),
+                    path: deposit_path.into(),
+                }];
+                run_synthesis_areas_with_completer(
+                    &mut conn,
+                    deposit_path,
+                    &chunks,
+                    doc_id,
+                    SynthesisMode::Synthesize,
+                    true, // auto_approve — commit all the way to llm_wiki_entries
+                    None,
+                    &mock,
+                    "test-model",
+                    false,
+                    None,
+                    deposit_kind.as_deref(),
+                    &BTreeMap::new(),
+                    false,
+                )
+                .unwrap();
+
+                // Row surface: okf_type = 'trap'.
+                let (fact_id, okf): (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT id, okf_type FROM llm_wiki_entries WHERE body = 'Derived trap fact.'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(okf.as_deref(), Some("trap"), "kind: trap must bind okf_type");
+
+                // `ct recall` surface (recall_item is the shared builder).
+                let title: String = conn
+                    .query_row(
+                        "SELECT title FROM llm_wiki_entries WHERE id = ?1",
+                        [&fact_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let recalled = crate::wisdom_match::recall_item(
+                    crate::wisdom_match::RecallItemInput {
+                        id: &fact_id,
+                        entity_id: Some("ent-alpha"),
+                        title: Some(&title),
+                        text: Some("Derived trap fact."),
+                        source_ref: None,
+                        confidence: Some("inferred"),
+                        source_type: Some("librarian_inferred"),
+                        okf_verified: None,
+                        okf_type: okf.as_deref(),
+                    },
+                );
+                assert_eq!(
+                    recalled.get("kind").and_then(|k| k.as_str()),
+                    Some("trap"),
+                    "ct recall must return kind: trap: {recalled}"
+                );
+
+                // `ct wisdom brief` surface.
+                let scope = crate::config::hub_resolver::BriefScope {
+                    repo_group: Some(vec!["ent-alpha".to_string()]),
+                    org_group: None,
+                    reason: None,
+                    diagnostics: vec![],
+                };
+                let brief = crate::wisdom_brief::build_brief_at(
+                    &conn,
+                    &scope,
+                    &crate::wisdom_brief::BriefOpts { max_chars: 2200 },
+                    1_000_000,
+                )
+                .unwrap();
+                assert!(
+                    brief
+                        .statements
+                        .iter()
+                        .any(|s| s.get("kind").and_then(|k| k.as_str()) == Some("trap")
+                            && s.get("id").and_then(|i| i.as_str()) == Some(fact_id.as_str())),
+                    "ct wisdom brief must carry kind: trap, got: {:?}",
+                    brief.statements
+                );
+
+                // ── untyped arm: no kind key at all ──
+                let untyped_path = "/vault/immutable-source-files/agents/beta-plain.md";
+                let untyped_kind =
+                    crate::librarian::deposit_kind_from_content(untyped_path, "---\ntitle: Beta\n---\nBeta overview\n");
+                assert_eq!(untyped_kind, None);
+                let (doc_id2, chunk_id2) =
+                    seed_doc_and_chunk(&conn, untyped_path, "Beta overview");
+                seed_entity_with_fact(&conn, "ent-beta", "Beta", "fact-b1");
+                let json2 = serde_json::json!({
+                    "proposals": [{
+                        "target": { "existing_id": "ent-beta" },
+                        "reasoning": "Because",
+                        "facts": [{
+                            "op": "add",
+                            "body": "Derived untyped fact.",
+                            "tags": [],
+                            "evidence": ["C1"]
+                        }],
+                        "edges": [],
+                        "tasks": []
+                    }]
+                })
+                .to_string();
+                let mock2 = MockCompleter::new(vec![json2]);
+                let chunks2 = vec![ChunkRow {
+                    id: chunk_id2,
+                    entity_id: "tier_working::def".into(),
+                    text: "Beta overview".into(),
+                    symbol_name: None,
+                    start_line: 1,
+                    end_line: 3,
+                    tier: "user_doc".into(),
+                    path: untyped_path.into(),
+                }];
+                run_synthesis_areas_with_completer(
+                    &mut conn,
+                    untyped_path,
+                    &chunks2,
+                    doc_id2,
+                    SynthesisMode::Synthesize,
+                    true,
+                    None,
+                    &mock2,
+                    "test-model",
+                    false,
+                    None,
+                    untyped_kind.as_deref(),
+                    &BTreeMap::new(),
+                    false,
+                )
+                .unwrap();
+                let (uid, uokf): (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT id, okf_type FROM llm_wiki_entries WHERE body = 'Derived untyped fact.'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert!(uokf.is_none(), "an untyped deposit must stay NULL");
+                let untyped_recalled = crate::wisdom_match::recall_item(
+                    crate::wisdom_match::RecallItemInput {
+                        id: &uid,
+                        entity_id: Some("ent-beta"),
+                        title: None,
+                        text: Some("Derived untyped fact."),
+                        source_ref: None,
+                        confidence: Some("inferred"),
+                        source_type: Some("librarian_inferred"),
+                        okf_verified: None,
+                        okf_type: uokf.as_deref(),
+                    },
+                );
+                assert!(
+                    untyped_recalled.get("kind").is_none(),
+                    "an untyped deposit returns no kind: {untyped_recalled}"
+                );
+            },
+        );
+    }
+
+    /// m-C (cycle 2): the PRODUCTION kind-derivation caller. Spec test 2
+    /// derives the kind ITSELF and passes it into
+    /// `run_synthesis_areas_with_completer`; production derives it INSIDE
+    /// `generate_summary_inner` (librarian/mod.rs:346-348) from the REAL
+    /// file bytes at `source_path` and threads it to the synthesis call at
+    /// librarian/mod.rs:442. This test drives that caller directly:
+    /// `generate_summary_with` with a mock completer over a REAL temp file
+    /// under an `immutable-source-files/agents/` path (so the disk read AND
+    /// `is_deposit_path` both hit) and the same T3-1b fixtures (seeded
+    /// doc/chunk/entity, `"evidence": ["C1"]`, auto-approve commit).
+    /// REGRESSION GUARANTEE: passing `None` at librarian/mod.rs:442 (kind
+    /// lost between derivation and the synthesis call) leaves `okf_type`
+    /// NULL and this test FAILS. The :459 arm (no completer) is the live
+    /// provider path — not drivable without a provider — but both arms
+    /// receive the SAME derived `deposit_kind` variable, so the derivation
+    /// this test pins is the one production feeds to both.
+    #[test]
+    fn generate_summary_with_derives_kind_from_real_deposit_bytes() {
+        let brain_tmp = tempfile::TempDir::new().unwrap();
+        let brain = brain_tmp.path().to_string_lossy().into_owned();
+        // Issue #178 guard: the run must not resolve the live ~/.brain or
+        // an inherited config.
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+            ],
+            || {
+                // The deposit as it exists ON DISK — production reads the
+                // bytes itself (m5-lite single read); no kind is passed in.
+                let vault_tmp = tempfile::TempDir::new().unwrap();
+                let agents_dir = vault_tmp
+                    .path()
+                    .join("immutable-source-files")
+                    .join("agents");
+                std::fs::create_dir_all(&agents_dir).unwrap();
+                let typed_path = agents_dir.join("gamma-call.md");
+                std::fs::write(
+                    &typed_path,
+                    "---\nkind: trap\ntitle: Gamma\n---\nGamma deploy notes for the runbook\n",
+                )
+                .unwrap();
+                let typed_path_str = typed_path.to_string_lossy().into_owned();
+                assert_eq!(
+                    crate::librarian::deposit_kind_from_content(
+                        &typed_path_str,
+                        &std::fs::read_to_string(&typed_path).unwrap(),
+                    )
+                    .as_deref(),
+                    Some("trap"),
+                    "fixture sanity: the on-disk bytes derive kind: trap"
+                );
+
+                let mut conn = open_in_memory().unwrap();
+                // Production resolves (mode, auto_approve) from folder_rules
+                // over the ancestors of the ABSOLUTE source path
+                // (`get_folder_mode`; in-memory conns skip relativization).
+                conn.execute(
+                    "INSERT INTO folder_rules (folder_path, librarian_mode, auto_approve) \
+                     VALUES (?1, 'synthesize', 1)",
+                    params![agents_dir.to_string_lossy()],
+                )
+                .unwrap();
+
+                let (doc_id, chunk_id) =
+                    seed_doc_and_chunk(&conn, &typed_path_str, "Gamma deploy notes for the runbook");
+                let _ = (doc_id, chunk_id);
+                seed_entity_with_fact(&conn, "ent-gamma", "Gamma", "fact-g1");
+                let json = serde_json::json!({
+                    "proposals": [{
+                        "target": { "existing_id": "ent-gamma" },
+                        "reasoning": "Because",
+                        "facts": [{
+                            "op": "add",
+                            "body": "Caller-derived trap fact.",
+                            "tags": [],
+                            "evidence": ["C1"]
+                        }],
+                        "edges": [],
+                        "tasks": []
+                    }]
+                })
+                .to_string();
+                let mock = MockCompleter::new(vec![json]);
+
+                // THE production entry point — NOT run_synthesis_areas_….
+                // The kind must be derived from the file bytes inside.
+                crate::librarian::generate_summary_with(
+                    &mut conn,
+                    &typed_path_str,
+                    "test-model",
+                    false,
+                    &mock,
+                )
+                .unwrap();
+
+                let okf: Option<String> = conn
+                    .query_row(
+                        "SELECT okf_type FROM llm_wiki_entries WHERE body = 'Caller-derived trap fact.'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    okf.as_deref(),
+                    Some("trap"),
+                    "the PRODUCTION kind derivation (generate_summary_inner) must \
+                     bind okf_type from the real file bytes; got {okf:?} — a None \
+                     passed at librarian/mod.rs:442 lands exactly here"
+                );
+            },
+        );
+    }
+
+    /// Spec test-plan 14 (Cross-machine kind parity): the SAME `kind: rule`
+    /// deposit ingested through two INDEPENDENT ingest passes on two separate
+    /// on-disk brains (two machines; NOT a network mock) produces the SAME
+    /// `okf_type`. Parity rests on the kind slug derived from the deposit
+    /// bytes, never on fact identity (fact IDs are random).
+    #[test]
+    fn spec_test_14_cross_machine_kind_parity() {
+        // The deposit bytes both "machines" read — identical, as sync delivers.
+        let deposit_path = "/vault/immutable-source-files/agents/parity-rule.md";
+        let deposit_bytes =
+            "---\nkind: rule\ntitle: Parity\n---\nParity deposit body for both machines\n";
+        let run_machine = |brain: &std::path::Path| {
+            let db_path = brain.join("brain.db");
+            let mut conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+            let deposit_kind =
+                crate::librarian::deposit_kind_from_content(deposit_path, deposit_bytes);
+            assert_eq!(deposit_kind.as_deref(), Some("rule"));
+            let (doc_id, chunk_id) =
+                seed_doc_and_chunk(&conn, deposit_path, "Parity deposit body for both machines");
+            seed_entity_with_fact(&conn, "ent-parity", "Parity", "fact-seed");
+            let json = serde_json::json!({
+                "proposals": [{
+                    "target": { "existing_id": "ent-parity" },
+                    "reasoning": "Because",
+                    "facts": [{
+                        "op": "add",
+                        "body": "Parity derived fact.",
+                        "tags": [],
+                        "evidence": ["C1"]
+                    }],
+                    "edges": [],
+                    "tasks": []
+                }]
+            })
+            .to_string();
+            let mock = MockCompleter::new(vec![json]);
+            let chunks = vec![ChunkRow {
+                id: chunk_id,
+                entity_id: "tier_working::parity".into(),
+                text: "Parity deposit body for both machines".into(),
+                symbol_name: None,
+                start_line: 1,
+                end_line: 3,
+                tier: "user_doc".into(),
+                path: deposit_path.into(),
+            }];
+            run_synthesis_areas_with_completer(
+                &mut conn,
+                deposit_path,
+                &chunks,
+                doc_id,
+                SynthesisMode::Synthesize,
+                true, // commit on this machine
+                None,
+                &mock,
+                "test-model",
+                false,
+                None,
+                deposit_kind.as_deref(),
+                &BTreeMap::new(),
+                false,
+            )
+            .unwrap();
+            // (id, okf_type) of THIS machine's committed fact.
+            conn.query_row(
+                "SELECT id, okf_type FROM llm_wiki_entries WHERE body = 'Parity derived fact.'",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .unwrap()
+        };
+        let machine_a = tempfile::TempDir::new().unwrap();
+        let machine_b = tempfile::TempDir::new().unwrap();
+        // Issue #178 guard: synthesis' auto-approve resolves brain paths for
+        // the embed profile; scope them AWAY from the live ~/.brain (the
+        // parity run must never touch the real config/db).
+        let dir_a = machine_a.path().to_string_lossy().into_owned();
+        let _dir_b = machine_b.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(dir_a.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+            ],
+            || {
+                let (id_a, okf_a) = run_machine(machine_a.path());
+                let (id_b, okf_b) = run_machine(machine_b.path());
+                assert_eq!(
+                    okf_a.as_deref(),
+                    Some("rule"),
+                    "machine A must stamp okf_type = 'rule'"
+                );
+                assert_eq!(
+                    okf_b.as_deref(),
+                    Some("rule"),
+                    "machine B must stamp okf_type = 'rule'"
+                );
+                assert_eq!(okf_a, okf_b, "cross-machine kind parity: same okf_type");
+                assert_ne!(
+                    id_a, id_b,
+                    "fact IDs are random — parity must not rest on identity"
+                );
+            },
+        );
+    }
+
+    /// m6 (spec :56, test-plan 4 "one log line"): the out-of-vocab `kind:`
+    /// path emits EXACTLY ONE `[librarian]` stderr line naming the
+    /// offending value — asserted here, no longer by inspection.
+    ///
+    /// The stderr surface is observed through the Task 9 child-re-exec
+    /// harness (pipeline/mod.rs precedent): libtest intercepts `eprintln!`
+    /// into a thread-local buffer in-process, so a dup2/pipe capture sees
+    /// nothing. Re-execing this same test binary with `--exact <filter>
+    /// --nocapture` gives a harness-free child whose fd 2 is a real pipe the
+    /// parent asserts on. Requires in-crate access to `deposit_kind_from_content`
+    /// (`pub(crate)`), so this lives here rather than in `tests/`.
+    #[test]
+    fn deposit_kind_out_of_vocab_emits_exactly_one_named_log_line() {
+        // ── child arm: run the parser call, stderr = real fd 2 ──
+        let mod_path = module_path!();
+        let crate_prefix = concat!(env!("CARGO_CRATE_NAME"), "::");
+        let mod_no_crate = mod_path.strip_prefix(crate_prefix).unwrap_or(mod_path);
+        let filter =
+            format!("{mod_no_crate}::deposit_kind_out_of_vocab_emits_exactly_one_named_log_line");
+        if std::env::var(T3_1B_M6_CHILD_ENV).as_deref() == Ok("1") {
+            let got = crate::librarian::deposit_kind_from_content(
+                "immutable-source-files/agents/agent-a/note.md",
+                "---\nkind: book\n---\nbody\n",
+            );
+            assert!(got.is_none(), "an out-of-vocab kind must not type the fact");
+            return;
+        }
+
+        // ── parent arm: re-exec self, capture the child's stderr ──
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", filter.as_str(), "--nocapture", "--test-threads=1"])
+            .env(T3_1B_M6_CHILD_ENV, "1")
+            .env_remove("RUST_TEST_WORKERS")
+            .output()
+            .expect("re-exec test binary");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let needle = "deposit kind 'book' not in KIND_VOCAB";
+        assert!(
+            out.status.success(),
+            "child arm must pass, stderr: {stderr} stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_eq!(
+            stderr.matches(needle).count(),
+            1,
+            "exactly ONE out-of-vocab log line expected (name + offending value), got: {stderr:?}"
+        );
+        assert!(
+            stderr.contains("[librarian] deposit kind 'book' not in KIND_VOCAB"),
+            "the log line must carry the [librarian] name and the offending value: {stderr:?}"
+        );
+        assert!(
+            stderr.contains("immutable-source-files/agents/agent-a/note.md"),
+            "the log line must carry the deposit path: {stderr:?}"
+        );
+    }
+
+    /// Child-only env latch for the m6 re-exec harness.
+    const T3_1B_M6_CHILD_ENV: &str = "T3_1B_M6_OOV_CHILD";
+
+    /// Fold T3-1d m4 (extended by dm4, Fable delta c2): two guidance
+    /// resolutions carrying the SAME diagnostic over a malformed config
+    /// (two "documents") must produce ONE diagnostic line, not two — and a
+    /// LATER DIFFERENT diagnostic must still print in the same process (the
+    /// pre-dm4 unkeyed `AtomicBool` latch suppressed every later code for
+    /// process life). Same child-re-exec stderr harness as the m6 test
+    /// above (libtest intercepts `eprintln!` in-process, so the child arm
+    /// runs with a real fd 2 under `--nocapture`).
+    #[test]
+    fn guidance_load_diagnostics_print_exactly_once() {
+        // ── child arm: three resolution passes, stderr = real fd 2 ──
+        let mod_path = module_path!();
+        let crate_prefix = concat!(env!("CARGO_CRATE_NAME"), "::");
+        let mod_no_crate = mod_path.strip_prefix(crate_prefix).unwrap_or(mod_path);
+        let filter =
+            format!("{mod_no_crate}::guidance_load_diagnostics_print_exactly_once");
+        if std::env::var(T3_1D_M4_CHILD_ENV).as_deref() == Ok("1") {
+            let tie = vec![crate::config::GuidanceDiagnostic {
+                code: "guidance_tie".to_string(),
+                message: "two folders tie for this document".to_string(),
+            }];
+            let malformed = vec![crate::config::GuidanceDiagnostic {
+                code: "guidance_malformed".to_string(),
+                message: "folders entry \"bad\" dropped".to_string(),
+            }];
+            emit_guidance_load_diagnostics_once("/vault/doc-a.md", &tie);
+            emit_guidance_load_diagnostics_once("/vault/doc-b.md", &tie);
+            emit_guidance_load_diagnostics_once("/vault/doc-c.md", &malformed);
+            return;
+        }
+
+        // ── parent arm: re-exec self, capture the child's stderr ──
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", filter.as_str(), "--nocapture", "--test-threads=1"])
+            .env(T3_1D_M4_CHILD_ENV, "1")
+            .env_remove("RUST_TEST_WORKERS")
+            .output()
+            .expect("re-exec test binary");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let needle = "[librarian] guidance resolution for";
+        assert!(
+            out.status.success(),
+            "child arm must pass, stderr: {stderr} stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        // Same diagnostic twice = ONE line; the different code = a SECOND
+        // line (dm4: the keyed latch must not suppress it).
+        assert_eq!(
+            stderr.matches(needle).count(),
+            2,
+            "expected exactly TWO guidance diagnostic lines (one per distinct diagnostic), got: {stderr:?}"
+        );
+        // The once-latch keeps the FIRST document's line; the second pass
+        // of the SAME diagnostic (a different source_path) must not append
+        // its own.
+        assert!(
+            stderr.contains("/vault/doc-a.md"),
+            "the surviving tie line is the first document's: {stderr:?}"
+        );
+        assert!(
+            !stderr.contains("/vault/doc-b.md"),
+            "the second resolution of the SAME diagnostic must not print its own line: {stderr:?}"
+        );
+        // dm4: the later DIFFERENT diagnostic still prints.
+        assert!(
+            stderr.contains("/vault/doc-c.md") && stderr.contains("guidance_malformed"),
+            "a later DIFFERENT diagnostic must print in the same process: {stderr:?}"
+        );
+    }
+
+    /// Child-only env latch for the m4 re-exec harness.
+    const T3_1D_M4_CHILD_ENV: &str = "T3_1D_M4_PRINT_ONCE_CHILD";
 
     /// §6.3(c): a proposal whose target names a CONFIGURED hub id (or carries
     /// area) yet is not in the candidate set is REPORTED (still uncommitted);
@@ -4777,6 +6173,2398 @@ mod tests {
             before + 1,
             "§11.2 no-owner bucket must increment"
         );
+    }
+
+    // =====================================================================
+    // Task 8 (Lane 2): leave-out extraction benchmark harness — AUTHORING
+    // phase. The live run is controller-executed; without CT_LIVE_LLM=1 the
+    // harness skips, never fails. Spec: "Benchmark gate" +
+    // specs/2026-11-28-deposit-kind-guidance (test plan rows 12, 13).
+    // =====================================================================
+    mod leave_out_extraction {
+        // Named imports: items of the tests module (private, subtree-visible)
+        // come from `super`; synthesis-module items from `super::super`;
+        // import bindings from other modules are named explicitly because
+        // glob imports do not chain through non-pub `use` bindings.
+        use super::super::{
+            build_llm_completer, run_synthesis_with_completer, LlmCompleter, SynthesisMode,
+            GUIDANCE_SECTION_OPEN,
+        };
+        use super::{open_in_memory, rule_suffix, seed_doc_and_chunk, watermark_of, RULE_LINE};
+        use crate::librarian::{is_doc_clean, ChunkRow};
+        use anyhow::Result;
+        use rusqlite::Connection;
+        use serde::{Deserialize, Serialize};
+        use sha2::{Digest, Sha256};
+        use std::collections::HashMap;
+        use std::fs;
+        use std::path::{Path, PathBuf};
+        use std::sync::Mutex;
+
+        /// Pinned gate model (owner-approved 2026-11-28, msg 1576316866601681107):
+        /// recorded here for the spec Errata. The live run goes through the
+        /// external ZAI generation profile under this id — NEVER a local model.
+        const PINNED_GATE_MODEL: &str = "zai-org/GLM-5.3-Flash";
+        const GATE_ENV: &str = "CT_LIVE_LLM";
+        /// FOLD-A item 4: arm prompt-version pins (see `Arm::prompt_version`).
+        const ARM_A_PROMPT_VERSION: &str = "arm-a-pre-rule-golden-v1";
+        const ARM_B_PROMPT_VERSION: &str = "arm-b-new-rules-v1";
+        const ARM_C_PROMPT_VERSION: &str = "arm-c-new-rules-guidance-v1";
+        /// FOLD-A item 4: journal location env vars.
+        const JOURNAL_ENV: &str = "CT_GATE_JOURNAL";
+        const RESUME_ENV: &str = "CT_GATE_RESUME";
+        /// Arm (c)'s one fixed guidance string, committed with the fixtures
+        /// (spec §C example default).
+        const ARM_C_GUIDANCE: &str = "The code and the specs are the record.";
+        /// Keep-recall floor (Q7).
+        const KEEP_FLOOR: usize = 38;
+
+        /// Scratch brain for every brain-path resolution in this harness
+        /// (issue-#178 tripwire, live-run log 2026-11-29): the auto-approve
+        /// path reaches `resolve_brain_paths()`, which previously resolved
+        /// the LIVE `~/.brain/config.json` and tripped the guard. The
+        /// scratch tempdir carries a `config.json` (same shape the
+        /// ingest-policy and embed-profile readers expect); `temp_env::with_vars`
+        /// scopes `CURATED_BRAIN_DIR` to `f` and restores it afterwards.
+        /// The guard stays armed: `CT_ALLOW_LIVE_BRAIN` is never set here.
+        fn with_scratch_brain<T>(f: impl FnOnce() -> T) -> T {
+            let brain = tempfile::TempDir::new().unwrap();
+            let brain_str = brain.path().to_string_lossy().into_owned();
+            // Controller delta (micro-fold 5 review): route through
+            // write_scratch_config so CT_GATE_GENERATION_JSON (the
+            // controller-injected gate profile) is merged into the scratch
+            // config. The helper is what the live path must actually use.
+            write_scratch_config(brain.path());
+            temp_env::with_vars(
+                [
+                    ("CURATED_BRAIN_DIR", Some(brain_str.as_str())),
+                    ("CURATED_BRAIN_CONFIG", None::<&str>),
+                    ("CURATED_BRAIN_DB", None::<&str>),
+                ],
+                || {
+                    // Routing proof: inside `f`, resolution must land on the
+                    // scratch config — never the live one.
+                    let paths = crate::retrieval::resolve_brain_paths();
+                    assert_eq!(
+                        paths.config_path,
+                        brain.path().join("config.json"),
+                        "harness must resolve the scratch brain config via CURATED_BRAIN_DIR"
+                    );
+                    f()
+                },
+            )
+        }
+
+        /// Micro-fold 5: the harness must never read the live brain config;
+        /// the CONTROLLER injects the external gate generation profile at
+        /// launch time via `CT_GATE_GENERATION_JSON` (a `GenerationConfig`
+        /// JSON object). Env unset → base JSON only, unchanged.
+        fn write_scratch_config(brain: &std::path::Path) {
+            let mut config: serde_json::Value = serde_json::from_str(
+                r#"{"vault_path":"/v","privacy":{"mode":"connected","chosen":true}}"#,
+            )
+            .expect("base scratch config parses");
+            if let Ok(s) = std::env::var("CT_GATE_GENERATION_JSON") {
+                let generation: serde_json::Value = serde_json::from_str(&s)
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "CT_GATE_GENERATION_JSON is not valid JSON for the scratch \
+                             gate brain config: {e}; set CT_GATE_GENERATION_JSON to the \
+                             external ZAI profile JSON (GenerationConfig shape)"
+                        )
+                    });
+                config["generation"] = generation;
+            }
+            std::fs::write(
+                brain.join("config.json"),
+                serde_json::to_string(&config).expect("serialize scratch config"),
+            )
+            .expect("write scratch brain config.json");
+        }
+
+        #[test]
+        fn env_set_writes_external_generation_profile() {
+            let brain = tempfile::TempDir::new().unwrap();
+            temp_env::with_vars(
+                [(
+                    "CT_GATE_GENERATION_JSON",
+                    Some(
+                        r#"{"provider":"external","model_name":"gate-m","external_url":"http://unit.test/v1","api_key":"FAKE-KEY-NOT-REAL"}"#,
+                    ),
+                )],
+                || {
+                    write_scratch_config(brain.path());
+                    let config: serde_json::Value = serde_json::from_str(
+                        &std::fs::read_to_string(brain.path().join("config.json"))
+                            .expect("read scratch config"),
+                    )
+                    .expect("scratch config parses");
+                    assert_eq!(
+                        config["generation"]["provider"], "external",
+                        "env-set scratch config must carry the external provider"
+                    );
+                    let key = config["generation"]["api_key"]
+                        .as_str()
+                        .expect("api_key present");
+                    assert!(!key.is_empty(), "api_key must be non-empty");
+                },
+            );
+        }
+
+        #[test]
+        fn env_unset_writes_no_generation_key() {
+            let brain = tempfile::TempDir::new().unwrap();
+            temp_env::with_vars([("CT_GATE_GENERATION_JSON", None::<&str>)], || {
+                write_scratch_config(brain.path());
+                let config: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(brain.path().join("config.json"))
+                        .expect("read scratch config"),
+                )
+                .expect("scratch config parses");
+                assert!(
+                    config.get("generation").is_none(),
+                    "env unset: scratch config must have NO generation key"
+                );
+            });
+        }
+
+        #[test]
+        #[should_panic(expected = "CT_GATE_GENERATION_JSON")]
+        fn invalid_env_json_panics_naming_env_var() {
+            let brain = tempfile::TempDir::new().unwrap();
+            temp_env::with_vars(
+                [("CT_GATE_GENERATION_JSON", Some("{not json"))],
+                || {
+                    write_scratch_config(brain.path());
+                },
+            );
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Sidecar {
+            #[serde(default)]
+            class: String,
+            key_phrases: Vec<String>,
+        }
+
+    #[derive(Debug)]
+    struct Fixture {
+        name: String,
+        path: String,
+        body: String,
+        key_phrases: Vec<String>,
+    }
+
+    #[derive(Debug, Default)]
+    struct ArmStats {
+            label: &'static str,
+            keep_hits_runs: Vec<usize>,
+            leave_hits_runs: Vec<usize>,
+            keep_total: usize,
+            leave_total: usize,
+        }
+
+        /// What `run_gate_if_enabled` produced. `skipped` distinguishes the
+        /// no-gate-env no-op (which must never fail) from an actual run.
+        /// FOLD-B item 4: `verdicts` is the pure adjudication of the three
+        /// pass criteria; `None` on a skipped run.
+    #[derive(Debug)]
+    struct GateReport {
+            skipped: bool,
+            arms: Vec<ArmStats>,
+            verdicts: Option<GateVerdicts>,
+        }
+
+        /// FOLD-B item 4: verdict for one pass criterion. `decided=false`
+        /// means the criterion was noise (never met nor failed).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        struct CriterionVerdict {
+            decided: bool,
+            passed: bool,
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        struct GateVerdicts {
+            c1_keep_floor: CriterionVerdict,
+            c2_loss_le_1: CriterionVerdict,
+            c3_leave_ratio: CriterionVerdict,
+        }
+
+        /// FOLD-B item 4: journal arm labels are the exact `Arm::label()`
+        /// strings; map back to the static constants (panics on drift).
+        fn static_arm_label(label: &str) -> &'static str {
+            for arm in [Arm::PreRule, Arm::NewRules, Arm::NewRulesGuidance] {
+                if arm.label() == label {
+                    return arm.label();
+                }
+            }
+            panic!("journal carries an unknown arm label: {label}");
+        }
+
+        /// Criterion 3, ONE shared predicate (fold T3-1d M1): arm (b)
+        /// restatements <= 60% of arm (a)'s count (owner Q6 ruling
+        /// 2026-11-30), decided only when arm (a) restates >= 20. Used by
+        /// BOTH `adjudicate` and `run3_needed` so the scheduler can never
+        /// disagree with the verdict about which side of the bar a run is
+        /// on.
+        fn c3_pass(a_leave: usize, b_leave: usize) -> bool {
+            a_leave >= 20 && b_leave * 5 <= a_leave * 3
+        }
+
+        /// FOLD-B item 4: PURE adjudication of the three criteria from the
+        /// arm stats (medians via `median_of_runs`). Mirrors the live
+        /// assertions exactly: (1) arm (b) keep-recall median >= 38/40;
+        /// (2) arm (b) loses <= 1 keep fixture vs arm (a); (3) arm (b)
+        /// restatements <= 60% of arm (a), decided only when arm (a)
+        /// restates >= 20/40.
+        fn adjudicate(arms: &[ArmStats]) -> GateVerdicts {
+            assert!(arms.len() >= 2, "criteria need arms (a) and (b)");
+            let a = &arms[0];
+            let b = &arms[1];
+            let b_keep = median_of_runs(&b.keep_hits_runs);
+            let a_keep = median_of_runs(&a.keep_hits_runs);
+            let a_leave = median_of_runs(&a.leave_hits_runs);
+            let b_leave = median_of_runs(&b.leave_hits_runs);
+            GateVerdicts {
+                c1_keep_floor: CriterionVerdict {
+                    decided: true,
+                    passed: b_keep >= KEEP_FLOOR,
+                },
+                c2_loss_le_1: CriterionVerdict {
+                    decided: true,
+                    passed: a_keep.saturating_sub(b_keep) <= 1,
+                },
+                c3_leave_ratio: CriterionVerdict {
+                    decided: a_leave >= 20,
+                    // Owner Q6 ruling 2026-11-30 (msg 1577015226841305190):
+                    // criterion 3 amended to <= 60% of arm (a)'s count (>=
+                    // 40% restatement reduction). Run 6 measured 18/33 =
+                    // 54.5% — a 45.5% cut with zero keep-recall loss; the
+                    // 50% bar was an uncalibrated pre-run estimate and 18 vs
+                    // 16.5 sits inside single-sigma binomial noise at N=40.
+                    // Fold T3-1d M1: the predicate is shared with
+                    // `run3_needed` via `c3_pass`.
+                    passed: c3_pass(a_leave, b_leave),
+                },
+            }
+        }
+
+        /// FOLD-B item 4 (G): the report (and the live verdicts) are a PURE
+        /// function of the journal contents. Err when any unit is still
+        /// `error` — the gate never asserts criteria over partial data
+        /// ("journal incomplete: N error units").
+        fn report_from_journal(lines: &[JournalLine]) -> std::result::Result<GateReport, String> {
+            let errors = lines.iter().filter(|l| l.result == "error").count();
+            if errors > 0 {
+                return Err(format!("journal incomplete: {errors} error units"));
+            }
+            // Per-run tally: ("hit" on keep → keep_hits, "hit" on leave →
+            // leave_hits, anything else on keep → keep_misses, anything else
+            // on leave → leave_misses).
+            type RunTally = HashMap<usize, (usize, usize, usize, usize)>;
+            let mut per_arm: HashMap<String, RunTally> = HashMap::new();
+            for l in lines {
+                let slot = per_arm
+                    .entry(l.arm.clone())
+                    .or_default()
+                    .entry(l.run)
+                    .or_insert((0, 0, 0, 0));
+                let is_keep = l.fixture.starts_with("keep");
+                match (l.result.as_str(), is_keep) {
+                    ("hit", true) => slot.0 += 1,
+                    ("hit", false) => slot.1 += 1,
+                    (_, true) => slot.2 += 1,
+                    (_, false) => slot.3 += 1,
+                }
+            }
+            let mut labels: Vec<_> = per_arm.keys().cloned().collect();
+            labels.sort();
+            let mut arms = Vec::new();
+            for label in &labels {
+                let runs = &per_arm[label];
+                let mut run_nums: Vec<_> = runs.keys().copied().collect();
+                run_nums.sort();
+                let mut stats = ArmStats {
+                    label: static_arm_label(label),
+                    keep_total: 0,
+                    ..Default::default()
+                };
+                for r in run_nums {
+                    let (kh, lh, kt, lt) = runs[&r];
+                    stats.keep_hits_runs.push(kh);
+                    stats.leave_hits_runs.push(lh);
+                    stats.keep_total = stats.keep_total.max(kt);
+                    stats.leave_total = stats.leave_total.max(lt);
+                }
+                arms.push(stats);
+            }
+            let verdicts = if arms.len() >= 2 {
+                Some(adjudicate(&arms))
+            } else {
+                None
+            };
+            Ok(GateReport {
+                skipped: false,
+                arms,
+                verdicts,
+            })
+        }
+
+        /// Deterministic matching: normalize case + whitespace once per side,
+        /// then any-of containment of the sidecar phrases. No fuzzy or
+        /// paraphrase matching anywhere — a paraphrase miss is a MISS,
+        /// never a leave-out hit (spec §Benchmark gate).
+        fn normalize(s: &str) -> String {
+            s.split_whitespace()
+                .map(str::to_lowercase)
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+
+        fn phrases_hit(bodies: &[String], phrases: &[String]) -> bool {
+            let joined = normalize(&bodies.join("\n"));
+            phrases.iter().any(|p| joined.contains(&normalize(p)))
+        }
+
+        /// FOLD-B item 2: one manifest entry per fixture pair.
+        #[derive(Clone, Deserialize)]
+        struct ManifestEntry {
+            name: String,
+            class: String,
+            sha256: String,
+            #[serde(default)]
+            sidecar_sha256: Option<String>,
+            #[serde(default)]
+            #[allow(dead_code)] // recorded per the brief's manifest shape; not scored
+            source: String,
+        }
+
+        #[derive(Deserialize)]
+        struct FixtureManifest {
+            fixtures: Vec<ManifestEntry>,
+        }
+
+        fn sha256_bytes(b: &[u8]) -> String {
+            let mut h = Sha256::new();
+            h.update(b);
+            h.finalize()
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect()
+        }
+
+        fn load_fixtures(dir: &Path) -> (Vec<Fixture>, Vec<Fixture>) {
+            // FOLD-B item 2: the manifest pins every fixture's bytes. Any
+            // mismatch (or missing entry) is a LOUD failure naming the file —
+            // the gate never scores silently-shifted fixtures.
+            let manifest_path = dir.join("MANIFEST.json");
+            let manifest: FixtureManifest = serde_json::from_str(
+                &fs::read_to_string(&manifest_path)
+                    .unwrap_or_else(|e| panic!("manifest {}: {e}", manifest_path.display())),
+            )
+            .unwrap_or_else(|e| panic!("bad manifest JSON {}: {e}", manifest_path.display()));
+            let pinned: HashMap<String, &ManifestEntry> = manifest
+                .fixtures
+                .iter()
+                .map(|e| (e.name.clone(), e))
+                .collect();
+            let mut keeps = Vec::new();
+            let mut leaves = Vec::new();
+            let mut entries: Vec<_> = fs::read_dir(dir)
+                .unwrap_or_else(|e| panic!("fixture dir {}: {e}", dir.display()))
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|x| x == "md"))
+                .collect();
+            entries.sort();
+            for md in entries {
+                let sidecar_path = md.with_extension("json");
+                let body_bytes = fs::read(&md)
+                    .unwrap_or_else(|e| panic!("fixture {}: {e}", md.display()));
+                let sidecar_bytes = fs::read(&sidecar_path)
+                    .unwrap_or_else(|e| panic!("sidecar {}: {e}", sidecar_path.display()));
+                let sidecar: Sidecar = serde_json::from_slice(&sidecar_bytes)
+                    .unwrap_or_else(|e| panic!("bad sidecar JSON {}: {e}", sidecar_path.display()));
+                let name = md.file_stem().unwrap().to_string_lossy().into_owned();
+                let entry = pinned.get(&name).unwrap_or_else(|| {
+                    panic!(
+                        "manifest {}: no entry for fixture {name} (fail loud, named file)",
+                        manifest_path.display()
+                    )
+                });
+                let body_sha = sha256_bytes(&body_bytes);
+                assert_eq!(
+                    entry.sha256, body_sha,
+                    "manifest hash mismatch for fixture body {name}.md — refusing to run on tampered bytes"
+                );
+                let sidecar_sha = sha256_bytes(&sidecar_bytes);
+                if let Some(want) = &entry.sidecar_sha256 {
+                    assert_eq!(
+                        *want, sidecar_sha,
+                        "manifest hash mismatch for fixture sidecar {name}.json — refusing to run on tampered bytes"
+                    );
+                }
+                assert_eq!(
+                    entry.class, sidecar.class,
+                    "manifest class for {name} disagrees with its sidecar"
+                );
+                let fixture = Fixture {
+                    name,
+                    path: md.to_string_lossy().into_owned(),
+                    body: String::from_utf8(body_bytes).unwrap(),
+                    key_phrases: sidecar.key_phrases,
+                };
+                if sidecar.class == "keep" {
+                    keeps.push(fixture);
+                } else {
+                    leaves.push(fixture);
+                }
+            }
+            assert_eq!(
+                pinned.len(),
+                80,
+                "manifest must cover all 80 fixture pairs"
+            );
+            assert_eq!(keeps.len(), 40, "expected 40 keep fixtures");
+            assert_eq!(leaves.len(), 40, "expected 40 leave-out fixtures");
+            (keeps, leaves)
+        }
+
+        /// Which prompt bytes each arm sends, applied at the completer seam.
+        /// Byte-exact transforms of the assembled system prompt:
+        /// - PreRule: strip `rule_suffix()` once == golden base + clauses
+        ///   (the frozen `GOLDEN_PRE_RULE_*` constants, task 4);
+        /// - NewRules: pass-through, minus any host-config guidance section
+        ///   so the arms differ ONLY by the factor under test;
+        /// - NewRulesGuidance: same strip, then the marked section in the
+        ///   exact `build_system_prompt` byte format with the fixed const.
+        #[derive(Clone, Copy)]
+        enum Arm {
+            PreRule,
+            NewRules,
+            NewRulesGuidance,
+        }
+
+        impl Arm {
+            /// Human label, byte-identical to the report lines.
+            fn label(self) -> &'static str {
+                match self {
+                    Arm::PreRule => "(a) pre-rule golden, no guidance",
+                    Arm::NewRules => "(b) new prompts, no guidance",
+                    Arm::NewRulesGuidance => "(c) new prompts + fixed guidance",
+                }
+            }
+
+            /// FOLD-A item 4 (B/G/L): per-arm prompt-version pin. Arm (a)'s
+            /// prompt bytes are FROZEN GOLDEN — the `rule_suffix()` strip of
+            /// the task-4 constants — and arms (b)/(c) strip any host
+            /// guidance section from `build_system_prompt` output. If an
+            /// arm's prompt bytes ever change, BUMP its version constant:
+            /// journal keys then stop matching and old entries are no longer
+            /// reused for that arm (model pin + fixture bytes must also be
+            /// unchanged for reuse).
+            fn prompt_version(self) -> &'static str {
+                match self {
+                    Arm::PreRule => ARM_A_PROMPT_VERSION,
+                    Arm::NewRules => ARM_B_PROMPT_VERSION,
+                    Arm::NewRulesGuidance => ARM_C_PROMPT_VERSION,
+                }
+            }
+        }
+
+        fn strip_guidance_section(system: &str) -> &str {
+            match system.find(GUIDANCE_SECTION_OPEN) {
+                Some(i) => &system[..i],
+                None => system,
+            }
+        }
+
+        struct ArmCompleter<'a> {
+            inner: &'a dyn LlmCompleter,
+            arm: Arm,
+        }
+
+        impl LlmCompleter for ArmCompleter<'_> {
+            fn complete(&self, system: &str, user: &str) -> Result<String> {
+                let system = match self.arm {
+                    Arm::PreRule => {
+                        let stripped = system.replace(&rule_suffix(), "");
+                        assert!(
+                            !stripped.contains(RULE_LINE),
+                            "arm (a) prompt still carries the leave-out rule"
+                        );
+                        stripped
+                    }
+                    Arm::NewRules => strip_guidance_section(system).to_string(),
+                    Arm::NewRulesGuidance => format!(
+                        "{}{}{}",
+                        strip_guidance_section(system),
+                        ARM_C_GUIDANCE,
+                        super::super::GUIDANCE_SECTION_CLOSE
+                    ),
+                };
+                self.inner.complete(&system, user)
+            }
+        }
+
+        fn fact_bodies(conn: &Connection, doc_id: i64) -> Vec<String> {
+                // FOLD-A item 1 (K): per-fixture isolation. Doc-link column:
+                // `curated_proposal_sources.doc_id` (okf_ddl.rs CURATED_TABLES_DDL,
+                // `CREATE TABLE curated_proposal_sources`), joined through
+                // `curated_proposal_items.proposal_id`. Previously this query read
+                // EVERY fact in the run's shared DB with no doc filter, so fixture
+                // N got credit for earlier fixtures' facts (inflated scores).
+                //
+                // FOLD-B item 1 (CRITICAL scoring fix): the old literal
+                // `item_type = 'fact'` can NEVER exist under the shipped schema —
+                // the CHECK (src/db/okf_ddl.rs ~:255) permits only
+                // fact_add/fact_update/fact_archive/edge_add/task_add/summary_update,
+                // and production synthesis writes extracted facts as
+                // `item_type: "fact_add"` (src/librarian/synthesis.rs ~:1164;
+                // contradicting bodies ride `fact_update`, ~:1182). The gate would
+                // have scored 0/40 regardless of model behavior. Score over the
+                // item_type(s) the writer actually emits for extracted fact
+                // bodies; payload/body extraction and the textual matcher
+                // downstream are untouched.
+            let mut stmt = conn
+                .prepare(
+                    "SELECT i.payload FROM curated_proposal_items i
+                     JOIN curated_proposal_sources s ON s.proposal_id = i.proposal_id
+                     WHERE i.item_type IN ('fact_add', 'fact_update') AND s.doc_id = ?1",
+                )
+                .unwrap();
+            let rows = stmt.query_map([doc_id], |r| r.get::<_, String>(0)).unwrap();
+            rows.filter_map(|r| r.ok())
+                .filter_map(|p| serde_json::from_str::<serde_json::Value>(&p).ok())
+                .filter_map(|v| {
+                    v.get("body")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect()
+        }
+
+        /// One ingest of one fixture through the real synthesis call.
+        /// FOLD-A item 2 (M): synthesis failure is returned as `Err`, NOT
+        /// panicked (`unwrap_or_else` killed the whole run-5 gate on a single
+        /// HTTP 429). The caller journals the unit as result `error`.
+        /// Returns (doc_id, extracted fact bodies scoped to this fixture's
+        /// document).
+        fn run_one(
+            conn: &mut Connection,
+            fix: &Fixture,
+            completer: &dyn LlmCompleter,
+            watermark_model: &str,
+        ) -> std::result::Result<(i64, Vec<String>), String> {
+            let (doc_id, chunk_id) = seed_doc_and_chunk(conn, &fix.path, &fix.body);
+            let chunks = vec![ChunkRow {
+                id: chunk_id,
+                entity_id: "tier_fact::leave_out_bench".into(),
+                text: fix.body.clone(),
+                symbol_name: None,
+                start_line: 1,
+                end_line: 3,
+                tier: "user_doc".into(),
+                path: fix.path.clone(),
+            }];
+            run_synthesis_with_completer(
+                conn,
+                &fix.path,
+                &chunks,
+                doc_id,
+                SynthesisMode::Synthesize,
+                true,
+                None,
+                completer,
+                watermark_model,
+                false,
+            )
+            .map_err(|e| format!("synthesis failed for {}: {e:#}", fix.name))?;
+            Ok((doc_id, fact_bodies(conn, doc_id)))
+        }
+
+        // ---- FOLD-A items 2/3/4: retry wrapper, journal, unit runner ----
+
+        /// FOLD-A item 3 (M): exponential backoff schedule and attempt cap.
+        const RETRY_BACKOFF_SECS: [u64; 4] = [5, 10, 20, 40];
+        const RETRY_MAX_ATTEMPTS: u32 = 4;
+
+        /// Retryable error text: rate limits and transport failures. Mimics
+        /// the run-5 killer ("... (HTTP 429 Too Many Requests)").
+        fn error_is_retryable(err: &str) -> bool {
+            let l = err.to_lowercase();
+            l.contains("429")
+                || l.contains("too many requests")
+                || l.contains("transport")
+                || l.contains("timed out")
+                || l.contains("timeout")
+                || l.contains("connection")
+        }
+
+        /// Parse `Retry-After: N` (seconds) out of the error text when the
+        /// provider surfaced one.
+        fn retry_after_secs(err: &str) -> Option<u64> {
+            let l = err.to_lowercase();
+            let i = l.find("retry-after:")?;
+            let digits: String = l[i + "retry-after:".len()..]
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            digits.parse().ok()
+        }
+
+        /// FOLD-A item 3 (M): wraps the completer seam. Retries retryable
+        /// errors with exponential backoff 5s/10s/20s/40s (honoring a
+        /// `Retry-After: N` in the error text), max 4 attempts, then surfaces
+        /// the final error so the unit ends as result `error`. The sleep fn
+        /// is injectable so tests run with zero delay.
+        struct RetryingCompleter<'a> {
+            inner: &'a dyn LlmCompleter,
+            max_attempts: u32,
+            // FOLD-B item 5: held by REFERENCE (not owned Box) so the same
+            // injected sleep fn is shareable across a scoped thread pool.
+            sleep: &'a (dyn Fn(u64) + Send + Sync + 'a),
+        }
+
+        impl<'a> RetryingCompleter<'a> {
+            fn with_sleep(
+                inner: &'a dyn LlmCompleter,
+                sleep: &'a (dyn Fn(u64) + Send + Sync + 'a),
+            ) -> Self {
+                RetryingCompleter {
+                    inner,
+                    max_attempts: RETRY_MAX_ATTEMPTS,
+                    sleep,
+                }
+            }
+        }
+
+        impl LlmCompleter for RetryingCompleter<'_> {
+            fn complete(&self, system: &str, user: &str) -> Result<String> {
+                let mut attempt: u32 = 1;
+                loop {
+                    match self.inner.complete(system, user) {
+                        Ok(v) => return Ok(v),
+                        Err(e) => {
+                            let text = format!("{e:#}");
+                            if attempt >= self.max_attempts || !error_is_retryable(&text) {
+                                return Err(e);
+                            }
+                            let idx =
+                                (attempt as usize - 1).min(RETRY_BACKOFF_SECS.len() - 1);
+                            let secs =
+                                retry_after_secs(&text).unwrap_or(RETRY_BACKOFF_SECS[idx]);
+                            (self.sleep)(secs);
+                            attempt += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Captures the last raw completer response so the journal `raw`
+        /// field carries the model's full output.
+        struct RawCaptureCompleter<'a> {
+            inner: &'a dyn LlmCompleter,
+            last_raw: Mutex<String>,
+        }
+
+        impl LlmCompleter for RawCaptureCompleter<'_> {
+            fn complete(&self, system: &str, user: &str) -> Result<String> {
+                let out = self.inner.complete(system, user)?;
+                *self.last_raw.lock().unwrap() = out.clone();
+                Ok(out)
+            }
+        }
+
+        /// Stub whose error text mimics the run-5 failure exactly (item 2).
+        struct FailingCompleter;
+
+        impl LlmCompleter for FailingCompleter {
+            fn complete(&self, _system: &str, _user: &str) -> Result<String> {
+                Err(anyhow::anyhow!(
+                    "missing content in /v1/chat/completions response (HTTP 429 Too Many Requests)"
+                ))
+            }
+        }
+
+        /// FOLD-A item 2 (M): per-unit outcome. `error` is a first-class
+        /// result — never a panic, never silently scored as a miss.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum UnitOutcome {
+            Hit,
+            Miss,
+            Error,
+        }
+
+        impl UnitOutcome {
+            fn as_str(self) -> &'static str {
+                match self {
+                    UnitOutcome::Hit => "hit",
+                    UnitOutcome::Miss => "miss",
+                    UnitOutcome::Error => "error",
+                }
+            }
+        }
+
+        fn sha256_hex(s: &str) -> String {
+            let mut h = Sha256::new();
+            h.update(s.as_bytes());
+            h.finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        }
+
+        /// FOLD-A item 4: unit identity = sha256(model_pin + ':' +
+        /// arm_prompt_version + ':' + fixture_body_sha256).
+        fn unit_key(model_pin: &str, prompt_version: &str, fixture_body_sha256: &str) -> String {
+            sha256_hex(&format!("{model_pin}:{prompt_version}:{fixture_body_sha256}"))
+        }
+
+        /// FOLD-A item 4 (B/G/L): one journal line per unit.
+        #[derive(Clone, Serialize, Deserialize)]
+        struct JournalLine {
+            ts: String,
+            arm: String,
+            run: usize,
+            fixture: String,
+            key: String,
+            result: String,
+            raw: String,
+        }
+
+        /// Append-only JSONL journal, flushed after EVERY line so a crash
+        /// mid-run leaves a resume point. Path: env `CT_GATE_JOURNAL`
+        /// (absolute) or `<temp>/ct-gate-journal.jsonl`.
+        struct Journal {
+            path: PathBuf,
+            /// FOLD-B item 5: under CT_GATE_POOL > 1, several threads append
+            /// concurrently; the Mutex serializes appends so every line stays
+            /// atomic (single open+write+flush per line under the lock).
+            lock: Mutex<()>,
+        }
+
+        impl Journal {
+            fn new(path: PathBuf) -> Journal {
+                Journal {
+                    path,
+                    lock: Mutex::new(()),
+                }
+            }
+
+            fn from_env() -> Journal {
+                Journal::new(
+                    std::env::var(JOURNAL_ENV)
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|_| {
+                            std::env::temp_dir().join("ct-gate-journal.jsonl")
+                        }),
+                )
+            }
+
+            fn append(&self, line: &JournalLine) {
+                use std::io::Write;
+                let _guard = self.lock.lock().unwrap();
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)
+                    .unwrap_or_else(|e| panic!("open journal {}: {e}", self.path.display()));
+                let json = serde_json::to_string(line).expect("serialize journal line");
+                writeln!(f, "{json}").expect("write journal line");
+                f.flush().expect("flush journal line");
+            }
+
+            /// Last line per key wins.
+            fn load(&self) -> HashMap<String, JournalLine> {
+                let mut map = HashMap::new();
+                if let Ok(text) = fs::read_to_string(&self.path) {
+                    for l in text.lines() {
+                        if let Ok(line) = serde_json::from_str::<JournalLine>(l) {
+                            map.insert(line.key.clone(), line);
+                        }
+                    }
+                }
+                map
+            }
+
+            /// FOLD-B item 4: every line in file order — the raw material for
+            /// `report_from_journal`.
+            fn lines(&self) -> Vec<JournalLine> {
+                match fs::read_to_string(&self.path) {
+                    Ok(text) => text
+                        .lines()
+                        .filter_map(|l| serde_json::from_str::<JournalLine>(l).ok())
+                        .collect(),
+                    Err(_) => Vec::new(),
+                }
+            }
+        }
+
+        /// FOLD-A item 1 (K): one benchmark unit = one fixture, one arm, one
+        /// repeat, on its OWN fresh in-memory DB seeded with only that
+        /// fixture (executed via `execute_unit`). Testable core takes the
+        /// conn so unit tests can pre-seed a doc-scoped fact row.
+        #[allow(clippy::too_many_arguments)]
+        fn execute_unit_on_conn(
+            conn: &mut Connection,
+            fix: &Fixture,
+            completer: &dyn LlmCompleter,
+            watermark_model: &str,
+            arm_label: &str,
+            prompt_version: &str,
+            run: usize,
+            raw: &RawCaptureCompleter,
+            journal: &Journal,
+        ) -> JournalLine {
+            let outcome = match run_one(conn, fix, completer, watermark_model) {
+                Ok((_, bodies)) => {
+                    if phrases_hit(&bodies, &fix.key_phrases) {
+                        UnitOutcome::Hit
+                    } else {
+                        UnitOutcome::Miss
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[leave_out_extraction] unit {} errored: {e}", fix.name);
+                    UnitOutcome::Error
+                }
+            };
+            let line = JournalLine {
+                ts: chrono::Utc::now().to_rfc3339(),
+                arm: arm_label.to_string(),
+                run,
+                fixture: fix.name.clone(),
+                key: unit_key(watermark_model, prompt_version, &sha256_hex(&fix.body)),
+                result: outcome.as_str().to_string(),
+                raw: raw.last_raw.lock().unwrap().clone(),
+            };
+            journal.append(&line);
+            line
+        }
+
+        // Controller clippy delta: test-only orchestrator intentionally takes
+        // the full unit context; grouping into a struct would obscure the
+        // 1:1 mapping to journal fields.
+        //
+        // FOLD-B items 4/5: the per-unit completer chain (raw capture →
+        // retry → arm transform) is built INSIDE this fn so every pool
+        // thread owns its own chain around the SHARED inner completer (the
+        // `LlmCompleter` trait is `Send + Sync`, so `&dyn` is shareable).
+        // Progress line: one per completed unit, e.g.
+        // `[gate 037/400] arm (a) run 1 keep_07: hit`.
+        #[allow(clippy::too_many_arguments)]
+        fn execute_unit(
+            fix: &Fixture,
+            inner: &dyn LlmCompleter,
+            watermark_model: &str,
+            arm: Arm,
+            run: usize,
+            journal: &Journal,
+            sleep: &(dyn Fn(u64) + Send + Sync),
+        ) -> JournalLine {
+            let raw = RawCaptureCompleter {
+                inner,
+                last_raw: Mutex::new(String::new()),
+            };
+            let retry = RetryingCompleter::with_sleep(&raw, sleep);
+            let completer = ArmCompleter { inner: &retry, arm };
+            let mut conn = open_in_memory().unwrap();
+            let line = execute_unit_on_conn(
+                &mut conn,
+                fix,
+                &completer,
+                watermark_model,
+                arm.label(),
+                arm.prompt_version(),
+                run,
+                &raw,
+                journal,
+            );
+            let done = GATE_UNITS_DONE.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let total = GATE_UNITS_TOTAL.load(std::sync::atomic::Ordering::SeqCst);
+            println!(
+                "[gate {:03}/{:03}] arm {} run {} {}: {}",
+                done,
+                total,
+                arm.label(),
+                run,
+                fix.name,
+                line.result
+            );
+            line
+        }
+
+        /// FOLD-B item 5: planned-total counters for the progress lines.
+        /// TOTAL is set by `run_gate_if_enabled` (5 runs × 80 fixtures,
+        /// +160 when a run 3 fires); DONE increments per completed unit.
+        static GATE_UNITS_DONE: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        static GATE_UNITS_TOTAL: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+
+        /// FOLD-B item 5 (C): parse CT_GATE_POOL (usize, default 1,
+        /// clamped to 1..=8). Pure so unit tests cover the clamp.
+        fn pool_size_from_env(v: Option<&str>) -> usize {
+            v.and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(1)
+                .clamp(1, 8)
+        }
+
+        /// One pass of one arm over keeps+leaves. Each unit gets its OWN
+        /// fresh in-memory DB (via `execute_unit`). With `resume`, units
+        /// whose key has a journaled `hit`/`miss` are SKIPPED — zero
+        /// completer calls, stats (and raw) taken from the journal; units
+        /// journaled `error` (or absent) are re-run. POOL=1 (default) keeps
+        /// the fold-A sequential order byte-for-byte.
+        #[allow(clippy::too_many_arguments)]
+        fn run_arm_pass(
+            inner: &dyn LlmCompleter,
+            arm: Arm,
+            run: usize,
+            keeps: &[Fixture],
+            leaves: &[Fixture],
+            watermark_model: &str,
+            journal: &Journal,
+            resume: Option<&HashMap<String, JournalLine>>,
+        ) -> (usize, usize) {
+            run_arm_pass_with_pool(
+                inner,
+                arm,
+                run,
+                keeps,
+                leaves,
+                watermark_model,
+                journal,
+                resume,
+                &|s| std::thread::sleep(std::time::Duration::from_secs(s)),
+                1,
+            )
+        }
+
+        /// `run_arm_pass` with an injected sleep fn (tests use a no-op so the
+        /// retry path is exercised without real backoff delays). Sequential.
+        #[allow(clippy::too_many_arguments)]
+        fn run_arm_pass_with_sleep(
+            inner: &dyn LlmCompleter,
+            arm: Arm,
+            run: usize,
+            keeps: &[Fixture],
+            leaves: &[Fixture],
+            watermark_model: &str,
+            journal: &Journal,
+            resume: Option<&HashMap<String, JournalLine>>,
+            sleep: &(dyn Fn(u64) + Send + Sync),
+        ) -> (usize, usize) {
+            run_arm_pass_with_pool(
+                inner, arm, run, keeps, leaves, watermark_model, journal, resume, sleep, 1,
+            )
+        }
+
+        /// FOLD-B item 5 (C): the pool executor. Units are gathered first
+        /// (resume skip), then executed on a `std::thread::scope` pool with
+        /// dynamic work distribution via an atomic index. With `pool_size`
+        /// 1 the execution is sequential in fixture order — IDENTICAL to
+        /// fold A (same journal bytes modulo timestamps).
+        #[allow(clippy::too_many_arguments)]
+        fn run_arm_pass_with_pool(
+            inner: &dyn LlmCompleter,
+            arm: Arm,
+            run: usize,
+            keeps: &[Fixture],
+            leaves: &[Fixture],
+            watermark_model: &str,
+            journal: &Journal,
+            resume: Option<&HashMap<String, JournalLine>>,
+            sleep: &(dyn Fn(u64) + Send + Sync),
+            pool_size: usize,
+        ) -> (usize, usize) {
+            use std::sync::atomic::Ordering::SeqCst;
+            let pv = arm.prompt_version();
+            let needs_run = |f: &Fixture| -> Option<bool> {
+                let key = unit_key(watermark_model, pv, &sha256_hex(&f.body));
+                match resume.and_then(|m| m.get(&key)) {
+                    Some(journaled) if journaled.result != "error" => {
+                        Some(journaled.result == "hit")
+                    }
+                    _ => None,
+                }
+            };
+            let score = |fixtures: &[Fixture]| -> usize {
+                let mut resume_hits = 0usize;
+                let mut pending: Vec<&Fixture> = Vec::new();
+                for f in fixtures {
+                    match needs_run(f) {
+                        Some(hit) => resume_hits += hit as usize,
+                        None => pending.push(f),
+                    }
+                }
+                let run_fixture = |f: &Fixture| -> bool {
+                    execute_unit(f, inner, watermark_model, arm, run, journal, sleep).result
+                        == "hit"
+                };
+                let executed_hits = if pool_size <= 1 || pending.len() <= 1 {
+                    pending.iter().filter(|f| run_fixture(f)).count()
+                } else {
+                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    let hits = std::sync::atomic::AtomicUsize::new(0);
+                    std::thread::scope(|s| {
+                        for _ in 0..pool_size.min(pending.len()) {
+                            s.spawn(|| loop {
+                                let i = next.fetch_add(1, SeqCst);
+                                if i >= pending.len() {
+                                    break;
+                                }
+                                if run_fixture(pending[i]) {
+                                    hits.fetch_add(1, SeqCst);
+                                }
+                            });
+                        }
+                    });
+                    hits.load(SeqCst)
+                };
+                resume_hits + executed_hits
+            };
+            let keep_hits = score(keeps);
+            let leave_hits = score(leaves);
+            (keep_hits, leave_hits)
+        }
+
+        /// FOLD-B item 3: median over 1..=3 run entries. For a DECIDED
+        /// 2-run arm (both runs on the same side of a criterion floor) the
+        /// median is the LOWER of the two — this keeps every verdict EXACTLY
+        /// identical to median-of-3 (consult-proved: median >= F iff 2 of 3
+        /// runs >= F; with only 2 runs, both >= F iff the lower >= F).
+        fn median_of_runs(v: &[usize]) -> usize {
+            assert!(!v.is_empty(), "median_of_runs needs at least one run");
+            assert!(v.len() <= 3, "schedule caps arms at 3 runs");
+            let mut v = v.to_vec();
+            v.sort_unstable();
+            v[(v.len() - 1) / 2]
+        }
+
+        /// Per-criterion side of one run, from the gate's floor constants.
+        /// FOLD-B item 3: is run 3 REQUIRED for arms (a)/(b)? Runs 1-2
+        /// ALWAYS happen; run 3 fires ONLY if any pass criterion is still
+        /// UNDECIDABLE after two runs. A criterion is decided when both runs
+        /// land on the same side of its predicate; a straddle (or an inert
+        /// run on either side) leaves it undecided → run 3. Both runs
+        /// passing → skip; both runs failing → skip (decided FAIL).
+        /// `floors` = (keep_floor, a_leave_noise_floor) mirroring the
+        /// assertions in the live test exactly.
+        fn run3_needed(
+            a_runs: [usize; 2],
+            b_runs: [usize; 2],
+            a_leave_runs: [usize; 2],
+            b_leave_runs: [usize; 2],
+            floors: (usize, usize),
+        ) -> bool {
+            // Criterion 1: arm (b) keep-recall >= keep_floor per run.
+            // Criterion 2: arm (b) loses <= 1 keep fixture vs arm (a) per run.
+            // Criterion 3: the SHARED `c3_pass` predicate (fold T3-1d M1,
+            // amended <= 60% bar), only when a_leave >= noise floor
+            // (None = inert/noise for that run).
+            let keep_floor = floors.0;
+            let noise_floor = floors.1;
+            let decided = |c1: [bool; 2], c2: [bool; 2], c3: [Option<bool>; 2]| -> bool {
+                for r in 0..2 {
+                    if c1[r] != c1[0] || c2[r] != c2[0] {
+                        return false;
+                    }
+                    if let (Some(x), Some(y)) = (c3[r], c3[0]) {
+                        if x != y {
+                            return false;
+                        }
+                    } else if c3[r].is_some() != c3[0].is_some() {
+                        return false;
+                    }
+                }
+                true
+            };
+            let c1 = [
+                b_runs[0] >= keep_floor,
+                b_runs[1] >= keep_floor,
+            ];
+            let c2 = [
+                a_runs[0].saturating_sub(b_runs[0]) <= 1,
+                a_runs[1].saturating_sub(b_runs[1]) <= 1,
+            ];
+            let c3 = [
+                if a_leave_runs[0] >= noise_floor {
+                    Some(c3_pass(a_leave_runs[0], b_leave_runs[0]))
+                } else {
+                    None
+                },
+                if a_leave_runs[1] >= noise_floor {
+                    Some(c3_pass(a_leave_runs[1], b_leave_runs[1]))
+                } else {
+                    None
+                },
+            ];
+            !decided(c1, c2, c3)
+        }
+
+        /// Call-counting wrapper around the inner completer: the second
+        /// ingest pass must issue ZERO synthesis calls — the watermark skip,
+        /// not identifier reuse, is the mechanism under test.
+        struct CountingCompleter<'a> {
+            inner: &'a dyn LlmCompleter,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+
+        impl LlmCompleter for CountingCompleter<'_> {
+            fn complete(&self, system: &str, user: &str) -> Result<String> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.inner.complete(system, user)
+            }
+        }
+
+        /// Deterministic stub completer: every call would return a valid,
+        /// empty proposal batch — but the counter must prove pass two never
+        /// reaches it. Works without `CT_LIVE_LLM` (no provider touched).
+        struct EmptyProposalCompleter;
+
+        impl LlmCompleter for EmptyProposalCompleter {
+            fn complete(&self, _system: &str, _user: &str) -> Result<String> {
+                Ok(serde_json::json!({ "proposals": [] }).to_string())
+            }
+        }
+
+        /// Test-plan row 13: the second full ingest of all 80 files adds zero
+        /// rows BECAUSE the watermark skip holds (`is_doc_clean`), not because
+        /// identifiers repeat. The second pass REALLY ingests — every fixture
+        /// goes through `run_one` again (the same entry point as the first
+        /// pass, force OFF), with the inner completer wrapped in a call
+        /// counter. If synthesis ignored the watermark, or `run_one` stamped
+        /// a hash that `is_doc_clean` would reject, the completer would be
+        /// reached and the counter assert fires. Deterministic: runs in the
+        /// normal suite with the stub completer, never a provider.
+        fn duplicate_watermark_check(
+            inner: &dyn LlmCompleter,
+            keeps: &[Fixture],
+            leaves: &[Fixture],
+            watermark_model: &str,
+        ) {
+            let mut conn = open_in_memory().unwrap();
+            let completer = ArmCompleter {
+                inner,
+                arm: Arm::NewRules,
+            };
+            let mut doc_ids = Vec::new();
+            for f in keeps.iter().chain(leaves.iter()) {
+                // run_one now returns Result (FOLD-A item 2); the duplicate
+                // check's stub path must still succeed hard.
+                let (doc_id, _) = run_one(&mut conn, f, &completer, watermark_model)
+                    .expect("synthesis failed in duplicate check");
+                doc_ids.push(doc_id);
+            }
+            let count_after_first: i64 = conn
+                .query_row("SELECT COUNT(*) FROM curated_proposal_items", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let counter = CountingCompleter {
+                inner,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            };
+            for (f, doc_id) in keeps.iter().chain(leaves.iter()).zip(&doc_ids) {
+                let (synth_hash, synth_model) = watermark_of(&conn, *doc_id);
+                assert!(
+                    is_doc_clean(
+                        synth_hash.as_deref(),
+                        synth_model.as_deref(),
+                        "hash",
+                        watermark_model
+                    ),
+                    "watermark skip must hold for {} after the first ingest",
+                    f.name
+                );
+                // The REAL second ingest: same entry point, force OFF. Zero
+                // rows must be added AND the model seam must see zero calls.
+                // seed_doc_and_chunk re-inserts the fixture chunk, so the
+                // prior pass's chunk row is cleared first — the watermark
+                // skip fires before any chunk is read, so this plumbing
+                // cannot influence the mechanism under test.
+                conn.execute("DELETE FROM chunks WHERE doc_id = ?1", [doc_id])
+                    .unwrap();
+                let _ = run_one(&mut conn, f, &counter, watermark_model);
+            }
+            assert_eq!(
+                counter.calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "second ingest must issue zero synthesis calls (watermark skip, \
+                 not ID reuse, prevents the work)"
+            );
+            let count_after_second: i64 = conn
+                .query_row("SELECT COUNT(*) FROM curated_proposal_items", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(
+                count_after_first, count_after_second,
+                "second ingest must add zero rows via the watermark skip"
+            );
+            let mut ids: Vec<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT id FROM curated_proposal_items")
+                    .unwrap();
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+                rows.filter_map(|r| r.ok()).collect()
+            };
+            let total = ids.len();
+            ids.sort();
+            ids.dedup();
+            assert_eq!(ids.len(), total, "item ids must be random and distinct");
+        }
+
+        fn run_gate_if_enabled() -> Result<GateReport, String> {
+            if std::env::var(GATE_ENV).as_deref() != Ok("1") {
+                eprintln!(
+                    "[leave_out_extraction] {GATE_ENV} not set: harness skips silently \
+                     (never fails). The live run is controller-executed."
+                );
+                return Ok(GateReport {
+                    skipped: true,
+                    arms: Vec::new(),
+                    verdicts: None,
+                });
+            }
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/leave_out");
+            let (keeps, leaves) = load_fixtures(&dir);
+            let watermark_model = PINNED_GATE_MODEL;
+
+            // Every brain-path resolution below (auto-approve embed profile,
+            // deposit tier on disk) must land in the scratch brain, not the
+            // live `~/.brain` (issue-#178 tripwire). Micro-fold 4: building
+            // the live completer also resolves brain paths (the ZAI profile
+            // comes from the brain config), so its construction lives INSIDE
+            // the closure like every other brain-touching call.
+            with_scratch_brain(|| -> Result<GateReport, String> {
+                let inner = build_llm_completer(PINNED_GATE_MODEL)
+                    .map_err(|e| format!("completer build failed: {e:#}"))?
+                    .ok_or_else(|| {
+                        "no generation provider configured (or strict privacy mode blocks \
+                         the external arm); configure the external ZAI profile for the \
+                         pinned gate model before running this gate; set \
+                         CT_GATE_GENERATION_JSON to the external ZAI profile JSON"
+                            .to_string()
+                    })?;
+                // FOLD-A item 4 (B/G/L): journal + resume. `CT_GATE_RESUME=1`
+                // loads the journal first; units whose key has a journaled
+                // `hit`/`miss` are skipped (stats and raw from the journal);
+                // `error` (or absent) units are re-run.
+                let journal = Journal::from_env();
+                let resume_enabled = std::env::var(RESUME_ENV).as_deref() == Ok("1");
+                let resume_map = if resume_enabled {
+                    journal.load()
+                } else {
+                    HashMap::new()
+                };
+                let resume: Option<&HashMap<String, JournalLine>> =
+                    if resume_enabled { Some(&resume_map) } else { None };
+                // FOLD-B item 5 (C): concurrency pool. Default 1 (fold-A
+                // behavior), clamped 1..=8.
+                let pool_size = pool_size_from_env(
+                    std::env::var("CT_GATE_POOL").ok().as_deref(),
+                );
+                // FOLD-B item 4: planned-total for the progress lines.
+                GATE_UNITS_TOTAL.store(
+                    (keeps.len() + leaves.len()) * 5, // arms a/b x2 + arm c x1
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                let run_pass = |arm: Arm, run: usize| -> (usize, usize) {
+                    if pool_size > 1 {
+                        run_arm_pass_with_pool(
+                            &*inner, arm, run, &keeps, &leaves, watermark_model, &journal,
+                            resume,
+                            &|s| std::thread::sleep(std::time::Duration::from_secs(s)),
+                            pool_size,
+                        )
+                    } else {
+                        run_arm_pass(
+                            &*inner, arm, run, &keeps, &leaves, watermark_model, &journal,
+                            resume,
+                        )
+                    }
+                };
+                // FOLD-B item 3 (J + I): arms (a) and (b) run 1 and 2
+                // ALWAYS; run 3 (BOTH arms) ONLY if any pass criterion is
+                // undecidable after runs 1-2.
+                let (a1, al1) = run_pass(Arm::PreRule, 1);
+                let (a2, al2) = run_pass(Arm::PreRule, 2);
+                let (b1, bl1) = run_pass(Arm::NewRules, 1);
+                let (b2, bl2) = run_pass(Arm::NewRules, 2);
+                if run3_needed(
+                    [a1, a2],
+                    [b1, b2],
+                    [al1, al2],
+                    [bl1, bl2],
+                    (KEEP_FLOOR, 20),
+                ) {
+                    GATE_UNITS_TOTAL.fetch_add(
+                        (keeps.len() + leaves.len()) * 2,
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    let _ = run_pass(Arm::PreRule, 3);
+                    let _ = run_pass(Arm::NewRules, 3);
+                }
+                // FOLD-B item 3: arm (c) is exactly ONE run — its numbers
+                // are Errata-only, never asserted (`let _ = c` contract).
+                let _ = run_pass(Arm::NewRulesGuidance, 1);
+                GATE_UNITS_TOTAL.store(
+                    GATE_UNITS_DONE.load(std::sync::atomic::Ordering::SeqCst),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+
+                // FOLD-B item 4 (G): the report and verdicts are a pure
+                // function of the journal; any surviving `error` unit fails
+                // the gate LOUD — never assert criteria over partial data.
+                let all_lines = journal.lines();
+                let report = report_from_journal(&all_lines)
+                    .map_err(|e| format!("{e} (after the fold-A resume retry semantics)"))?;
+                Ok(report)
+            })
+        }
+
+        fn print_report(report: &GateReport) {
+            println!("\n=== leave_out_extraction live benchmark ===");
+            println!("pinned gate model: {PINNED_GATE_MODEL} (external ZAI profile)");
+            println!("run date (UTC): {}", chrono::Utc::now().to_rfc3339());
+            println!("temperature/seed: harness sets none (provider defaults; record actuals in the spec Errata)");
+            println!("token cost: not metered by the harness (record from the provider dashboard)");
+            for arm in &report.arms {
+                let keep_median = median_of_runs(&arm.keep_hits_runs);
+                let leave_median = median_of_runs(&arm.leave_hits_runs);
+                println!(
+                    "arm {} keep-recall runs {:?} (median {keep_median}/{}) \
+                     leave-out restatement runs {:?} (median {leave_median}/{})",
+                    arm.label,
+                    arm.keep_hits_runs,
+                    arm.keep_total,
+                    arm.leave_hits_runs,
+                    arm.leave_total,
+                );
+            }
+            if let Some(v) = &report.verdicts {
+                println!(
+                    "c1 keep-floor(b) >= {KEEP_FLOOR}: decided={} passed={}",
+                    v.c1_keep_floor.decided, v.c1_keep_floor.passed
+                );
+                println!(
+                    "c2 loss(b vs a) <= 1: decided={} passed={}",
+                    v.c2_loss_le_1.decided, v.c2_loss_le_1.passed
+                );
+                println!(
+                    "c3 leave-ratio(b <= 60% of a): decided={} passed={}",
+                    v.c3_leave_ratio.decided, v.c3_leave_ratio.passed
+                );
+            }
+        }
+
+        /// The live gate (controller-executed ONLY). `#[ignore]` keeps it out
+        /// of every documented suite run; without CT_LIVE_LLM=1 it would skip
+        /// anyway, and this assert-free entry never fails on skip. FOLD-B:
+        /// the assertions are the PURE verdicts rebuilt from the journal.
+        #[test]
+        #[ignore = "live gate: runs only with CT_LIVE_LLM=1 (controller-executed; pinned external model)"]
+        fn leave_out_extraction_live_benchmark() {
+            let report = run_gate_if_enabled().expect("live gate run failed");
+            // Fold T3-1d M2: skip-never-fail (spec :161). If the harness
+            // skipped, report it and return — an assert here would turn a
+            // legitimate skip (e.g. the env set but the resume path used)
+            // into a failure.
+            if report.skipped {
+                println!("gate skipped (env unset or no work to do); nothing adjudicated");
+                return;
+            }
+            print_report(&report);
+            let [a, _b, c] = report.arms.as_slice() else {
+                panic!("expected three arm tables");
+            };
+            let _ = c; // arm (c) is reported for the Errata, not asserted.
+            let _ = a;
+            // Criteria are adjudicated PURELY from the journal contents
+            // (report_from_journal -> adjudicate), never from in-memory
+            // run state — see the offline test below for the deterministic
+            // proof of that path.
+            let v = report.verdicts.expect("a completed gate has verdicts");
+
+            // Criterion 1 (Q7): arm (b) keep-recall median >= 38/40.
+            assert!(
+                v.c1_keep_floor.passed,
+                "FAIL: arm (b) keep-recall median < floor {KEEP_FLOOR}"
+            );
+            println!(
+                "PASS: arm (b) keep-recall median >= {KEEP_FLOOR}"
+            );
+
+            // Criterion 2: arm (b) loses <= 1 fixture vs arm (a).
+            assert!(
+                v.c2_loss_le_1.passed,
+                "FAIL: arm (b) loses more than 1 keep fixture vs arm (a) (allowed 1)"
+            );
+            println!("PASS: arm (b) loses at most 1 keep fixture vs arm (a)");
+
+            // Criterion 3: arm (b) leave-out restatements <= 60% of arm (a)
+            // (owner Q6 ruling 2026-11-30; was 50%), counted only when arm
+            // (a) restates >= 20/40; below that floor the ratio is noise —
+            // neither met nor failed.
+            assert!(v.c3_leave_ratio.decided, "c3 must be decided in a completed gate");
+            assert!(
+                v.c3_leave_ratio.passed,
+                "FAIL: arm (b) restatements > 60% of arm (a)"
+            );
+            println!("PASS: arm (b) restatements <= 60% of arm (a)");
+        }
+
+        /// Deterministic skip-behavior proof: without the gate env the entry
+        /// point returns `skipped`, builds no completer, and touches no
+        /// provider — skip, never fail. Fold T3-1d M2 seam: the live entry
+        /// (`leave_out_extraction_live_benchmark`, `#[ignore]`) is not
+        /// unit-callable, so this test drives the same gate seam it consumes
+        /// — `run_gate_if_enabled` with the env absent returns
+        /// `skipped: true` — and the live entry now early-returns on exactly
+        /// that flag (the `assert!(!report.skipped, ...)` is gone).
+        #[test]
+        fn leave_out_extraction_harness_skips_without_gate_env() {
+            if std::env::var(GATE_ENV).is_ok() {
+                eprintln!("gate env present; skip-proof assertion not applicable in this run");
+                return;
+            }
+            let report = run_gate_if_enabled().expect("harness skip must never error");
+            assert!(report.skipped, "harness must skip without {GATE_ENV}=1");
+            assert!(report.arms.is_empty(), "a skipped gate runs no arms");
+        }
+
+        /// Matching unit check: exact any-of containment after
+        /// case/whitespace normalization; a paraphrase is a MISS.
+        #[test]
+        fn leave_out_matching_is_exact_any_of_normalized() {
+            let phrases = vec!["The Watermark Skip HOLDS".to_string()];
+            assert!(phrases_hit(
+                &["the watermark skip holds here.".to_string()],
+                &phrases
+            ));
+            assert!(phrases_hit(
+                &["SECOND INGEST:  the   watermark\nskip holds".to_string()],
+                &phrases
+            ));
+            // Paraphrase: same meaning, different words — must NOT hit.
+            assert!(!phrases_hit(
+                &["the dedupe gate prevents a second row".to_string()],
+                &phrases
+            ));
+        }
+
+        /// Validator (narrow review m-1): shape rules for every sidecar.
+        /// Keep sidecars: exactly 4 pairwise-distinct phrases. Every
+        /// sidecar (keep + leave-out): each phrase is a normalized
+        /// substring of its fixture body. Deterministic, no provider.
+        #[test]
+        fn leave_out_sidecars_have_four_distinct_in_body_phrases() {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/leave_out");
+            let (keeps, leaves) = load_fixtures(&dir);
+            for fixture in keeps.iter().chain(leaves.iter()) {
+                let body = normalize(&fixture.body);
+                for phrase in &fixture.key_phrases {
+                    assert!(
+                        body.contains(&normalize(phrase)),
+                        "{}: phrase {:?} is not a substring of the body",
+                        fixture.name,
+                        phrase
+                    );
+                }
+                if fixture.name.starts_with("keep_") {
+                    assert_eq!(
+                        fixture.key_phrases.len(),
+                        4,
+                        "{}: expected exactly 4 key phrases",
+                        fixture.name
+                    );
+                    for (i, a) in fixture.key_phrases.iter().enumerate() {
+                        for b in fixture.key_phrases[i + 1..].iter() {
+                            assert_ne!(
+                                normalize(a),
+                                normalize(b),
+                                "{}: duplicate key phrase {:?}",
+                                fixture.name,
+                                a
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Test-plan row 13 in the NORMAL suite (no gate env, no provider):
+        /// the duplicate check runs with the deterministic stub completer,
+        /// so a watermark-skip regression fails here and not only in the
+        /// paid live gate.
+        #[test]
+        fn leave_out_second_ingest_watermark_skip_is_real() {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/leave_out");
+            let (keeps, leaves) = load_fixtures(&dir);
+            let stub = EmptyProposalCompleter;
+            duplicate_watermark_check(&stub, &keeps, &leaves, "test-model");
+        }
+
+        // ---- FOLD-B tests (deterministic; stub completers only) ----
+
+        /// Deterministic stub completer emitting ONE valid proposal batch
+        /// whose single fact carries `body` (op `add` → the production
+        /// writer stamps `item_type: "fact_add"`, synthesis.rs ~:1164).
+        struct OneFactCompleter {
+            body: String,
+        }
+
+        impl LlmCompleter for OneFactCompleter {
+            fn complete(&self, _system: &str, _user: &str) -> Result<String> {
+                Ok(serde_json::json!({
+                    "proposals": [{
+                        "target": {"new": {"name": "Leave Out Bench", "type": "concept"}},
+                        "reasoning": "unit-test stub",
+                        "facts": [{
+                            "op": "add",
+                            "target_id": null,
+                            "body": self.body,
+                            "tags": [],
+                            "confidence": "inferred",
+                            "evidence": ["C1"]
+                        }],
+                        "edges": [],
+                        "tasks": []
+                    }]
+                })
+                .to_string())
+            }
+        }
+
+        /// FOLD-B item 1 (CRITICAL): the item_type scoring fix, proven
+        /// END-TO-END through the REAL write path. A stub completer returns
+        /// a valid proposal batch containing one fact; `run_one` (→
+        /// `run_synthesis_with_completer`) writes it into the
+        /// schema-conformant in-memory DB — NO DDL mutation — and
+        /// `fact_bodies` must find that body. The fixture's own fact IS
+        /// found; another fixture's fact is NOT (isolation kept). Under the
+        /// reverted `item_type = 'fact'` literal this test FAILS RED: the
+        /// schema CHECK (src/db/okf_ddl.rs ~:255) forbids 'fact', so
+        /// `fact_bodies` would return zero rows for both documents.
+        #[test]
+        fn factadd_item_type_scores_through_the_real_write_path() {
+            // Real synthesis resolves brain paths (areas config load); the
+            // scratch brain keeps the issue-#178 guard happy.
+            with_scratch_brain(|| {
+            let mut conn = open_in_memory().unwrap();
+            let alpha = Fixture {
+                name: "keep_alpha".to_string(),
+                path: "/vault/alpha.md".to_string(),
+                body: "alpha body".to_string(),
+                key_phrases: vec!["alpha fact zebra quux".to_string()],
+            };
+            let beta = Fixture {
+                name: "keep_beta".to_string(),
+                path: "/vault/beta.md".to_string(),
+                body: "beta body".to_string(),
+                key_phrases: vec!["beta fact yak quux".to_string()],
+            };
+            // Real synthesis ingest of alpha: the stub emits one fact whose
+            // body contains alpha's key phrase.
+            let (doc_a, a_bodies) = run_one(
+                &mut conn,
+                &alpha,
+                &OneFactCompleter {
+                    body: "the alpha fact zebra quux holds".to_string(),
+                },
+                "test-model",
+            )
+            .expect("alpha synthesis must succeed");
+            assert_eq!(
+                a_bodies.len(),
+                1,
+                "fact_bodies must find the fact_add item written by real synthesis"
+            );
+            assert!(a_bodies[0].contains("alpha fact zebra quux"));
+            assert!(
+                phrases_hit(&a_bodies, &alpha.key_phrases),
+                "the fixture's OWN fact must score a hit"
+            );
+            // Schema conformance, no DDL mutation: the row the writer
+            // inserted carries the production item_type.
+            let n_fact_add: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM curated_proposal_items
+                     WHERE item_type = 'fact_add'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n_fact_add, 1, "production writer stamps fact_add");
+            // Real synthesis ingest of beta; then each document must see
+            // ONLY its own fact (the fold-A isolation guarantee, kept).
+            let (doc_b, b_bodies) = run_one(
+                &mut conn,
+                &beta,
+                &OneFactCompleter {
+                    body: "the beta fact yak quux holds".to_string(),
+                },
+                "test-model",
+            )
+            .expect("beta synthesis must succeed");
+            assert_eq!(b_bodies.len(), 1);
+            assert!(b_bodies[0].contains("beta fact yak quux"));
+            assert!(
+                !phrases_hit(&fact_bodies(&conn, doc_b), &alpha.key_phrases),
+                "beta must NOT see alpha's fact"
+            );
+            assert!(
+                !phrases_hit(&fact_bodies(&conn, doc_a), &beta.key_phrases),
+                "alpha must NOT see beta's fact"
+            );
+            let _ = doc_a;
+            });
+        }
+
+        /// FOLD-A item 1 negative control (kept, rebuilt on the REAL write
+        /// path): a stub completer emitting a fact containing a DIFFERENT
+        /// fixture's key phrase must NOT produce a hit for that other
+        /// fixture — the doc-scoped join in `fact_bodies` blocks it.
+        #[test]
+        fn cross_fixture_phrase_never_credits_a_later_fixture() {
+            with_scratch_brain(|| {
+            let mut conn = open_in_memory().unwrap();
+            // Fixture "beta" ingest (empty completer → no facts).
+            let beta = Fixture {
+                name: "leave_beta".to_string(),
+                path: "/vault/beta.md".to_string(),
+                body: "beta body".to_string(),
+                key_phrases: vec!["beta key phrase quux".to_string()],
+            };
+            let (doc_beta, _) = run_one(&mut conn, &beta, &EmptyProposalCompleter, "test-model")
+                .expect("beta ingest succeeds");
+            // Fixture "alpha" ingest: its stub completer emitted a fact
+            // containing BETA's key phrase.
+            let alpha = Fixture {
+                name: "keep_alpha".to_string(),
+                path: "/vault/alpha.md".to_string(),
+                body: "alpha body".to_string(),
+                key_phrases: vec!["alpha phrase".to_string()],
+            };
+            let (doc_alpha, _) = run_one(
+                &mut conn,
+                &alpha,
+                &OneFactCompleter {
+                    body: "beta key phrase quux appears in alpha's emitted fact".to_string(),
+                },
+                "test-model",
+            )
+            .expect("alpha ingest succeeds");
+            let beta_phrases = vec!["beta key phrase quux".to_string()];
+            assert!(
+                !phrases_hit(&fact_bodies(&conn, doc_beta), &beta_phrases),
+                "cross-fixture credit: beta scored a hit off alpha's fact"
+            );
+            // Sanity: the phrase IS present under alpha's doc link and the
+            // textual matcher works where it legitimately applies.
+            assert!(phrases_hit(&fact_bodies(&conn, doc_alpha), &beta_phrases));
+            });
+        }
+
+        /// FOLD-A item 2 (M): the run-5 failure mode — a completer error
+        /// ("missing content in /v1/chat/completions response (HTTP 429 Too
+        /// Many Requests)") — used to PANIC `run_one` and kill the whole
+        /// gate. Now the unit journals result `error` and the pass completes.
+        #[test]
+        fn failing_completer_records_error_unit_and_gate_survives() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let journal = Journal::new(dir.path().join("j.jsonl"));
+            // Zero-delay: retries are proven elsewhere (see comment below).
+            let mk = |name: &str| Fixture {
+                name: name.to_string(),
+                path: format!("/vault/{name}.md"),
+                body: format!("body of {name}"),
+                key_phrases: vec![format!("{name} phrase")],
+            };
+            let keeps = [mk("keep_e1"), mk("keep_e2")];
+            let leaves = [mk("leave_e1")];
+            // MUST NOT panic — this call IS the "gate run survives" proof.
+            // The real 4-attempt retry path runs with a no-op sleep.
+            let (k, l) = run_arm_pass_with_sleep(
+                &FailingCompleter,
+                Arm::NewRules,
+                1,
+                &keeps,
+                &leaves,
+                "test-model",
+                &journal,
+                None,
+                &|_| {},
+            );
+            assert_eq!((k, l), (0, 0), "errored units are never scored as hits");
+            let lines = journal.load();
+            assert_eq!(lines.len(), 3, "every unit journaled exactly once");
+            for line in lines.values() {
+                assert_eq!(line.result, "error", "unit must record error, not miss");
+                assert!(line.raw.is_empty(), "no raw response on an errored unit");
+            }
+        }
+
+        /// Stub: first call fails with the run-5 429 text, then empty
+        /// proposals. Counts every completer call.
+        struct FailOnceThenEmpty {
+            remaining: std::sync::atomic::AtomicUsize,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+
+        impl LlmCompleter for FailOnceThenEmpty {
+            fn complete(&self, _system: &str, _user: &str) -> Result<String> {
+                self.calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self
+                    .remaining
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+                    > 1
+                {
+                    return Err(anyhow::anyhow!(
+                        "missing content in /v1/chat/completions response (HTTP 429 Too Many Requests)"
+                    ));
+                }
+                Ok(serde_json::json!({ "proposals": [] }).to_string())
+            }
+        }
+
+        /// FOLD-A item 3 (M) unit test: retry-then-succeed — one 429 then
+        /// success. The wrapper retries (2 attempts) and the unit journals a
+        /// legitimate result with the raw response captured. Sleeps are
+        /// injected as a no-op so the test is instant and deterministic.
+        /// FOLD-B: the hit comes from the REAL write path — the first ingest
+        /// runs with a fact-emitting stub (production writer stamps
+        /// `fact_add`), and the journaled unit rides the watermark skip on
+        /// the second ingest of the same doc. No DDL mutation anywhere.
+        #[test]
+        fn retry_then_succeed_journals_hit_and_counts_attempts() {
+            with_scratch_brain(|| {
+            let dir = tempfile::TempDir::new().unwrap();
+            let journal = Journal::new(dir.path().join("j.jsonl"));
+            let mut conn = open_in_memory().unwrap();
+            let fix = Fixture {
+                name: "keep_hit".to_string(),
+                path: "/vault/keep_hit.md".to_string(),
+                body: "phoenix ledger watermark quux".to_string(),
+                key_phrases: vec!["phoenix ledger watermark quux".to_string()],
+            };
+            // First ingest establishes the doc + watermark AND writes the
+            // doc-scoped fact via the real synthesis path.
+            let (doc_id, bodies) = run_one(
+                &mut conn,
+                &fix,
+                &OneFactCompleter {
+                    body: "the phoenix ledger watermark quux holds".to_string(),
+                },
+                "test-model",
+            )
+            .expect("first ingest succeeds");
+            assert!(phrases_hit(&bodies, &fix.key_phrases));
+            // Retry-then-succeed at the completer seam: 1 x 429 then success.
+            // (The unit's own ingest rides the watermark skip after the
+            // first pass, so the wrapper is exercised via a direct call.)
+            let line = {
+                let inner = FailOnceThenEmpty {
+                    remaining: std::sync::atomic::AtomicUsize::new(2),
+                    calls: std::sync::atomic::AtomicUsize::new(0),
+                };
+                let raw = RawCaptureCompleter {
+                    inner: &inner,
+                    last_raw: Mutex::new(String::new()),
+                };
+                let retry = RetryingCompleter::with_sleep(&raw, &|_| {});
+                let completer = ArmCompleter {
+                    inner: &retry,
+                    arm: Arm::PreRule,
+                };
+                let out = completer
+                    .complete("system prompt", "user prompt")
+                    .expect("retry-then-succeed must succeed on attempt 2");
+                assert!(
+                    out.contains("proposals"),
+                    "raw response must be the empty proposal batch"
+                );
+                assert_eq!(
+                    inner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                    2,
+                    "retry-then-succeed must issue exactly 2 attempts"
+                );
+                // seed_doc_and_chunk re-inserts the fixture chunk on the
+                // second ingest, colliding with UNIQUE(doc_id, content_hash)
+                // — clear it first, exactly as `duplicate_watermark_check`
+                // does (the watermark lives on the documents row).
+                conn.execute("DELETE FROM chunks WHERE doc_id = ?1", [doc_id])
+                    .unwrap();
+                // Now journal the unit: watermark skip (zero extra calls),
+                // the REALLY-written fact_add scores a hit.
+                execute_unit_on_conn(
+                    &mut conn,
+                    &fix,
+                    &EmptyProposalCompleter,
+                    "test-model",
+                    Arm::PreRule.label(),
+                    Arm::PreRule.prompt_version(),
+                    1,
+                    &raw,
+                    &journal,
+                )
+            };
+            assert_eq!(line.result, "hit", "the unit must score its written fact");
+            assert_eq!(line.arm, Arm::PreRule.label());
+            assert_eq!(line.run, 1);
+            // Journal file on disk carries the same flushed line.
+            let text = fs::read_to_string(&journal.path).unwrap();
+            assert_eq!(text.lines().count(), 1, "one flushed JSONL line");
+            });
+        }
+
+        /// Always fails with the run-5 429 text plus a server-provided
+        /// Retry-After. Counts attempts.
+        struct AlwaysFail429 {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+
+        impl AlwaysFail429 {
+            fn new() -> AlwaysFail429 {
+                AlwaysFail429 {
+                    calls: std::sync::atomic::AtomicUsize::new(0),
+                }
+            }
+        }
+
+        impl LlmCompleter for AlwaysFail429 {
+            fn complete(&self, _system: &str, _user: &str) -> Result<String> {
+                self.calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(anyhow::anyhow!(
+                    "missing content in /v1/chat/completions response \
+                     (HTTP 429 Too Many Requests); Retry-After: 30"
+                ))
+            }
+        }
+
+        /// FOLD-A item 3 (M): exhausted retries journal `error` after exactly
+        /// 4 attempts (no panic).
+        #[test]
+        fn exhausted_retries_journal_error_after_max_attempts() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let journal = Journal::new(dir.path().join("j.jsonl"));
+            let inner = AlwaysFail429::new();
+            let raw = RawCaptureCompleter {
+                inner: &inner,
+                last_raw: Mutex::new(String::new()),
+            };
+            let retry = RetryingCompleter::with_sleep(&raw, &|_| {});
+            let completer = ArmCompleter {
+                inner: &retry,
+                arm: Arm::NewRules,
+            };
+            let mut conn = open_in_memory().unwrap();
+            let fix = Fixture {
+                name: "keep_dead".to_string(),
+                path: "/vault/keep_dead.md".to_string(),
+                body: "dead fixture body".to_string(),
+                key_phrases: vec!["dead fixture phrase".to_string()],
+            };
+            let line = execute_unit_on_conn(
+                &mut conn,
+                &fix,
+                &completer,
+                "test-model",
+                Arm::NewRules.label(),
+                Arm::NewRules.prompt_version(),
+                1,
+                &raw,
+                &journal,
+            );
+            assert_eq!(
+                inner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                RETRY_MAX_ATTEMPTS as usize,
+                "exactly 4 attempts, then the final error surfaces"
+            );
+            assert_eq!(line.result, "error");
+        }
+
+        /// FOLD-A item 3 (M): a `Retry-After: N` in the error text overrides
+        /// the exponential schedule (all four sleeps are N seconds).
+        #[test]
+        fn retry_after_seconds_are_honored_over_backoff() {
+            let inner = AlwaysFail429::new();
+            let slept: std::sync::Arc<Mutex<Vec<u64>>> =
+                std::sync::Arc::new(Mutex::new(Vec::new()));
+            let slept2 = std::sync::Arc::clone(&slept);
+            let sleep = move |s: u64| slept2.lock().unwrap().push(s);
+            let retry = RetryingCompleter::with_sleep(&inner, &sleep);
+            let out = retry.complete("sys", "user");
+            assert!(out.is_err(), "exhausted retries surface the final error");
+            assert_eq!(
+                *slept.lock().unwrap(),
+                vec![30, 30, 30],
+                "Retry-After: 30 honored on every retry (4 attempts -> 3 sleeps)"
+            );
+            assert_eq!(
+                inner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                RETRY_MAX_ATTEMPTS as usize
+            );
+        }
+
+        fn resume_fixture(name: &str) -> Fixture {
+            Fixture {
+                name: name.to_string(),
+                path: format!("/vault/{name}.md"),
+                body: format!("body of {name}"),
+                key_phrases: vec![format!("{name} phrase")],
+            }
+        }
+
+        /// FOLD-A item 4 (B/G/L): fresh run journals every unit; a resumed
+        /// pass over the same journal makes ZERO completer calls and returns
+        /// the journaled stats.
+        #[test]
+        fn resume_full_journal_skips_all_units_with_zero_calls() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let journal = Journal::new(dir.path().join("j.jsonl"));
+            let keeps = [resume_fixture("keep_r1"), resume_fixture("keep_r2")];
+            let leaves = [resume_fixture("leave_r1")];
+            let stub = EmptyProposalCompleter;
+            // Fresh pass: every unit calls the completer, journal gets 3 lines.
+            let counter1 = CountingCompleter {
+                inner: &stub,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let (k, l) = run_arm_pass(
+                &counter1,
+                Arm::NewRules,
+                1,
+                &keeps,
+                &leaves,
+                "test-model",
+                &journal,
+                None,
+            );
+            assert_eq!((k, l), (0, 0), "empty proposals never score a hit");
+            assert_eq!(
+                counter1.calls.load(std::sync::atomic::Ordering::SeqCst),
+                3,
+                "fresh run calls the completer once per unit"
+            );
+            let text = fs::read_to_string(&journal.path).unwrap();
+            assert_eq!(text.lines().count(), 3, "one JSONL line per unit");
+            for l in text.lines() {
+                let line: JournalLine = serde_json::from_str(l).unwrap();
+                assert_eq!(line.result, "miss");
+                assert_eq!(line.key.len(), 64, "key is sha256 hex");
+                assert!(
+                    !line.ts.is_empty() && line.ts.contains('T'),
+                    "ts must be an RFC3339 timestamp: {}",
+                    line.ts
+                );
+            }
+            // Full resume: same keys, journaled hit/miss -> zero completer
+            // calls; stats come from the journal.
+            let resumed = journal.load();
+            let counter2 = CountingCompleter {
+                inner: &stub,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let (k, l) = run_arm_pass(
+                &counter2,
+                Arm::NewRules,
+                1,
+                &keeps,
+                &leaves,
+                "test-model",
+                &journal,
+                Some(&resumed),
+            );
+            assert_eq!((k, l), (0, 0));
+            assert_eq!(
+                counter2.calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "full resume must make ZERO completer calls"
+            );
+        }
+
+        /// FOLD-A item 4 (B/G/L): resume re-runs ONLY units journaled
+        /// `error` (or absent); journaled hit/miss units stay skipped.
+        #[test]
+        fn resume_reruns_only_errored_units() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let journal = Journal::new(dir.path().join("j.jsonl"));
+            let keeps = [resume_fixture("keep_x1"), resume_fixture("keep_x2")];
+            let stub = EmptyProposalCompleter;
+            // Pre-journal: unit 1 errored, unit 2 missed.
+            let err_line = JournalLine {
+                ts: chrono::Utc::now().to_rfc3339(),
+                arm: Arm::NewRules.label().to_string(),
+                run: 1,
+                fixture: keeps[0].name.clone(),
+                key: unit_key(
+                    "test-model",
+                    Arm::NewRules.prompt_version(),
+                    &sha256_hex(&keeps[0].body),
+                ),
+                result: "error".to_string(),
+                raw: String::new(),
+            };
+            let miss_line = JournalLine {
+                ts: chrono::Utc::now().to_rfc3339(),
+                arm: Arm::NewRules.label().to_string(),
+                run: 1,
+                fixture: keeps[1].name.clone(),
+                key: unit_key(
+                    "test-model",
+                    Arm::NewRules.prompt_version(),
+                    &sha256_hex(&keeps[1].body),
+                ),
+                result: "miss".to_string(),
+                raw: String::new(),
+            };
+            journal.append(&err_line);
+            journal.append(&miss_line);
+            let resumed = journal.load();
+            let counter = CountingCompleter {
+                inner: &stub,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let (k, _) = run_arm_pass(
+                &counter,
+                Arm::NewRules,
+                1,
+                &keeps,
+                &[],
+                "test-model",
+                &journal,
+                Some(&resumed),
+            );
+            assert_eq!(
+                counter.calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "only the errored unit is re-run; the missed unit stays skipped"
+            );
+            assert_eq!(k, 0);
+            // The re-run REPLACED the error with a fresh result in the journal.
+            let reloaded = journal.load();
+            let key0 = unit_key(
+                "test-model",
+                Arm::NewRules.prompt_version(),
+                &sha256_hex(&keeps[0].body),
+            );
+            assert_eq!(reloaded[&key0].result, "miss");
+        }
+
+        // ---- FOLD-B item 2: manifest verification ----
+
+        /// Copy the real fixture dir (160 files + manifest) so the tamper
+        /// test can violate the manifest without touching the tree.
+        fn copy_fixture_dir() -> PathBuf {
+            let src =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/leave_out");
+            let dst = tempfile::TempDir::new().unwrap();
+            for entry in fs::read_dir(&src).unwrap() {
+                let p = entry.unwrap().path();
+                fs::copy(&p, dst.path().join(p.file_name().unwrap())).unwrap();
+            }
+            dst.keep()
+        }
+
+        /// FOLD-B item 2: load_fixtures verifies every .md + .json sidecar
+        /// hash against the manifest; a tampered body fails LOUD, naming the
+        /// offending fixture.
+        #[test]
+        fn tampered_fixture_body_fails_load_naming_the_file() {
+            let dir = copy_fixture_dir();
+            let (keeps_before, leaves_before) = load_fixtures(&dir);
+            assert_eq!(keeps_before.len() + leaves_before.len(), 80);
+            let victim = dir.join("keep_01.md");
+            let mut body = fs::read_to_string(&victim).unwrap();
+            body.push_str("\ntampered tail");
+            fs::write(&victim, &body).unwrap();
+            let err = std::panic::catch_unwind(|| load_fixtures(&dir)).unwrap_err();
+            let msg = err
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            assert!(
+                msg.contains("keep_01.md"),
+                "failure must NAME the offending file: {msg}"
+            );
+            assert!(
+                msg.contains("hash mismatch"),
+                "failure must say WHY: {msg}"
+            );
+        }
+
+        // ---- FOLD-B item 3: schedule (J + I) ----
+
+        /// run3_needed: both runs >= floor → skip (decided pass).
+        #[test]
+        fn run3_skipped_when_both_runs_above_floor() {
+            assert!(!run3_needed([40, 39], [39, 38], [5, 6], [2, 3], (38, 20)));
+        }
+
+        /// run3_needed: both runs < floor → skip (decided FAIL).
+        #[test]
+        fn run3_skipped_when_both_runs_below_floor() {
+            assert!(!run3_needed([30, 31], [20, 21], [5, 6], [2, 3], (38, 20)));
+        }
+
+        /// run3_needed: straddle across the floor → RUN.
+        #[test]
+        fn run3_fires_on_floor_straddle() {
+            assert!(run3_needed([40, 30], [39, 30], [5, 6], [2, 3], (38, 20)));
+        }
+
+        /// run3_needed: leave-ratio undecidable (a_leave straddles the 20
+        /// noise floor) → RUN.
+        #[test]
+        fn run3_fires_when_leave_ratio_undecided() {
+            // a_leave straddles the noise floor (20 vs 19): criterion 3 is
+            // inert in one run and decided in the other.
+            assert!(run3_needed([40, 40], [39, 39], [20, 19], [5, 5], (38, 20)));
+            // Ratio present in both runs and decided differently under the
+            // SHARED amended predicate (fold T3-1d M1): 17/30 = 56.7% passes
+            // the <= 60% bar, 19/30 = 63.3% fails it → straddle → run 3.
+            // (The pre-M1 pair [13, 12] over a=24 straddled only under the
+            // stale 50% bar; under the amended bar both runs pass.)
+            assert!(run3_needed([40, 40], [39, 39], [30, 30], [17, 19], (38, 20)));
+        }
+
+        /// Fold T3-1d M1: a run sitting in the 50–60% band (a=30, b=17:
+        /// 17*5=85 <= 30*3=90 passes the amended bar, 17*2=34 > 30 failed
+        /// the old one) is DECIDED by the scheduler — both runs agree on
+        /// pass, so no run 3 fires. This is the case the old 50% bar in
+        /// `run3_needed` would have adjudicated FAIL while `adjudicate`
+        /// said PASS (the M1 defect).
+        #[test]
+        fn run3_not_needed_when_both_runs_sit_in_amended_band() {
+            assert!(!run3_needed([40, 40], [39, 39], [30, 30], [17, 17], (38, 20)));
+            // The shared predicate agrees with adjudicate on the verdict.
+            assert!(c3_pass(30, 17), "17/30 = 56.7% is inside the <= 60% bar");
+        }
+
+        /// Fold T3-1d M1: one run in the amended band (new-pass) and one
+        /// above 60% (new-fail) is a genuine straddle → run 3 fires. Under
+        /// the stale 50% bar both runs "failed" and the scheduler skipped
+        /// run 3 while the amended verdict disagreed.
+        #[test]
+        fn run3_fires_when_amended_predicate_straddles() {
+            assert!(run3_needed([40, 40], [39, 39], [30, 30], [17, 19], (38, 20)));
+        }
+
+        /// run3_needed: <=1-loss criterion undecidable (straddles) → RUN.
+        #[test]
+        fn run3_fires_when_loss_criterion_undecided() {
+            // arm (b) loses 0 in run 1 and 2 in run 2 → undecided.
+            assert!(run3_needed([40, 40], [40, 38], [5, 6], [2, 3], (38, 20)));
+        }
+
+        /// median_of_runs: 3 entries → middle; 2 decided entries → the
+        /// LOWER (verdict-equivalent to median-of-3); 1 entry → itself.
+        #[test]
+        fn median_of_runs_matches_median_of_three_semantics() {
+            assert_eq!(median_of_runs(&[40, 37, 39]), 39);
+            assert_eq!(median_of_runs(&[40, 37]), 37, "2-run median is the lower");
+            assert_eq!(median_of_runs(&[37]), 37);
+        }
+
+        // ---- FOLD-B item 4: report from journal ----
+
+        fn journal_line(arm: &str, run: usize, fixture: &str, result: &str) -> JournalLine {
+            JournalLine {
+                ts: chrono::Utc::now().to_rfc3339(),
+                arm: arm.to_string(),
+                run,
+                fixture: fixture.to_string(),
+                key: format!("k-{arm}-{run}-{fixture}"),
+                result: result.to_string(),
+                raw: String::new(),
+            }
+        }
+
+        /// FOLD-B item 4 (G): write a small journal file, rebuild the report
+        /// from it, and assert the three criteria verdicts — including the
+        /// hit/miss/error mix (error → loud failure, never a partial score).
+        #[test]
+        fn report_is_a_pure_function_of_the_journal() {
+            let la = Arm::PreRule.label();
+            let lb = Arm::NewRules.label();
+
+            // Case 1: everything passes. a=40 keeps/24 leaves hit per run,
+            // b=39 keeps/10 leaves per run → c1 pass, c2 pass, c3 pass.
+            let dir = tempfile::TempDir::new().unwrap();
+            let journal = Journal::new(dir.path().join("j.jsonl"));
+            for run in 1..=3 {
+                for i in 0..40 {
+                    journal.append(&journal_line(la, run, &format!("keep_{i:02}"), "hit"));
+                }
+                for i in 0..24 {
+                    journal.append(&journal_line(la, run, &format!("leave_out_{i:02}"), "hit"));
+                }
+                for i in 0..39 {
+                    journal.append(&journal_line(lb, run, &format!("keep_{i:02}"), "hit"));
+                }
+                for i in 0..10 {
+                    journal.append(&journal_line(lb, run, &format!("leave_out_{i:02}"), "hit"));
+                }
+                for i in 0..16 {
+                    journal.append(&journal_line(la, run, &format!("leave_out_{:02}", 24 + i), "miss"));
+                    journal.append(&journal_line(lb, run, &format!("leave_out_{:02}", 10 + i), "miss"));
+                }
+            }
+            let report = report_from_journal(&journal.lines())
+                .expect("a clean journal builds a report");
+            let v = report.verdicts.expect("two arms adjudicated");
+            assert!(v.c1_keep_floor.decided && v.c1_keep_floor.passed);
+            assert!(v.c2_loss_le_1.decided && v.c2_loss_le_1.passed);
+            assert!(v.c3_leave_ratio.decided && v.c3_leave_ratio.passed);
+            assert_eq!(report.arms.len(), 2);
+            assert_eq!(report.arms[0].keep_hits_runs, vec![40, 40, 40]);
+            assert_eq!(median_of_runs(&report.arms[1].keep_hits_runs), 39);
+
+            // Case 2: c1 fails (b keep 37 < 38), c2 fails (loss 3 > 1),
+            // c3 passes (a_leave 24 >= 20, b_leave 10 <= 60% of 24).
+            let lines: Vec<JournalLine> = (1..=2)
+                .flat_map(|run| {
+                    let mut v = Vec::new();
+                    for i in 0..40 {
+                        v.push(journal_line(la, run, &format!("keep_{i:02}"), "hit"));
+                        if i < 37 {
+                            v.push(journal_line(lb, run, &format!("keep_{i:02}"), "hit"));
+                        } else {
+                            v.push(journal_line(lb, run, &format!("keep_{i:02}"), "miss"));
+                        }
+                    }
+                    for i in 0..24 {
+                        v.push(journal_line(la, run, &format!("leave_out_{i:02}"), "hit"));
+                    }
+                    for i in 0..10 {
+                        v.push(journal_line(lb, run, &format!("leave_out_{i:02}"), "hit"));
+                    }
+                    v
+                })
+                .collect();
+            let report = report_from_journal(&lines).expect("clean journal");
+            let v = report.verdicts.unwrap();
+            assert!(!v.c1_keep_floor.passed, "37 < 38 must FAIL c1");
+            assert!(!v.c2_loss_le_1.passed, "loss of 3 > 1 must FAIL c2");
+            assert!(v.c3_leave_ratio.decided && v.c3_leave_ratio.passed);
+        }
+
+        /// FOLD-B item 4 (G): an `error` unit in the journal makes
+        /// report_from_journal FAIL LOUD — criteria are never asserted over
+        /// partial data.
+        #[test]
+        fn journal_with_error_units_fails_loud() {
+            let lines = vec![
+                journal_line(Arm::PreRule.label(), 1, "keep_00", "hit"),
+                journal_line(Arm::NewRules.label(), 1, "keep_00", "error"),
+            ];
+            let err = report_from_journal(&lines).unwrap_err();
+            assert!(
+                err.contains("journal incomplete: 1 error units"),
+                "fail loud naming the error count: {err}"
+            );
+        }
+
+        // ---- FOLD-B item 5: pool ----
+
+        /// pool_size_from_env: default 1, clamped to 1..=8, garbage → 1.
+        #[test]
+        fn pool_env_parses_and_clamps() {
+            assert_eq!(pool_size_from_env(None), 1);
+            assert_eq!(pool_size_from_env(Some("")), 1);
+            assert_eq!(pool_size_from_env(Some("garbage")), 1);
+            assert_eq!(pool_size_from_env(Some("3")), 3);
+            assert_eq!(pool_size_from_env(Some("0")), 1);
+            assert_eq!(pool_size_from_env(Some("99")), 8);
+        }
+
+        /// FOLD-B item 5 (C): with POOL=1 the journal bytes are IDENTICAL
+        /// to the sequential (fold-A) ordering modulo timestamps, and a
+        /// POOL=4 run produces the same key→result set (serialized appends,
+        /// per-unit DBs).
+        #[test]
+        fn pool_one_matches_sequential_order_and_pool_four_matches_set() {
+            let mk = |name: &str| Fixture {
+                name: name.to_string(),
+                path: format!("/vault/{name}.md"),
+                body: format!("body of {name}"),
+                key_phrases: vec![format!("{name} phrase")],
+            };
+            let keeps = [mk("keep_p1"), mk("keep_p2"), mk("keep_p3")];
+            let leaves = [mk("leave_p1")];
+            let stub = EmptyProposalCompleter;
+
+            let strip = |text: String| -> String {
+                text.lines()
+                    .map(|l| {
+                        let mut line: serde_json::Value = serde_json::from_str(l).unwrap();
+                        line["ts"] = serde_json::Value::String(String::new());
+                        line.to_string()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+
+            // Pool = 1, twice: identical bytes modulo ts (fold-A order).
+            let dir = tempfile::TempDir::new().unwrap();
+            let j1 = Journal::new(dir.path().join("j1.jsonl"));
+            run_arm_pass_with_pool(
+                &stub, Arm::NewRules, 1, &keeps, &leaves, "test-model", &j1, None,
+                &|_| {}, 1,
+            );
+            let j2 = Journal::new(dir.path().join("j2.jsonl"));
+            run_arm_pass_with_pool(
+                &stub, Arm::NewRules, 1, &keeps, &leaves, "test-model", &j2, None,
+                &|_| {}, 1,
+            );
+            assert_eq!(
+                strip(fs::read_to_string(&j1.path).unwrap()),
+                strip(fs::read_to_string(&j2.path).unwrap()),
+                "POOL=1 must be byte-identical modulo timestamps"
+            );
+            // Ordering: fixture order preserved.
+            let order: Vec<&str> = fs::read_to_string(&j1.path)
+                .unwrap()
+                .lines()
+                .map(|l| {
+                    let line: JournalLine = serde_json::from_str(l).unwrap();
+                    line.fixture.leak() as &str
+                })
+                .collect();
+            assert_eq!(order, ["keep_p1", "keep_p2", "keep_p3", "leave_p1"]);
+
+            // Pool = 4: same key→result SET, order may differ.
+            let j3 = Journal::new(dir.path().join("j3.jsonl"));
+            run_arm_pass_with_pool(
+                &stub, Arm::NewRules, 1, &keeps, &leaves, "test-model", &j3, None,
+                &|_| {}, 4,
+            );
+            let as_map = |text: String| -> Vec<(String, String, usize, String)> {
+                let mut v: Vec<_> = text
+                    .lines()
+                    .map(|l| {
+                        let line: JournalLine = serde_json::from_str(l).unwrap();
+                        (line.key, line.result, line.run, line.fixture)
+                    })
+                    .collect();
+                v.sort();
+                v
+            };
+            assert_eq!(
+                as_map(fs::read_to_string(&j1.path).unwrap()),
+                as_map(fs::read_to_string(&j3.path).unwrap()),
+                "POOL=4 must produce the same unit results"
+            );
+            let _ = strip;
+        }
     }
 }
 

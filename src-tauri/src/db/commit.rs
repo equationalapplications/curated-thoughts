@@ -1723,12 +1723,19 @@ fn commit_fact_add(
         .get("area")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
+    // Spec §A.6: the payload's `kind` binds the `okf_type` column, NULL on
+    // absent/empty. Same dumb-transport posture as `area`: synthesis owns the
+    // vocabulary check (deposit_kind_from_content), commit binds verbatim.
+    let okf_type: Option<&str> = payload
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
     conn.execute(
         "INSERT INTO llm_wiki_entries (
             id, entity_id, title, body, tags, confidence, source_type,
-            source_hash, source_ref, created_at, updated_at, last_accessed_at,
+            source_hash, source_ref, okf_type, created_at, updated_at, last_accessed_at,
             access_count, deleted_at, embedding_blob, embed_scheme, embedding, tier, area
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?9, NULL, 0, NULL, ?10, ?11, NULL, ?12, ?13)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?10, NULL, 0, NULL, ?11, ?12, NULL, ?13, ?14)",
         params![
             fact_id,
             ctx.entity_id,
@@ -1738,6 +1745,7 @@ fn commit_fact_add(
             confidence,
             ctx.source_type,
             source_ref,
+            okf_type,
             ctx.now_ms,
             embedding_blob,
             crate::embed_scheme::WRITE_SCHEME,
@@ -1777,7 +1785,9 @@ fn commit_fact_add(
             ctx.source_type,
             None,
             &source_ref,
-            None,
+            // Task 3 (§A.6): the payload carries the SAME kind the INSERT
+            // bound — column and payload can never disagree.
+            okf_type,
             None,
             None,
             None,
@@ -3874,6 +3884,191 @@ mod tests {
             payload["area"],
             serde_json::json!("deploy"),
             "outbox payload must carry the area, got: {payload}"
+        );
+    }
+
+    /// §A.6: the payload's `kind` binds the `okf_type` column, and the SAME
+    /// value rides the outbox payload — column and payload never disagree.
+    #[test]
+    fn commit_fact_add_payload_kind_binds_okf_type_and_outbox_parity() {
+        let conn = open_in_memory().unwrap();
+        seed_entity(&conn, "ent-kbp", "Test Entity", "summary", 100);
+        let doc_id = seed_document(&conn, "notes.md");
+        let chunk_id = seed_chunk(&conn, doc_id);
+        let content_hash: String = conn
+            .query_row(
+                "SELECT content_hash FROM chunks WHERE id = ?1",
+                [chunk_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let evidence = vec![StoredEvidenceChunk {
+            chunk_id: Some(chunk_id),
+            content_hash,
+            quote: "evidence".into(),
+            start_line: Some(1),
+            end_line: Some(2),
+            source_kind: None,
+        }];
+
+        let mut payload = serde_json::json!({
+            "body": "A typed fact.",
+            "tags": [],
+            "confidence": "inferred"
+        });
+        payload["kind"] = serde_json::json!("rule");
+        let item = LoadedItem {
+            id: "item_t".into(),
+            item_type: "fact_add".into(),
+            target_id: None,
+            payload,
+            evidence,
+            edited_payload: None,
+        };
+        let mut ctx = test_ctx("ent-kbp");
+        let outcome = commit_fact_add(&conn, &mut ctx, &item, &item.payload).unwrap();
+        assert!(matches!(outcome, FactAddOutcome::Applied));
+        let entry_id = ctx.committed.last().unwrap().record_id.clone();
+        let okf: Option<String> = conn
+            .query_row(
+                "SELECT okf_type FROM llm_wiki_entries WHERE id = ?1",
+                [&entry_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap();
+        assert_eq!(
+            okf.as_deref(),
+            Some("rule"),
+            "kind binds the okf_type column"
+        );
+
+        let raw: String = conn
+            .query_row(
+                "SELECT payload FROM llm_wiki_outbox
+                 WHERE table_name = 'entries' AND record_id = ?1",
+                [&entry_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let outbox: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            outbox["okf_type"],
+            serde_json::json!("rule"),
+            "outbox payload must carry the SAME kind, got: {outbox}"
+        );
+    }
+
+    /// §A.6 legacy pin: a payload without `kind` (or with an empty one)
+    /// binds NULL in BOTH the column and the outbox payload.
+    #[test]
+    fn commit_fact_add_absent_or_empty_kind_binds_null_everywhere() {
+        let conn = open_in_memory().unwrap();
+        seed_entity(&conn, "ent-kbn", "Test Entity", "summary", 100);
+        let doc_id = seed_document(&conn, "notes.md");
+        let chunk_id = seed_chunk(&conn, doc_id);
+        let content_hash: String = conn
+            .query_row(
+                "SELECT content_hash FROM chunks WHERE id = ?1",
+                [chunk_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let evidence = vec![StoredEvidenceChunk {
+            chunk_id: Some(chunk_id),
+            content_hash,
+            quote: "evidence".into(),
+            start_line: Some(1),
+            end_line: Some(2),
+            source_kind: None,
+        }];
+        let mk = |body: &str, kind: Option<&str>| {
+            let mut payload = serde_json::json!({
+                "body": body,
+                "tags": [],
+                "confidence": "inferred"
+            });
+            if let Some(k) = kind {
+                payload["kind"] = serde_json::json!(k);
+            }
+            LoadedItem {
+                id: "item_t".into(),
+                item_type: "fact_add".into(),
+                target_id: None,
+                payload,
+                evidence: evidence.clone(),
+                edited_payload: None,
+            }
+        };
+
+        let mut ctx = test_ctx("ent-kbn");
+        let item = mk("Untyped fact.", None);
+        commit_fact_add(&conn, &mut ctx, &item, &item.payload).unwrap();
+        let entry_id = ctx.committed.last().unwrap().record_id.clone();
+        let okf: Option<String> = conn
+            .query_row(
+                "SELECT okf_type FROM llm_wiki_entries WHERE id = ?1",
+                [&entry_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap();
+        assert_eq!(okf, None, "absent kind binds NULL");
+        let raw: String = conn
+            .query_row(
+                "SELECT payload FROM llm_wiki_outbox
+                 WHERE table_name = 'entries' AND record_id = ?1",
+                [&entry_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let outbox: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            outbox["okf_type"].is_null(),
+            "payload kind is null too: {outbox}"
+        );
+
+        let mut ctx = test_ctx("ent-kbn");
+        let item = mk("Empty kind fact.", Some(""));
+        commit_fact_add(&conn, &mut ctx, &item, &item.payload).unwrap();
+        let entry_id = ctx.committed.last().unwrap().record_id.clone();
+        let okf: Option<String> = conn
+            .query_row(
+                "SELECT okf_type FROM llm_wiki_entries WHERE id = ?1",
+                [&entry_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap();
+        assert_eq!(okf, None, "empty-string kind degrades to NULL");
+    }
+
+    /// Q8 (settled): `fact_update` NEVER fills a NULL okf_type and never
+    /// changes an existing one — updates keep the row's stored kind.
+    #[test]
+    fn fact_update_preserves_existing_okf_type() {
+        let conn = open_in_memory().unwrap();
+        seed_entity(&conn, "ent-uk", "Existing", "Summary", 100);
+        seed_fact_row(&conn, "fact_uk", "ent-uk", "The original body.");
+        conn.execute(
+            "UPDATE llm_wiki_entries SET okf_type = 'rule' WHERE id = 'fact_uk'",
+            [],
+        )
+        .unwrap();
+
+        let mut ctx = test_ctx("ent-uk");
+        let item = test_item("item-uk", "fact_update", Some("fact_uk"));
+        let payload = serde_json::json!({ "body": "A totally new body." });
+        commit_fact_update(&conn, &mut ctx, &item, &payload).unwrap();
+
+        let okf: Option<String> = conn
+            .query_row(
+                "SELECT okf_type FROM llm_wiki_entries WHERE id = 'fact_uk'",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap();
+        assert_eq!(
+            okf.as_deref(),
+            Some("rule"),
+            "fact_update keeps the existing okf_type"
         );
     }
 

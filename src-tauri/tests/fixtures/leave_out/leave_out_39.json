@@ -1,0 +1,7 @@
+{
+  "class": "leave_out",
+  "key_phrases": [
+    "already exists on the wiki entries table",
+    "no migration and no schema change"
+  ]
+}

@@ -1414,6 +1414,45 @@ mod tests {
         assert_eq!(outbox, 1);
     }
 
+    /// Test-plan 15 (§A.8 sync parity): a received synced fact keeps its
+    /// `okf_type` — the bundle fact's kind binds the column AND rides the
+    /// re-staged outbox payload verbatim.
+    #[test]
+    fn bundle_applied_fact_keeps_okf_type() {
+        let mut conn = open_in_memory().unwrap();
+        let mut bundle = sample_bundle();
+        bundle.entities[0].facts[0].okf_type = Some("decision".into());
+
+        apply_import(&mut conn, &bundle, ImportMode::Merge).unwrap();
+
+        let okf: Option<String> = conn
+            .query_row(
+                "SELECT okf_type FROM llm_wiki_entries WHERE id = 'fact_1'",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap();
+        assert_eq!(
+            okf.as_deref(),
+            Some("decision"),
+            "the received fact keeps its okf_type"
+        );
+        let raw: String = conn
+            .query_row(
+                "SELECT payload FROM llm_wiki_outbox
+                 WHERE table_name = 'entries' AND record_id = 'fact_1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            payload["okf_type"],
+            serde_json::json!("decision"),
+            "the re-staged payload carries the same kind: {payload}"
+        );
+    }
+
     /// A bundle whose edge names two live endpoints must still write. Guards
     /// the liveness check against over-restricting the import path: both
     /// endpoints are this entity's own facts, written by the loop above.
