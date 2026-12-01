@@ -29,6 +29,12 @@
   - **r3-MINOR-3** — the schema gate adds `llm_wiki_entries` and `llm_wiki_events` (§4.2).
   - **r3-MINOR-4** — test §8.2 #21 sets the sentinel through `temp_env` and asserts that the resolved path differs from the sentinel.
   - **r3-MINOR-5** — `system_duplicate` compares the effective body: `edited_payload.body`, else `payload.body` (§4.3).
+- **Rev 4 (2026-12-01, owner rulings fold, Discord msg 1577310892637556788).** All five open questions are resolved (§12):
+  - **r12-OQ1** — option (a) confirmed; option (b) stays deferred.
+  - **r12-OQ2** — in-crate replay form confirmed; synthesis visibility must not widen (§8.4).
+  - **r12-OQ3** — committed `source` is exactly `"harvested"`; no `proposal_id` in any committed file (§5.2, §6.4).
+  - **r12-OQ4** — agent-authored scrubbed drafts approved, gated on the owner's diff review (§5.4, §6.4).
+  - **r12-OQ5** — human surfaces only by default (`reviewed_by = 'desktop-ui'`); new opt-in flag `--include-agent-reviews` (§1.2, §4.1, §4.4). New test §8.1 #33.
 
 ## 1. Problem
 
@@ -76,11 +82,13 @@ The label-harvesting loop turns the owner's review decisions into benchmark fixt
 | Desktop desk approve and reject | `desktop-ui` (`proposals_api.rs:21`, `:173`, `:237`) | `true` (`proposals_api.rs:169`, `:233`) |
 | Desktop `resolve_proposal_cmd`, per-item decisions (`auto_approve` false) | `desktop-ui` (`proposals_api.rs:85-96`) | `true` (`proposals_api.rs:90`) |
 | Desktop `resolve_proposal_cmd`, explicit auto-approve | `NULL` (`proposals_api.rs:90-96`) | `false` |
-| Desktop legacy review shim | `desktop-ui` (`src-tauri/src/db/review_shim.rs:223`, `:258`) | `false` |
+| Desktop legacy review shim (no production caller; see note) | `desktop-ui` (`src-tauri/src/db/review_shim.rs:223`, `:258`) | `false` |
 | CLI `ct proposals review` | OS account, else `cli-operator` (`tools/src/cmds.rs:2355-2357`) | `false` (`proposals_review.rs:168-172`) |
 | Librarian auto-approval | `NULL` (`synthesis.rs:1411-1424`) | `false` |
 
-No MCP tool calls the review functions on this branch. A search of `tools/src` finds `review_approve_with_profile` and `review_reject` only in `cmds.rs`. The brain stores no `human_surface` flag for a rejection. The harvest can see only the `reviewed_by` string. The value `desktop-ui` does not prove a human surface, because the legacy shim also writes it.
+No MCP tool calls the review functions on this branch. A search of `tools/src` finds `review_approve_with_profile` and `review_reject` only in `cmds.rs`. The brain stores no `human_surface` flag for a rejection. The harvest can see only the `reviewed_by` string. The legacy shim also writes `desktop-ui`, but on this branch no production code calls its approve or reject functions: only its own tests do (`review_shim.rs:382`, `:400`), and `proposals_api.rs:11-13` imports only its list and lookup helpers. A rejection the shim wrote earlier cannot be told apart from a desk decision.
+
+**Scope note (owner OQ-5).** The default export keeps only `reviewed_by = 'desktop-ui'`, the human-surface desk rows. The CLI row and every other agent-tier stamp are excluded unless the user passes `--include-agent-reviews` (§4.1).
 
 Two more limits apply to labels:
 
@@ -112,7 +120,7 @@ Every leave-out fixture is one or two sentences and cites its record in-text (`d
 | 2. Git privacy boundary | §6: the `--out` path guard, no-commit rule, scrub-before-promotion rule, `HARVESTED.json` key allow-list. |
 | 3. 1:N sources | §4.3: `sources: Vec<HarvestedSource>`; §5.2: `doc_hashes: Vec<String>`. |
 | 4. Read-only open, CLI ergonomics | §4.1, §4.2: `open_ro` (`SQLITE_OPEN_READ_ONLY`), no migration; `--list` `conflicts_with` `--out`; `--id`, `--since`. |
-| 5. Drop `-- --harvested` | Resolved pending OQ-2. §8.3: only standard libtest flags. §8.4 explains why the form is `--lib` with a filter, not `--test`. |
+| 5. Drop `-- --harvested` | Resolved; owner confirmed the in-crate form (§12, OQ-2). §8.3: only standard libtest flags. §8.4 explains why the form is `--lib` with a filter, not `--test`. |
 
 ## 3. Approach
 
@@ -172,6 +180,10 @@ Harvest {
     /// Only this proposal. Repeatable.
     #[arg(long = "id", value_name = "PROPOSAL_ID", conflicts_with = "since")]
     ids: Vec<String>,
+    /// Also export agent-tier reviews (any non-null reviewed_by other than
+    /// desktop-ui). For inspection only; never the default (owner OQ-5).
+    #[arg(long)]
+    include_agent_reviews: bool,
     /// Only proposals with resolved_at at or after 00:00 UTC on this date.
     #[arg(long, value_name = "YYYY-MM-DD", conflicts_with = "ids")]
     since: Option<String>,
@@ -182,8 +194,9 @@ Rules:
 
 - The user must give exactly one of `--list` and `--out`. Clap rejects both or neither.
 - `--id` and `--since` filter both modes. They conflict with each other, so each filter has one reading.
-- Scope is `curated_proposals.status IN ('rejected','partial') AND reviewed_by IS NOT NULL`. Other proposals are never exported. The `reviewed_by` filter excludes Librarian auto-approval and explicit desktop auto-approval (§1.2).
-- Until the owner rules on OQ-5, the scope includes every non-null reviewer. Agent-tier reviewers are included.
+- Default scope is `curated_proposals.status IN ('rejected','partial') AND reviewed_by = 'desktop-ui'`. This keeps human surfaces only (owner OQ-5): ground truth is strictly human-labeled, which avoids model-on-model circularity. It excludes Librarian auto-approval, explicit desktop auto-approval and every agent-tier reviewer (§1.2).
+- With `--include-agent-reviews`, the filter widens to `reviewed_by IS NOT NULL`. The flag serves inspection. A fixture built from an agent-tier review must not be promoted.
+- `--include-agent-reviews` combines with `--list`, `--out`, `--id` and `--since`.
 - Order is `resolved_at` ascending, then `id` ascending.
 
 Exit codes follow the `ct` contract (`tools/src/write.rs:44-45`):
@@ -195,6 +208,7 @@ Exit codes follow the `ct` contract (`tools/src/write.rs:44-45`):
 | `--id` names an unknown proposal | 2 |
 | `--id` names a proposal with another status | 1, message names the status |
 | `--id` names a proposal with a null `reviewed_by` | 1, message says "auto-approved, no reviewer" |
+| `--id` names an agent-tier review without `--include-agent-reviews` | 1, message names the flag |
 | `--out` path guard refuses (§6.2) | 1, before the database opens |
 | A pack file already exists in `--out` | 1, nothing written |
 | A required schema object is missing (§4.2) | 1, message names the object |
@@ -316,7 +330,7 @@ Field rules:
 ### 4.4 Output
 
 - `--list` prints one tab-separated line per proposal: `id`, `status`, `resolved_at` (RFC 3339 UTC), reviewer kind, reason present (`y`/`n`), live sources, deleted sources, leave-out candidates, keep candidates, system-flagged items, unverifiable items (`system_unanchored_unverifiable`), reconciliation outcome (`Reconciliation.event`), `promotable` (`y`/`n`).
-- Reviewer kind is `desktop` when `reviewed_by = 'desktop-ui'` and `other` otherwise. It supports the OQ-5 ruling without printing an account name.
+- Reviewer kind is `desktop` when `reviewed_by = 'desktop-ui'` and `other` otherwise. The `other` value appears only with `--include-agent-reviews`. The column never prints an account name.
 - `--list` prints no document path, no text, no reason text and no `reviewed_by` value. Agent transcripts capture terminal output.
 - `--out` prints one line per pack: `id`, the pack file name, `promotable`.
 - `--out` creates `DIR` when it is absent. On Unix, `DIR` gets mode `0700` and each pack gets mode `0600`.
@@ -359,7 +373,7 @@ src-tauri/tests/fixtures/leave_out_harvested/
 ```json
 {
   "name": "hv_001",
-  "source": "harvested:<proposal_id>",
+  "source": "harvested",
   "decision": "partial",
   "doc_hashes": ["<doc_hash of each pack source, pack order>"],
   "redacted": true,
@@ -372,7 +386,7 @@ src-tauri/tests/fixtures/leave_out_harvested/
 - `doc_hashes` is a `Vec<String>` with one entry per pack source (directive 3).
 - `redacted: true` is the author's attestation: "I scrubbed `doc.md` and `labels.json` by hand."
 - `HARVESTED.json` carries no `doc_path`, no `reviewed_by`, no `reject_reason` and no text (directive 2(c)).
-- `source` follows the consult's `harvested:<review-ref>` form (`memo-r2.md` "Fixture manifest"). A proposal id is a brain-local random id.
+- `source` must be exactly `"harvested"` (owner OQ-3). No committed file may carry a `proposal_id`. The `proposal_id` stays only in the untracked `--out` pack. The loader rejects any other `source` value.
 
 ### 5.3 Label rules
 
@@ -388,7 +402,7 @@ The loader enforces each rule. A violation fails loud and names the fixture and 
 
 ### 5.4 Authoring path
 
-The **author** is the person or agent who builds a harvested fixture. The owner approves each promotion PR.
+The **author** is the person or agent who builds a harvested fixture. An agent may author a scrubbed draft (owner OQ-4). The owner reviews the diff and approves each promotion PR before any fixture commits to git. The author works only from packs harvested without `--include-agent-reviews` (owner OQ-5).
 
 1. Run `ct proposals harvest --list`. Choose proposals with `promotable` = `y`.
 2. Run `ct proposals harvest --out <DIR> --id <PROPOSAL_ID>`. `DIR` must be outside every git working tree (§6.2).
@@ -463,6 +477,8 @@ The refusal message names the rule and the offending ancestor. The guard applies
 - `HARVESTED.json` uses the allow-list in §5.2. It holds `doc_hashes` and `redacted: true`, never a raw path or personal data.
 - The deterministic lint (§8.2) is a backstop. It does not prove that a scrub is complete.
 - The owner reviews every promotion diff before merge.
+- An agent may author a scrubbed fixture draft (owner OQ-4). No fixture commits to git before the owner has reviewed its diff.
+- No committed file carries a `proposal_id`. `HARVESTED.json` `source` is exactly `"harvested"` (owner OQ-3). The `proposal_id` lives only in the untracked `--out` pack.
 
 ## 7. Data flow and error handling
 
@@ -532,12 +548,13 @@ Tests #28-#32 continue the §8.1 list. They are numbered after §8.2 so that ear
 30. **Re-anchored (r3-MAJOR-1).** A `fact_add` is skipped as unanchored at commit. A later chunk with the same `content_hash` is ingested. The harvest flags 0 unanchored against an event count of 1. The pack is unreconciled as in #28.
 31. **Pairing (r3-MAJOR-1).** One event in the matching second gives `paired` with the parsed counts. Two events for the same entity in that second give `ambiguous`. A proposal with an `entity_id` and no event gives `missing`. A proposal with a NULL `entity_id` gives `none_by_design` and `reconciled: true`. An `approved_at_agent_tier` row in the same second never pairs.
 32. **Unverifiable evidence (r3-MINOR-2).** A rejected `fact_add` whose evidence entries all have `content_hash = ""` gets `system_unanchored_unverifiable` and `label_class = None`. `--list` shows it in the unverifiable count. It counts toward `flagged_unanchored`.
+33. **Human surfaces only (r12-OQ5).** Three `rejected` proposals carry `reviewed_by` = `desktop-ui`, `alice` (CLI) and `tessera`. The default `--list` shows only the `desktop-ui` proposal. With `--include-agent-reviews`, it shows all three, and the reviewer kind is `other` for the last two. `--id` on the CLI proposal without the flag exits 1 and names the flag.
 
 ### 8.2 Lib crate (`mod leave_out_extraction`, normal suite, no provider)
 
 21. **Live brain untouched (r2-M1, r3-MINOR-4).** The test points `CURATED_BRAIN_DIR` at a sentinel directory holding a sentinel `config.json` and `brain.db`. It must set that variable with `temp_env::with_vars`, the same mechanism `with_scratch_brain` uses (`synthesis.rs:6238-6243`). `temp_env` serializes every such override under one lock, so the test cannot race other env-mutating tests in a parallel libtest run. Inside the run, the test asserts that `resolve_brain_paths()` returns a path that differs from the sentinel and lies in the scratch directory. It runs the replay core with the stub completer on one temp fixture. The sentinel files stay byte-identical. `CT_ALLOW_LIVE_BRAIN` stays unset.
 22. `leave_out_harvested_fixtures_are_well_formed` loads the committed corpus and enforces §5.3. It passes with zero fixtures.
-23. Loader rejection tests on temp corpora: a sha256 mismatch, an unknown `HARVESTED.json` key (`doc_path`), `redacted: false`, a phrase not in the body, cross-class phrase containment, and zero leave-out labels.
+23. Loader rejection tests on temp corpora: a sha256 mismatch, an unknown `HARVESTED.json` key (`doc_path`), a `source` other than `"harvested"` (for example `harvested:prop_1`), `redacted: false`, a phrase not in the body, cross-class phrase containment, and zero leave-out labels.
 24. The lint rejects an absolute home path (`/home/`, `/Users/`, `C:\Users\`) and an email address in `doc.md` or `labels.json`.
 25. The replay core with the deterministic stub completer scores each label correctly. The test proves that the gate journal path stays untouched.
 26. `leave_out_harvested_live_replay` skips without `CT_LIVE_LLM`.
@@ -564,7 +581,7 @@ After `--`, only the standard libtest flags `--ignored` and `--nocapture` appear
 
 ### 8.4 Note on directive 5's `--test` form
 
-Directive 5 quotes `cargo ... test --test <test_name> -- --ignored`. The `--test` selector names a `tests/` integration-test file. The replay cannot live there without making synthesis items public (§3.3). This spec therefore uses `--lib` with a test-name filter. The flags after `--` stay exactly the standard set the directive asks for. Open question OQ-2 asks the owner to confirm this form.
+Directive 5 quotes `cargo ... test --test <test_name> -- --ignored`. The `--test` selector names a `tests/` integration-test file. The replay cannot live there without making synthesis items public (§3.3). This spec therefore uses `--lib` with a test-name filter. The flags after `--` stay exactly the standard set the directive asks for. The owner confirmed the in-crate form (§12, OQ-2): synthesis visibility must not be widened for a `--test` target.
 
 ### 8.5 Benchmark gates (INTENT step 4)
 
@@ -595,19 +612,18 @@ No change to the schema, `commit.rs`, `proposals_api.rs`, `leave_out/`, or any `
 - Replay arms (a) and (c), repeat runs, and journal resume or reuse.
 - A reason field in the desktop rejection (`proposals_api.rs:227` passes `None`).
 - Keep labels from a reason such as "lost a needed fact". No item carries the missing fact.
-- A stored `human_surface` flag on proposals (OQ-5 option (iii)). It needs a schema change.
+- A stored `human_surface` flag on proposals. It needs a schema change. Owner OQ-5 uses `reviewed_by = 'desktop-ui'` instead (§4.1).
 - Exact recovery of commit-side rejections. The brain keeps no per-item rejection cause. The `system_flag` rules and the reconciliation (§4.3) close the known gaps: a rewritten fact, an item edited into a duplicate, re-anchored evidence, and a purged fact. Each makes the flags fall short of the event counts, so the pack becomes unreconciled. Residual risks remain, and the owner's promotion review is the last check:
   - **Count masking.** The check compares counts, not items. The wider `system_duplicate` rule can flag a reviewer-rejected restatement while it misses the real commit-side duplicate. The counts then match, and the missed item keeps a leave-out label.
   - **No event by design.** When `entity_id` is NULL, no event exists (`none_by_design`). One inversion path stays open: the resolution created a new entity, every accepted fact item was unanchored at commit, and the content was re-anchored later.
   - **Pairing.** The pairing rule depends on the event and the status update sharing one timestamp (`commit.rs:3076`). A deleted or edited event row gives `missing`, which is safe. A future change to that timestamp source would break the pairing, and test #31 would catch it.
 
-## 12. Open questions for the owner
+## 12. Owner rulings (2026-12-01)
 
-- **OQ-1.** Confirm option (a) (§3.1) and the deferral of option (b) (§3.2).
-- **OQ-2.** Confirm the `--lib … leave_out_harvested_live_replay -- --ignored --nocapture` form (§8.4). The alternative widens synthesis visibility for a `--test` target.
-- **OQ-3.** Confirm that `source: harvested:<proposal_id>` may enter git. A proposal id is a brain-local random id. The alternative is `source: harvested` with no reference.
-- **OQ-4.** Confirm that an agent may author a fixture (§5.4) when the owner reviews the promotion diff. The alternative is owner-only authoring.
-- **OQ-5 (r2-B1).** Do decisions from agent-tier reviewers count as owner labels? An agent-tier review resolves with `human_surface: false` (`proposals_review.rs:168-172`). Examples are the CLI review loop and the desktop legacy shim (§1.2). The brain stores no `human_surface` flag on a rejection. The harvest sees only the `reviewed_by` string, and `desktop-ui` does not prove a human surface. Options:
-  - (i) Keep every non-null reviewer. This is the default until the ruling (§4.1).
-  - (ii) Keep only `reviewed_by = 'desktop-ui'`. This drops CLI reviews but still admits legacy-shim decisions. It depends on the desktop per-item row in the §1.2 table: `resolve_proposal_cmd` with `auto_approve` false writes `desktop-ui` with `human_surface: true` (`proposals_api.rs:85-96`). That path is the main source of per-item `partial` labels.
-  - (iii) Record `human_surface` on the proposal row in a separate spec, then filter on it. That needs a schema change, which this spec excludes.
+The owner ruled on all five open questions (Discord msg 1577310892637556788).
+
+- **OQ-1 — RESOLVED: option (a) confirmed.** The harvest serves only the extraction realism corpus (§3.1). Option (b) retrieval fixtures stay deferred (§3.2).
+- **OQ-2 — RESOLVED: in-crate form confirmed.** The replay runs as `--lib … leave_out_harvested_live_replay -- --ignored --nocapture` (§5.5, §8.3, §8.4). Synthesis visibility must not be widened for a `--test` target.
+- **OQ-3 — RESOLVED: strip to bare `"harvested"`.** Committed `HARVESTED.json` `source` is exactly `"harvested"`. No committed file carries a `proposal_id`. The `proposal_id` stays only in the untracked `--out` packs (§5.2, §6.4).
+- **OQ-4 — RESOLVED: yes.** Agent-authored, scrubbed fixture drafts are approved. They are gated on the owner's diff review before any fixture commits to git (§5.4, §6.4).
+- **OQ-5 — RESOLVED: human surfaces only.** The default export excludes agent-tier reviewer stamps. Ground truth is strictly human-labeled, which avoids model-on-model circularity. The filter is `reviewed_by = 'desktop-ui'`, which matches the desk rows with `human_surface: true` (`proposals_api.rs:85-96`, `:169-173`, `:233-237`; §1.2, §4.1). The opt-in flag `--include-agent-reviews` exports agent-tier reviews for inspection only (§4.1). A stored `human_surface` flag stays out of scope (§11).
