@@ -15,6 +15,8 @@ PROFILE='{"type":"external","model":"qwen/qwen3-embedding-8b"}'
   --freeze src-tauri/tests/fixtures/wisdom_gate_bench/external_qwen_qwen3-embedding-8b_instr1
 ```
 
+> Build-cache note: `/mnt/kv-work/build/cargo/curated-thoughts` is this lane machine's shared cache seat (heavy-build procedure, 2026-11-30). Per AGENTS.md (Disk storage), reruns must use the canonical absolute `CARGO_TARGET_DIR=<repo-root>/.cargo-shared-target`.
+
 ## Environment
 
 - **Embedder:** Qwen (Alibaba) via OpenRouter, model id `qwen/qwen3-embedding-8b`, **4096-d** (verified from the frozen vectors: 4096), pricing $0.00000001/tok (OpenRouter catalog).
@@ -23,9 +25,7 @@ PROFILE='{"type":"external","model":"qwen/qwen3-embedding-8b"}'
 - **Fixtures:** 100 facts, 200 probes (100 relevant / 100 irrelevant) — identical files to the 2026-10-07 qwen3-embedding-4b run:
   - `facts.jsonl` sha256 `63c0349c8d95902769b50d9635c933108f33cfbc451fba3ae24caac714533f51`
   - `probes.jsonl` sha256 `6124b38562c5c6340a769b242bfa781397ffde7549d5ea78074af2f226a00ac1`
-- **Scheme text paths (instr1):** the byte-exact `QUERY_INSTRUCTION_PREFIX` is prepended to BOTH sides — doc: `Instruct: Given a web search query, retrieve relevant passages that answer the query
-Query:{title}\n\n{body}`, query: `Instruct: Given a web search query, retrieve relevant passages that answer the query
-Query:{query}` (`src-tauri/src/embed_scheme.rs`).
+- **Scheme text paths (instr1):** the byte-exact `QUERY_INSTRUCTION_PREFIX` is prepended to BOTH sides — doc: `Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:{title}\n\n{body}`, query: `Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:{query}` (`src-tauri/src/embed_scheme.rs`).
 - **Model-path property:** this instruction is Qwen3's native query-instruction format. No per-subchunk re-aggregation (external path).
 
 ## Sweep (floor on raw cosine → hit@2, FP rate)

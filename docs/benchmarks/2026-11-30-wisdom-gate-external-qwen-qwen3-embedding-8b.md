@@ -15,6 +15,8 @@ PROFILE='{"type":"external","model":"qwen/qwen3-embedding-8b"}'
   --freeze src-tauri/tests/fixtures/wisdom_gate_bench/external_qwen_qwen3-embedding-8b
 ```
 
+> Build-cache note: `/mnt/kv-work/build/cargo/curated-thoughts` is this lane machine's shared cache seat (heavy-build procedure, 2026-11-30). Per AGENTS.md (Disk storage), reruns must use the canonical absolute `CARGO_TARGET_DIR=<repo-root>/.cargo-shared-target`.
+
 ## Environment
 
 - **Embedder:** Qwen (Alibaba) via OpenRouter, model id `qwen/qwen3-embedding-8b`, **4096-d** (verified from the frozen vectors: 4096), pricing $0.00000001/tok (OpenRouter catalog).
@@ -105,6 +107,6 @@ PROFILE='{"type":"external","model":"qwen/qwen3-embedding-8b"}'
 ## Result
 
 **RESULT: PASS** — chosen floor, hit@2, FP vs the OD-2 bars (FP ≤ 0.05 AND hit@2 ≥ 0.44 for raw):
-- Chosen floor **0.69**, hit@2 **0.60**, FP **0.05** (n=100 relevant, 100 irrelevant).
+- Chosen floor **0.69**, hit@2 **0.60**, FP **0.05** (n=100 relevant, 100 irrelevant). FP sits exactly on the ≤ 0.05 bar — with n=100 one probe moves FP by 0.01, so margin is zero (same shape as the 4b raw row).
 - qwen3-embedding-4b reference bars: 0.44 raw / 0.57 instr1 (`wisdom_match.rs` qwen3-4b rows, 2026-10-07).
 - **WISDOM_GATE_FLOORS row landed:** `("external:qwen/qwen3-embedding-8b", 0.69)` with dated comment.

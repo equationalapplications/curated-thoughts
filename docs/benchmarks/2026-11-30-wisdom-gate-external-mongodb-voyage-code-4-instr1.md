@@ -15,6 +15,8 @@ PROFILE='{"type":"external","model":"mongodb/voyage-code-4"}'
   --freeze src-tauri/tests/fixtures/wisdom_gate_bench/external_mongodb_voyage-code-4_instr1
 ```
 
+> Build-cache note: `/mnt/kv-work/build/cargo/curated-thoughts` is this lane machine's shared cache seat (heavy-build procedure, 2026-11-30). Per AGENTS.md (Disk storage), reruns must use the canonical absolute `CARGO_TARGET_DIR=<repo-root>/.cargo-shared-target`.
+
 ## Environment
 
 - **Embedder:** Voyage AI (MongoDB distribution) via OpenRouter, model id `mongodb/voyage-code-4`, **1024-d** (verified from the frozen vectors: 1024), pricing $0.00000012/tok (OpenRouter catalog).
@@ -23,9 +25,7 @@ PROFILE='{"type":"external","model":"mongodb/voyage-code-4"}'
 - **Fixtures:** 100 facts, 200 probes (100 relevant / 100 irrelevant) — identical files to the 2026-10-07 qwen3-embedding-4b run:
   - `facts.jsonl` sha256 `63c0349c8d95902769b50d9635c933108f33cfbc451fba3ae24caac714533f51`
   - `probes.jsonl` sha256 `6124b38562c5c6340a769b242bfa781397ffde7549d5ea78074af2f226a00ac1`
-- **Scheme text paths (instr1):** the byte-exact `QUERY_INSTRUCTION_PREFIX` is prepended to BOTH sides — doc: `Instruct: Given a web search query, retrieve relevant passages that answer the query
-Query:{title}\n\n{body}`, query: `Instruct: Given a web search query, retrieve relevant passages that answer the query
-Query:{query}` (`src-tauri/src/embed_scheme.rs`).
+- **Scheme text paths (instr1):** the byte-exact `QUERY_INSTRUCTION_PREFIX` is prepended to BOTH sides — doc: `Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:{title}\n\n{body}`, query: `Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:{query}` (`src-tauri/src/embed_scheme.rs`).
 - **Model-path property:** this instruction is Qwen3's native query-instruction format; for voyage-code-4 it is a FOREIGN prompt (measured as such). No per-subchunk re-aggregation (external path).
 
 ## Sweep (floor on raw cosine → hit@2, FP rate)
@@ -109,4 +109,4 @@ Query:{query}` (`src-tauri/src/embed_scheme.rs`).
 **RESULT: STOP (OD-2 bar MISS)** — hit@2 0.44 < 0.57 instr1 bar (FP 0.05 is within bound):
 - Chosen floor **0.72**, hit@2 **0.44**, FP **0.05** (n=100 relevant, 100 irrelevant).
 - qwen3-embedding-4b reference bars: 0.44 raw / 0.57 instr1 (`wisdom_match.rs` qwen3-4b rows, 2026-10-07).
-- **NO row landed** (partial pass = stop per spec §6/Errata E6): the raw scheme passed at its bar but this scheme missed, and a raw-only pair would leave every instr1-stamped deposit unrecallable. Freeze dir committed as evidence; owner to rule (thread 1576792477128589464).
+- **NO row landed** (partial pass = stop per spec §6/Errata E6): the raw scheme passed at its bar but this scheme missed, and a raw-only pair would leave every instr1-stamped deposit unrecallable. Freeze dir committed as evidence. Owner ruled 2026-12-01 (msg `1577268136477204552`): voyage-code-4 stays uncalibrated — NO rows; freeze dir + bench records kept as evidence (Errata E9, RESOLVED).

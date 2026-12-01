@@ -100,7 +100,7 @@ pub const WISDOM_GATE_FLOORS: &[(&str, f32)] = &[
     // Key form: <raw gate key>:instr1 (see embed_scheme::floor_key_for).
     ("external:qwen/qwen3-embedding-4b:instr1", 0.64),
     // Calibrated 2026-11-30 (OpenRouter, Task 6 substitution pass, spec Errata E9):
-    // hit@2 0.60, FP 0.05 — docs/benchmarks/2026-11-30-wisdom-gate-external-qwen-qwen3-embedding-8b.md
+    // hit@2 0.60, FP 0.05 (exactly on the ≤0.05 bar — zero margin at n=100) — docs/benchmarks/2026-11-30-wisdom-gate-external-qwen-qwen3-embedding-8b.md
     ("external:qwen/qwen3-embedding-8b", 0.69),
     // instr1 scheme: hit@2 0.70, FP 0.04 — docs/benchmarks/2026-11-30-wisdom-gate-external-qwen-qwen3-embedding-8b-instr1.md
     ("external:qwen/qwen3-embedding-8b:instr1", 0.63),

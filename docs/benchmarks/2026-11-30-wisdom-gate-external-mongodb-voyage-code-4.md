@@ -15,6 +15,8 @@ PROFILE='{"type":"external","model":"mongodb/voyage-code-4"}'
   --freeze src-tauri/tests/fixtures/wisdom_gate_bench/external_mongodb_voyage-code-4
 ```
 
+> Build-cache note: `/mnt/kv-work/build/cargo/curated-thoughts` is this lane machine's shared cache seat (heavy-build procedure, 2026-11-30). Per AGENTS.md (Disk storage), reruns must use the canonical absolute `CARGO_TARGET_DIR=<repo-root>/.cargo-shared-target`.
+
 ## Environment
 
 - **Embedder:** Voyage AI (MongoDB distribution) via OpenRouter, model id `mongodb/voyage-code-4`, **1024-d** (verified from the frozen vectors: 1024), pricing $0.00000012/tok (OpenRouter catalog).
