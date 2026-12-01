@@ -8619,19 +8619,38 @@ mod tests {
         }
 
         /// Load every `hv_*` fixture under `dir`, in name order, and enforce
-        /// the spec §5.3 label rules. `README.md` (and any other non-`hv_*`
-        /// entry) is skipped. A violation panics and names the fixture, and
-        /// the label where one applies.
+        /// the spec §5.3 label rules. `README.md` is skipped; any other
+        /// non-`hv_*` entry panics (run 4 R12). A violation panics and names
+        /// the fixture, and the label where one applies.
         fn load_harvested(dir: &Path) -> Vec<HarvestedFixture> {
-            let mut fixture_dirs: Vec<PathBuf> = fs::read_dir(dir)
+            // Run 4 R12: only `hv_*` directories and the `README.md` file
+            // may sit here; anything else fails loud and names the entry.
+            let mut fixture_dirs: Vec<PathBuf> = Vec::new();
+            for entry in fs::read_dir(dir)
                 .unwrap_or_else(|e| panic!("harvested corpus {}: {e}", dir.display()))
-                .map(|e| e.unwrap().path())
-                .filter(|p| {
-                    p.is_dir()
-                        && p.file_name()
-                            .is_some_and(|n| n.to_string_lossy().starts_with("hv_"))
-                })
-                .collect();
+            {
+                let path = entry.unwrap().path();
+                let entry_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if path.is_dir() {
+                    assert!(
+                        entry_name.starts_with("hv_"),
+                        "harvested corpus {}: unexpected directory {entry_name:?}; \
+                         fixture directories are named hv_NNN",
+                        dir.display()
+                    );
+                    fixture_dirs.push(path);
+                } else {
+                    assert!(
+                        entry_name == "README.md",
+                        "harvested corpus {}: unexpected file {entry_name:?}; only README.md \
+                         and hv_NNN/ directories belong here (packs never enter the corpus)",
+                        dir.display()
+                    );
+                }
+            }
             fixture_dirs.sort();
             fixture_dirs.iter().map(|d| load_one_harvested(d)).collect()
         }
@@ -9371,6 +9390,31 @@ mod tests {
             let text = fs::read_to_string(&journal).unwrap();
             assert!(!text.contains("stale"), "the stale run must be truncated");
             assert_eq!(text.lines().count(), 4, "exactly one run: 4 labels");
+        }
+
+        /// Run 4 R12: only `hv_*` directories and the `README.md` file may
+        /// sit in the corpus; a mis-named directory or a stray file panics
+        /// and names the entry, instead of being silently skipped.
+        #[test]
+        fn leave_out_harvested_loader_rejects_unexpected_entries() {
+            let dir_case = tempfile::TempDir::new().unwrap();
+            write_harvested(dir_case.path(), "hv_001", HV_DOC, &hv_labels(), |_| {});
+            fs::write(dir_case.path().join("README.md"), "readme").unwrap();
+            fs::create_dir(dir_case.path().join("HV_001")).unwrap();
+            let msg = harvested_load_panic(dir_case.path()).expect("HV_001 must be refused");
+            assert!(msg.contains("HV_001"), "{msg:?}");
+
+            let file_case = tempfile::TempDir::new().unwrap();
+            write_harvested(file_case.path(), "hv_001", HV_DOC, &hv_labels(), |_| {});
+            fs::write(file_case.path().join("README.md"), "readme").unwrap();
+            fs::write(file_case.path().join("p_123.json"), "{}").unwrap();
+            let msg = harvested_load_panic(file_case.path()).expect("a stray file must be refused");
+            assert!(msg.contains("p_123.json"), "{msg:?}");
+
+            // README.md alone (the committed shape) still loads, empty.
+            let readme_only = tempfile::TempDir::new().unwrap();
+            fs::write(readme_only.path().join("README.md"), "readme").unwrap();
+            assert!(load_harvested(readme_only.path()).is_empty());
         }
 
         /// Run 4 R8: the journal is truncated BEFORE the completer is built,

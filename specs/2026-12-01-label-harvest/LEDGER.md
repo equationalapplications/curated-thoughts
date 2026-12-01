@@ -153,6 +153,7 @@ Done and pushed (each green on its targeted gate, tools-harvest 68/0 after R6): 
 
 Resumed: the lane-4 sibling gate completed; floor cleared. Remaining: R8, R12, R13, full battery, cleanup commit (spec fold + status flip + scaffolding delete).
 | R8 | (see git log: R8) | `leave_out_harvested_replay_failed_start_leaves_journal_empty` FAILS (stale line survives a failed completer build) | lib-harvest; clippy-lib; gate-identity | 11/0/1 ignored (+1); clippy-lib clean; identity OK (0 / 0, one appended hunk). `harvest_journal()` + truncate now precede `make_completer()?` inside the closure. | 61 s RED + 59 s + 48 s GREEN |
+| R12 | (see git log: R12) | `leave_out_harvested_loader_rejects_unexpected_entries` FAILS (`HV_001` dir silently skipped) | lib-harvest; clippy-lib; gate-identity | 12/0/1 ignored (+1); clippy-lib clean; identity OK. `load_harvested` panics on a non-`hv_*` directory ("unexpected directory \"HV_001\"") and on any file other than `README.md` (e.g. a stray `p_123.json` pack); README-only corpus still loads empty (#22 green). | 53 s RED + 49 s + 43 s GREEN |
 
 ## Stop note (run 2, 2026-12-01): disk floor — RESOLVED
 
