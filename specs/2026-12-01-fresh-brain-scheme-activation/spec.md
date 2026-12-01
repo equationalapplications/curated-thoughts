@@ -1,9 +1,20 @@
 # Spec — #414: activate the `instr1` read scheme on read-write brain open (Direction D)
 
 **Date:** 2026-12-01
-**Status:** Draft (r5)
+**Status:** Reviewed (r6) — Tier-4 gate CLOSED (delta APPROVE WITH NITS, 2026-12-01)
 
 **Revision history** (newest first)
+- r6 (2026-12-01): T4 DELTA VERDICT: APPROVE WITH NITS ($1.49/10t, receipt
+  `spec-fable-t4-delta.json`) — all r4 folds confirmed resolved line-by-line;
+  4 nits folded controller-side with pre-specified fixes: m1 8b §8 row split
+  (message `--two-stage` delivers via cell-1 v1 fallback 0.63, `:1827-1830`;
+  activity stays uncalibrated); m2 I1(c) entry point pinned
+  (`two_stage_pre_embed_check` + `QueryKind::Activity`, cell 2 +
+  `TwoStageEmbedPlan::None`, `temp_env`-scoped stub); m3 Err-row notice
+  qualified to "only if step 3 ran"; m4 §11 waiver wording updated. RR2/RR3
+  cites verified (doctor exports, `ct_write_cmds.rs`, `raw` asserts).
+  TIER-4 GATE CLOSED. Status flipped Draft → Reviewed (T4 = final
+  spec-approval gate). Next: plan authoring.
 - r5 (2026-12-01): Tier-4 Fable gate fold (REQUEST CHANGES, 0 BLOCKER / 2
   MAJOR / 6 MINOR, $2.91/31t; receipt `spec-fable-t4.json`, scratch copy
   `~/.hermes/cache/scratch/ct414-spec-review/`). The reviewer confirmed the
@@ -628,7 +639,8 @@ composite `external:qwen/qwen3-embedding-4b:activity:two-stage:restricted-cosine
 | `external:qwen/qwen3-embedding-4b` | activity gate (#282) | `raw closed 0` | `gate_uncalibrated` (§4 cell 2, `wisdom_match.rs:1824-1826`); no `:activity:instr1` floor; delivers nothing |
 | `external:qwen/qwen3-embedding-4b` | MCP `wiki_search` | silent | returns rows |
 | `external:qwen/qwen3-embedding-8b` | message v1 gate | `raw closed 0` | delivers, floor 0.63 (`wisdom_match.rs:106`) |
-| `external:qwen/qwen3-embedding-8b` | activity and two-stage | `gate_uncalibrated` (no rows) | `gate_uncalibrated` (no rows under either scheme) |
+| `external:qwen/qwen3-embedding-8b` | message `--two-stage` | `raw closed 0` (raw composite absent; v1 floor present) | delivers via the cell-1 v1 fallback at 0.63 (§4 cell 1, `wisdom_match.rs:1827-1830`; r6-m1) |
+| `external:qwen/qwen3-embedding-8b` | activity gate (#282) | `gate_uncalibrated` (no rows) | `gate_uncalibrated` (no rows under either scheme) |
 | `external:qwen/qwen3-embedding-8b` | MCP `wiki_search` | silent | returns rows |
 | `stub:constant8` (tests only) | message v1 gate | `raw closed 0` | delivers, floor 0.5 (`wisdom_match.rs:94`) |
 
@@ -745,7 +757,7 @@ second profile loader would duplicate the config resolution.
 | Outcome | Output from the helper | Other output |
 |---|---|---|
 | `Activated { .. }` | one stderr line | the fallback notice, if no `embed_profile` key |
-| `Err` | one warning line | the fallback notice, if no `embed_profile` key |
+| `Err` | one warning line | the fallback notice, ONLY if step 3 ran (r6-m3): errors from steps 1, 2a and 2b happen before the profile load, so no notice prints |
 | `SkippedSchemeUnreadable` | one warning line, once per process (r3-m3) | none (step 3 does not run) |
 | `SkippedProfileUncalibrated`, `SkippedUnstampedRows`, `SkippedProfileUnavailable`, `AlreadyActive`, `Refused` | none | the fallback notice, if no `embed_profile` key |
 | `SkippedReadOnly`, `SkippedPreV27`, `SkippedAlreadyInstr1` | none | none (step 3 does not run) |
@@ -811,8 +823,8 @@ operator does nothing.
 - **Rule 11** (the `.bak` is never rewritten): open-time activation never
   touches `brain.db.bak`.
 - **How changes are made, item 4** (benchmarks gate behavior changes): the
-  matcher SQL stays byte-identical. Only the stored read scheme changes. See
-  open question 2 for the waiver request.
+  matcher SQL stays byte-identical. Only the stored read scheme changes.
+  Waiver GRANTED (r4; see "Open questions" item 2 for the verbatim record).
 - **How changes are made, item 5** (never touch the live brain outside the
   app): open-time activation runs only inside CT's own hosts. Tests use
   scratch brains.
@@ -1017,11 +1029,16 @@ the real hook points.
   hook), write the fact, assert the gate closes, then open through
   `AppDb::open_with_config`. Assert the read scheme is `instr1` and the gate
   delivers. (c) Activity leg (r5-M1): on the flipped brain from (a), with
-  the stub unset and the external 4b profile (so the gate keys come from the
-  profile, not the stub), run an activity-kind match (`QueryKind::Activity`,
-  the `ct wisdom match --path` path). Assert the gate reports
-  `gate_uncalibrated` and delivers no entries. This pins that the flip does
-  not make the activity surface deliver without an `:activity:instr1` floor.
+  the external 4b profile (so the gate keys come from the profile, not the
+  stub), run an activity-kind probe. Entry point (r6-m2):
+  `two_stage_pre_embed_check` (`wisdom_match.rs:1802`) with
+  `QueryKind::Activity`, asserting projected cell 2 and
+  `TwoStageEmbedPlan::None` — the probe is guaranteed to abstain BEFORE any
+  query embed, so the test stays offline. Scope the stub with `temp_env` per
+  leg (do not flip the process global mid-test; see the fallout rules).
+  Assert the gate reports `gate_uncalibrated` and delivers no entries. This
+  pins that the flip does not make the activity surface deliver without an
+  `:activity:instr1` floor.
 - **I2 — the clear-branch vault switch fires again.** Build a brain with
   live `raw` rows and a calibrated profile. Open through H1; assert the read
   scheme stays `raw`. Run `clear_vault_tables`. Reopen through
