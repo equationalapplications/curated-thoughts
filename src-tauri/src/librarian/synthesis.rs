@@ -8676,6 +8676,11 @@ mod tests {
             );
             let body = String::from_utf8(doc_bytes)
                 .unwrap_or_else(|e| panic!("harvested fixture {name}: doc.md is not UTF-8: {e}"));
+            // Spec §8.2 #24: the privacy lint runs on every loaded fixture.
+            if let Err(msg) = lint_harvested(&name, &body, &String::from_utf8_lossy(&labels_bytes))
+            {
+                panic!("{msg}");
+            }
             let labels: HarvestedLabels = serde_json::from_slice(&labels_bytes)
                 .unwrap_or_else(|e| panic!("harvested fixture {name}: bad labels.json: {e}"));
             let norm_body = normalize(&body);
@@ -8731,6 +8736,41 @@ mod tests {
                 body,
                 labels: labels.labels,
             }
+        }
+
+        /// Spec §8.2 #24 privacy lint, a backstop only (spec §6.4): no
+        /// absolute home path and no email address in `doc.md` or
+        /// `labels.json`. The message names the fixture, the file and the
+        /// rule, never the matched text.
+        fn lint_harvested(name: &str, doc: &str, labels_json: &str) -> Result<(), String> {
+            // `regex` is an existing src-tauri dependency (no new dependency).
+            let email = regex::Regex::new(
+                r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}",
+            )
+            .expect("email pattern compiles");
+            for (file, text) in [("doc.md", doc), ("labels.json", labels_json)] {
+                // Fold JSON-escaped backslashes (`\\` in labels.json) so a
+                // Windows path is caught in either file.
+                let folded = text.to_lowercase().replace("\\\\", "\\");
+                let rule = if text.contains("/home/") {
+                    Some("absolute home path /home/")
+                } else if text.contains("/Users/") {
+                    Some("absolute home path /Users/")
+                } else if folded.contains("c:\\users\\") {
+                    Some("absolute home path C:\\Users\\")
+                } else if email.is_match(text) {
+                    Some("email address")
+                } else {
+                    None
+                };
+                if let Some(rule) = rule {
+                    return Err(format!(
+                        "harvested fixture {name}: {file} holds an {rule} \
+                         (privacy lint; scrub by hand before promotion)"
+                    ));
+                }
+            }
+            Ok(())
         }
 
         // ---- label-harvest test helpers (temp corpora only) ----
@@ -8807,6 +8847,58 @@ mod tests {
                 assert!(f.name.starts_with("hv_"), "{}: fixture name", f.name);
                 assert!(!f.labels.is_empty(), "{}: no labels", f.name);
             }
+        }
+
+        /// Spec §8.2 #24: home paths and an email address, each in `doc.md`
+        /// and in `labels.json`, are refused; a clean body passes; the
+        /// loader runs the lint on every fixture.
+        #[test]
+        fn leave_out_harvested_lint_rejects_home_paths_and_emails() {
+            let clean_labels = serde_json::to_string_pretty(&hv_labels()).unwrap();
+            assert_eq!(lint_harvested("hv_001", HV_DOC, &clean_labels), Ok(()));
+            let bad = [
+                ("home path /home/", "see /home/someone/notes.md for details"),
+                (
+                    "home path /Users/",
+                    "see /Users/someone/notes.md for details",
+                ),
+                (
+                    "home path C:\\Users\\",
+                    "see C:\\Users\\someone\\notes.md for details",
+                ),
+                ("email", "write to someone.else@example.org about it"),
+            ];
+            for (rule, text) in bad {
+                let doc = format!("{HV_DOC}\n{text}\n");
+                let err = lint_harvested("hv_007", &doc, &clean_labels)
+                    .expect_err(&format!("doc.md with {rule} must be refused"));
+                assert!(
+                    err.contains("hv_007") && err.contains("doc.md"),
+                    "{rule}: {err:?} must name the fixture and doc.md"
+                );
+                // In labels.json the text is JSON-encoded, as an author's
+                // file holds it (backslashes escaped).
+                let labels = serde_json::to_string_pretty(&serde_json::json!({ "labels": [
+                    { "id": "L1", "class": "leave_out", "key_phrases": [text] }
+                ]}))
+                .unwrap();
+                let err = lint_harvested("hv_007", HV_DOC, &labels)
+                    .expect_err(&format!("labels.json with {rule} must be refused"));
+                assert!(
+                    err.contains("hv_007") && err.contains("labels.json"),
+                    "{rule}: {err:?} must name the fixture and labels.json"
+                );
+                assert!(
+                    !err.contains("someone"),
+                    "{rule}: the message must not echo the matched text: {err:?}"
+                );
+            }
+            // The loader enforces the lint (so #22 covers the committed corpus).
+            let root = tempfile::TempDir::new().unwrap();
+            let doc = format!("{HV_DOC}\nmail someone.else@example.org\n");
+            write_harvested(root.path(), "hv_001", &doc, &hv_labels(), |_| {});
+            let msg = harvested_load_panic(root.path()).expect("the loader must run the lint");
+            assert!(msg.contains("hv_001") && msg.contains("email"), "{msg:?}");
         }
 
         /// Spec §8.2 #23: one temp corpus per case; each panic names the
