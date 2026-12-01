@@ -291,6 +291,36 @@ fn empty_areas_paths_map_refuses_as_unconfigured() {
     });
 }
 
+/// CR#14 (spec §6.1): a wisdom block dropped fail-closed at load surfaces
+/// the ACTUAL parse error, not a hardcoded list of known causes.
+#[test]
+fn dropped_wisdom_block_reports_actual_parse_error() {
+    with_seeded_brain(|| {
+        let brain_dir = std::env::var("CURATED_BRAIN_DIR").unwrap();
+        std::fs::write(
+            PathBuf::from(&brain_dir).join("config.json"),
+            serde_json::json!({
+                "vault_path": null,
+                "wisdom": { "areas_paths": { "ent-hub": 42 } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let out = run_ct(&["wisdom", "areas", "check", "--hub", "ent-hub"]);
+        assert_eq!(out.status.code(), Some(1), "stderr={}", stderr(&out));
+        let err = stderr(&out);
+        assert!(err.contains("not configured"), "stderr={err}");
+        assert!(
+            err.contains("wisdom.areas_paths[ent-hub] must be a string path"),
+            "must carry the real parse cause: {err}"
+        );
+        assert!(
+            !err.contains("duplicate areas-file directories, or a relative"),
+            "hardcoded cause list must be gone: {err}"
+        );
+    });
+}
+
 // ---- spec §9 ct_areas_check 7: unknown hub key ----
 
 /// Unknown `--hub` id: exit 1; the refusal lists ALL configured keys

@@ -2967,14 +2967,23 @@ pub fn wisdom_areas_check_cmd(hub: &str, json: bool) -> Result<i32> {
     }
 
     let Some(wisdom) = cfg.wisdom.as_ref() else {
-        // §6.1: a wisdom block DROPPED fail-closed at load (duplicate
-        // areas-file directories, or a relative areas path) must never
-        // masquerade as plain "unconfigured" — surface the drop alongside.
-        let dropped = if cfg.raw_wisdom.is_some() {
-            " (the on-disk `wisdom` block was dropped fail-closed at load: \
-             duplicate areas-file directories, or a relative areas path)"
-        } else {
-            ""
+        // §6.1: a wisdom block DROPPED fail-closed at load must never
+        // masquerade as plain "unconfigured" — surface the drop alongside,
+        // carrying the ACTUAL parse error (CR#14: re-parsed through the same
+        // typed path the engine uses; the set flow's degraded-block reason
+        // has the same shape). Re-parse unexpectedly SUCCEEDING keeps a
+        // plain fallback — never a panic.
+        let dropped = match cfg.raw_wisdom.as_ref() {
+            Some(raw) => {
+                let reason = match tauri_app_lib::config::WisdomConfig::from_value(raw) {
+                    Err(e) => format!("{e:#}"),
+                    Ok(_) => "wisdom block unusable".to_string(),
+                };
+                format!(
+                    " (the on-disk `wisdom` block was dropped fail-closed at load: {reason})"
+                )
+            }
+            None => String::new(),
         };
         return refused(
             json,
