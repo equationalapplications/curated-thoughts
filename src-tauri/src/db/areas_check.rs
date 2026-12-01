@@ -5,12 +5,12 @@
 //! The walk roots at `canonicalize_lenient(checkout_root)` (the same form
 //! `match_area` strips at match time, `hub_resolver.rs`), so a symlinked
 //! configured path agrees between finding (a) and matching. It honors
-//! `.gitignore` through the `ignore` crate and ALWAYS hard-skips, regardless
-//! of gitignore: the dot-FILE entries (any basename starting with `.` —
-//! repo plumbing; owner ruling 2026-12-01, amended at the T5 review so
-//! dot-DIRECTORIES stay walked and `.github/**`-style patterns stay live),
-//! the dirs in `HARD_SKIP_DIRS`, and the areas file itself. Each path
-//! matches RELATIVE to the root.
+//! `.gitignore` through the `ignore` crate and ALWAYS hard-skips `.git/`,
+//! `.cargo-shared-target/`, `node_modules/`, `target/`, and the areas file
+//! itself, regardless of gitignore — and NOTHING else: the walk must be the
+//! same file universe `match_area` routes over (T5 delta M1: dot-file
+//! pruning made patterns targeting dot-files report dead while the matcher
+//! still routed them). Each path matches RELATIVE to the root.
 //!
 //! Finding (a): files matching NO area pattern. Finding (b): patterns
 //! matching NOTHING on disk (a pattern matching only ignored/skipped files
@@ -28,11 +28,12 @@ use crate::config::canonicalize_lenient;
 use crate::config::hub_resolver::{checkout_root, load_areas_file};
 
 /// Directories ALWAYS excluded from the walk, whether or not gitignored
-/// (spec §5.1a). Matched as a path component at any depth. The two
-/// patterned-never dot-dirs (`.git`, `.cargo-shared-target`) are listed
-/// here explicitly because dot-DIRECTORIES otherwise stay walked (T5
-/// review M1: a `.github/**` pattern must stay live); dot-FILES are
-/// filtered separately as repo plumbing.
+/// (spec §5.1a). Matched as a path component at any depth (nested `.git/`
+/// in submodules stays excluded). No dot-FILE filtering: the walk must be
+/// the same file universe `match_area` routes over, or patterns targeting
+/// dot-files report dead while the matcher still routes them (T5 delta M1 —
+/// the delegated dot-file-invisibility ruling was REVERTED for exactly that
+/// disagreement; reviving it needs a spec amendment + matcher-side design).
 const HARD_SKIP_DIRS: [&str; 4] = [".git", ".cargo-shared-target", "node_modules", "target"];
 
 /// Default walk cap (§5.1a): past the cap the walk stops and the report
@@ -103,27 +104,18 @@ pub fn areas_check_walk_capped(
     let mut walked: Vec<std::path::PathBuf> = Vec::new();
     let mut truncated = false;
     for entry in WalkBuilder::new(&root_path)
-        .hidden(false) // git tracks dotfiles — visibility is the dot-entry
-                       // filter's job, not the ignore crate's
+        .hidden(false) // git tracks dotfiles; only the spec's skip list applies
         .require_git(false) // honor .gitignore even in a non-git scratch tree
+        // T5 delta m1: links are NOT followed (WalkBuilder default, made
+        // explicit) — the walk stays inside the checkout; a symlink's
+        // file_type is neither dir nor file, so symlinked files are not
+        // enumerated and symlinked dirs are not descended.
+        .follow_links(false)
         .filter_entry(|e| {
             if e.depth() == 0 {
                 return true;
             }
-            // Delegated owner default (lane 4 Q1, 2026-12-01, amended after
-            // the T5 review M1): DOT-FILES are repo plumbing — invisible at
-            // any depth (`.gitignore`, `.editorconfig`, ...). DOT-DIRECTORIES
-            // are NOT skipped: a `.github/**` pattern must stay live (the
-            // walk feeds the dead-pattern check — pruning patterned dot-dirs
-            // made live patterns report dead while `match_area` still routed
-            // them). The two patterned-never dot-dirs keep explicit hard
-            // skips in HARD_SKIP_DIRS. Recorded in the §5.1a errata.
             let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            if let Some(name) = e.file_name().to_str() {
-                if !is_dir && name.starts_with('.') {
-                    return false;
-                }
-            }
             if is_dir {
                 if let Some(name) = e.file_name().to_str() {
                     if HARD_SKIP_DIRS.contains(&name) {
@@ -276,11 +268,13 @@ mod tests {
             Some("ign/\n"),
         );
         let f = areas_check_walk(&path).unwrap();
-        // Dot-entries are invisible (delegated owner default Q1, 2026-12-01:
-        // any leading-`.` name is repo plumbing), so `.gitignore` does NOT
-        // appear; the gitignored `ign/` dir contributes nothing either. The
-        // `src/**` pattern covers the only real file.
-        assert!(f.uncovered_files.is_empty(), "{:?}", f.uncovered_files);
+        // Spec-literal (T5 delta M1 revert): dot-files are walked — the
+        // walk must be the same file universe `match_area` routes over — so
+        // `.gitignore` IS the entire uncovered list; the gitignored `ign/`
+        // dir contributes nothing. (A dot-file-invisibility ruling stays
+        // OPEN with the owner: it needs a spec amendment + matcher-side
+        // design, not a walk-side filter.)
+        assert_eq!(f.uncovered_files, [".gitignore"], "{:?}", f.uncovered_files);
     }
 
     /// Test 4: the hard-skipped `target/` is never uncovered, gitignore or
@@ -298,10 +292,10 @@ mod tests {
         assert!(f.uncovered_files.is_empty(), "{:?}", f.uncovered_files);
     }
 
-    /// Test 5: the areas file itself is never uncovered. With the T5-review
-    /// M1 filter the dot-named `.ct-areas.yaml` is pruned as a dot-FILE
-    /// before the explicit areas-file skip is reached, so the explicit skip
-    /// is exercised separately by `non_dot_areas_file_explicitly_skipped`.
+    /// Test 5: the areas file itself is never uncovered (dotfile, walked
+    /// because `hidden(false)` — only the explicit skip covers it).
+    /// `non_dot_areas_file_explicitly_skipped` below pins the same skip for
+    /// a NON-dot file name.
     #[test]
     fn areas_file_itself_not_uncovered() {
         let dir = tempfile::tempdir().unwrap();
@@ -335,10 +329,9 @@ mod tests {
         );
     }
 
-    /// T5 review M1 fold: a pattern targeting a DOT-DIRECTORY is LIVE —
-    /// dot-DIRS stay walked (only dot-FILES are plumbing), so the walk and
-    /// `match_area` agree: the file under `.github/` is covered and the
-    /// `.github/**` pattern is NOT reported dead.
+    /// A pattern targeting a DOT-DIRECTORY is live (spec-literal walk —
+    /// nothing dot-related is skipped; this also pins the T5-delta-M1
+    /// revert: walk and `match_area` agree for dot paths).
     #[test]
     fn dot_dir_pattern_live_not_dead() {
         let dir = tempfile::tempdir().unwrap();

@@ -291,6 +291,25 @@ fn pattern_before_area_refuses() {
     });
 }
 
+/// T5 delta m4 fold: the ENGINE-level empty-list refusal is reachable
+/// end-to-end through the CLI's `--stdin` form (not just the parse unit
+/// pin) — `--stdin` bytes with an empty pattern list refuse with the
+/// engine's wording, nothing written.
+#[test]
+fn stdin_empty_pattern_list_refuses() {
+    with_seeded_brain(|| {
+        let (_guard, areas_path) = fixture_config_with_hub();
+        let out = run_ct_stdin(
+            &["wisdom", "areas", "set", "--hub", "ent-hub", "--stdin", "--yes"],
+            "areas:\n  docs: []\n",
+        );
+        assert_ne!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        let err = stderr(&out);
+        assert!(err.contains("has no patterns"), "stderr={err}");
+        assert!(!areas_path.exists(), "nothing written");
+    });
+}
+
 // ---- spec §9 ct_areas_set 2: unknown hub ----
 
 /// Unknown `--hub` id: nonzero exit, stderr lists ALL configured keys.
