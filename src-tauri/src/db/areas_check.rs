@@ -287,7 +287,7 @@ pub struct UnknownStoredArea {
 /// `unknown_stored_areas`). `uncovered_files`/`dead_patterns` keep the
 /// task-5 walk shapes; `truncated` is the §5.1a cap marker (T6 review M1:
 /// a truncated walk is NEVER clean — §5.4 forbids a false clean — and the
-/// §5.3 example gained the key to match; ruling recorded in LEDGER.md,
+/// §5.3 example gained the key to match; ruling recorded in spec §13 erratum 3,
 /// owner-confirmable).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AreasCheckReport {
@@ -698,7 +698,7 @@ mod tests {
     /// Consequences (both asserted): a symlink is never reported uncovered,
     /// and a pattern matching ONLY a symlink is reported dead even though
     /// `match_area` would route that path — a KNOWN walk/matcher exclusion
-    /// (open question logged in LEDGER.md alongside the dot-file one).
+    /// (ruling recorded in spec §13 erratum 2, alongside the dot-file one).
     #[cfg(unix)]
     #[test]
     fn symlinked_files_not_enumerated() {
