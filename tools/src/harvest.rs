@@ -1274,6 +1274,42 @@ fn write_pack_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
+/// Publish every pack in order (run 5 R18). When pack k fails, the packs
+/// THIS run published (1..k-1) are removed best-effort and named in the
+/// error, so a rerun starts clean. Nothing that existed before the run is
+/// touched: a pre-existing final pack makes `write_pack_file` refuse.
+fn write_all_packs(jobs: &[(String, PathBuf, Vec<u8>)]) -> std::result::Result<(), String> {
+    let mut written: Vec<(&str, &Path)> = Vec::new();
+    for (name, path, bytes) in jobs {
+        let Err(e) = write_pack_file(path, bytes) else {
+            written.push((name, path));
+            continue;
+        };
+        let cause = if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!("pack file {name} appeared in --out during the run; it was not overwritten")
+        } else {
+            format!("writing pack {name} failed: {e}")
+        };
+        let (mut removed, mut kept) = (Vec::new(), Vec::new());
+        for (n, p) in written {
+            match std::fs::remove_file(p) {
+                Ok(()) => removed.push(n),
+                Err(_) => kept.push(n),
+            }
+        }
+        let mut msg = format!(
+            "harvest: {cause}; removed the {} pack(s) this run wrote: [{}]",
+            removed.len(),
+            removed.join(", ")
+        );
+        if !kept.is_empty() {
+            msg.push_str(&format!("; could not remove: [{}]", kept.join(", ")));
+        }
+        return Err(msg);
+    }
+    Ok(())
+}
+
 /// Run `ct proposals harvest` (spec §4, §7). Returns the exit code; refusals
 /// and scope exits print to stderr. Order: path guard (`--out` only), open
 /// the snapshot, schema gate, scope, build every pack, pre-check every
@@ -1358,26 +1394,25 @@ pub fn run(
     if !dir.exists() {
         create_out_dir(&dir).with_context(|| format!("create --out {}", dir.display()))?;
     }
+    // Run 5 R18: publish everything first, print only after success, so a
+    // failed run leaves no stdout lines for packs it then removed.
+    let mut jobs = Vec::with_capacity(packs.len());
+    let mut lines = Vec::with_capacity(packs.len());
     for (pack, (name, path)) in packs.iter().zip(&targets) {
-        let bytes = serde_json::to_vec_pretty(pack)?;
-        match write_pack_file(path, &bytes) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                eprintln!(
-                    "harvest: pack file {name} appeared in --out during the run; it was not \
-                     overwritten"
-                );
-                return Ok(1);
-            }
-            Err(e) => return Err(e).with_context(|| format!("write pack {name}")),
-        }
-        writeln!(
-            out,
+        jobs.push((name.clone(), path.clone(), serde_json::to_vec_pretty(pack)?));
+        lines.push(format!(
             "{}\t{}\t{}",
             pack.proposal_id,
             name,
             yn(pack.promotable)
-        )?;
+        ));
+    }
+    if let Err(msg) = write_all_packs(&jobs) {
+        eprintln!("{msg}");
+        return Ok(1);
+    }
+    for line in lines {
+        writeln!(out, "{line}")?;
     }
     Ok(0)
 }
@@ -4264,5 +4299,53 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(names, ["p_race.json"]);
+    }
+
+    // ---- Run 5 R18: a failed run removes the packs it wrote ----
+
+    /// R18: when publishing pack k fails, the packs this run wrote (1..k-1)
+    /// are removed best-effort and named in the error, so a rerun starts
+    /// clean; pre-existing entries are never touched. The failure is forced
+    /// by a pre-existing directory at pack 3's temp path.
+    #[test]
+    fn failed_publish_removes_this_runs_packs() {
+        let (_root_guard, root) = clean_root();
+        let blocker = root.join(".p_c.json.partial");
+        std::fs::create_dir(&blocker).unwrap();
+        let jobs: Vec<(String, PathBuf, Vec<u8>)> = ["p_a", "p_b", "p_c"]
+            .iter()
+            .map(|id| {
+                (
+                    format!("{id}.json"),
+                    root.join(format!("{id}.json")),
+                    b"{}".to_vec(),
+                )
+            })
+            .collect();
+        let msg = write_all_packs(&jobs).expect_err("pack 3 must fail");
+        assert!(msg.contains("p_c.json"), "{msg}");
+        assert!(
+            msg.contains("p_a.json") && msg.contains("p_b.json"),
+            "the error names the removed packs: {msg}"
+        );
+        assert!(!root.join("p_a.json").exists());
+        assert!(!root.join("p_b.json").exists());
+        assert!(blocker.is_dir(), "a pre-existing entry is never touched");
+
+        // Through `run`: exit 1, no stdout line, nothing left but the blocker.
+        let (_d, db, mut conn) = brain();
+        for (i, id) in ["p_a", "p_b", "p_c"].iter().enumerate() {
+            seed_rejected(&mut conn, id, Some(DESKTOP_REVIEWER));
+            pin_resolved(&conn, id, i as i64 + 1);
+        }
+        drop(conn);
+        let (code, stdout) = run_mode(&db, Mode::Out(root.clone()), Filter::default());
+        assert_eq!(code, 1);
+        assert!(stdout.is_empty(), "{stdout}");
+        let names: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, [".p_c.json.partial"]);
     }
 }
