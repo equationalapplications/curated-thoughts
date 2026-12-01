@@ -1,9 +1,18 @@
 # Spec — #414: activate the `instr1` read scheme on read-write brain open (Direction D)
 
 **Date:** 2026-12-01
-**Status:** Draft (r4)
+**Status:** Draft (r5)
 
 **Revision history** (newest first)
+- r5 (2026-12-01): Tier-4 Fable gate fold (REQUEST CHANGES, 0 BLOCKER / 2
+  MAJOR / 6 MINOR, $2.91/31t; receipt `spec-fable-t4.json`, scratch copy
+  `~/.hermes/cache/scratch/ct414-spec-review/`). The reviewer confirmed the
+  mechanism; the fold is spec text and test plan only. M1 (the activity gate
+  still abstains after the flip — §8, Problem, Out of scope, I1, acceptance),
+  M2 (test fallout is deterministic, not only parallel — Files touched), and
+  m1-m6 folded, tagged `(r5-…)`. RR1 (#265 mechanism-4 text verified, §3.1),
+  RR2 (`lib.rs:4707` app-startup open added to H1) and RR3 (I9 accepts both
+  failure paths) answered in place.
 - r4 (2026-12-01): benchmark waiver GRANTED by the owner (in-thread msg
   `1577429400364777525`), rationale recorded verbatim in §"Open questions"
   item 2; the ruling's precondition assumption verified against the §1 probe
@@ -77,7 +86,13 @@ found zero candidates. The same query scores 0.84 after a manual flip.
 
 Affected surfaces (investigation §Affected surfaces, verified):
 
-- `ct wisdom match` — the gate. This is CTI live delivery (issues #265/#282).
+- `ct wisdom match`, the **message** gate (the #265 v1 surface). This is CTI
+  live message delivery (r5-M1).
+- The **activity** gate (`ct wisdom match --path|--command|--pattern`, CTI
+  activity delivery, issue #282) is silent too. This spec does NOT make it
+  deliver. After the flip it moves from `raw closed 0` to
+  `gate_uncalibrated`, because `WISDOM_GATE_FLOORS` has no
+  `:activity:instr1` rows (`wisdom_match.rs:88-137`; §8) (r5-M1).
 - MCP `wiki_search` / `wiki_context` — the sidecar recall surface for agents
   (`tool_dispatch.rs:224-226`, `:258-270` → `wiki_graph.rs:417-431`).
 - Not affected: the `ct recall` wiki leg (text match, no scheme), chunk
@@ -86,7 +101,8 @@ Affected surfaces (investigation §Affected surfaces, verified):
 Affected brain classes:
 
 - **Fresh brains on a calibrated external profile** (4b since V27; 8b since
-  #417). Both semantic surfaces are silent until a manual activation.
+  #417). The message gate and MCP `wiki_search` are silent until a manual
+  activation (r5-M1).
 - **Brains emptied by the clear-branch vault switch.** The switch deletes all
   entries and keeps the `raw` read scheme (`db/queries.rs:212-232`; the
   meta-keep test at `db/queries.rs:1019-1035`). The next librarian write
@@ -176,10 +192,22 @@ must return before the next step starts.
 
 1. If `conn.is_readonly(DatabaseName::Main)?` is true, return
    `SkippedReadOnly`.
-2. Resolve `reader_scheme(conn)` (`embed_scheme.rs:165-167`).
-   `Ok(None)` returns `SkippedPreV27`. `Err(_)` returns
-   `SkippedSchemeUnreadable`. `Ok(Some(Scheme::Instr1))` returns
-   `SkippedAlreadyInstr1`. `Ok(Some(Scheme::Raw))` continues.
+2. Resolve the read scheme in three sub-steps, so that a bad stored value
+   and an I/O failure stay distinct (r5-m2). `resolve_reader_scheme`
+   (`embed_scheme.rs:179-198`) can return `Err` for both, so the function
+   must not call it as one unit and map every `Err` the same way.
+   - 2a. Read the columns of `llm_wiki_entries`
+     (`ddl_compat::existing_columns`). An error propagates as `Err`. No
+     `embed_scheme` column returns `SkippedPreV27`.
+   - 2b. Read the stored `wisdom_active_scheme` value as `Option<String>`,
+     with the same query as `read_scheme` (`embed_scheme.rs:119-125`). An
+     error propagates as `Err`. A missing key means `raw`.
+   - 2c. Parse the value with `Scheme::parse`. A parse failure returns
+     `SkippedSchemeUnreadable`. `Scheme::Instr1` returns
+     `SkippedAlreadyInstr1`. `Scheme::Raw` continues.
+
+   Only 2c produces `SkippedSchemeUnreadable`. Errors from 2a and 2b follow
+   the error rule of §10: logged once at that open, the open continues.
 3. Call `load_profile()`. An error returns `SkippedProfileUnavailable`.
 4. Compute `gate_model_key_for_scheme(&profile, stub, Scheme::Instr1)`. If
    `gate_floor(&key)` is `None`, return `SkippedProfileUncalibrated { gate_key:
@@ -260,7 +288,9 @@ points:
   new function holds today's body unchanged. `open_with_config` calls it, then
   calls the helper before it returns. This keeps the order that the test
   `open_with_config_runs_migrate_then_ensure_then_okf_migration_in_order`
-  pins. H1 covers app startup, the vault-switch reopen on both branches
+  pins. H1 covers app startup (`lib.rs:4707`, the desktop startup open that
+  runs after the `reconcile_interrupted_install` fail-closed gate; activation
+  is intended there, r5-RR2), the vault-switch reopen on both branches
   (`switch_reopen_paths`, `lib.rs:2157-2159`, called at `lib.rs:2389`), the
   failed-switch recovery reopen (`lib.rs:2070-2076`), `ct ingest`
   (`tools/src/cmds.rs:99`), `ct librarian run` (`tools/src/cmds.rs:1245`),
@@ -276,7 +306,13 @@ points:
   `mcp_server::migrate_brain_for_mcp` (`mcp_server.rs:350-352`, called at
   `:377`; it takes `p.config_path` as a new argument) and `wisdom_ctx`
   (`tools/src/bin/ct.rs:636`). `wisdom_ctx` mirrors the sidecar open sequence
-  (`ct.rs:620-622`), so both must run the same steps.
+  (`ct.rs:620-622`), so both must run the same steps. Both callers already
+  hold the profile: `async_run` loads it at `mcp_server.rs:357`, and
+  `wisdom_ctx` loads it at `ct.rs:645` (r5-m6). The implementer MAY pass the
+  loaded profile to `activate_scheme_on_open_with` instead of reloading the
+  config: the loader closure then returns a clone of the loaded profile.
+  The behavior is identical either way. In `wisdom_ctx` this needs the
+  profile load moved above the migrate call at `ct.rs:636`.
 - **H3 — `ct watch` startup.** After the probe migration succeeds
   (`tools/src/cmds.rs:1960-1962`), call the helper on the probe connection
   with `brain.config_path` (`tools/src/paths.rs:21-23`). `ct watch` is the
@@ -403,6 +439,16 @@ window has no host that could flip, and the live unstamped rows block
 re-activation everywhere else. Fidelity and the degraded window are exactly
 as #265 states them.
 
+**Verified (r5-RR1).** The controller verified the #265 mechanism-4 text at
+`docs/superpowers/specs/2026-10-07-issue265-wisdom-instruction-prefix-design.md:127-149`
+against the tree. It says that rollback means "flip meta back to `raw`" and
+that it "costs a FULL re-embed back to raw". Its WRITE side says: "flip READ
+meta to `raw`, flip WRITE to `raw`, then sweep raw". It records the
+compile-time `WRITE_SCHEME` mechanism gap. The amended order above (a
+rollback build without hooks, then the sweep, then the READ meta flip)
+satisfies the WRITE-side rule: no re-embed runs under a stale `instr1` WRITE
+scheme. It also closes the D re-flip window. This note stands verified.
+
 Hand SQL that only rewrites `embed_scheme` to `raw` is forbidden. It would
 label an `instr1` vector as `raw`.
 
@@ -474,6 +520,17 @@ report as deliverable.
 The manual `ct wisdom scheme activate instr1` keeps its current behavior. It
 has no profile check. Constraint 3 binds the automatic path only. See "Out of
 scope".
+
+**What the precondition does not check (r5-m1).** The flip precondition
+verifies the scheme stamp only. Rows carry no model stamp: no `embed_model`
+column exists in the schema. So the check cannot prove that the stored
+`instr1` vectors came from the profile that is configured now. This spec
+relies on the existing invariant that a profile switch re-embeds the brain.
+The gate has a backstop for a broken invariant: it skips any row whose blob
+length does not match the query dimension (`wisdom_match.rs:1248`). This
+limit does not weaken the benchmark waiver (open question 2). The waiver
+concerns the scheme state, and the stamp check proves that state. The T4
+review agrees.
 
 #### 5.1 Version skew (r2-m3)
 
@@ -558,18 +615,43 @@ still shows the old state.
 
 ### 8. Floor coverage after the flip (investigation Q5)
 
+Per-surface result for the profiles that flip (r5-M1). `WISDOM_GATE_FLOORS`
+(`wisdom_match.rs:88-137`) has no `:activity:instr1` rows and no
+`:instr1:two-stage:*` composites. The only activity row is the `raw`
+composite `external:qwen/qwen3-embedding-4b:activity:two-stage:restricted-cosine`
+= 0.72 (`:133-136`).
+
+| Profile | Surface | Before the flip (`raw`, `instr1` rows) | After the flip |
+|---|---|---|---|
+| `external:qwen/qwen3-embedding-4b` | message v1 gate | `raw closed 0` | delivers, floor 0.64 (`wisdom_match.rs:101`) |
+| `external:qwen/qwen3-embedding-4b` | message `--two-stage` | `raw closed 0` | §4 cell 1, v1 fallback at 0.64 (`wisdom_match.rs:1827-1830`); no `:instr1:two-stage:*` row, so the 0.65 chunk-hop composite does not apply |
+| `external:qwen/qwen3-embedding-4b` | activity gate (#282) | `raw closed 0` | `gate_uncalibrated` (§4 cell 2, `wisdom_match.rs:1824-1826`); no `:activity:instr1` floor; delivers nothing |
+| `external:qwen/qwen3-embedding-4b` | MCP `wiki_search` | silent | returns rows |
+| `external:qwen/qwen3-embedding-8b` | message v1 gate | `raw closed 0` | delivers, floor 0.63 (`wisdom_match.rs:106`) |
+| `external:qwen/qwen3-embedding-8b` | activity and two-stage | `gate_uncalibrated` (no rows) | `gate_uncalibrated` (no rows under either scheme) |
+| `external:qwen/qwen3-embedding-8b` | MCP `wiki_search` | silent | returns rows |
+| `stub:constant8` (tests only) | message v1 gate | `raw closed 0` | delivers, floor 0.5 (`wisdom_match.rs:94`) |
+
+Profiles that do not flip:
+
 | Profile | `instr1` gate key floor | Open-time activation | Gate after | MCP `wiki_search` after |
 |---|---|---|---|---|
-| `external:qwen/qwen3-embedding-4b` | 0.64 (`wisdom_match.rs:101`) | flips | delivers | returns rows |
-| `external:qwen/qwen3-embedding-8b` | 0.63 (`wisdom_match.rs:106`) | flips | delivers | returns rows |
 | `local:nomic-embed-code` (literal default) | none | skips | `gate_uncalibrated` (no change) | silent (no change) |
 | Any `cloud:*` profile | none | skips | `gate_uncalibrated` (no change) | silent if rows are `instr1` (no change) |
 | Any other external model | none | skips | `gate_uncalibrated` (no change) | silent if rows are `instr1` (no change) |
-| `stub:constant8` (tests only) | 0.5 (`wisdom_match.rs:94`) | flips | delivers | returns rows |
 
-Only the two external Qwen3 profiles become deliverable. The fix does not
-move any brain from "empty" to "abstains", because it flips only where the
-`instr1` key has a floor.
+Only the two external Qwen3 profiles become deliverable, and only on the
+**message** gate surface and MCP `wiki_search` (r5-M1). On the message gate
+the fix moves no brain from "empty" to "abstains", because it flips only
+where the message `instr1` key has a floor.
+
+On the **activity** surface the flip does move a 4b brain from "silent" to
+"abstains" (`gate_uncalibrated`). This is fail-safe under E9: an
+uncalibrated key is reported as uncalibrated, never as deliverable. It is
+not a regression: the activity gate delivered nothing before the flip,
+because its filter found zero `raw` rows. The CTI activity path therefore
+stays non-delivering until `:activity:instr1` floor rows exist (see "Out of
+scope").
 
 The literal default install does not change. Its MCP `wiki_search` stays
 silent until one of two events. The operator runs the manual activation
@@ -596,6 +678,13 @@ state arises today on a brain flipped by hand. The existing remedy applies:
 
 **Re-fire.** Open-time activation is not one-shot. Every hooked open
 evaluates the brain again. Steps 1-5 make the re-evaluation cheap (§9.1).
+
+Re-fire happens only at a hooked open (r5-m5). A long-lived host (the app,
+the sidecar, `ct watch`) evaluates nothing again while it runs. If the
+operator changes the profile to a calibrated one, or a `ct wisdom scheme
+sweep` empties the unstamped rows, the brain stays `raw` until the next
+hooked open. To trigger it, restart the host or run any hooked `ct` command,
+for example `ct wisdom pending`.
 
 **`.bak` restore.** The restore branch installs the whole `brain.db.bak` as
 `brain.db` (`lib.rs:2298-2361`) and reopens through H1 (`lib.rs:2389`). A
@@ -637,7 +726,9 @@ frames, and CLI hosts print to the terminal. On `Err`, the helper writes
 one warning line in the same way, and the open continues. The helper writes
 nothing for any other outcome — except `SkippedSchemeUnreadable`, which
 writes one warning line, once per process (r3-m3): an unknown stored scheme
-value is a corrupt or skewed brain, not a steady state, and staying silent
+value (a `Scheme::parse` failure only, step 2c; I/O and `PRAGMA` errors are
+`Err`, not this outcome — r5-m2) is a corrupt or skewed brain, not a steady
+state, and staying silent
 about it would repeat the defect class this spec removes. An automatic state
 change must leave a trace. Skips are the steady state and must not print on
 every open.
@@ -694,10 +785,17 @@ facts:
    `raw`. Hand SQL that only rewrites stamps is forbidden (r2-m4).
 5. If facts go missing after an upgrade, run `ct wisdom scheme status`, then
    `ct wisdom scheme sweep` (§5.1, r2-m3).
+6. Activation is evaluated only when a host opens the brain. After a profile
+   change or a completed sweep, restart the host or run any `ct wisdom`
+   write command (deposit, supersession) or `ct wisdom pending` (§9, r5-m5).
+7. The flip makes the message gate deliver. The activity gate (`--path`,
+   `--command`, `--pattern`) still abstains with `gate_uncalibrated` until
+   `:activity:instr1` floors exist (§8, r5-M1).
 
 The E7 sentence "recall still returns nothing … until … activated" stays true
-for uncalibrated profiles, for brains with unstamped rows, and for any brain
-that no fixed build has opened read-write yet. A pre-fix populated brain on a
+for uncalibrated profiles, for brains with unstamped rows, for any brain
+that no fixed build has opened read-write yet, and for the activity gate on
+every profile until `:activity:instr1` floors exist (r5-M1). A pre-fix populated brain on a
 calibrated profile is fixed at its first hooked open after the upgrade. The
 operator does nothing.
 
@@ -705,7 +803,8 @@ operator does nothing.
 
 - **Rule 10** (every live fact is recallable) and **rule 3** (an ingested
   fact is live): the flip makes ingested `instr1` facts visible to the
-  semantic readers.
+  message gate and MCP `wiki_search`. The activity gate stays abstaining
+  until its `instr1` floors exist (r5-M1).
 - **Rule 7** (recall says "I don't know"; no answer without a calibrated
   cutoff): constraint 3 flips only where the `instr1` key has a calibrated
   floor. The gate SQL and the floors do not change.
@@ -730,38 +829,67 @@ operator does nothing.
 | `src-tauri/src/mcp_server.rs` | `migrate_brain_for_mcp` takes the config path and calls `migrate_and_activate_brain_db`. | H2, sidecar startup. |
 | `tools/src/bin/ct.rs` | `wisdom_ctx` calls `migrate_and_activate_brain_db`. | H2, parity with the sidecar open sequence. |
 | `tools/src/cmds.rs` | `ct watch` startup calls `activate_scheme_on_open` after the probe migration. | H3. |
-| `src-tauri/tests/scheme_open_activation.rs` (new) | Integration tests I1-I4, I6, I8, I9. | Brain-file and config-file level coverage of H1 and H2. |
-| `src-tauri/src/lib.rs` (tests module) | Tests I2, I3 and I10 through the `switch_reopen_paths` seam and the stub swap. | The clear and restore branches reopen through this seam. |
-| `tools/tests/ct_wisdom_scheme.rs` | Test I5 (the doctor leg may live in `src-tauri/tests/cli_doctor.rs`). | The CLI read-only and admin paths must leave a flip-eligible brain at `raw`. |
+| `src-tauri/tests/scheme_open_activation.rs` (new) | Integration tests I1, I4, I6, I7, I8, I9 (r5-m3). | Brain-file and config-file level coverage of H1 and H2. |
+| `src-tauri/src/lib.rs` (tests module) | Tests I2, I3 and I10 ONLY here (r5-m3). | `switch_reopen_paths` is `pub(crate)` (`lib.rs:2157`), so I2 and I3 do not compile from `src-tauri/tests/`. I10 drives the stub swap. |
+| `tools/tests/ct_wisdom_scheme.rs` | Test I5. The doctor leg calls `tauri_app_lib::doctor::run_doctor` (`src-tauri/src/lib.rs:7` `pub mod doctor`; `doctor/mod.rs:17` `pub fn run_doctor`), which the tools tests can reach (r5-m3). | The CLI read-only and admin paths must leave a flip-eligible brain at `raw`. |
+| `tools/tests/ct_wisdom_match.rs` and the other audited `tools/tests/**` files | Fixture fixes from the M2 audit below (r5-M2). | Their fixtures open empty brains through hooked hosts with the stub set. |
 | `docs/config-reference.md` | Rewrite the section at `:120-130` (§10). | Operator contract after the fix. |
 
 Files that must NOT change: `db/queries.rs` (`clear_vault_tables` and its
 meta-keep test), the V27 body in `connection.rs`, `WISDOM_GATE_FLOORS`, the
 doctor, every reader SQL statement, and `CHANGELOG.md`.
 
-**Known test-fallout risk (r2-m6).** H1 reads the process-global
-`CURATED_EMBED_STUB` in every `open_with_config` call. Test modules across at
-least `lib.rs`, `db/wisdom.rs:1022`, `db/schema_guard.rs:411`,
-`db/connection.rs:5914` and `:8324` open through `open_with_config` (r3-n1:
-the implementer produces the full caller audit list from
-`grep -rn 'open_with_config(' src-tauri tools/src` at plan time; do not rely
-on this spec's count). `temp_env::with_vars` serializes only other `temp_env`
-users. So a
-test that runs while another test has set the stub can see its empty brain
-flip to `instr1`. A serial run does not expose this; a parallel run can make
-it flaky. The rules are:
+**Known test fallout (r2-m6, rewritten r5-M2).** There are two failure
+modes.
 
-1. Tests of open-time activation itself call `activate_scheme_on_open_with`
-   with an explicit loader and stub. They never depend on the environment.
-2. An existing test that opens through `open_with_config` and depends on the
-   `raw` read scheme must switch to `open_with_config_without_activation`, or
-   seed its scheme explicitly after the open. The implementer must audit every
-   `open_with_config` test caller for this dependency. A clean serial run
-   alone is not sufficient evidence.
-3. A fix must not weaken or bypass open-time activation in production code.
+**Primary: deterministic.** `stub:constant8:instr1` has a production floor
+(`wisdom_match.rs:94`). So any test that sets `CURATED_EMBED_STUB=constant8`
+and opens an empty brain through a hooked host sees the flip at fixture
+time. "Hooked host" means an in-process call (`AppDb::open_with_config`,
+`migrate_and_activate_brain_db`) or a spawned `ct` child process that reaches
+H1, H2 or H3. After the flip, seeded `raw` rows are invisible, and asserts
+that expect `raw` fail on every run, serial runs included. Confirmed case:
+`tools/tests/ct_wisdom_match.rs:452-459` sets the stub and opens a fresh
+brain through `AppDb::open_with_config`. Its asserts at `:67-68` and `:87-88`
+expect the gate line's scheme field to be `"raw"`. The shared fixtures in
+`tools/tests/common/mod.rs:27` and `:68` use the same opener. Spawned `ct`
+children with the stub set (for example `ct_status.rs:111`,
+`ct_watch_e2e.rs`, `ct_write_cmds.rs`) reach the hooks with no
+`open_with_config(` text in the test file.
 
-The implementer must run the full `src-tauri` and `tools` suites serially
-(AGENTS.md cargo rules) after the audit.
+**Secondary: parallel leakage.** H1 reads the process-global
+`CURATED_EMBED_STUB` in every `open_with_config` call.
+`temp_env::with_vars` serializes only other `temp_env` users. So a test that
+does not set the stub can still see its empty brain flip while another test
+has the stub set.
+
+The audit must cover (r3-n1, extended r5-M2):
+
+1. `grep -rn 'open_with_config(' src-tauri tools` — the `src-tauri` crate,
+   `tools/src`, and `tools/tests/**` including `tools/tests/common/`.
+2. Every test that spawns a hooked `ct` command (`ingest`, `watch`,
+   `librarian run`, `proposals review`, `wisdom deposit`, `wisdom pending`,
+   and the other `wisdom_ctx` commands) with the stub set.
+3. Named files: `tools/tests/ct_wisdom_match.rs` (confirmed);
+   `tools/tests/cli_wisdom_two_stage.rs`, `tools/tests/ct_status.rs`,
+   `tools/tests/activity_helper_parity.rs`, `tools/tests/ct_watch_e2e.rs`
+   (probable). The implementer produces the full list at plan time and does
+   not rely on this spec's list.
+
+Expected resolution per test class:
+
+- A test that checks `raw`-scheme behavior seeds the scheme (or stamps its
+  fixture rows) explicitly AFTER the open, or opens its fixture with
+  `open_with_config_without_activation`.
+- A test that only needs a working brain asserts the `instr1` outcome that
+  production now gives.
+- A test of open-time activation itself calls `activate_scheme_on_open_with`
+  with an explicit loader and stub. It never depends on the environment.
+
+Forbidden reflex: weakening or bypassing open-time activation in production
+code to make a test pass. A clean serial run is not sufficient evidence that
+the audit is complete. The implementer runs the full `src-tauri` and `tools`
+suites serially (AGENTS.md cargo rules) after the audit.
 
 ## Rejected alternatives
 
@@ -888,7 +1016,12 @@ the real hook points.
   fact. (b) Pre-fix populated variant: build the brain with `open_app_db` (no
   hook), write the fact, assert the gate closes, then open through
   `AppDb::open_with_config`. Assert the read scheme is `instr1` and the gate
-  delivers.
+  delivers. (c) Activity leg (r5-M1): on the flipped brain from (a), with
+  the stub unset and the external 4b profile (so the gate keys come from the
+  profile, not the stub), run an activity-kind match (`QueryKind::Activity`,
+  the `ct wisdom match --path` path). Assert the gate reports
+  `gate_uncalibrated` and delivers no entries. This pins that the flip does
+  not make the activity surface deliver without an `:activity:instr1` floor.
 - **I2 — the clear-branch vault switch fires again.** Build a brain with
   live `raw` rows and a calibrated profile. Open through H1; assert the read
   scheme stays `raw`. Run `clear_vault_tables`. Reopen through
@@ -928,10 +1061,15 @@ the real hook points.
   file with mode 0444. Call `migrate_and_activate_brain_db`, whose migrate
   step opens with `SQLITE_OPEN_READ_WRITE` alone (`connection.rs:3117-3118`)
   — SQLite's documented behavior then falls back to a read-only connection
-  instead of failing, which is exactly the path under test (r3-n2). Assert it
-  does not panic, and, after restoring write access, that meta is unchanged.
-  Skip this test when the process runs as root (root ignores the mode; CI
-  containers often do).
+  instead of failing, which is exactly the path under test (r3-n2). Two paths
+  are valid, and the test must accept both (r5-RR3). Either `migrate()`
+  returns `Ok` and the step-1 guard returns `SkippedReadOnly`, or `migrate()`
+  returns `Err` first, because other migration steps attempt writes (the
+  `cmds.rs:2616` comment states that `migrate_brain_db` writes), and the
+  helper never runs. The test asserts only this: no panic, no flip, and,
+  after restoring write access, meta unchanged. U10's second case stays the
+  primary coverage of the guard. Skip this test when the process runs as root
+  (root ignores the mode; CI containers often do).
 - **I10 — the stub swap writes nothing (r2-m1).** Calibrated config. Run the
   stub-swap open that `release_global_db_lock` uses
   (`open_with_config_without_activation` on an empty temporary database).
@@ -949,6 +1087,12 @@ the `wisdom_floor_state` tests, the writer and reader inventory tests
 2026-11-27 waiver ruling keeps: no superseded fact injected, exactly-once,
 and byte-identical cached output.
 
+After the M2 audit fixes, these suites must also pass (r5-M2):
+`tools/tests/ct_wisdom_match.rs`, `tools/tests/cli_wisdom_two_stage.rs`,
+`tools/tests/ct_status.rs`, `tools/tests/activity_helper_parity.rs`,
+`tools/tests/ct_watch_e2e.rs`, `tools/tests/ct_write_cmds.rs`, every suite
+that uses `tools/tests/common/mod.rs`, and every other file the audit names.
+
 ### Acceptance check (manual, real embeddings)
 
 Re-run the investigation repro with a build of this branch. Use a scratch
@@ -956,7 +1100,17 @@ brain under `/mnt/kv-work/scratch/`, the external 4b profile, and
 `privacy.mode = "ephemeral"`. Never use the live brain. After the first app
 or sidecar open, `ct wisdom scheme status` must show `instr1`. `ct wisdom
 match` must deliver the deposited fact on its own wording with no manual
-command. Record the transcript in the PR body.
+command. Add one activity probe (r5-M1): `ct wisdom match --path <a vault
+path>` must report `gate_uncalibrated` and deliver nothing. Record the
+transcript in the PR body.
+
+Transcript checklist:
+
+- [ ] `ct wisdom scheme status` before the first hooked open (`raw`).
+- [ ] `ct wisdom scheme status` after the first hooked open (`instr1`).
+- [ ] Message gate on the deposited fact's wording: open, delivers.
+- [ ] Activity gate (`--path`): `gate_uncalibrated`, no entries.
+- [ ] The one stderr activation line from the hooked host.
 
 ## Out of scope / open questions
 
@@ -965,6 +1119,10 @@ Out of scope:
 - A profile check on the manual `ct wisdom scheme activate instr1`. The
   manual command keeps its current behavior.
 - New floor rows, including `local:nomic-embed-code:instr1` (#415).
+- `:activity:instr1` and `:instr1:two-stage:*` floor rows (r5-M1). Without
+  them, the activity gate abstains and message `--two-stage` falls back to
+  v1 on flipped brains (§8). A follow-up issue for these calibrations is
+  filed with the PR, and the PR body links it.
 - New doctor or status warning text (the E7 ruling declined it).
 - Any change to V27, to `clear_vault_tables`, or to the reader SQL.
 - Rollback tooling. Rollback stays a manual owner procedure.
@@ -998,6 +1156,13 @@ Open questions for the owner:
    their embed lands. The PR body must record the waiver next to the test
    plan.
 
+   Scope note (r5-m4): the ruling text says "the 14-case test plan". The
+   current plan has 26 cases (U1-U16, I1-I10). It is a SUPERSET of the
+   scope the waiver names: review cycles since r1 only added cases (I9, I10,
+   and new legs such as I1(c)) and removed none. The PR record must state this, so the
+   waiver and the plan do not look mismatched. The precondition limit in §5
+   (stamp only, no model stamp; r5-m1) does not affect the waiver.
+
 ## Author notes to reviewer
 
 These notes record where the verified code differs from the investigation,
@@ -1027,7 +1192,7 @@ or where this spec departs from the investigation's framing of D.
    no D cost. This agrees with the investigation's Fable m4 scope note.
 6. **Constraint 3 leaves default installs unfixed.** The investigation lists
    default installs as an affected class. Under constraint 3, D does not
-   change them. Still open: owner question 1.
+   change them. Settled: owner question 1 (resolved by the ruling).
 7. **Resolved in r2 (cycle-2 Opus review).** The review confirmed items 1-5.
    It found four r1 claims that the code does not support. r2 corrects them:
    H1 had non-host callers (r2-m1, §2); a write-protected file does reach H2,
@@ -1035,3 +1200,15 @@ or where this spec departs from the investigation's framing of D.
    would write a false stamp, so §3.1 now cites the #265 mechanism-4 order
    (r2-m4); default installs print the existing profile fallback notice
    (r2-m5, §10).
+8. **Tier-4 Fable gate (r5).** The reviewer confirmed the mechanism, items
+   1-5, the no-marker reasoning, and the hook-point set. It found two
+   overclaims and six gaps in the text, now corrected: the activity gate
+   still abstains after the flip (r5-M1, §8); the test fallout is
+   deterministic, not only a parallel-run effect (r5-M2, Files touched); the
+   precondition checks the scheme stamp, not the model (r5-m1, §5); step 2
+   separates a parse failure from I/O errors (r5-m2, §1); I2 and I3 compile
+   only inside `lib.rs` (r5-m3); the waiver scope note (r5-m4); re-fire only
+   at a hooked open (r5-m5, §9); the profile may be passed in at H2 (r5-m6).
+   RR1 (#265 text verified, §3.1), RR2 (`lib.rs:4707` in H1) and RR3 (I9
+   accepts both paths) are answered in place. Item 6 is settled: owner
+   question 1 records it as the ruling's own consequence.
