@@ -30,3 +30,12 @@ proposed readings, unchanged, and flags them for the controller:
 | 1 | tools-harvest; tools; clippy-tools | tools-harvest 6/0; tools 400/0 (+6); clippy clean | 487 s gates | (see git log: task 1) |
 | 2 | tools-harvest; tools; clippy-tools | RED 7/7 failing (stub `todo!`), then tools-harvest 13/0; tools 407/0 (+7); clippy clean | 488 s gates | (see git log: task 2) |
 | 3 | tools-harvest; tools; clippy-tools | RED 9/9 (stub), then tools-harvest 22/0; tools 416/0 (+9); clippy clean. Seed helpers built: `brain`, `seed_doc`, `seed_entity`, `fact`, `seed_proposal`, `resolve`/`resolve_with_reason`, `pin_resolved`. Nit 4 applied: the NULL-reviewer `rejected` row is a reject-all resolve with `reviewed_by = None`. The NULL `partial` comes from the real auto-approve path (one fact unanchored at commit). | 546 s gates | (see git log: task 3) |
+| 4 | tools-harvest; tools; clippy-tools; rustfmt --check harvest.rs | RED/GREEN phase written by run 1 before external kill (see interruption note); gates run by the CONTROLLER: tools-harvest 25/0 (+3: `pack_sources_one_trigger_two_evidence_in_order`, `pack_deleted_source_has_no_chunks`, `pack_chunks_in_position_order`); tools full 419/0 (+3); clippy clean; rustfmt clean. | gates by controller (~8 min) | (see git log: task 4) |
+
+## Interruption note (controller, 2026-12-01 ~10:00 EST)
+
+Run 1 was killed mid-Task-4 by `agent_close` SIGTERM when the previous session
+closed (`~/.hermes/logs/process-results/proc_bc753113c783.json`, exit -15) —
+NOT disk-full; its `--out` JSON and stderr stayed 0 bytes. Task 4's RED/GREEN
+work survived in the working tree uncommitted; the controller verified the
+gates directly and committed. Controller commit message form kept per plan.

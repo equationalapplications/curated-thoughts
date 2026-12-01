@@ -8,6 +8,7 @@
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use rusqlite::{Connection, OptionalExtension};
+use serde::Serialize;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -398,6 +399,106 @@ pub fn select_scope(conn: &Connection, filter: &Filter) -> Result<Vec<ProposalRo
         });
     }
     Ok(rows)
+}
+
+/// One source document of a proposal (spec §4.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HarvestedSource {
+    /// `trigger` | `evidence`.
+    pub role: String,
+    /// `None` when deleted.
+    pub doc_id: Option<i64>,
+    /// Local pack only; never promoted.
+    pub doc_path: String,
+    /// `documents.hash`, or `curated_proposal_deleted_sources.doc_hash`.
+    pub doc_hash: String,
+    pub deleted: bool,
+    pub deleted_at: Option<i64>,
+    /// Empty when deleted.
+    pub chunks: Vec<HarvestedChunk>,
+}
+
+/// One chunk of a live source, in `position` order (spec §4.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HarvestedChunk {
+    pub position: i64,
+    pub content_hash: String,
+    pub text: String,
+}
+
+/// Build a proposal's sources (spec §4.3 "Source order"): live trigger
+/// sources, then live evidence sources, each by `doc_id` ascending; deleted
+/// sources last, by `deleted_at` ascending (then `doc_path`, for a stable
+/// order inside one second). Deleted sources carry no chunks.
+pub fn build_sources(conn: &Connection, proposal_id: &str) -> Result<Vec<HarvestedSource>> {
+    let mut live = conn.prepare(
+        "SELECT s.role, d.id, d.path, d.hash
+           FROM curated_proposal_sources s
+           JOIN documents d ON d.id = s.doc_id
+          WHERE s.proposal_id = ?1
+          ORDER BY (s.role = 'trigger') DESC, d.id ASC",
+    )?;
+    let mut chunk_stmt = conn.prepare(
+        "SELECT position, content_hash, chunk_text FROM chunks
+          WHERE doc_id = ?1 ORDER BY position ASC",
+    )?;
+    let mut sources = Vec::new();
+    let rows = live
+        .query_map([proposal_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (role, doc_id, doc_path, doc_hash) in rows {
+        let chunks = chunk_stmt
+            .query_map([doc_id], |r| {
+                Ok(HarvestedChunk {
+                    position: r.get(0)?,
+                    content_hash: r.get(1)?,
+                    text: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        sources.push(HarvestedSource {
+            role,
+            doc_id: Some(doc_id),
+            doc_path,
+            doc_hash,
+            deleted: false,
+            deleted_at: None,
+            chunks,
+        });
+    }
+    let mut deleted = conn.prepare(
+        "SELECT role, doc_path, doc_hash, deleted_at
+           FROM curated_proposal_deleted_sources
+          WHERE proposal_id = ?1
+          ORDER BY deleted_at ASC, doc_path ASC",
+    )?;
+    let gone = deleted
+        .query_map([proposal_id], |r| {
+            Ok(HarvestedSource {
+                role: r.get(0)?,
+                doc_id: None,
+                doc_path: r.get(1)?,
+                doc_hash: r.get(2)?,
+                deleted: true,
+                deleted_at: Some(r.get(3)?),
+                chunks: Vec::new(),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    sources.extend(gone);
+    Ok(sources)
+}
+
+/// One hash per source, in pack source order (directive 3).
+pub fn doc_hashes(sources: &[HarvestedSource]) -> Vec<String> {
+    sources.iter().map(|s| s.doc_hash.clone()).collect()
 }
 
 #[cfg(test)]
@@ -1179,5 +1280,158 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(select_scope(&conn, &filter).unwrap_err().code, 2);
+    }
+
+    // ---- Task 4: sources, chunks, doc_hashes (spec §4.3, §8.1 #1, #2) ----
+
+    #[test]
+    fn pack_sources_one_trigger_two_evidence_in_order() {
+        let (_d, _db, mut conn) = brain();
+        // Insert order puts the trigger last, so role ordering is proven.
+        let (ev_a, ha) = seed_doc(&conn, "notes/ev_a.md", &["ev a text"]);
+        let (ev_b, _) = seed_doc(&conn, "notes/ev_b.md", &["ev b text"]);
+        let (trig, ht) = seed_doc(&conn, "notes/trig.md", &["trig one", "trig two"]);
+        seed_entity(&conn, "ent_1");
+        seed_proposal(
+            &conn,
+            PSeed {
+                id: "p1",
+                entity_id: Some("ent_1"),
+                sources: vec![
+                    (ev_b, ProposalSourceRole::Evidence),
+                    (trig, ProposalSourceRole::Trigger),
+                    (ev_a, ProposalSourceRole::Evidence),
+                ],
+                items: vec![fact("p1_f1", "a fact", &[&ht[0], &ha[0]])],
+            },
+        );
+        resolve(
+            &mut conn,
+            "p1",
+            &[("p1_f1", false)],
+            Some(DESKTOP_REVIEWER),
+            true,
+            false,
+        );
+        let sources = build_sources(&conn, "p1").unwrap();
+        assert_eq!(sources.len(), 3);
+        let order: Vec<(&str, Option<i64>)> = sources
+            .iter()
+            .map(|s| (s.role.as_str(), s.doc_id))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("trigger", Some(trig)),
+                ("evidence", Some(ev_a)),
+                ("evidence", Some(ev_b))
+            ]
+        );
+        assert!(sources.iter().all(|s| !s.deleted && s.deleted_at.is_none()));
+        assert_eq!(sources[0].doc_path, "notes/trig.md");
+        assert_eq!(sources[0].chunks.len(), 2);
+        assert_eq!(sources[0].chunks[0].content_hash, ht[0]);
+        assert_eq!(sources[0].chunks[0].text, "trig one");
+        let hashes = doc_hashes(&sources);
+        assert_eq!(hashes.len(), 3);
+        assert_eq!(
+            hashes,
+            [
+                "dochash:notes/trig.md",
+                "dochash:notes/ev_a.md",
+                "dochash:notes/ev_b.md"
+            ]
+        );
+    }
+
+    /// Deleted-source seeding order (plan Task 4): insert, delete through the
+    /// real `delete_document` while the proposal is pending (it records the
+    /// deleted-sources row only then), resolve with `auto_approve = false`.
+    #[test]
+    fn pack_deleted_source_has_no_chunks() {
+        let (_d, _db, mut conn) = brain();
+        let (trig, ht) = seed_doc(&conn, "notes/gone.md", &["gone text"]);
+        let (ev, he) = seed_doc(&conn, "notes/kept.md", &["kept text"]);
+        seed_entity(&conn, "ent_del");
+        seed_proposal(
+            &conn,
+            PSeed {
+                id: "p_del",
+                entity_id: Some("ent_del"),
+                sources: vec![
+                    (trig, ProposalSourceRole::Trigger),
+                    (ev, ProposalSourceRole::Evidence),
+                ],
+                items: vec![fact("del_f1", "deleted fact", &[&ht[0], &he[0]])],
+            },
+        );
+        {
+            let tx = conn.transaction().unwrap();
+            let n = tauri_app_lib::db::queries::delete_document(&tx, "notes/gone.md").unwrap();
+            assert_eq!(n, 1);
+            tx.commit().unwrap();
+        }
+        resolve(
+            &mut conn,
+            "p_del",
+            &[("del_f1", false)],
+            Some(DESKTOP_REVIEWER),
+            true,
+            false,
+        );
+        let sources = build_sources(&conn, "p_del").unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].role, "evidence");
+        assert!(!sources[0].deleted);
+        let gone = &sources[1];
+        assert!(gone.deleted);
+        assert_eq!(gone.role, "trigger");
+        assert_eq!(gone.doc_id, None);
+        assert!(gone.chunks.is_empty());
+        assert!(gone.deleted_at.is_some());
+        assert_eq!(gone.doc_path, "notes/gone.md");
+        assert_eq!(gone.doc_hash, "dochash:notes/gone.md");
+        assert_eq!(doc_hashes(&sources)[1], "dochash:notes/gone.md");
+    }
+
+    #[test]
+    fn pack_chunks_in_position_order() {
+        let (_d, _db, mut conn) = brain();
+        let (doc, _) = seed_doc(&conn, "notes/order.md", &[]);
+        let mut hashes = std::collections::HashMap::new();
+        for (pos, text) in [(2_usize, "third"), (0, "first"), (1, "second")] {
+            let h = tauri_app_lib::db::chunk_hash::compute_chunk_hash(text, "notes/order.md", pos);
+            conn.execute(
+                "INSERT INTO chunks (doc_id, chunk_text, position, content_hash) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![doc, text, pos as i64, h],
+            )
+            .unwrap();
+            hashes.insert(pos, h);
+        }
+        seed_entity(&conn, "ent_ord");
+        seed_proposal(
+            &conn,
+            PSeed {
+                id: "p_ord",
+                entity_id: Some("ent_ord"),
+                sources: vec![(doc, ProposalSourceRole::Trigger)],
+                items: vec![fact("ord_f1", "order fact", &[&hashes[&0]])],
+            },
+        );
+        resolve(
+            &mut conn,
+            "p_ord",
+            &[("ord_f1", false)],
+            Some(DESKTOP_REVIEWER),
+            true,
+            false,
+        );
+        let sources = build_sources(&conn, "p_ord").unwrap();
+        let got: Vec<(i64, &str)> = sources[0]
+            .chunks
+            .iter()
+            .map(|c| (c.position, c.text.as_str()))
+            .collect();
+        assert_eq!(got, [(0, "first"), (1, "second"), (2, "third")]);
     }
 }
