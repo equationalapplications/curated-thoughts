@@ -2692,8 +2692,11 @@ pub fn wisdom_areas_rename_cmd(hub: &str, old: &str, new: &str, yes: bool) -> Re
 pub struct AreasSetCli<'a> {
     pub hub: &'a str,
     pub stdin: bool,
-    pub areas: &'a [String],
-    pub patterns: &'a [String],
+    /// Inline input: the ordered `--area`/`--pattern` pairing, already
+    /// reconstructed from the raw argument indices by the clap layer
+    /// (`ct.rs::areas_set_inline_pairs`) — each pattern list binds to the
+    /// named area in file order.
+    pub pairs: &'a [(String, Vec<String>)],
     pub force: bool,
     pub yes: bool,
     pub json: bool,
@@ -2704,8 +2707,7 @@ pub fn wisdom_areas_set_cmd(cli: AreasSetCli<'_>) -> Result<i32> {
     let AreasSetCli {
         hub,
         stdin,
-        areas,
-        patterns,
+        pairs,
         force,
         yes,
         json,
@@ -2715,36 +2717,46 @@ pub fn wisdom_areas_set_cmd(cli: AreasSetCli<'_>) -> Result<i32> {
     use tauri_app_lib::db::areas_set::{areas_set, AreasSetOutcome, AreasSetRequest};
 
     // Inline input render: each `--pattern` binds to the most recent
-    // `--area`; a `--pattern` before any `--area` is a usage error. The
-    // candidate renders canonically in file order (first-match-wins order
-    // is the typed order).
+    // `--area`; a `--pattern` before any `--area` is a usage error (refused
+    // by the clap layer before we get here). The candidate renders
+    // canonically in file order (first-match-wins order is the typed
+    // order).
     let candidate_yaml = if stdin {
         let mut s = String::new();
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)
             .map_err(|e| anyhow::anyhow!("read --stdin: {e}"))?;
         s
     } else {
-        if areas.is_empty() {
+        if pairs.is_empty() {
             anyhow::bail!("set refused: provide --stdin or at least one --area/--pattern pair");
         }
-        // Each `--pattern` binds to the most recent `--area` — the clap
-        // vectors arrive positionally, so patterns[i] belongs to area[i]; a
-        // pattern without its area is a usage error.
-        if patterns.len() != areas.len() {
-            anyhow::bail!(
-                "set refused: {} --area entr(ies) but {} --pattern(s) — each --pattern binds to the most recent --area",
-                areas.len(),
-                patterns.len()
-            );
+        // Serialize through serde_yaml (T4 fold, review m1): hand-built
+        // string interpolation emitted unescaped YAML — a pattern containing
+        // `"` or `\`, or an area name containing `: ` / `#` / a leading
+        // indicator character, could parse to something other than what was
+        // typed. The round-trip validation below stays as the backstop.
+        // Duplicate area names refuse loudly here (a serde_yaml Mapping
+        // would otherwise silently collapse them where parse_areas_file
+        // refuses a duplicate key in the `--stdin` form — same contract).
+        use serde_yaml::{Mapping, Sequence, Value};
+        let mut areas_map = Mapping::new();
+        for (name, pats) in pairs {
+            let key = Value::String(name.clone());
+            if areas_map.contains_key(&key) {
+                anyhow::bail!(
+                    "set refused: duplicate area name {name:?} — area names must be unique"
+                );
+            }
+            let mut seq = Sequence::new();
+            for p in pats {
+                seq.push(Value::String(p.clone()));
+            }
+            areas_map.insert(key, Value::Sequence(seq));
         }
-        // Canonical inline render in file order (first-match-wins order is
-        // the typed order).
-        let mut rendered = String::from("areas:\n");
-        for (i, name) in areas.iter().enumerate() {
-            rendered.push_str(&format!("  {name}:\n"));
-            rendered.push_str(&format!("    - \"{}\"\n", patterns[i]));
-        }
-        rendered
+        let mut root = Mapping::new();
+        root.insert(Value::String("areas".into()), Value::Mapping(areas_map));
+        serde_yaml::to_string(&root)
+            .map_err(|e| anyhow::anyhow!("render inline areas yaml: {e}"))?
     };
 
     let paths = tauri_app_lib::retrieval::resolve_brain_paths();

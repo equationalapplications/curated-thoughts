@@ -126,7 +126,7 @@ fn happy_stdin_yes_writes_file_and_summarizes() {
         assert!(so.contains("set 2 area(s)"), "stdout={so}");
         assert!(so.contains("ent-hub"), "summary names the hub: {so}");
 
-        let (_, areas_path) = fixture_target();
+        let areas_path = fixture_target();
         let bytes = std::fs::read_to_string(&areas_path).expect("file written");
         let parsed = tauri_app_lib::config::hub_resolver::parse_areas_file(&bytes)
             .expect("written bytes parse");
@@ -137,13 +137,97 @@ fn happy_stdin_yes_writes_file_and_summarizes() {
 
 /// Re-read the target path from the ambient config.json (the fixture wrote
 /// it; this keeps the assertions in sync with what `ct` actually saw).
-fn fixture_target() -> (PathBuf, PathBuf) {
+/// T4 fold (review m4): returned a duplicated tuple; one `PathBuf` is enough.
+fn fixture_target() -> PathBuf {
     let cfg = config_json();
     let p = cfg["wisdom"]["areas_paths"]["ent-hub"]
         .as_str()
         .expect("ent-hub registered")
         .to_string();
-    (PathBuf::from(p.clone()), PathBuf::from(p))
+    PathBuf::from(p)
+}
+
+// ---- spec §4 inline contract: multi-pattern via repeated --pattern ----
+
+/// T4 fold (review M1): the inline form must give an area more than one
+/// pattern — `--pattern` binds to the most recent `--area`, so repeating
+/// `--pattern` after an area accumulates under it (previously the shell
+/// demanded `areas.len() == patterns.len()` and refused; the repeat-the-area
+/// workaround hit the duplicate-key refusal).
+#[test]
+fn inline_multi_pattern_accumulates_under_most_recent_area() {
+    with_seeded_brain(|| {
+        let _guard = fixture_config_with_hub();
+        let out = run_ct(&[
+            "wisdom",
+            "areas",
+            "set",
+            "--hub",
+            "ent-hub",
+            "--area",
+            "deploy",
+            "--pattern",
+            "src/**",
+            "--pattern",
+            "ci/**",
+            "--area",
+            "docs",
+            "--pattern",
+            "docs/**",
+            "--yes",
+        ]);
+        assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        let so = stdout(&out);
+        assert!(so.contains("set 2 area(s)"), "stdout={so}");
+
+        let areas_path = fixture_target();
+        let bytes = std::fs::read_to_string(&areas_path).expect("file written");
+        let parsed = tauri_app_lib::config::hub_resolver::parse_areas_file(&bytes)
+            .expect("written bytes parse");
+        assert_eq!(parsed.areas.len(), 2);
+        assert_eq!(parsed.areas[0].0, "deploy");
+        assert_eq!(
+            parsed.areas[0].1,
+            vec!["src/**".to_string(), "ci/**".to_string()],
+            "deploy carries BOTH patterns"
+        );
+        assert_eq!(parsed.areas[1].0, "docs");
+        assert_eq!(parsed.areas[1].1, vec!["docs/**".to_string()]);
+    });
+}
+
+/// T4 fold (review M1, m1 restructure): repeating an area name in the
+/// inline form refuses on the duplicate name (same contract as the
+/// `--stdin` duplicate-key refusal) — it does NOT silently merge.
+#[test]
+fn inline_duplicate_area_name_refuses() {
+    with_seeded_brain(|| {
+        let (_guard, areas_path) = fixture_config_with_hub();
+        let out = run_ct(&[
+            "wisdom",
+            "areas",
+            "set",
+            "--hub",
+            "ent-hub",
+            "--area",
+            "deploy",
+            "--pattern",
+            "src/**",
+            "--area",
+            "deploy",
+            "--pattern",
+            "ci/**",
+            "--yes",
+        ]);
+        assert_ne!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains("duplicate area name"),
+            "stderr={}",
+            stderr(&out)
+        );
+        assert!(!areas_path.exists(), "nothing written");
+    });
 }
 
 // ---- spec §9 ct_areas_set 2: unknown hub ----
@@ -582,6 +666,35 @@ fn unregistered_hub_without_file_refuses() {
         let err = stderr(&out);
         assert!(
             err.contains("never infers a path"),
+            "stderr={err}"
+        );
+    });
+}
+
+/// T4 fold (review m5): a RELATIVE `--file` is refused with the
+/// must-be-absolute error (engine bail, `areas_set.rs` decision-5 branch) —
+/// the CLI's missing-parent pre-check only runs for absolute paths, so this
+/// contract is otherwise pinned only engine-side.
+#[test]
+fn relative_file_path_refuses() {
+    with_seeded_brain(|| {
+        let _guard = fixture_config_with_hub();
+        seed_live_entity("ent-reg");
+        let out = run_ct(&[
+            "wisdom",
+            "areas",
+            "set",
+            "--hub",
+            "ent-reg",
+            "--stdin",
+            "--file",
+            "relative/.ct-areas.yaml",
+            "--yes",
+        ]);
+        assert_ne!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains("must be absolute"),
             "stderr={err}"
         );
     });

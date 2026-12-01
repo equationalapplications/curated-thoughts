@@ -118,10 +118,6 @@ pub fn areas_check_walk_capped(
         if entry.depth() == 0 {
             continue;
         }
-        if walked.len() >= cap {
-            truncated = true;
-            break;
-        }
         let Some(ft) = entry.file_type() else {
             continue;
         };
@@ -131,6 +127,15 @@ pub fn areas_check_walk_capped(
         let abs = entry.into_path();
         if abs == std::path::Path::new(&areas_file_abs) {
             continue;
+        }
+        // T4 fold (review M2): the cap check sits AFTER the is_file and
+        // areas-file filters, just before the push — checking it earlier let
+        // a skipped entry (a directory, the areas file) trip `truncated` at
+        // exactly-at-cap, reporting a truncation that never happened (and
+        // making the exactly-at-cap test depend on readdir order).
+        if walked.len() >= cap {
+            truncated = true;
+            break;
         }
         walked.push(abs);
     }

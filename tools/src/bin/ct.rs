@@ -1,5 +1,5 @@
 use anyhow::{bail, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use curated_thoughts_tools::cli_common::{self, print_json, redact_home};
 use serde_json::json;
 
@@ -640,6 +640,47 @@ fn require_yes(yes: bool, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// Reconstruct the inline `--area`/`--pattern` interleaving for
+/// `wisdom areas set` (spec 2026-11-28-wisdom-areas-cli §4).
+///
+/// clap's two `Vec<String>` fields lose WHICH `--pattern` followed WHICH
+/// `--area`, so pair them back from the raw argument indices: each flag's
+/// value indices (`ArgMatches::indices_of`) live in one shared index space
+/// per subcommand, so merging both streams in index order recovers the
+/// typed order. Each `--pattern` binds to the most recent `--area`; a
+/// `--pattern` before any `--area` is the only arity error.
+fn areas_set_inline_pairs(matches: &clap::ArgMatches) -> Result<Vec<(String, Vec<String>)>> {
+    let Some(sm) = matches
+        .subcommand_matches("wisdom")
+        .and_then(|w| w.subcommand_matches("areas"))
+        .and_then(|a| a.subcommand_matches("set"))
+    else {
+        bail!("internal error: `wisdom areas set` dispatch without its matches");
+    };
+    let mut events: Vec<(usize, bool, String)> = Vec::new();
+    if let (Some(idx), Some(vals)) = (sm.indices_of("area"), sm.get_many::<String>("area")) {
+        events.extend(idx.zip(vals).map(|(i, v)| (i, true, v.clone())));
+    }
+    if let (Some(idx), Some(vals)) = (sm.indices_of("pattern"), sm.get_many::<String>("pattern")) {
+        events.extend(idx.zip(vals).map(|(i, v)| (i, false, v.clone())));
+    }
+    events.sort_by_key(|(i, _, _)| *i);
+    let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
+    for (_, is_area, value) in events {
+        if is_area {
+            pairs.push((value, Vec::new()));
+        } else {
+            let Some((_, pats)) = pairs.last_mut() else {
+                bail!(
+                    "set refused: --pattern before any --area — each --pattern binds to the most recent --area"
+                );
+            };
+            pats.push(value);
+        }
+    }
+    Ok(pairs)
+}
+
 /// clap value parser for `--exclude`: `^[A-Za-z0-9._:-]{1,128}$`.
 fn parse_fact_id(s: &str) -> Result<String, String> {
     if tauri_app_lib::wisdom_match::valid_fact_id(s) {
@@ -820,8 +861,14 @@ fn wisdom_pending_cmd(json: bool) -> Result<i32> {
 }
 
 fn main() {
-    let cmd = match Ct::try_parse() {
-        Ok(ct) => ct.cmd,
+    // T4 fold (review M1): parse once into raw `ArgMatches` so the
+    // `wisdom areas set` arm can reconstruct the `--area`/`--pattern`
+    // interleaving from argument indices (clap's two `Vec<String>`s drop
+    // which pattern followed which area); the typed `Ct` is then built
+    // from the same matches. Error handling is identical to the former
+    // `Ct::try_parse()` path.
+    let matches = match Ct::command().try_get_matches() {
+        Ok(m) => m,
         Err(e) => {
             // --help is a successful invocation: print help, exit 0.
             if e.kind() == clap::error::ErrorKind::DisplayHelp {
@@ -834,7 +881,14 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let code = match run(cmd) {
+    let cmd = match Ct::from_arg_matches(&matches) {
+        Ok(ct) => ct.cmd,
+        Err(e) => {
+            let _ = e.print();
+            std::process::exit(1);
+        }
+    };
+    let code = match run(cmd, &matches) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e:#}");
@@ -846,7 +900,7 @@ fn main() {
 
 /// One dispatch path; returns the process exit code
 /// (0 ok, 1 error, 2 no results).
-fn run(cmd: Cmd) -> Result<i32> {
+fn run(cmd: Cmd, matches: &clap::ArgMatches) -> Result<i32> {
     match cmd {
         Cmd::Status { json } => status(json),
         Cmd::Search { query, k, json } => cli_common::search_cmd(&query, k, json),
@@ -1032,7 +1086,10 @@ fn run(cmd: Cmd) -> Result<i32> {
                     "message"
                 };
                 let (kind, target) = if let Some(t) = path.as_deref() {
-                    (tauri_app_lib::wisdom_match::QueryKind::Activity, t.to_owned())
+                    (
+                        tauri_app_lib::wisdom_match::QueryKind::Activity,
+                        t.to_owned(),
+                    )
                 } else if let Some(t) = command {
                     (tauri_app_lib::wisdom_match::QueryKind::Activity, t)
                 } else if let Some(t) = pattern {
@@ -1073,24 +1130,28 @@ fn run(cmd: Cmd) -> Result<i32> {
                 AreasCmd::Set {
                     hub,
                     stdin,
-                    area,
-                    pattern,
                     force,
                     yes,
                     json,
                     file,
-                } => curated_thoughts_tools::cmds::wisdom_areas_set_cmd(
-                    curated_thoughts_tools::cmds::AreasSetCli {
-                        hub: &hub,
-                        stdin,
-                        areas: &area,
-                        patterns: &pattern,
-                        force,
-                        yes,
-                        json,
-                        file: file.as_deref(),
-                    },
-                ),
+                    ..
+                } => {
+                    // T4 fold (review M1): the ordered `--area`/`--pattern`
+                    // pairing comes from the raw matches, not from the two
+                    // derive vectors (which drop the interleaving).
+                    let pairs = areas_set_inline_pairs(matches)?;
+                    curated_thoughts_tools::cmds::wisdom_areas_set_cmd(
+                        curated_thoughts_tools::cmds::AreasSetCli {
+                            hub: &hub,
+                            stdin,
+                            pairs: &pairs,
+                            force,
+                            yes,
+                            json,
+                            file: file.as_deref(),
+                        },
+                    )
+                }
             },
         },
         Cmd::Drift { json } => curated_thoughts_tools::drift::drift_cmd(json),
