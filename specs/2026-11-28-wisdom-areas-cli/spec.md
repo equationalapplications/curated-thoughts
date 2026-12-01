@@ -1,7 +1,7 @@
 # `ct wisdom areas set` + `check`: CLI for areas files (Lane 4, CTI #97)
 
 **Date:** 2026-11-28
-**Status:** Reviewed (rev 2 — owner-approved 2026-11-28 with explicit rulings on decisions 1–5 incl. the Decision-5 areas_paths registration; rulings recorded verbatim in PR #409 comment)
+**Status:** Reviewed (rev 2 — owner-approved 2026-11-28 with explicit rulings on decisions 1–5 incl. the Decision-5 areas_paths registration; rulings recorded verbatim in PR #409 comment); **Implemented** (lane 4 delivery, tasks 1–7 converged 2026-12-01 — delivery-time errata in §13)
 **Issue:** CTI #97 (the consumer); owner ruling 2026-11-28 split this lane out of CTI #97.
 
 ## 1. Problem
@@ -615,3 +615,30 @@ symbol name if a line moves.
    and stays rule-7-clean. Sections 4.3.7 and 7 are written against
    option (i). If the owner picks (ii) or (iii), rework those two
    sections accordingly.
+
+## 13. Errata — delivery-time records (2026-12-01, owner-confirmable)
+
+Rulings made during delivery (T5–T7 review cycles), each CONFIRMABLE by
+the owner — every one is a small, documented flip. Recorded here because
+the in-flight LEDGER carrying them is deleted in the same cleanup commit.
+
+1. **Dot-file walk invisibility (§5.1a) — spec-literal behavior stands.**
+   A delegated default (dot-entries invisible to the walk) was REVERTED at
+   the T5 delta review: pruning any file class the matcher still routes
+   makes patterns targeting it report DEAD while `match_area` still routes
+   it — walk/matcher disagreement. Current behavior: `.gitignore` (etc.)
+   ARE walked and DO surface as uncovered findings. Reviving invisibility
+   needs a §5.1a amendment PLUS matcher-side design (refuse or downgrade
+   dot-file patterns).
+2. **Symlinked files — KNOWN EXCLUSION, pinned by test.** With
+   `follow_links(false)`, symlinked files are never enumerated: never
+   uncovered, and a pattern matching only a symlink reports dead. Same
+   disagreement class as erratum 1; escalate together if the owner wants
+   links walked.
+3. **`truncated` report key (§5.3) — exit 3 chosen over refusal.** §5.1a
+   mandates the cap marker, but the rev-2 §5.3 JSON example omitted it
+   (spec-internal conflict). Resolved per §5.4 (never a false clean): the
+   report carries `truncated: bool`, a truncated walk is never clean
+   (exit 3), and text mode now says WHY (T7 review M1: marker line +
+   summary suffix). The owner may prefer a refusal (exit 1) instead — a
+   one-line change in `areas_check_hub`.
