@@ -1238,9 +1238,9 @@ fn create_out_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
-/// Write one pack through a sibling temp file, then rename it into place
-/// (run 4 R14): a crash mid-write never leaves a truncated pack under the
-/// final name. A stale temp from a crashed run is removed first, so the
+/// Write one pack through a sibling temp file, then hard-link it into place
+/// (run 4 R14, run 5 R17): a crash mid-write never leaves a truncated pack
+/// under the final name, and an existing final file is never replaced. A stale temp from a crashed run is removed first, so the
 /// temp is always created fresh with mode 0600. The caller has already
 /// pre-checked that no final pack exists (spec §4.4).
 fn write_pack_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -1265,11 +1265,12 @@ fn write_pack_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, path)
+        // Run 5 R17: publish with a hard link, which fails with
+        // `AlreadyExists` instead of replacing, so a pack that appeared after
+        // the pre-check (e.g. manual scrubbing) is never clobbered.
+        std::fs::hard_link(&tmp, path)
     })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    let _ = std::fs::remove_file(&tmp);
     written
 }
 
@@ -1359,7 +1360,17 @@ pub fn run(
     }
     for (pack, (name, path)) in packs.iter().zip(&targets) {
         let bytes = serde_json::to_vec_pretty(pack)?;
-        write_pack_file(path, &bytes).with_context(|| format!("write pack {name}"))?;
+        match write_pack_file(path, &bytes) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                eprintln!(
+                    "harvest: pack file {name} appeared in --out during the run; it was not \
+                     overwritten"
+                );
+                return Ok(1);
+            }
+            Err(e) => return Err(e).with_context(|| format!("write pack {name}")),
+        }
         writeln!(
             out,
             "{}\t{}\t{}",
@@ -4228,5 +4239,30 @@ mod tests {
         assert!(!target.exists());
         // The real canonicalize still accepts the clean temp dir.
         assert!(check_out_dir(&target, &root, None).is_ok());
+    }
+
+    // ---- Run 5 R17: publishing never replaces an existing pack ----
+
+    /// R17 (owner R14 ruling: manual scrubbing is never clobbered): a file
+    /// that appears at the target path after the pre-check makes publishing
+    /// fail with `AlreadyExists`; the file stays byte-identical, no temp is
+    /// left, and `run` maps it to exit 1.
+    #[test]
+    fn publish_refuses_a_pack_that_appeared_after_precheck() {
+        let (_root_guard, root) = clean_root();
+        let target = root.join("p_race.json");
+        std::fs::write(&target, "manual scrub in progress").unwrap();
+        let err = write_pack_file(&target, b"{\"new\":true}").expect_err("must not replace");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "manual scrub in progress"
+        );
+        assert!(!root.join(".p_race.json.partial").exists(), "temp removed");
+        let names: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["p_race.json"]);
     }
 }
