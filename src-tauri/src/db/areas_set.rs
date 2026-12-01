@@ -311,7 +311,7 @@ pub fn areas_set(
     if let Some(reason) = detect_collision(&survivors) {
         bail!("set refused: configured hubs collide: {reason}");
     }
-    live_survivor(conn, hub_id)
+    let hub_survivor = live_survivor(conn, hub_id)
         .map_err(|reason| anyhow!("set refused: hub {hub_id} unresolvable: {reason}"))?;
 
     // Target-path resolution + the decision-5 branch (§4.3.7, Decision 5 =
@@ -384,6 +384,23 @@ pub fn areas_set(
              --file <abs-path> was provided — set never infers a path"
         ),
     };
+
+    // CR#9 (§3.3 / §6.5): same-survivor collision is fail-closed for BOTH
+    // commands. The check above covers the LOADED config only; a
+    // registration that would CREATE a collision (this hub resolving to the
+    // survivor of an already-configured key) would make the wisdom block
+    // fail closed on the next load. It sits in the validation phase —
+    // before the preview returns and before any write — so preview and
+    // `--yes` both refuse.
+    if registration_due {
+        if let Some((other, _)) = survivors.iter().find(|(_, sur)| *sur == hub_survivor) {
+            bail!(
+                "set refused: registering `{hub_id}` would create a same-survivor \
+                 collision with configured key `{other}` (both resolve to \
+                 `{hub_survivor}`)"
+            );
+        }
+    }
 
     // §4.3.2 (validation order step 2): validate the FULL candidate BEFORE
     // anything is written — same parse + §6.5 case-dup guard as validation.

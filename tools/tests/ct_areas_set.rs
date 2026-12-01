@@ -723,6 +723,57 @@ fn file_registration_dry_run_writes_no_config() {
     });
 }
 
+/// CR#9 (spec §3.3 / §6.5): a `--file` first-registration whose hub resolves
+/// (via its redirect chain) to the SAME survivor as an already-configured key
+/// would make the wisdom block fail closed on the next load. `set` refuses
+/// BEFORE anything is written — in the preview AND under `--yes`.
+#[test]
+fn file_registration_creating_same_survivor_collision_refuses() {
+    with_seeded_brain(|| {
+        let _guard = fixture_config_with_hub();
+        seed_live_entity("ent-dup");
+        brain_db()
+            .execute(
+                // entity_redirects carries NOT NULL created_at (seeded V30
+                // schema) — same shape as ct_areas_check's collision seeding.
+                "INSERT INTO entity_redirects (entity_id, merged_into, created_at) VALUES ('ent-dup', 'ent-hub', 1)",
+                [],
+            )
+            .unwrap();
+        let brain_dir = std::env::var("CURATED_BRAIN_DIR").unwrap();
+        let config_path = PathBuf::from(&brain_dir).join("config.json");
+        let before = std::fs::read(&config_path).unwrap();
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join(".ct-areas.yaml");
+        for yes in [false, true] {
+            let mut args = vec![
+                "wisdom",
+                "areas",
+                "set",
+                "--hub",
+                "ent-dup",
+                "--stdin",
+                "--file",
+                target.to_str().unwrap(),
+            ];
+            if yes {
+                args.push("--yes");
+            }
+            let out = run_ct_stdin(&args, VALID_YAML);
+            assert_eq!(out.status.code(), Some(1), "yes={yes} stderr={}", stderr(&out));
+            let err = stderr(&out);
+            assert!(err.contains("same-survivor collision"), "yes={yes} stderr={err}");
+            assert!(err.contains("ent-dup") && err.contains("ent-hub"), "{err}");
+            assert!(!target.exists(), "yes={yes}: NO areas file written");
+            assert_eq!(
+                std::fs::read(&config_path).unwrap(),
+                before,
+                "yes={yes}: NO config change"
+            );
+        }
+    });
+}
+
 /// Unregistered hub with NO `--file`: refuse — set never infers a path
 /// (decision 5).
 #[test]
