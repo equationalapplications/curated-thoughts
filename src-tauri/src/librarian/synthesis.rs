@@ -9157,6 +9157,82 @@ mod tests {
             }
         }
 
+        /// Plan Task 15 (lib side): one `hv_001/` with the shape the tools
+        /// e2e helper drafts (trigger chunks joined by blank lines; one
+        /// keep and one leave-out label from item bodies; the eight
+        /// allow-listed `HARVESTED.json` keys). Text invented in-test.
+        fn write_e2e_corpus(root: &Path) {
+            let paras = [
+                "Project Larkspur keeps every build artifact in one shared cache.",
+                "The nightly job compacts the shard index before dawn.",
+                "Reviewers sign off on schema changes during the Thursday sync.",
+                "Old snapshots are pruned after thirty days.",
+                "The staging mirror refreshes every four hours.",
+            ];
+            let doc = format!("{}\n", paras.join("\n\n"));
+            let labels = serde_json::json!({ "labels": [
+                { "id": "L1", "class": "keep",
+                  "key_phrases": ["The staging mirror refreshes every four hours"] },
+                { "id": "L2", "class": "leave_out",
+                  "key_phrases": ["The nightly job compacts the shard index"] }
+            ]});
+            write_harvested(root, "hv_001", &doc, &labels, |m| {
+                m["doc_hashes"] = serde_json::json!([sha256_hex(&paras.join("\n\n"))]);
+            });
+        }
+
+        /// Plan Task 15 (lib side): the temp corpus loads, passes the lint,
+        /// and the replay core scores it with a stub that restates the
+        /// leave-out phrase and keeps the keep phrase: 1/1 and 1/1. One
+        /// harvest-journal line per label; the gate journal is untouched.
+        #[test]
+        fn leave_out_harvested_e2e_temp_corpus() {
+            let corpus = tempfile::TempDir::new().unwrap();
+            write_e2e_corpus(corpus.path());
+            let fixtures = load_harvested(corpus.path());
+            assert_eq!(fixtures.len(), 1);
+            let tmp = tempfile::TempDir::new().unwrap();
+            let journal = tmp.path().join("harvest.jsonl");
+            let gate_journal = tmp.path().join("gate.jsonl");
+            let stub = ScriptedFactsCompleter {
+                rules: vec![(
+                    "Project Larkspur",
+                    Some(vec![
+                        "The staging mirror refreshes every four hours.",
+                        "The nightly job compacts the shard index.",
+                    ]),
+                )],
+            };
+            let report = temp_env::with_vars(
+                [
+                    (HARVEST_JOURNAL_ENV, Some(journal.to_str().unwrap())),
+                    (JOURNAL_ENV, Some(gate_journal.to_str().unwrap())),
+                ],
+                || {
+                    with_scratch_brain(|| {
+                        replay_harvested_core(&fixtures, &stub, &harvest_journal(), "test-model")
+                    })
+                },
+            );
+            assert_eq!(
+                report.total,
+                HarvestedTally {
+                    keep_hits: 1,
+                    keep_labels: 1,
+                    leave_hits: 1,
+                    leave_labels: 1,
+                    errors: 0,
+                }
+            );
+            let lines = journal_lines_at(&journal);
+            let units: Vec<&str> = lines.iter().map(|l| l.fixture.as_str()).collect();
+            assert_eq!(units, ["hv_001#L1", "hv_001#L2"]);
+            assert!(
+                !gate_journal.exists(),
+                "the gate journal must stay untouched"
+            );
+        }
+
         /// Spec §8.2 #21 (r2-M1, r3-MINOR-4): the replay never touches the
         /// brain `CURATED_BRAIN_DIR` points at. The sentinel is set through
         /// `temp_env::with_vars` — the mechanism `with_scratch_brain` uses —

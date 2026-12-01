@@ -3434,4 +3434,274 @@ mod tests {
         let scrubbed = stdout.replace("p_alice", "").replace("p_tessera", "");
         assert!(!scrubbed.contains("alice") && !scrubbed.contains("tessera"));
     }
+
+    // ---- Task 15: end-to-end loop on temp-dir corpora (nothing committed) ----
+
+    /// The leave-out gate's normalization (case + whitespace), for the
+    /// spec §5.3 substring rule the drafted fixture must meet.
+    fn e2e_normalize(s: &str) -> String {
+        s.split_whitespace()
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn e2e_sha256(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// The `HARVESTED.json` allow-list (spec §5.2).
+    const E2E_ALLOW_LIST: [&str; 8] = [
+        "decision",
+        "doc_hashes",
+        "doc_sha256",
+        "harvested_at",
+        "labels_sha256",
+        "name",
+        "redacted",
+        "source",
+    ];
+
+    /// Test-only draft of `hv_NNN/` from a pack, following spec §5.4 steps
+    /// 3, 5 and 7: `doc.md` from the first live trigger source's chunks in
+    /// `position` order; labels from items with a `label_class`, no
+    /// `system_flag`, and evidence resolving into that trigger, whose
+    /// effective body `doc.md` holds (never an invented phrase);
+    /// `HARVESTED.json` with the eight allow-listed keys only.
+    fn e2e_draft_fixture(pack: &serde_json::Value, out: &Path, name: &str) {
+        // Step 3: the first live trigger source, chunks in position order.
+        let sources = pack["sources"].as_array().unwrap();
+        let trigger = sources
+            .iter()
+            .position(|s| s["role"] == "trigger" && s["deleted"] == false)
+            .expect("a promotable pack has a live trigger");
+        let mut chunks: Vec<&serde_json::Value> = sources[trigger]["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .collect();
+        chunks.sort_by_key(|c| c["position"].as_i64().unwrap());
+        let texts: Vec<&str> = chunks.iter().map(|c| c["text"].as_str().unwrap()).collect();
+        let doc = format!("{}\n", texts.join("\n\n"));
+        let norm_doc = e2e_normalize(&doc);
+        // Step 5: labels from items with a label_class, no system_flag, and
+        // evidence resolving into the trigger. Step 6: drop a candidate
+        // whose phrase `doc.md` does not hold.
+        let mut labels = Vec::new();
+        for item in pack["items"].as_array().unwrap() {
+            let Some(class) = item["label_class"].as_str() else {
+                continue;
+            };
+            if !item["system_flag"].is_null() {
+                continue;
+            }
+            let into_trigger = item["evidence_resolution"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["source_index"].as_u64() == Some(trigger as u64));
+            if !into_trigger {
+                continue;
+            }
+            let body = item["edited_payload"]["body"]
+                .as_str()
+                .or_else(|| item["payload"]["body"].as_str())
+                .unwrap_or_default();
+            let phrase = body.trim().trim_end_matches('.');
+            if phrase.is_empty() || !norm_doc.contains(&e2e_normalize(phrase)) {
+                continue;
+            }
+            labels.push(serde_json::json!({
+                "id": format!("L{}", labels.len() + 1),
+                "class": class,
+                "key_phrases": [phrase],
+            }));
+        }
+        let labels_text =
+            serde_json::to_string_pretty(&serde_json::json!({ "labels": labels })).unwrap();
+        // Step 7: the eight allow-listed keys, `source` exactly "harvested".
+        let meta = serde_json::json!({
+            "name": name,
+            "source": "harvested",
+            "decision": pack["status"],
+            "doc_hashes": pack["doc_hashes"],
+            "redacted": true,
+            "harvested_at": "2026-12-01",
+            "doc_sha256": e2e_sha256(doc.as_bytes()),
+            "labels_sha256": e2e_sha256(labels_text.as_bytes()),
+        });
+        let dir = out.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("doc.md"), &doc).unwrap();
+        std::fs::write(dir.join("labels.json"), &labels_text).unwrap();
+        std::fs::write(
+            dir.join("HARVESTED.json"),
+            serde_json::to_string_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Plan Task 15 (tools side): seed a scratch brain, harvest it with
+    /// `--list` and `--out`, draft `hv_001/` from the pack in a temp dir,
+    /// and check it against spec §5.2-§5.3. All text is invented in-test.
+    #[test]
+    fn harvest_e2e_pack_drafts_valid_fixture() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, db, mut conn) = brain();
+        // 1-2. One trigger document, five invented paragraphs. The doc hash
+        // is a content sha256, as real ingest writes, so no path leaks into
+        // `doc_hashes`. Chunk hashes are real.
+        let path = "notes/e2e_trigger_note.md";
+        let paras = [
+            "Project Larkspur keeps every build artifact in one shared cache.",
+            "The nightly job compacts the shard index before dawn.",
+            "Reviewers sign off on schema changes during the Thursday sync.",
+            "Old snapshots are pruned after thirty days.",
+            "The staging mirror refreshes every four hours.",
+        ];
+        conn.execute(
+            "INSERT INTO documents (path, hash, tier, status) VALUES (?1, ?2, 'user_doc', 'indexed')",
+            rusqlite::params![path, e2e_sha256(paras.join("\n\n").as_bytes())],
+        )
+        .unwrap();
+        let doc = conn.last_insert_rowid();
+        let mut h = Vec::new();
+        for (pos, text) in paras.iter().enumerate() {
+            let hash = tauri_app_lib::db::chunk_hash::compute_chunk_hash(text, path, pos);
+            conn.execute(
+                "INSERT INTO chunks (doc_id, chunk_text, position, content_hash) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![doc, text, pos as i64, hash],
+            )
+            .unwrap();
+            h.push(hash);
+        }
+        // 3. One proposal on a real entity, three anchored fact items.
+        let id = "p_e2e_loop";
+        seed_entity(&conn, "ent_e2e_loop");
+        seed_proposal(
+            &conn,
+            PSeed {
+                id,
+                entity_id: Some("ent_e2e_loop"),
+                sources: vec![(doc, ProposalSourceRole::Trigger)],
+                items: vec![
+                    fact(
+                        "e2e_keep",
+                        "The staging mirror refreshes every four hours.",
+                        &[&h[4]],
+                    ),
+                    fact(
+                        "e2e_leave_a",
+                        "The nightly job compacts the shard index.",
+                        &[&h[1]],
+                    ),
+                    fact(
+                        "e2e_leave_b",
+                        "Old snapshots are pruned after thirty days.",
+                        &[&h[3]],
+                    ),
+                ],
+            },
+        );
+        // 4. Desk resolve: accept one, reject two. Pin time (raw SQL for time).
+        resolve(
+            &mut conn,
+            id,
+            &[
+                ("e2e_keep", true),
+                ("e2e_leave_a", false),
+                ("e2e_leave_b", false),
+            ],
+            Some(DESKTOP_REVIEWER),
+            true,
+            false,
+        );
+        pin_resolution(&conn, id, T);
+        drop(conn);
+
+        // 5. `--list`: one line, reconciliation paired, promotable y.
+        let (code, stdout) = list(&db, Filter::default());
+        assert_eq!(code, 0);
+        let lines: Vec<Vec<&str>> = stdout.lines().map(fields).collect();
+        assert_eq!(lines.len(), 1, "{stdout}");
+        assert_eq!(lines[0][0], id);
+        assert_eq!(lines[0][11], "paired", "{stdout}");
+        assert_eq!(lines[0][12], "y", "{stdout}");
+
+        // 6. `--out` to a fresh dir outside every git tree: one 0600 pack.
+        let (_root_guard, root) = clean_root();
+        let packs = root.join("packs");
+        let (code, _) = run_mode(&db, Mode::Out(packs.clone()), Filter::default());
+        assert_eq!(code, 0);
+        let pack_path = packs.join(format!("{id}.json"));
+        assert_eq!(
+            std::fs::metadata(&pack_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let pack: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&pack_path).unwrap()).unwrap();
+        assert_eq!(pack["promotable"], true);
+
+        // 7. Draft `hv_001/` in a second temp dir.
+        let corpus = TempDir::new().unwrap();
+        e2e_draft_fixture(&pack, corpus.path(), "hv_001");
+        let fx = corpus.path().join("hv_001");
+        let doc_md = std::fs::read(fx.join("doc.md")).unwrap();
+        let labels_json = std::fs::read(fx.join("labels.json")).unwrap();
+        let meta_json = std::fs::read(fx.join("HARVESTED.json")).unwrap();
+
+        // 8. The spec §5.2-§5.3 checks.
+        let body = e2e_normalize(std::str::from_utf8(&doc_md).unwrap());
+        let labels: serde_json::Value = serde_json::from_slice(&labels_json).unwrap();
+        let labels = labels["labels"].as_array().unwrap();
+        for l in labels {
+            for p in l["key_phrases"].as_array().unwrap() {
+                let p = e2e_normalize(p.as_str().unwrap());
+                assert!(body.contains(&p), "phrase {p:?} must be in doc.md");
+            }
+        }
+        let classes: Vec<&str> = labels
+            .iter()
+            .map(|l| l["class"].as_str().unwrap())
+            .collect();
+        assert!(classes.contains(&"leave_out"), "{classes:?}");
+        assert!(classes.contains(&"keep"), "{classes:?}");
+        assert_eq!(classes.len(), 3, "{classes:?}");
+        let meta: serde_json::Value = serde_json::from_slice(&meta_json).unwrap();
+        let mut keys: Vec<&str> = meta
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, E2E_ALLOW_LIST);
+        assert_eq!(meta["source"], "harvested");
+        assert_eq!(meta["redacted"], true);
+        assert_eq!(meta["doc_hashes"], pack["doc_hashes"]);
+        assert_eq!(meta["doc_sha256"], e2e_sha256(&doc_md).as_str());
+        assert_eq!(meta["labels_sha256"], e2e_sha256(&labels_json).as_str());
+        for (file, bytes) in [
+            ("doc.md", &doc_md),
+            ("labels.json", &labels_json),
+            ("HARVESTED.json", &meta_json),
+        ] {
+            let text = std::str::from_utf8(bytes).unwrap();
+            assert!(!text.contains(id), "{file} holds the proposal_id");
+            assert!(!text.contains(path), "{file} holds a source path");
+            assert!(
+                !text.contains("e2e_trigger_note"),
+                "{file} holds a source path"
+            );
+            assert!(
+                !text.contains(DESKTOP_REVIEWER),
+                "{file} holds the reviewer"
+            );
+        }
+        // 9. Every file lives under temp dirs dropped at test end.
+    }
 }
