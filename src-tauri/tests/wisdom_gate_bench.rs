@@ -43,6 +43,32 @@ fn wisdom_gate_floor_still_holds_instr1() {
     );
 }
 
+// Task 6 substitution pass (2026-11-30, spec Errata E9): qwen3-embedding-8b
+// calibrated on both schemes via OpenRouter; freeze dirs follow the
+// sanitized-key convention. (voyage-code-4 ran the same pass but its instr1
+// scheme missed the OD-2 hit@2 bar, so per the stop rule its freeze dirs are
+// committed as evidence only — no rows, no replays — until the owner rules.)
+
+#[test]
+fn wisdom_gate_floor_still_holds_qwen3_8b_raw() {
+    replay(
+        &freeze_dir_for("external:qwen/qwen3-embedding-8b"),
+        RAW_DIR,
+        "external:qwen/qwen3-embedding-8b",
+        Scheme::Raw,
+    );
+}
+
+#[test]
+fn wisdom_gate_floor_still_holds_qwen3_8b_instr1() {
+    replay(
+        &freeze_dir_for("external:qwen/qwen3-embedding-8b:instr1"),
+        RAW_DIR,
+        "external:qwen/qwen3-embedding-8b:instr1",
+        Scheme::Instr1,
+    );
+}
+
 /// Projected two-stage composite floor key (spec §3 shape:
 /// `embed_scheme::floor_key_for(model, scheme) + ":two-stage:" + rule`).
 /// Won the 2026-10-18 live calibration (chunk-hop @ 0.65; see

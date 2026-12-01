@@ -99,6 +99,11 @@ pub const WISDOM_GATE_FLOORS: &[(&str, f32)] = &[
     // this floor — docs/benchmarks/2026-10-07-wisdom-gate-qwen3-embedding-4b.md.
     // Key form: <raw gate key>:instr1 (see embed_scheme::floor_key_for).
     ("external:qwen/qwen3-embedding-4b:instr1", 0.64),
+    // Calibrated 2026-11-30 (OpenRouter, Task 6 substitution pass, spec Errata E9):
+    // hit@2 0.60, FP 0.05 — docs/benchmarks/2026-11-30-wisdom-gate-external-qwen-qwen3-embedding-8b.md
+    ("external:qwen/qwen3-embedding-8b", 0.69),
+    // instr1 scheme: hit@2 0.70, FP 0.04 — docs/benchmarks/2026-11-30-wisdom-gate-external-qwen-qwen3-embedding-8b-instr1.md
+    ("external:qwen/qwen3-embedding-8b:instr1", 0.63),
     // Two-stage composite key (spec §3, `<raw>:two-stage:<rule>`): calibrated
     // 2026-10-18 on the live brain — chunk-hop @ 0.65, k=8: hit@2 0.143 (= v1
     // baseline), FP 0 vs baseline 4, opens 1 vs baseline 5. Letter per #271 §7
