@@ -10,6 +10,25 @@
 
 **Line numbers:** every `file:line` below is a stale anchor from base `e20480a6`. Re-locate by symbol before you edit.
 
+## Revision history
+
+- **Rev 1 (2026-12-01).** First draft.
+- **Rev 2 (2026-12-01).** Folds the T1.5 Sonnet plan review (`.superpowers/harvest/sonnet-p1-verdict.md`, REQUEST CHANGES):
+  - **sonnet-p1 research answer** — the owner's pre-flight text is quoted, and the plan reconciles it with the AGENTS.md cache-filesystem rule (Environment).
+  - **sonnet-p1-MAJOR-1** — the Task 14 factory returns only the owned base completer. The retry and arm wrappers are locals inside the shared closure body.
+  - **sonnet-p1-MAJOR-2** — new raw-SQL-for-time exception. The pairing and `--since` tests pin timestamps (seeding rules, Tasks 3 and 7).
+  - **sonnet-p1-MAJOR-3** — controller ruling, option 2. No synthetic fixture and no seed test are committed. Task 15 proves the loop with temp-dir corpora inside tests. Task 16 checks against the spec §10 files exactly.
+  - **sonnet-p1-MINOR-1** — deleted-source seeding order (Task 4).
+  - **sonnet-p1-MINOR-2** — the Task 13 stub test runs inside `with_scratch_brain`.
+  - **sonnet-p1-MINOR-3** — seed-helper notes: create the file first, a real `curated_entities` row, an explicit proposal kind (Tasks 3 and 15).
+  - **sonnet-p1-MINOR-4** — the controller owns the spec status flips (Tasks 0 and 16).
+  - **sonnet-p1-MINOR-5** — the `--list`/`--out` halves of #16, #32 and #33 are scheduled in Task 9. #18 calls `build_pack` directly.
+  - **sonnet-p1-MINOR-6** — `gate-identity` is diff-based, not tied to a line range.
+  - **sonnet-p1-MINOR-7** — `Pack` is defined in Task 8. The row-level `reject_reason` test moves to Task 3.
+  - **sonnet-p1-MINOR-8** — `desktop-ui` is a pinned literal.
+  - **sonnet-p1-MINOR-9** — the unverifiable-flag over-count is noted for the owner's promotion review (Task 6, README).
+  - **sonnet-p1-MINOR-10** — journal key, `raw` value and per-run truncation (Task 13).
+
 ---
 
 ## Environment (every task brief, verbatim)
@@ -23,13 +42,14 @@
   ```
 
   The root `Cargo.toml` is a workspace (`src-tauri`, `tools`), so both manifests share this one directory. `.gitignore` already lists `.cargo-shared-target/`. Do not point at the main checkout's target directory: it lives on `/`, and two checkouts in one target directory thrash each other's builds. Do not let cargo fall back to `<worktree>/target/`.
-- **Disk pre-flight (owner directive, msg 1577310892637556788).** Before every heavy build, both filesystems must show at least 30G free:
+- **Disk pre-flight (owner directive, Discord msg 1577310892637556788, verbatim):** "run a quick disk pre-flight check (`/` and `/mnt/kv-work` >= 30G free, respecting active sibling worktrees on `t_49005a62`) before kicking off Rust builds in implementation." Before every heavy build, both filesystems must show at least 30G free:
 
   ```bash
   df -h / /mnt/kv-work
   ```
 
-  At base, `/mnt/kv-work` had 39G free. A fresh build takes tens of GB. If either filesystem is under 30G: STOP and report.
+  At base, `/mnt/kv-work` had 39G free. A fresh build takes tens of GB, and active sibling worktrees on `t_49005a62` share the volume. If either filesystem is under 30G: STOP and report.
+- **The two disk rules agree.** AGENTS.md says to check the filesystem that holds the build cache. The single target directory lives on `/mnt/kv-work`, so the `/mnt/kv-work` check is that check. The `/` check is the owner's added rule.
 - On a linker `Bus error` (signal 7), `ENOSPC` or `os error 122`: the disk filled. STOP and report. Never delete a cache to unblock yourself.
 - Rust gates run SERIAL, one cargo process at a time. Never run cargo in a parallel wave.
 - Scratch brain only. Every test seeds a temp database. No step opens `~/.brain`. Never set `CT_ALLOW_LIVE_BRAIN`.
@@ -47,7 +67,7 @@
 | replay-live | `CT_LIVE_LLM=1` + replay-skip command. Controller-executed only. |
 | clippy-tools | `cargo clippy --manifest-path tools/Cargo.toml --all-targets -- -D warnings` |
 | clippy-lib | `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --features test-utils -- -D warnings` |
-| gate-identity | `git diff e20480a6 -- src-tauri/tests/fixtures/leave_out/` is empty, and the body of `load_fixtures` (`synthesis.rs:6556-6630`) is byte-identical to base (spec §8.2 #27). |
+| gate-identity | `git diff e20480a6 -- src-tauri/tests/fixtures/leave_out/` is empty. `git diff -U0 e20480a6 -- src-tauri/src/librarian/synthesis.rs` shows only added lines: no `-` line, and no hunk inside `fn load_fixtures` (find the fn by symbol). Spec §8.2 #27. |
 
 The spec's `--lib` commands carry `--features test-utils` (spec §8.3). The brief's short form `test --lib` is the same gate; use the spec form. `pnpm lint` and `pnpm typecheck` apply only if a frontend file changes. This plan changes none.
 
@@ -64,14 +84,24 @@ The spec is silent on three small points. Ask the controller. Each line gives th
 ## Task 0 — Baseline
 
 - **Goal:** record a green baseline before any change.
+- **Precondition (controller):** the controller flips the spec status `Draft` → `Reviewed` once this plan is approved, before Task 1. Spec status flips are controller work. No implementation task edits `spec.md`.
 - **Steps:** disk pre-flight. Run tools, lib, clippy-tools, clippy-lib. Record pass counts and wall time in `LEDGER.md`. Record whether `cargo fmt --check` is red at base.
 - **Gate:** every suite green. If a suite is red at base, STOP and report. Do not fix unrelated failures.
 
 ## Tools crate — `ct proposals harvest`
 
-All tests in Tasks 1-9 live in `#[cfg(test)] mod tests` of `tools/src/harvest.rs`, except the clap tests in Task 10. Each test seeds a scratch database through `tauri_app_lib::db::connection::migrate_brain_db` on a temp file (spec §8.1). Seed proposals through `tauri_app_lib::db::proposals::insert_proposal` and resolve them through `tauri_app_lib::db::commit::resolve_proposal` wherever the test needs a real status and a real resolution event. Raw SQL is allowed only for states the real API cannot reach (for example a `user_version` stamp, a dropped column, or a deleted source row); say so in a comment.
+All tests in Tasks 1-9 live in `#[cfg(test)] mod tests` of `tools/src/harvest.rs`, except the clap tests in Task 10. Each test seeds a scratch database through `tauri_app_lib::db::connection::migrate_brain_db` on a temp file (spec §8.1). Seed proposals through `tauri_app_lib::db::proposals::insert_proposal` and resolve them through `tauri_app_lib::db::commit::resolve_proposal` wherever the test needs a real status and a real resolution event. Raw SQL is allowed only for states the real API cannot reach, and a comment must say so. The allowed states:
+- a `user_version` stamp;
+- a dropped column or table;
+- the two `--since` and ordering states in Task 3: `resolved_at` at exactly 00:00:00 UTC and at 23:59:59 the day before, and equal `resolved_at` across several ids.
 
-Build the seed helpers once, in Task 3, and reuse them. The helpers take an explicit `reviewed_by` and `human_surface`, so tests can stamp `desktop-ui`, an account name, a tier name, or NULL.
+**Raw SQL for time.** `resolve_proposal` takes its clock from `now_timestamps()` (`commit.rs:731-736`, `pub(crate)`), so a test cannot inject time. After a real resolve, a test may pin time with `UPDATE curated_proposals SET resolved_at = ?` and `UPDATE llm_wiki_events SET created_at = ?`. It may also `INSERT` an extra event row to build a pairing state. These are the only post-resolve writes allowed. Every pairing test pins its timestamps this way, so no assertion depends on the wall clock.
+
+Build the seed helpers once, in Task 3, and reuse them. The helpers take an explicit `reviewed_by` and `human_surface`, so tests can stamp `desktop-ui`, an account name, a tier name, or NULL. Seed-helper rules:
+- `migrate_brain_db` returns early when `brain.db` does not exist (`connection.rs:3112-3116`). Create the file first with `Connection::open`, then migrate.
+- A proposal's `entity_id` must name a row in `curated_entities`. Seed the entity first.
+- Set the proposal `kind` explicitly. Use the value synthesis writes for a fact proposal; find it by symbol at the `NewProposal` construction in `synthesis.rs`.
+- The seed connection runs `PRAGMA foreign_keys = ON`, so `ON DELETE CASCADE` fires.
 
 ### Task 1 — Module, read-only open, schema gate
 
@@ -110,14 +140,16 @@ Build the seed helpers once, in Task 3, and reuse them. The helpers take an expl
   - `scope_excludes_approved_pending_superseded` (#4).
   - `scope_default_is_desktop_ui_only` and `scope_include_agent_reviews_widens_to_non_null` (#33, first half): three `rejected` proposals stamped `desktop-ui`, `alice`, `tessera`.
   - `scope_never_includes_null_reviewer` (#16, first half): one `partial` and one `rejected` proposal with `reviewed_by` NULL, from the auto-approve path.
-  - `scope_since_keeps_utc_midnight_and_later` (#7): one proposal at 23:59:59 the day before, one at exactly 00:00:00 UTC.
-  - `scope_orders_by_resolved_at_then_id`.
+  - `scope_since_keeps_utc_midnight_and_later` (#7): one proposal at 23:59:59 the day before, one at exactly 00:00:00 UTC. Pin both with raw SQL for time.
+  - `scope_orders_by_resolved_at_then_id`: two proposals share a pinned `resolved_at`, a third is earlier.
+  - `scope_empty_reject_reason_is_none` (#5): an empty `reject_reason` reads as `None` on the row. `Pack` copies the row value in Task 8.
   - `scope_id_errors_map_to_exit_contract` (#6, #16, #33): unknown id → 2; `approved` → 1, message names the status; NULL `reviewed_by` → 1, message "auto-approved, no reviewer"; `alice` without the flag → 1, message names `--include-agent-reviews`.
   - `scope_empty_result_is_exit_2`.
 - **GREEN:**
   - `struct Filter { ids: Vec<String>, since: Option<NaiveDate>, include_agent_reviews: bool }`.
   - `fn select_scope(&Connection, &Filter) -> Result<Vec<ProposalRow>, ScopeExit>`.
   - Default predicate: `status IN ('rejected','partial') AND reviewed_by = 'desktop-ui'`. With the flag: `reviewed_by IS NOT NULL`. Order: `resolved_at ASC, id ASC` (spec §4.1).
+  - `const DESKTOP_REVIEWER: &str = "desktop-ui";` is a hard-coded literal. The source constant sits in the private `mod proposals_api` (`src-tauri/src/lib.rs:33`), so it cannot be imported. A comment names `src-tauri/src/proposals_api.rs:21`, so a rename is findable.
   - `--since` compares against `resolved_at >= <date 00:00:00 UTC epoch seconds>`. E1 settles the parse failure.
   - `--id` validation runs before any output. E2 settles the multi-id case.
   - `ScopeExit` carries the exit code and the message. The rows carry `id, status, created_at, resolved_at, reviewed_by, reject_reason, entity_id`.
@@ -129,10 +161,14 @@ Build the seed helpers once, in Task 3, and reuse them. The helpers take an expl
 - **Files:** `tools/src/harvest.rs`.
 - **RED:**
   - `pack_sources_one_trigger_two_evidence_in_order` (#1): `sources.len() == 3`, `doc_hashes.len() == 3`, live trigger first, then live evidence by `doc_id`, then deleted by `deleted_at`.
-  - `pack_deleted_source_has_no_chunks` (#2, first half): `deleted: true`, `doc_id: None`, empty `chunks`, hash from `curated_proposal_deleted_sources.doc_hash`. Seed the deletion through the real document-delete path that writes the deleted-sources row; find it by grepping `curated_proposal_deleted_sources` in `src-tauri/src/db/`. Fall back to raw SQL only if no public path exists, and say so.
+  - `pack_deleted_source_has_no_chunks` (#2, first half): `deleted: true`, `doc_id: None`, empty `chunks`, hash from `curated_proposal_deleted_sources.doc_hash`. Seed the deletion through the real `delete_document` (`src-tauri/src/db/queries.rs:162-165`), in this order:
+    1. Insert the proposal.
+    2. Call `delete_document` inside a transaction while the proposal is still `pending`. It records the deleted-sources row only for pending proposals (`queries.rs:135-144`).
+    3. Resolve with `auto_approve = false`. With `auto_approve = true`, `resolve_proposal` bails with `SourceVanished` (`commit.rs:3166-3177`).
+
+    Deleting after the resolve leaves no row.
   - `pack_chunks_in_position_order`.
-  - `pack_empty_reject_reason_is_none` (#5).
-- **GREEN:** the `Pack`, `HarvestedSource`, `HarvestedChunk` structs exactly as spec §4.3, `#[derive(Serialize)]`, plus `fn build_sources(&Connection, proposal_id) -> Result<Vec<HarvestedSource>>`. `doc_hashes` is derived from `sources` in the same order.
+- **GREEN:** the `HarvestedSource` and `HarvestedChunk` structs exactly as spec §4.3, `#[derive(Serialize)]`, plus `fn build_sources(&Connection, proposal_id) -> Result<Vec<HarvestedSource>>`. Tests assert on `build_sources` output. `doc_hashes` comes from `sources` in the same order. `Pack` waits for Task 8, when every type it names exists.
 - **Gate:** tools-harvest, tools, clippy-tools.
 
 ### Task 5 — Items, evidence resolution, `evidence_current`
@@ -157,12 +193,13 @@ Build the seed helpers once, in Task 3, and reuse them. The helpers take an expl
   - `system_duplicate_uses_effective_body` (r3-MINOR-5): `edited_payload.body` wins over `payload.body` when present.
   - `system_unanchored_when_no_hash_matches` (#17).
   - `system_unanchored_unverifiable_when_all_hashes_empty` (#32, first half): also when the item has no evidence.
-  - `accept_all_partial_has_zero_leave_out` (#18): resolve through `review_approve` (`src-tauri/src/db/proposals_review.rs:119`) with every item accepted; one `fact_add` duplicates a live fact. Zero `leave_out` candidates.
+  - `accept_all_partial_has_zero_leave_out` (#18): resolve through `review_approve` (`src-tauri/src/db/proposals_review.rs:119`) with every item accepted; one `fact_add` duplicates a live fact. Zero `leave_out` candidates. `review_approve` stamps an OS account, which the default scope excludes. The test therefore calls the item builder directly, not the scoped `run`; in Task 8 it moves to `build_pack`.
 - **GREEN:**
   - Flags apply only to a `rejected` `fact_add`, in this order: `system_duplicate`, then the unanchored pair.
   - `normalize_fact_body`: trim and collapse whitespace. It re-implements the private rule at `src-tauri/src/db/commit.rs:2165-2169`. A comment names that source line, so a drift is findable.
   - `system_duplicate` matches every `llm_wiki_entries` row in the brain, live or not (spec §4.3, deliberately wider than the commit).
   - `label_class` as spec §4.3. Leave the "unreconciled" override for Task 7.
+  - **Known over-count (for the owner's promotion review).** At commit, `evidence_json_with_hashes` backfills an empty hash from the chunk row by `chunk_id` before the anchor check (`commit.rs:1229-1249`). An entry with an empty stored hash and a live `chunk_id` was therefore anchored at commit, but the harvest flags it `system_unanchored_unverifiable`. That inflates `flagged_unanchored` and widens the spec §11 count-masking window. Such rows are rare (spec §4.3). Implement the spec rule as written. A code comment and the README (Task 11) state the effect.
 - **Gate:** tools-harvest, tools, clippy-tools.
 
 ### Task 7 — Reconciliation against the resolution event (r3-MAJOR-1)
@@ -172,7 +209,12 @@ Build the seed helpers once, in Task 3, and reuse them. The helpers take an expl
   - `reconcile_rewritten_fact_is_unreconciled` (#28).
   - `reconcile_edited_into_duplicate_is_unreconciled` (#29).
   - `reconcile_reanchored_is_unreconciled` (#30).
-  - `reconcile_pairing_outcomes` (#31): `paired` with parsed counts; `ambiguous` with two events in one second; `missing` with an `entity_id` and no event; `none_by_design` with a NULL `entity_id` and `reconciled: true`; an `approved_at_agent_tier` row in the same second never pairs.
+  - `reconcile_pairing_outcomes` (#31). Each case pins time with raw SQL:
+    - `paired`: one real resolve, with the proposal's `resolved_at` and its event's `created_at` pinned to T and T*1000+500. The counts are parsed.
+    - `ambiguous`: as `paired`, plus one `INSERT`ed `approved` event for the same entity at T*1000+900.
+    - `missing`: a proposal with an `entity_id` whose event is moved to (T+10)*1000.
+    - `none_by_design`: a NULL `entity_id`, with `reconciled: true`.
+    - An `approved_at_agent_tier` row `INSERT`ed at T*1000+500 never pairs.
   - `reconcile_repeated_phrase_is_unreconciled`: a summary where one count phrase occurs twice.
   - `unverifiable_counts_toward_flagged_unanchored` (#32, second half).
 - **GREEN:**
@@ -181,7 +223,9 @@ Build the seed helpers once, in Task 3, and reuse them. The helpers take an expl
   - Count parser: read "N duplicate fact(s) skipped" and "N unanchored fact(s) skipped" from the summary. Pin the phrase text with a comment naming `commit.rs:2807-2818`. An absent phrase is 0; a repeated phrase is unreconciled.
   - Count check: unreconciled when `flagged_duplicates < event_duplicates` or `flagged_unanchored < event_unanchored`.
   - Effect: in an unreconciled pack, every rejected `fact_add` and `fact_update` item gets `label_class = None`.
-- **Seeding note for #28-#30:** the later mutation (a `fact_update`, a new chunk with the same hash) runs after the resolution, through the real commit or ingest path where one exists. #29 edits the item through `ItemDecision`'s edited payload before resolution.
+- **Seeding note for #28-#30:**
+  - The later mutation (a `fact_update`, a new chunk with the same hash) runs after the resolution, through the real commit or ingest path where one exists. #29 edits the item through `ItemDecision`'s edited payload before resolution.
+  - After each real resolve, pin that proposal's `resolved_at` and its event's `created_at` to a distinct second: T for the proposal under test, T+10 for any later proposal on the same entity. Otherwise #28's second resolve can land an `approved` event in the first proposal's window and turn `paired` into `ambiguous`. Assert `paired` with `event_duplicates = 1` (#28, #29) or `event_unanchored = 1` (#30) before the unreconciled outcome.
 - **Gate:** tools-harvest, tools, clippy-tools.
 
 ### Task 8 — `promotable` and `not_promotable_reason`
@@ -193,7 +237,7 @@ Build the seed helpers once, in Task 3, and reuse them. The helpers take an expl
   - `promotable_requires_trigger_evidence` (#20): only label in an evidence source → `false`, `no_trigger_evidence`; add a label resolving into the trigger → `true`.
   - `promotable_false_when_no_fact_items`: `no_fact_items`.
   - `promotable_reason_order_is_fixed`: a pack failing several conditions reports the first in spec order: `unreconciled_commit_rejects`, `no_live_trigger`, `no_fact_items`, `no_trigger_evidence`.
-- **GREEN:** `fn build_pack(&Connection, &ProposalRow) -> Result<Pack>` assembles Tasks 4-7 and sets `promotable` per spec §4.3.
+- **GREEN:** the `Pack` struct exactly as spec §4.3, `#[derive(Serialize)]`. Every type it names now exists. `fn build_pack(&Connection, &ProposalRow) -> Result<Pack>` assembles Tasks 3-7 and sets `promotable` per spec §4.3. Move the #18 test from the item builder to `build_pack`.
 - **Gate:** tools-harvest, tools, clippy-tools.
 
 ### Task 9 — `--list` and `--out` output, orchestrator
@@ -205,6 +249,9 @@ Build the seed helpers once, in Task 3, and reuse them. The helpers take an expl
   - `out_writes_one_pack_per_proposal_with_modes` (Unix): `DIR` mode `0700` when created, each pack `0600`, file name `<proposal_id>.json`, `pack_version: 1`.
   - `out_existing_pack_writes_nothing` (#12): exit 1; no other pack is written.
   - `harvest_list_and_out_keep_db_bytes_identical` (#10, second half): bytes and `user_version` identical after `--list` and after `--out`.
+  - `list_and_out_omit_null_reviewer_proposals` (#16, second half): the NULL-reviewer `partial` and `rejected` proposals appear in neither `--list` output nor any `--out` pack.
+  - `list_unverifiable_column_counts_items` (#32, second half): the unverifiable column shows the count of `system_unanchored_unverifiable` items.
+  - `list_include_agent_reviews_shows_other_kind` (#33, second half): with `--include-agent-reviews`, `--list` shows all three proposals; the `alice` and `tessera` lines carry reviewer kind `other` and no account name. The default `--list` shows only the `desktop-ui` line.
 - **GREEN:**
   - `pub struct HarvestOpts { mode: Mode, filter: Filter }`, where `Mode` is `List` or `Out(PathBuf)`.
   - `pub fn run(opts, db_path, config_path, cwd, out: &mut dyn Write) -> Result<i32>`. Order:
@@ -264,6 +311,7 @@ All code in Tasks 11-14 lives inside `mod leave_out_extraction` in `src-tauri/sr
   - Author only from packs harvested without `--include-agent-reviews`.
   - An agent may draft; the owner reviews every promotion diff before any fixture commits.
   - The replay command (spec §8.3) and the journal env var.
+  - The known over-count: an empty stored hash with a live `chunk_id` is flagged unverifiable although the commit anchored it (Task 6). The reviewer should treat count-matched reconciliation as a check on counts, not on items.
 - **Gate:** lib-harvest, lib, clippy-lib, gate-identity.
 
 ### Task 12 — Privacy lint
@@ -276,7 +324,7 @@ All code in Tasks 11-14 lives inside `mod leave_out_extraction` in `src-tauri/sr
 ### Task 13 — Replay core and harvest journal
 
 - **Files:** `synthesis.rs` (mod only).
-- **RED:** `leave_out_harvested_replay_core_scores_with_stub` (#25): two temp fixtures and a deterministic stub completer that emits known fact bodies. The test asserts:
+- **RED:** `leave_out_harvested_replay_core_scores_with_stub` (#25): two temp fixtures and a deterministic stub completer that emits known fact bodies. The whole test body runs inside `with_scratch_brain`, as the existing stub tests do (`synthesis.rs:7757`, `:7834`, `:7946`). `run_one` passes `auto_approve = true`, which resolves brain paths, and outside the closure the test-build guard panics on the live `~/.brain`. The test asserts:
   - Per-label results.
   - Per-fixture and total counts: keep hits / keep labels, leave-out restatements / leave-out labels, errors.
   - One journal line per label, with `fixture` = `<name>#<label id>`, in the file named by `CT_HARVEST_JOURNAL`.
@@ -286,8 +334,12 @@ All code in Tasks 11-14 lives inside `mod leave_out_extraction` in `src-tauri/sr
   - `fn replay_harvested_core(fixtures: &[HarvestedFixture], completer: &dyn LlmCompleter, journal: &Journal, watermark_model: &str) -> HarvestedReport`.
   - Each fixture runs in a fresh `open_in_memory()` connection. Build a gate `Fixture { name, path: format!("harvested/{name}.md"), body, key_phrases: vec![] }` and call the existing `run_one`.
   - Score each label with `phrases_hit` over that fixture's bodies.
-  - The journal is `Journal::new(path)`, where `path` is `CT_HARVEST_JOURNAL`, else `<temp>/ct-harvest-journal.jsonl`. Reuse `JournalLine` with `arm: "b"`, `run: 1`, and the gate's result vocabulary. Never call `Journal::from_env()`, which reads `CT_GATE_JOURNAL`.
-  - No resume, no reuse.
+  - The journal is `Journal::new(path)`, where `path` is `CT_HARVEST_JOURNAL`, else `<temp>/ct-harvest-journal.jsonl`. Never call `Journal::from_env()`, which reads `CT_GATE_JOURNAL`.
+  - Reuse `JournalLine` with:
+    - `arm: "b"`, `run: 1`, and the gate's result vocabulary.
+    - `fixture` and `key` both `<name>#<label id>`. A per-fixture key would collapse labels under the gate's last-line-per-key rule.
+    - `raw` set to the fixture's captured completer output, or `""` when nothing was captured (for example on an error).
+  - No resume, no reuse. The replay entry (Task 14) truncates the journal file at the start of each run, so the file holds exactly one run. The core only appends.
 - **Gate:** lib-harvest, lib, clippy-lib, gate-identity.
 
 ### Task 14 — Scratch-brain replay entry and the live test
@@ -297,20 +349,27 @@ All code in Tasks 11-14 lives inside `mod leave_out_extraction` in `src-tauri/sr
   - `leave_out_harvested_replay_never_touches_live_brain` (#21):
     1. Write a sentinel dir with `config.json` and `brain.db`.
     2. Set `CURATED_BRAIN_DIR` to it with `temp_env::with_vars`. That is the mechanism `with_scratch_brain` uses, so both overrides serialize under one lock.
-    3. Call the replay entry with a stub completer factory on one temp fixture.
-    4. Inside the factory, assert `resolve_brain_paths().config_path` differs from the sentinel and lies under the scratch dir.
+    3. Call the test twin of the replay entry with a stub factory on one temp fixture. The factory returns an owned `Box<dyn LlmCompleter>`. The stub runs through the same `RetryingCompleter` and `ArmCompleter` locals as the live path.
+    4. Inside the factory, which runs inside the shared closure, assert `resolve_brain_paths().config_path` differs from the sentinel and lies under the scratch dir.
     5. After the run, assert the sentinel files are byte-identical and `CT_ALLOW_LIVE_BRAIN` is unset.
 
     `temp_env` uses a re-entrant lock, so the nested call inside `with_scratch_brain` does not deadlock; the test itself proves this.
   - `leave_out_harvested_live_replay_skips_without_gate_env` (#26): through the entry seam, as `leave_out_extraction_harness_skips_without_gate_env` does (`synthesis.rs:7630`).
 - **GREEN:**
-  - `fn run_harvested_replay(make_completer: impl FnOnce() -> Result<Box<dyn LlmCompleter + '_>, String>) -> Result<Option<HarvestedReport>, String>`:
+  - **The factory returns only the owned base completer.** Both wrappers borrow their inner completer (`RetryingCompleter<'a>` at `synthesis.rs:6821-6827`, `ArmCompleter<'a>` at `:6681-6684`). A factory therefore cannot return them.
+  - `fn run_harvested_replay(make_completer: impl FnOnce() -> Result<Box<dyn LlmCompleter>, String>) -> Result<Option<HarvestedReport>, String>`:
     - Without `CT_LIVE_LLM=1`, it returns `Ok(None)` and builds nothing.
     - With zero fixtures, it prints "no harvested fixtures" and returns.
-    - Otherwise it wraps the factory call and `replay_harvested_core` in one `with_scratch_brain` closure, as the gate does (`synthesis.rs:7443-7452`).
-  - Test #21 calls a twin entry that skips the env check. Both entries share the closure body, so the stub path proves the live path's wiring.
+    - Otherwise it calls `fn replay_in_scratch(fixtures, make_completer)`, the shared closure body.
+  - `replay_in_scratch` runs everything inside one `with_scratch_brain` closure, as the gate does (`synthesis.rs:7443-7452`):
+    1. `let inner = make_completer()?;`
+    2. `let sleep = ...;` the gate's sleep fn.
+    3. `let retry = RetryingCompleter::with_sleep(&*inner, &sleep);`
+    4. `let completer = ArmCompleter { inner: &retry, arm: Arm::NewRules };`
+    5. Truncate the journal and call `replay_harvested_core(fixtures, &completer, &journal, PINNED_GATE_MODEL)`.
+  - Test #21 calls `replay_in_scratch` directly, skipping the env check, with a stub factory and a no-op sleep. The stub takes the same wrapper path as the live completer, so the test proves the live path's wiring.
   - `#[test] #[ignore = "harvested replay: runs only with CT_LIVE_LLM=1 (controller-executed; report only)"] fn leave_out_harvested_live_replay()`:
-    - The factory builds `build_llm_completer(PINNED_GATE_MODEL)`, wraps it in `RetryingCompleter`, then `ArmCompleter { arm: Arm::NewRules }`.
+    - The factory is `|| build_llm_completer(PINNED_GATE_MODEL).map_err(|e| format!("completer build failed: {e:#}"))?.ok_or_else(|| "no generation provider configured (or strict privacy mode blocks the external arm) ...".to_string())`. It maps `None` to `Err(String)`, as the gate does (`synthesis.rs:7444-7452`).
     - The test prints the report. It asserts no rate.
     - A skip returns without failing.
   - Never set `CT_ALLOW_LIVE_BRAIN`.
@@ -318,52 +377,57 @@ All code in Tasks 11-14 lives inside `mod leave_out_extraction` in `src-tauri/sr
 
 ## End-to-end proof
 
-### Task 15 — One synthetic self-harvested fixture, `hv_001`
+### Task 15 — End-to-end loop on temp-dir corpora (nothing synthetic committed)
 
-The fixture is synthetic. It is not the first real fixture, which spec §11 leaves out of scope. Its text is invented by the implementer and holds no brain content. It still follows the full authoring path, so the loop is proven once from end to end.
+Controller ruling (sonnet-p1-MAJOR-3, option 2): no fixture and no seed test are committed. The committed corpus stays empty: `README.md` only. The loop is proven inside two normal-suite tests, one per crate, because the harvest lives in `tools` and the loader and replay live in the private lib test module. Spec §5.2 is the contract both sides check against. All text is invented in-test and holds no brain content.
 
-- **Files:**
-  - `tools/src/harvest.rs`: one `#[ignore]` seed test (see step 1).
-  - `src-tauri/tests/fixtures/leave_out_harvested/hv_001/{doc.md,labels.json,HARVESTED.json}`.
-  - `README.md`: one line stating that `hv_001` is the synthetic end-to-end proof.
-
-  The seed test is a plan-level helper, not a spec item. Name it in the review brief.
-- **Steps:**
-  1. **Scratch brain.** Add `#[test] #[ignore] fn harvest_e2e_seed_scratch_brain()`:
-     - It reads an absolute `CT_HARVEST_E2E_BRAIN` dir and refuses one inside any git tree, using the Task 2 guard.
-     - It writes `brain.db` via `migrate_brain_db` and a minimal `config.json` with no vault path.
-     - It seeds one trigger document of four to six invented paragraphs, with real chunk hashes. Use no names, no emails, no paths.
-     - It inserts a proposal with an `entity_id` and at least three fact items whose evidence hashes resolve into the trigger.
-     - It resolves the proposal through `resolve_proposal` with `reviewed_by = "desktop-ui"` and `human_surface: true`, accepting one item and rejecting two. The result is `partial`, with a paired event.
-
-     Run it once: `CT_HARVEST_E2E_BRAIN=/tmp/hv-e2e-brain cargo test --manifest-path tools/Cargo.toml harvest_e2e_seed_scratch_brain -- --ignored`.
-  2. **Harvest.**
-     - `CURATED_BRAIN_DIR=/tmp/hv-e2e-brain ct proposals harvest --list` shows one line with `promotable` `y` and reconciliation `paired`.
-     - `... --out /tmp/hv-e2e-packs --id <id>` writes one `0600` pack.
-     - `--out` inside the worktree exits 1.
-  3. **Author** per spec §5.4:
-     - Build `doc.md` from the trigger chunks in `position` order.
-     - Scrub. The text is already synthetic, but run the steps anyway.
-     - Write `labels.json` with at least one `leave_out` label (rejected items, `role: trigger`) and one `keep` label.
-     - Write `HARVESTED.json`: `name: "hv_001"`, `source: "harvested"`, `decision: "partial"`, `doc_hashes` copied from the pack, `redacted: true`, today's date, and both sha256 values.
-     - No `proposal_id` anywhere.
-  4. **Prove.**
-     - lib-harvest is green with one fixture; #22 now runs the rules and the lint on real files.
-     - replay-skip passes.
-     - Record in the LEDGER `grep -rn "prop\|/tmp\|/home" src-tauri/tests/fixtures/leave_out_harvested/`, with zero hits outside README prose.
-  5. **STOP for owner review.** Do not commit `hv_001/`. The controller shows the owner the full diff of `doc.md`, `labels.json` and `HARVESTED.json` (spec §6.4, OQ-4). Commit only after the owner approves. Then delete `/tmp/hv-e2e-brain` and `/tmp/hv-e2e-packs`.
-  6. **Live replay (controller).** After approval the controller runs replay-live once, with the external gate profile injected as the gate run does (`CT_GATE_GENERATION_JSON`). The report goes in the LEDGER. No number gates anything.
-- **Gate:** tools, lib, replay-skip, clippy-tools, clippy-lib, gate-identity.
+- **Files:** `tools/src/harvest.rs` (test module only); `synthesis.rs` (mod only). Both are spec §10 files.
+- **RED/GREEN, tools side.** `harvest_e2e_pack_drafts_valid_fixture`:
+  1. Seed a scratch brain. Use the Task 3 seed helpers and their rules: create the file, migrate, seed a `curated_entities` row, set an explicit `kind`.
+  2. Seed one trigger document of four to six invented paragraphs, with real chunk hashes.
+  3. Insert one proposal with that `entity_id` and at least three fact items whose evidence hashes resolve into the trigger.
+  4. Resolve through `resolve_proposal` with `reviewed_by = "desktop-ui"`, `human_surface: true` and `auto_approve: false`. Accept one item and reject two. Pin the timestamps with raw SQL for time.
+  5. Call `harvest::run` in list mode. It prints one line with `promotable` `y` and reconciliation `paired`.
+  6. Call `harvest::run` in `--out` mode to a fresh temp dir outside any git tree. It writes one `0600` pack.
+  7. Draft `hv_001/` in a second temp dir with a test-only helper that follows spec §5.4 steps 3, 5 and 7:
+     - `doc.md` from the trigger chunks in `position` order;
+     - labels from items with a `label_class`, no `system_flag`, and trigger evidence;
+     - `HARVESTED.json` with the eight allow-listed keys, `source: "harvested"`, `doc_hashes` from the pack, and both sha256 values.
+  8. Assert:
+     - every phrase is a substring of normalized `doc.md`;
+     - at least one `leave_out` label and one `keep` label exist;
+     - the sha256 values match;
+     - the key set is exactly the allow-list;
+     - none of the three files holds the `proposal_id`, a source path, or `desktop-ui`.
+  9. Everything lives under temp dirs and is dropped at test end.
+- **RED/GREEN, lib side.** `leave_out_harvested_e2e_temp_corpus`. The whole body runs inside `with_scratch_brain`:
+  1. Build a temp corpus holding one `hv_001/` with the same shape the tools helper writes.
+  2. `load_harvested` loads it, and the lint passes.
+  3. `replay_harvested_core` runs it with a stub completer that restates the leave-out phrase and keeps the keep phrase. The report shows 1/1 keep hits and 1/1 leave-out restatements.
+  4. One harvest-journal line per label. The gate journal path is untouched.
+- **Gate:** tools, lib, replay-skip (the committed corpus is empty, so it prints the skip or "no harvested fixtures" line), clippy-tools, clippy-lib, gate-identity.
 
 ## Final
 
 ### Task 16 — Whole-branch gates and cleanup
 
 - Disk pre-flight. Run tools, lib, replay-skip, clippy-tools, clippy-lib and gate-identity, serially. Record counts against the Task 0 baseline. The delta is new tests only.
-- `git diff e20480a6 --stat` touches only the spec §10 files plus `hv_001/`. No change to the schema, `commit.rs`, `proposals_api.rs`, `proposals_review.rs`, `leave_out/`, any `wisdom_gate*` fixture, or any frontend file.
+- **Files check.** The implementation commits, `git diff e20480a6 --name-only` minus the controller's spec-folder files, list exactly the spec §10 files and nothing else:
+  - `tools/src/harvest.rs`
+  - `tools/src/lib.rs`
+  - `tools/src/bin/ct.rs`
+  - `src-tauri/src/librarian/synthesis.rs`
+  - `src-tauri/tests/fixtures/leave_out_harvested/README.md`
+
+  No `hv_*` directory. No change to the schema, `commit.rs`, `proposals_api.rs`, `proposals_review.rs`, `leave_out/`, any `wisdom_gate*` fixture, or any frontend file.
 - Whole-branch independent review on the full diff.
-- Flip the spec status to `Implemented`. Delete `plan.md` and `LEDGER.md` in the same PR's cleanup commit (AGENTS.md lifecycle). Make no INTENT.md edit.
-- **Post-session sweep:** `du -sh /mnt/kv-work/ct-label-harvest/.cargo-shared-target`. Confirm no stray `target/` directory exists in the worktree; remove one only after `lsof +D` shows no open handles. Confirm `/tmp/hv-e2e-*` is gone.
+- **Controller work, not implementation:**
+  - flip the spec status `Reviewed` → `Implemented`;
+  - delete `plan.md` and `LEDGER.md` in the same PR's cleanup commit (AGENTS.md lifecycle).
+
+  Make no INTENT.md edit.
+- **Post-session sweep:** `du -sh /mnt/kv-work/ct-label-harvest/.cargo-shared-target`. Confirm no stray `target/` directory exists in the worktree; remove one only after `lsof +D` shows no open handles.
+- **Live replay:** replay-live has nothing to score until the first real fixture lands. That fixture needs its own owner-approved promotion PR (spec §11).
 
 ## Out of scope (spec §3.2, §10, §11)
 
