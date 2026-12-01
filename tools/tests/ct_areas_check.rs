@@ -162,8 +162,12 @@ fn dead_pattern_is_finding_b_exit_three() {
         let so = stdout(&out);
         assert!(so.contains("dead patterns (1):"), "stdout={so}");
         assert!(so.contains("deploy: docs/**"), "stdout={so}");
-        // src/a.rs is ALSO uncovered by the lone dead pattern.
+        // src/a.rs is ALSO uncovered by the lone dead pattern (T7 review
+        // m4: pin the block AND the cross-class total, not just a substring
+        // that proves nothing about which block it sits in).
+        assert!(so.contains("uncovered (1):"), "stdout={so}");
         assert!(so.contains("src/a.rs"), "stdout={so}");
+        assert!(so.contains("check: 2 finding(s)"), "stdout={so}");
     });
 }
 
@@ -190,14 +194,16 @@ fn unknown_stored_area_exact_compare_with_case_only_label() {
         assert!(so.contains("Rust (1 fact rows)"), "stdout={so}");
         assert!(so.contains("Deploy (1 fact rows)"), "stdout={so}");
         // `Deploy` vs defined `deploy` is labeled case-only; `Rust` is not.
+        // Lines are anchored on the finding-line shape (T7 review m5: a bare
+        // substring could match the `file:` line by tempdir-path accident).
         let deploy_line = so
             .lines()
-            .find(|l| l.contains("Deploy"))
+            .find(|l| l.trim_start().starts_with("Deploy ("))
             .expect("Deploy finding line");
         assert!(deploy_line.contains("case-only"), "line={deploy_line}");
         let rust_line = so
             .lines()
-            .find(|l| l.contains("Rust"))
+            .find(|l| l.trim_start().starts_with("Rust ("))
             .expect("Rust finding line");
         assert!(!rust_line.contains("case-only"), "line={rust_line}");
         assert!(so.contains("check: 2 finding(s)"), "stdout={so}");
@@ -319,9 +325,13 @@ fn unloadable_areas_file_refuses_never_false_clean() {
         let v = stdout_json(&out);
         let msg = v["error"].as_str().unwrap();
         assert!(msg.contains("check refused"), "json={v}");
+        // The ONLY stdout object is the error object: no report keys can
+        // smuggle a false-clean past a JSON caller (T7 review m3 — the old
+        // `!msg.contains("check: 0")` could never fail).
+        assert!(v.get("clean").is_none(), "no clean key on refusal: {v}");
         assert!(
-            !msg.contains("check: 0"),
-            "never a false clean: {v}"
+            v.get("truncated").is_none(),
+            "no report keys on refusal: {v}"
         );
     });
 }

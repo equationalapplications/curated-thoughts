@@ -2895,8 +2895,9 @@ pub fn wisdom_areas_set_cmd(cli: AreasSetCli<'_>) -> Result<i32> {
 pub fn wisdom_areas_check_cmd(hub: &str, json: bool) -> Result<i32> {
     // A caught refusal (§5.3): the JSON error object goes to STDOUT in JSON
     // mode; the refusal text goes to stderr in text mode. Always Ok(1).
-    // Fully-qualified paths: a nested item does not capture the enclosing
-    // fn's local `use` imports reliably across editions.
+    // Fully-qualified paths: a nested fn item never sees the enclosing fn's
+    // local `use` declarations (nested items do not capture them), so the
+    // engine paths are spelled out.
     fn refused(json: bool, message: &str) -> Result<i32> {
         if json {
             crate::paths::print_json(
@@ -2986,33 +2987,59 @@ pub fn wisdom_areas_check_cmd(hub: &str, json: bool) -> Result<i32> {
     // Text mode: one typed block per class (doctor convention), one indented
     // line per finding, the `(N)` header line EVEN for an empty class, then
     // the summary line; the count is the total across all three classes.
-    println!("hub: {}", report.hub);
-    println!("file: {}", report.file);
-    println!("uncovered ({}):", report.uncovered_files.len());
+    // Rendered by `render_check_text` (unit-pinned in `mod tests` — T7
+    // review M1: a truncated walk must NEVER read as clean in text).
+    print!("{}", render_check_text(&report));
+    Ok(code)
+}
+
+/// The text-mode rendering of one check report (§5.3): hub/file lines, one
+/// typed block per finding class with the `(N)` header EVEN when empty, a
+/// truncation marker when the walk hit the cap, then the summary line.
+/// Factored out of `wisdom_areas_check_cmd` so the truncation contract is
+/// unit-testable (the cap seam `areas_check_hub_capped` is not reachable
+/// from the binary — T7 review M1).
+fn render_check_text(report: &tauri_app_lib::db::areas_check::AreasCheckReport) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "hub: {}", report.hub);
+    let _ = writeln!(out, "file: {}", report.file);
+    let _ = writeln!(out, "uncovered ({}):", report.uncovered_files.len());
     for f in &report.uncovered_files {
-        println!("  {f}");
+        let _ = writeln!(out, "  {f}");
     }
-    println!("dead patterns ({}):", report.dead_patterns.len());
+    let _ = writeln!(out, "dead patterns ({}):", report.dead_patterns.len());
     for d in &report.dead_patterns {
-        println!("  {}: {}", d.area, d.pattern);
+        let _ = writeln!(out, "  {}: {}", d.area, d.pattern);
     }
-    println!(
+    let _ = writeln!(
+        out,
         "unknown stored areas ({}):",
         report.unknown_stored_areas.len()
     );
     for u in &report.unknown_stored_areas {
-        println!(
+        let _ = writeln!(
+            out,
             "  {} ({} fact rows){}",
             u.area,
             u.fact_rows,
             if u.case_only { " [case-only]" } else { "" }
         );
     }
+    // T7 review M1 (§5.4): a capped walk is never clean — the engine already
+    // refuses `clean` and maps it to exit 3 even at zero findings; the text
+    // surface must say WHY the exit is 3.
+    let truncated = if report.truncated {
+        let _ = writeln!(out, "walk truncated at cap — results incomplete");
+        ", walk truncated"
+    } else {
+        ""
+    };
     let total = report.uncovered_files.len()
         + report.dead_patterns.len()
         + report.unknown_stored_areas.len();
-    println!("check: {total} finding(s)");
-    Ok(code)
+    let _ = writeln!(out, "check: {total} finding(s){truncated}");
+    out
 }
 
 #[cfg(test)]
@@ -3022,6 +3049,54 @@ use tempfile::TempDir;
 mod tests {
     use super::*;
     use tauri_app_lib::db::queries::upsert_document;
+
+    // ---- T7 review M1: a truncated walk never reads as clean in text ----
+
+    /// The text renderer must carry the truncation marker (§5.4, T6 M1):
+    /// the engine maps truncated → exit 3 even at ZERO findings, so a plain
+    /// `check: 0 finding(s)` line in text would contradict the exit code.
+    /// The CLI cannot reach the cap seam (`areas_check_hub_capped` is
+    /// private), so the contract is pinned here on the factored renderer.
+    #[test]
+    fn check_text_truncated_walk_is_marked_never_clean() {
+        use tauri_app_lib::db::areas_check::{
+            AreasCheckReport, DeadPattern, UnknownStoredArea,
+        };
+        let report = AreasCheckReport {
+            hub: "ent-hub".into(),
+            file: "/tmp/checkout/.ct-areas.yaml".into(),
+            clean: false,
+            truncated: true,
+            uncovered_files: vec![],
+            dead_patterns: vec![DeadPattern {
+                area: "deploy".into(),
+                pattern: "docs/**".into(),
+            }],
+            unknown_stored_areas: vec![UnknownStoredArea {
+                area: "Rust".into(),
+                fact_rows: 2,
+                case_only: false,
+            }],
+        };
+        let text = render_check_text(&report);
+        assert!(
+            text.contains("walk truncated at cap"),
+            "marker line present: {text}"
+        );
+        assert!(
+            text.contains("check: 2 finding(s), walk truncated"),
+            "summary carries the truncation suffix: {text}"
+        );
+        // A clean, UNtruncated report carries no marker at all.
+        let clean = AreasCheckReport {
+            clean: true,
+            truncated: false,
+            ..report
+        };
+        let text = render_check_text(&clean);
+        assert!(!text.contains("truncated"), "no marker when untruncated: {text}");
+        assert!(text.contains("check: 2 finding(s)"), "text={text}");
+    }
 
     // ---- Gauntlet fix 8: dry-run must not migrate ----
 

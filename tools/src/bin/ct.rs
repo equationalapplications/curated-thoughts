@@ -604,8 +604,8 @@ enum AreasCmd {
         file: Option<String>,
     },
     /// Check one hub's areas file against the disk and the brain (lane 4).
-    /// Exit 0 when clean; exit 3 when any finding exists; exit 1 on refusal
-    /// or error. See section 5.3.
+    /// Exit 0 when clean; exit 3 when any finding exists or the walk was
+    /// truncated; exit 1 on refusal or error. See section 5.3.
     Check {
         /// The hub's entity id, named DIRECTLY by its configured
         /// `wisdom.areas_paths` key.
