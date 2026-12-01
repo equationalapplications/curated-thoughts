@@ -9606,9 +9606,14 @@ mod tests {
             let dir_case = tempfile::TempDir::new().unwrap();
             write_harvested(dir_case.path(), "hv_001", HV_DOC, &hv_labels(), |_| {});
             fs::write(dir_case.path().join("README.md"), "readme").unwrap();
-            fs::create_dir(dir_case.path().join("HV_001")).unwrap();
-            let msg = harvested_load_panic(dir_case.path()).expect("HV_001 must be refused");
-            assert!(msg.contains("HV_001"), "{msg:?}");
+            // "HV_002", not a case-variant of the existing fixture: macOS CI
+            // runs on a case-insensitive filesystem, where creating `HV_001`
+            // beside `hv_001` fails with EEXIST before the loader is reached.
+            // The loader's prefix check is case-sensitive, so `HV_002` is
+            // still a mis-named directory and must be refused.
+            fs::create_dir(dir_case.path().join("HV_002")).unwrap();
+            let msg = harvested_load_panic(dir_case.path()).expect("HV_002 must be refused");
+            assert!(msg.contains("HV_002"), "{msg:?}");
 
             let file_case = tempfile::TempDir::new().unwrap();
             write_harvested(file_case.path(), "hv_001", HV_DOC, &hv_labels(), |_| {});
