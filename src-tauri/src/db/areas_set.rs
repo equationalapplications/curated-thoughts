@@ -979,6 +979,7 @@ mod tests {
 
     /// Test 5 (§4.3 step 5): an atomic-write failure (unwritable temp
     /// target: read-only parent dir) leaves the OLD file intact.
+    #[cfg(unix)]
     #[test]
     fn atomic_write_failure_leaves_old_file_intact() {
         use std::os::unix::fs::PermissionsExt;
