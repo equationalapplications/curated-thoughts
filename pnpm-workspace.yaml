@@ -21,8 +21,14 @@ minimumReleaseAgeExclude:
   # GHSA-ghv9-86vm-4v8m (CVE-2026-137199) — all patched releases
   # (7.1.0+) published 2026-11-28, so the fix is inherently sub-gate.
   # Adopted same-day under the standing CRITICAL exemption.
-  # REMOVAL TRIGGER: once the lockfile resolves cross-spawn >= 7.1.3
-  # natively (parents declare ^7 ranges), delete this entry AND the
-  # cross-spawn override in package.json so the gate covers the
-  # package again.
+  # REMOVAL TRIGGER (test procedure): while the override stands, normal
+  # updates cannot reach >= 7.1.3, so the trigger is only observable by
+  # test. Temporarily delete the cross-spawn override in package.json AND
+  # this exclusion, run `pnpm install --no-frozen-lockfile --ignore-scripts`,
+  # and check the resolved version (`grep cross-spawn pnpm-lock.yaml`).
+  # When it resolves >= 7.1.3 (parents declare ^7 ranges, so any routine
+  # re-resolve or `pnpm update cross-spawn` gets there once upstream
+  # publishes), keep both entries deleted and commit that state. If it
+  # still resolves 7.1.2, restore both entries and retest at the next
+  # maintenance pass.
   - cross-spawn
