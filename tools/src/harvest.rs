@@ -675,6 +675,101 @@ pub fn build_items(
     Ok(items)
 }
 
+pub const FLAG_DUPLICATE: &str = "system_duplicate";
+pub const FLAG_UNANCHORED: &str = "system_unanchored";
+pub const FLAG_UNVERIFIABLE: &str = "system_unanchored_unverifiable";
+
+/// Trim and collapse whitespace. Re-implements the private
+/// `normalize_fact_body` at `src-tauri/src/db/commit.rs:2167-2169`; keep the
+/// two in step on any change there.
+pub fn normalize_fact_body(body: &str) -> String {
+    body.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `edited_payload.body` when present, else `payload.body` (r3-MINOR-5).
+fn effective_body(item: &HarvestedItem) -> Option<&str> {
+    item.edited_payload
+        .as_ref()
+        .and_then(|e| e.get("body"))
+        .and_then(|b| b.as_str())
+        .or_else(|| item.payload.get("body").and_then(|b| b.as_str()))
+}
+
+/// Every `llm_wiki_entries` body in the brain, live or deleted, normalized.
+/// Deliberately wider than the commit's cluster-scoped live check (spec
+/// §4.3): a wider match only drops a candidate label.
+pub fn wiki_bodies(conn: &Connection) -> Result<std::collections::HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT body FROM llm_wiki_entries")?;
+    let bodies = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .map(|b| b.map(|b| normalize_fact_body(&b)))
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(bodies)
+}
+
+fn is_fact_item(item: &HarvestedItem) -> bool {
+    item.item_type == "fact_add" || item.item_type == "fact_update"
+}
+
+/// Set `system_flag` and `label_class` (spec §4.3). Flags apply only to a
+/// `rejected` `fact_add`, in order: `system_duplicate`, then the unanchored
+/// pair. The unanchored check mirrors the hash path of the commit's
+/// `evidence_has_live_chunk` against every chunk in the brain.
+///
+/// Known over-count (plan Task 6): at commit, an empty stored hash is
+/// backfilled from the chunk row by `chunk_id` before the anchor check
+/// (`commit.rs` `evidence_json_with_hashes`). Such an entry was anchored at
+/// commit, but the harvest flags it `system_unanchored_unverifiable`. That
+/// inflates `flagged_unanchored`; rows like this are rare. The spec rule is
+/// implemented as written.
+pub fn classify_items(
+    conn: &Connection,
+    items: &mut [HarvestedItem],
+    wiki_bodies: &std::collections::HashSet<String>,
+) -> Result<()> {
+    let mut chunk_stmt =
+        conn.prepare("SELECT EXISTS(SELECT 1 FROM chunks WHERE content_hash = ?1)")?;
+    for item in items.iter_mut() {
+        item.system_flag = None;
+        if item.status == "rejected" && item.item_type == "fact_add" {
+            let duplicate =
+                effective_body(item).is_some_and(|b| wiki_bodies.contains(&normalize_fact_body(b)));
+            if duplicate {
+                item.system_flag = Some(FLAG_DUPLICATE.to_string());
+            } else {
+                let hashes: Vec<String> = evidence_hashes(&item.evidence)
+                    .into_iter()
+                    .filter(|h| !h.is_empty())
+                    .collect();
+                if hashes.is_empty() {
+                    item.system_flag = Some(FLAG_UNVERIFIABLE.to_string());
+                } else {
+                    let mut anchored = false;
+                    for h in &hashes {
+                        if chunk_stmt.query_row([h], |r| r.get::<_, bool>(0))? {
+                            anchored = true;
+                            break;
+                        }
+                    }
+                    if !anchored {
+                        item.system_flag = Some(FLAG_UNANCHORED.to_string());
+                    }
+                }
+            }
+        }
+        item.label_class = if item.system_flag.is_some() || !is_fact_item(item) {
+            None
+        } else {
+            match item.status.as_str() {
+                "rejected" => Some("leave_out".to_string()),
+                "accepted" => Some("keep".to_string()),
+                _ => None,
+            }
+        };
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1813,5 +1908,255 @@ mod tests {
         let typed = err.downcast_ref::<InvalidItemJson>().expect("typed error");
         assert_eq!(typed.item_id, "t5b_f1");
         assert!(err.to_string().contains("t5b_f1"), "{err}");
+    }
+
+    // ---- Task 6: system_flag and label_class (spec §4.3) ----
+
+    /// Items of `id` with flags and label classes set.
+    fn classified(conn: &Connection, id: &str) -> Vec<HarvestedItem> {
+        let mut items = items_of(conn, id);
+        classify_items(conn, &mut items, &wiki_bodies(conn).unwrap()).unwrap();
+        items
+    }
+
+    /// A live fact `body` on entity `ent` (seeded by the caller), landed
+    /// through a real approve of proposal `pid` on its own document.
+    fn seed_live_fact(conn: &mut Connection, ent: &str, pid: &str, body: &str) {
+        let (doc, h) = seed_doc(conn, &format!("notes/{pid}.md"), &[&format!("{pid} text")]);
+        seed_proposal(
+            conn,
+            PSeed {
+                id: pid,
+                entity_id: Some(ent),
+                sources: vec![(doc, ProposalSourceRole::Trigger)],
+                items: vec![fact(&format!("{pid}_f"), body, &[&h[0]])],
+            },
+        );
+        resolve(
+            conn,
+            pid,
+            &[(&format!("{pid}_f"), true)],
+            Some(DESKTOP_REVIEWER),
+            true,
+            false,
+        );
+    }
+
+    fn status_of(conn: &Connection, id: &str) -> String {
+        conn.query_row(
+            "SELECT status FROM curated_proposals WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn flags(items: &[HarvestedItem]) -> Vec<(Option<&str>, Option<&str>)> {
+        items
+            .iter()
+            .map(|i| (i.system_flag.as_deref(), i.label_class.as_deref()))
+            .collect()
+    }
+
+    #[test]
+    fn label_class_partial_keep_leave_out_and_none() {
+        let (_d, _db, mut conn) = brain();
+        let (doc, h) = seed_doc(&conn, "notes/t6_lc.md", &["lc one", "lc two"]);
+        seed_entity(&conn, "ent_lc");
+        let edge = NewProposalItem {
+            id: "lc_e1".into(),
+            item_type: "edge_add".into(),
+            target_id: None,
+            payload: serde_json::json!({ "target": "ent_other", "relation": "related_to" }),
+            evidence: vec![],
+        };
+        seed_proposal(
+            &conn,
+            PSeed {
+                id: "p_lc",
+                entity_id: Some("ent_lc"),
+                sources: vec![(doc, ProposalSourceRole::Trigger)],
+                items: vec![
+                    fact("lc_keep", "a kept fact", &[&h[0]]),
+                    fact("lc_leave", "a rejected fact", &[&h[1]]),
+                    edge,
+                ],
+            },
+        );
+        resolve(
+            &mut conn,
+            "p_lc",
+            &[("lc_keep", true), ("lc_leave", false), ("lc_e1", false)],
+            Some(DESKTOP_REVIEWER),
+            true,
+            false,
+        );
+        assert_eq!(status_of(&conn, "p_lc"), "partial");
+        let items = classified(&conn, "p_lc");
+        assert_eq!(
+            flags(&items),
+            [
+                (None, Some("keep")),
+                (None, Some("leave_out")),
+                (None, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn system_duplicate_matches_whitespace_variant() {
+        let (_d, _db, mut conn) = brain();
+        seed_entity(&conn, "ent_dup");
+        seed_live_fact(&mut conn, "ent_dup", "p_f0", "The sky is blue");
+        let (doc, h) = seed_doc(&conn, "notes/t6_dup.md", &["d one", "d two", "d three"]);
+        seed_proposal(
+            &conn,
+            PSeed {
+                id: "p_dup",
+                entity_id: Some("ent_dup"),
+                sources: vec![(doc, ProposalSourceRole::Trigger)],
+                items: vec![
+                    fact("dup_keep", "a fresh kept fact", &[&h[0]]),
+                    fact("dup_dup", "  The sky\n is   blue ", &[&h[1]]),
+                    fact("dup_new", "a fresh rejected fact", &[&h[2]]),
+                ],
+            },
+        );
+        resolve(
+            &mut conn,
+            "p_dup",
+            &[("dup_keep", true), ("dup_dup", false), ("dup_new", false)],
+            Some(DESKTOP_REVIEWER),
+            true,
+            false,
+        );
+        assert_eq!(status_of(&conn, "p_dup"), "partial");
+        let items = classified(&conn, "p_dup");
+        assert_eq!(
+            flags(&items),
+            [
+                (None, Some("keep")),
+                (Some(FLAG_DUPLICATE), None),
+                (None, Some("leave_out"))
+            ]
+        );
+    }
+
+    #[test]
+    fn system_duplicate_uses_effective_body() {
+        let (_d, _db, mut conn) = brain();
+        seed_entity(&conn, "ent_eff");
+        seed_live_fact(&mut conn, "ent_eff", "p_f0", "known body");
+        let (doc, h) = seed_doc(&conn, "notes/t6_eff.md", &["e one", "e two"]);
+        seed_one(
+            &mut conn,
+            "p_eff",
+            vec![
+                fact("eff_edited_dup", "novel body one", &[&h[0]]),
+                fact("eff_payload_dup", "known body", &[&h[1]]),
+            ],
+            doc,
+        );
+        // Raw SQL: the commit saves `edited_payload` only for an applied
+        // item (`commit.rs`), so a rejected item carrying one is a legacy
+        // state the real API cannot reach (plan raw-SQL rule).
+        for (id, body) in [
+            ("eff_edited_dup", "known   body"),
+            ("eff_payload_dup", "novel body two"),
+        ] {
+            conn.execute(
+                "UPDATE curated_proposal_items SET edited_payload = ?1 WHERE id = ?2",
+                rusqlite::params![serde_json::json!({ "body": body }).to_string(), id],
+            )
+            .unwrap();
+        }
+        let items = classified(&conn, "p_eff");
+        assert_eq!(
+            flags(&items),
+            [(Some(FLAG_DUPLICATE), None), (None, Some("leave_out"))]
+        );
+    }
+
+    #[test]
+    fn system_unanchored_when_no_hash_matches() {
+        let (_d, _db, mut conn) = brain();
+        let (doc, h) = seed_doc(&conn, "notes/t6_un.md", &["u one"]);
+        // The live hash lives in another document: the check is brain-wide.
+        let (_other, ho) = seed_doc(&conn, "notes/t6_other.md", &["other doc"]);
+        seed_one(
+            &mut conn,
+            "p_un",
+            vec![
+                fact("un_none", "unanchored fact", &[NO_MATCH, ""]),
+                fact("un_one", "one live hash", &[NO_MATCH, &ho[0]]),
+                fact("un_trig", "trigger hash", &[&h[0]]),
+            ],
+            doc,
+        );
+        let items = classified(&conn, "p_un");
+        assert_eq!(
+            flags(&items),
+            [
+                (Some(FLAG_UNANCHORED), None),
+                (None, Some("leave_out")),
+                (None, Some("leave_out"))
+            ]
+        );
+    }
+
+    #[test]
+    fn system_unanchored_unverifiable_when_all_hashes_empty() {
+        let (_d, _db, mut conn) = brain();
+        let (doc, _) = seed_doc(&conn, "notes/t6_unv.md", &["v one"]);
+        seed_one(
+            &mut conn,
+            "p_unv",
+            vec![
+                fact("unv_empty", "empty hashes", &["", ""]),
+                fact("unv_none", "no evidence", &[]),
+            ],
+            doc,
+        );
+        let items = classified(&conn, "p_unv");
+        assert_eq!(
+            flags(&items),
+            [
+                (Some(FLAG_UNVERIFIABLE), None),
+                (Some(FLAG_UNVERIFIABLE), None)
+            ]
+        );
+    }
+
+    /// #18 through the item builder; Task 8 moves it to `build_pack`.
+    #[test]
+    fn accept_all_partial_has_zero_leave_out() {
+        let (_d, _db, mut conn) = brain();
+        seed_entity(&conn, "ent_aa");
+        seed_live_fact(&mut conn, "ent_aa", "p_f0", "an existing fact");
+        let (doc, h) = seed_doc(&conn, "notes/t6_aa.md", &["aa one", "aa two"]);
+        seed_proposal(
+            &conn,
+            PSeed {
+                id: "p_aa",
+                entity_id: Some("ent_aa"),
+                sources: vec![(doc, ProposalSourceRole::Trigger)],
+                items: vec![
+                    fact("aa_new", "a brand new fact", &[&h[0]]),
+                    fact("aa_dup", "an existing fact", &[&h[1]]),
+                ],
+            },
+        );
+        tauri_app_lib::db::proposals_review::review_approve(&mut conn, "p_aa", "alice").unwrap();
+        assert_eq!(status_of(&conn, "p_aa"), "partial");
+        let items = classified(&conn, "p_aa");
+        let leave_out = items
+            .iter()
+            .filter(|i| i.label_class.as_deref() == Some("leave_out"))
+            .count();
+        assert_eq!(leave_out, 0);
+        assert_eq!(
+            flags(&items),
+            [(None, Some("keep")), (Some(FLAG_DUPLICATE), None)]
+        );
     }
 }
