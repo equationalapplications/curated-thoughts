@@ -89,7 +89,8 @@ pub fn areas_check_walk_capped(
 }
 
 /// The walk over an ALREADY-PARSED areas file (T6 review m2 single-load).
-pub fn areas_check_walk_parsed(
+/// `pub(crate)`: the task-7 shell goes through `areas_check_hub`, not this.
+pub(crate) fn areas_check_walk_parsed(
     areas_path: &std::path::Path,
     file: &crate::config::hub_resolver::AreasFile,
     cap: usize,
@@ -399,6 +400,19 @@ pub fn areas_check_hub(
     cfg: &WisdomConfig,
     hub_id: &str,
 ) -> Result<AreasCheckReport> {
+    areas_check_hub_capped(conn, cfg, hub_id, DEFAULT_WALK_CAP)
+}
+
+/// The capped hub check — T6 delta minor 2 seam: `areas_check_hub` fixes
+/// the cap at §5.1a default; this form lets tests drive a small cap so the
+/// `!truncated` gate in the clean computation is exercised end-to-end
+/// (mirrors `areas_check_walk_capped`).
+fn areas_check_hub_capped(
+    conn: &Connection,
+    cfg: &WisdomConfig,
+    hub_id: &str,
+    cap: usize,
+) -> Result<AreasCheckReport> {
     // §6.4 first: nothing downstream can run without the `area` column, and
     // probing FIRST keeps the pre-V30 refusal deterministic (no fact reads).
     require_area_column(conn)?;
@@ -437,7 +451,7 @@ pub fn areas_check_hub(
         .with_context(|| format!("check refused: areas file for hub {hub_id} unusable"))?;
 
     // Findings (a) + (b): the task-5 capped walk over the SAME parse.
-    let walk = areas_check_walk_parsed(areas_path, &file, DEFAULT_WALK_CAP)?;
+    let walk = areas_check_walk_parsed(areas_path, &file, cap)?;
 
     // Finding (c): exact compare of stored vs defined across the merge group.
     let defined_areas: Vec<String> = file.areas.iter().map(|(name, _)| name.clone()).collect();
@@ -909,13 +923,16 @@ mod tests {
         assert!(err.contains("refused"), "{err}");
         assert!(err.contains("unusable"), "{err}");
         // T6 review m3 fold: the PARSE CAUSE must survive the context wrap —
-        // the task-7 caller formats with `{:#}`; pin that the chain carries
-        // the underlying reason, not just the outer line.
+        // the task-7 caller formats with `{:#}`. T6 delta minor 1: assert on
+        // the exact cause substring `load_areas_file` produces (no length
+        // fallback — the pin must fail if the cause is dropped).
         let err_chain = format!("{:#}", areas_check_hub(&conn, &cfg, "ent-hub").unwrap_err());
         assert!(
-            err_chain.contains("valid YAML") || err_chain.contains("Tab") || err_chain.len() > 60,
-            "cause must survive the context chain: {err_chain}"
+            err_chain.contains("areas file is not valid YAML"),
+            "parse cause must survive the context chain: {err_chain}"
         );
+        assert!(err_chain.contains(':'), "chain separator present: {err_chain}");
+        assert!(err_chain.len() > err.len(), "chain adds the cause: {err_chain}");
         assert_eq!(areas_check_exit_code(AreasCheckOutcome::from_refusal()), 1);
     }
 
@@ -1021,7 +1038,9 @@ mod tests {
     }
 
     /// T6 review m1 fold: the stored-area report is DETERMINISTIC —
-    /// `ORDER BY area` pins the order regardless of SQLite GROUP BY order.
+    /// `ORDER BY area` pins the order. (Honesty note, T6 delta 4: SQLite's
+    /// GROUP BY usually emits sorted keys anyway, so this pins the CONTRACT
+    /// more than it discriminates the clause — still worth having.)
     #[test]
     fn stored_area_counts_are_ordered_by_area() {
         let conn = open_in_memory().unwrap();
@@ -1040,6 +1059,37 @@ mod tests {
             .map(|u| u.area.as_str())
             .collect();
         assert_eq!(names, ["alpha", "zeta"], "must be ORDER BY area: {names:?}");
+    }
+
+    /// T6 delta minor 2 fold: truncation through the REAL hub gate —
+    /// cap 2 over 3 covered files means `truncated: true`, and the clean
+    /// computation in `areas_check_hub` must refuse to call that clean
+    /// (§5.4): the JSON payload says `clean: false, truncated: true`.
+    #[test]
+    fn hub_capped_truncated_walk_is_not_clean() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, path) = cfg_with_hub(dir.path(), T6_YAML);
+        let base = path.parent().unwrap().join("src");
+        std::fs::create_dir_all(&base).unwrap();
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            std::fs::write(base.join(name), b"x").unwrap();
+        }
+        let docs = path.parent().unwrap().join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("d.md"), b"x").unwrap();
+        seed_entity(&conn, "ent-hub");
+
+        let report = areas_check_hub_capped(&conn, &cfg, "ent-hub", 2).unwrap();
+        assert!(report.truncated, "cap 2 over 4 files must truncate");
+        assert!(
+            !report.clean,
+            "a truncated walk is NEVER clean (§5.4): {report:?}"
+        );
+        assert_eq!(
+            areas_check_exit_code(AreasCheckOutcome::from_report(&report)),
+            3
+        );
     }
 
     /// Brief test 8: the exit mapping function — clean/findings/refusal →
