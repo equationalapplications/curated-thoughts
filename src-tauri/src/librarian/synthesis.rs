@@ -8906,6 +8906,113 @@ mod tests {
             report
         }
 
+        // ---- label-harvest replay entry (spec §5.5, plan Task 14) ----
+
+        /// Replay entry. Without `CT_LIVE_LLM=1` it returns `Ok(None)` and
+        /// builds nothing. With zero committed fixtures it prints
+        /// "no harvested fixtures" and returns `Ok(None)`. Otherwise it
+        /// runs `replay_in_scratch` with the gate's real sleep fn. The
+        /// factory returns only the OWNED base completer: the retry and arm
+        /// wrappers borrow their inner completer, so they are locals inside
+        /// `replay_in_scratch`, never factory output.
+        fn run_harvested_replay(
+            make_completer: impl FnOnce() -> std::result::Result<Box<dyn LlmCompleter>, String>,
+        ) -> std::result::Result<Option<HarvestedReport>, String> {
+            if std::env::var(GATE_ENV).as_deref() != Ok("1") {
+                eprintln!(
+                    "[leave_out_harvested] {GATE_ENV} not set: harvested replay skips \
+                     (never fails). The live replay is controller-executed."
+                );
+                return Ok(None);
+            }
+            let fixtures = load_harvested(&harvested_corpus_dir());
+            if fixtures.is_empty() {
+                println!("no harvested fixtures");
+                return Ok(None);
+            }
+            // The gate's sleep fn (retry backoff), as the gate passes it.
+            let sleep = |s: u64| std::thread::sleep(std::time::Duration::from_secs(s));
+            replay_in_scratch(&fixtures, make_completer, &sleep).map(Some)
+        }
+
+        /// The shared closure body: builds the completer and runs every
+        /// `run_one` inside ONE `with_scratch_brain` closure, as the gate
+        /// does. The base completer goes through the same
+        /// `RetryingCompleter` and `ArmCompleter` (`Arm::NewRules`, arm (b))
+        /// locals for the live path and for test #21, which makes a direct
+        /// call to this fn with a stub factory and a no-op sleep. The
+        /// harvest journal is truncated at the start of each run, so it
+        /// holds exactly one run. `CT_ALLOW_LIVE_BRAIN` is never set.
+        fn replay_in_scratch(
+            fixtures: &[HarvestedFixture],
+            make_completer: impl FnOnce() -> std::result::Result<Box<dyn LlmCompleter>, String>,
+            sleep: &(dyn Fn(u64) + Send + Sync),
+        ) -> std::result::Result<HarvestedReport, String> {
+            with_scratch_brain(|| -> std::result::Result<HarvestedReport, String> {
+                let inner = make_completer()?;
+                let retry = RetryingCompleter::with_sleep(&*inner, sleep);
+                let completer = ArmCompleter {
+                    inner: &retry,
+                    arm: Arm::NewRules,
+                };
+                let journal = harvest_journal();
+                fs::write(&journal.path, "").map_err(|e| {
+                    format!("truncate harvest journal {}: {e}", journal.path.display())
+                })?;
+                Ok(replay_harvested_core(
+                    fixtures,
+                    &completer,
+                    &journal,
+                    PINNED_GATE_MODEL,
+                ))
+            })
+        }
+
+        /// Report only: per fixture and in total. No rate is asserted.
+        fn print_harvested_report(report: &HarvestedReport) {
+            println!("\n=== leave_out_harvested replay (report only; never gates) ===");
+            println!("pinned gate model: {PINNED_GATE_MODEL}; arm (b) prompt");
+            println!("run date (UTC): {}", chrono::Utc::now().to_rfc3339());
+            for r in &report.labels {
+                println!("{}#{} [{}]: {}", r.fixture, r.label, r.class, r.result);
+            }
+            let line = |name: &str, t: &HarvestedTally| {
+                println!(
+                    "{name}: keep hits {}/{}, leave-out restatements {}/{}, errors {}",
+                    t.keep_hits, t.keep_labels, t.leave_hits, t.leave_labels, t.errors
+                );
+            };
+            for (name, tally) in &report.per_fixture {
+                line(name, tally);
+            }
+            line("TOTAL", &report.total);
+        }
+
+        /// The opt-in live replay (spec §5.5). Controller-executed only.
+        #[test]
+        #[ignore = "harvested replay: runs only with CT_LIVE_LLM=1 (controller-executed; report only)"]
+        fn leave_out_harvested_live_replay() {
+            let outcome = run_harvested_replay(|| {
+                build_llm_completer(PINNED_GATE_MODEL)
+                    .map_err(|e| format!("completer build failed: {e:#}"))?
+                    .ok_or_else(|| {
+                        "no generation provider configured (or strict privacy mode blocks \
+                         the external arm); configure the external ZAI profile for the \
+                         pinned gate model before running this replay; set \
+                         CT_GATE_GENERATION_JSON to the external ZAI profile JSON"
+                            .to_string()
+                    })
+            })
+            .expect("harvested replay run failed");
+            match outcome {
+                None => println!(
+                    "harvested replay skipped ({GATE_ENV} unset, or no harvested fixtures); \
+                     nothing scored"
+                ),
+                Some(report) => print_harvested_report(&report),
+            }
+        }
+
         // ---- label-harvest test helpers (temp corpora only) ----
 
         /// Deterministic stub: when the user prompt contains a marker it
@@ -9048,6 +9155,148 @@ mod tests {
                 assert!(f.name.starts_with("hv_"), "{}: fixture name", f.name);
                 assert!(!f.labels.is_empty(), "{}: no labels", f.name);
             }
+        }
+
+        /// Spec §8.2 #21 (r2-M1, r3-MINOR-4): the replay never touches the
+        /// brain `CURATED_BRAIN_DIR` points at. The sentinel is set through
+        /// `temp_env::with_vars` — the mechanism `with_scratch_brain` uses —
+        /// so both overrides serialize under temp_env's one re-entrant lock
+        /// (this nested call proves it does not deadlock). The test makes a
+        /// direct call to `replay_in_scratch` (skipping only the env check)
+        /// with a stub factory and a no-op sleep; the stub runs through the
+        /// same `RetryingCompleter` + `ArmCompleter` locals as the live path.
+        #[test]
+        fn leave_out_harvested_replay_never_touches_live_brain() {
+            use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+            let sentinel = tempfile::TempDir::new().unwrap();
+            let sentinel_cfg = sentinel.path().join("config.json");
+            let sentinel_db = sentinel.path().join("brain.db");
+            fs::write(&sentinel_cfg, r#"{"vault_path":"/sentinel-vault"}"#).unwrap();
+            fs::write(&sentinel_db, b"SENTINEL brain.db bytes").unwrap();
+            let cfg_before = fs::read(&sentinel_cfg).unwrap();
+            let db_before = fs::read(&sentinel_db).unwrap();
+            let tmp = tempfile::TempDir::new().unwrap();
+            let journal = tmp.path().join("harvest.jsonl");
+            let gate_journal = tmp.path().join("gate.jsonl");
+            let corpus = tempfile::TempDir::new().unwrap();
+            write_harvested(corpus.path(), "hv_001", HV_DOC, &hv_labels(), |_| {});
+            let fixtures = load_harvested(corpus.path());
+            let factory_ran = AtomicBool::new(false);
+            let report = temp_env::with_vars(
+                [
+                    ("CURATED_BRAIN_DIR", Some(sentinel.path().to_str().unwrap())),
+                    ("CURATED_BRAIN_CONFIG", None),
+                    ("CURATED_BRAIN_DB", None),
+                    ("CT_ALLOW_LIVE_BRAIN", None),
+                    (HARVEST_JOURNAL_ENV, Some(journal.to_str().unwrap())),
+                    (JOURNAL_ENV, Some(gate_journal.to_str().unwrap())),
+                ],
+                || {
+                    // Outside the shared closure, resolution lands on the
+                    // sentinel: the stand-in for the live brain.
+                    assert_eq!(
+                        crate::retrieval::resolve_brain_paths().config_path,
+                        sentinel_cfg
+                    );
+                    let report = replay_in_scratch(
+                        &fixtures,
+                        || {
+                            // Inside the shared closure: the scratch brain.
+                            let paths = crate::retrieval::resolve_brain_paths();
+                            let scratch =
+                                PathBuf::from(std::env::var("CURATED_BRAIN_DIR").unwrap());
+                            assert_ne!(paths.config_path, sentinel_cfg);
+                            assert_ne!(scratch.as_path(), sentinel.path());
+                            assert!(
+                                paths.config_path.starts_with(&scratch),
+                                "{} must lie under the scratch dir {}",
+                                paths.config_path.display(),
+                                scratch.display()
+                            );
+                            factory_ran.store(true, SeqCst);
+                            Ok(Box::new(ScriptedFactsCompleter {
+                                rules: vec![(
+                                    "shared target directory",
+                                    Some(vec!["The build keeps one shared target directory."]),
+                                )],
+                            }) as Box<dyn LlmCompleter>)
+                        },
+                        &|_| {},
+                    )
+                    .expect("stub replay must succeed");
+                    assert!(
+                        std::env::var("CT_ALLOW_LIVE_BRAIN").is_err(),
+                        "the replay must never set CT_ALLOW_LIVE_BRAIN"
+                    );
+                    report
+                },
+            );
+            assert!(
+                factory_ran.load(SeqCst),
+                "the factory ran inside the closure"
+            );
+            let results: Vec<&str> = report.labels.iter().map(|r| r.result).collect();
+            assert_eq!(
+                results,
+                ["miss", "hit"],
+                "the stub ran through the wrappers"
+            );
+            assert_eq!(fs::read(&sentinel_cfg).unwrap(), cfg_before);
+            assert_eq!(fs::read(&sentinel_db).unwrap(), db_before);
+            assert_eq!(journal_lines_at(&journal).len(), 2);
+            assert!(
+                !gate_journal.exists(),
+                "the gate journal must stay untouched"
+            );
+        }
+
+        /// Spec §8.2 #21, truncation half (plan Task 13/14): each run of
+        /// the shared closure truncates the harvest journal first, so the
+        /// file holds exactly one run.
+        #[test]
+        fn leave_out_harvested_replay_truncates_journal_per_run() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let journal = tmp.path().join("harvest.jsonl");
+            fs::write(&journal, "{\"stale\":\"line from an earlier run\"}\n").unwrap();
+            let (_corpus, fixtures) = two_fixture_corpus();
+            let run = || {
+                replay_in_scratch(
+                    &fixtures,
+                    || Ok(Box::new(EmptyProposalCompleter) as Box<dyn LlmCompleter>),
+                    &|_| {},
+                )
+                .expect("stub replay must succeed")
+            };
+            temp_env::with_vars(
+                [(HARVEST_JOURNAL_ENV, Some(journal.to_str().unwrap()))],
+                || {
+                    run();
+                    run();
+                },
+            );
+            let text = fs::read_to_string(&journal).unwrap();
+            assert!(!text.contains("stale"), "the stale run must be truncated");
+            assert_eq!(text.lines().count(), 4, "exactly one run: 4 labels");
+        }
+
+        /// Spec §8.2 #26, through the entry seam (as
+        /// `leave_out_extraction_harness_skips_without_gate_env` does):
+        /// without `CT_LIVE_LLM=1` the entry returns `Ok(None)` and never
+        /// calls the factory.
+        #[test]
+        fn leave_out_harvested_live_replay_skips_without_gate_env() {
+            if std::env::var(GATE_ENV).is_ok() {
+                eprintln!("gate env present; skip-proof assertion not applicable in this run");
+                return;
+            }
+            let out =
+                run_harvested_replay(|| -> std::result::Result<Box<dyn LlmCompleter>, String> {
+                    panic!("the completer factory must not run without {GATE_ENV}=1")
+                });
+            assert!(
+                matches!(out, Ok(None)),
+                "the replay must skip without {GATE_ENV}=1"
+            );
         }
 
         /// Spec §8.2 #25: the replay core with a deterministic stub scores
