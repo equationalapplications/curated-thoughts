@@ -544,6 +544,52 @@ fn dry_run_default_validates_and_writes_nothing() {
     });
 }
 
+// ---- spec §4.3.2: walk-based overlap warnings (CR#8) ----
+
+/// Two areas with DISTINCT (non-substring) patterns that both match one real
+/// file (`docs/b.md`) warn — in the preview AND under `--yes` — and overlap
+/// stays LEGAL (exit 0). The old pattern-string-equality form missed this.
+#[test]
+fn walk_based_overlap_warns_for_distinct_patterns_on_one_file() {
+    with_seeded_brain(|| {
+        let (_guard, areas_path) = fixture_config_with_hub();
+        let checkout = areas_path.parent().unwrap();
+        std::fs::create_dir_all(checkout.join("docs")).unwrap();
+        std::fs::write(checkout.join("docs/b.md"), b"x").unwrap();
+        let yaml = "areas:\n  guides:\n    - \"docs/**/*.md\"\n  named:\n    - \"**/b.md\"\n";
+        for yes in [false, true] {
+            let mut args = vec!["wisdom", "areas", "set", "--hub", "ent-hub", "--stdin"];
+            if yes {
+                args.push("--yes");
+            }
+            let out = run_ct_stdin(&args, yaml);
+            assert_eq!(out.status.code(), Some(0), "yes={yes} stderr={}", stderr(&out));
+            let so = stdout(&out);
+            assert!(
+                so.contains("warning: pattern `docs/**/*.md` is matched by both areas `guides` and `named`"),
+                "yes={yes} stdout={so}"
+            );
+        }
+        assert!(areas_path.exists(), "overlap is legal — the --yes run wrote the file");
+    });
+}
+
+/// The SAME pattern string in two areas that matches no file on disk is NOT
+/// an overlap — the old string-equality form falsely warned.
+#[test]
+fn walk_based_overlap_no_warning_without_a_shared_file() {
+    with_seeded_brain(|| {
+        let (_guard, areas_path) = fixture_config_with_hub();
+        let checkout = areas_path.parent().unwrap();
+        std::fs::create_dir_all(checkout.join("src")).unwrap();
+        std::fs::write(checkout.join("src/a.rs"), b"x").unwrap();
+        let yaml = "areas:\n  one:\n    - \"docs/**/*.md\"\n  two:\n    - \"docs/**/*.md\"\n";
+        let out = run_ct_stdin(&["wisdom", "areas", "set", "--hub", "ent-hub", "--stdin"], yaml);
+        assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        assert!(!stdout(&out).contains("warning"), "stdout={}", stdout(&out));
+    });
+}
+
 // ---- spec §9 ct_areas_set 10: --stdin + --area mutual exclusion ----
 
 /// `--stdin` together with inline `--area`: clap-level mutual-exclusion

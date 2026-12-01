@@ -133,7 +133,7 @@ pub fn areas_set_validate_conn(
 // ---------------------------------------------------------------------------
 // Task 3 (spec §4.3.3–4.3.7, §12.5): preview, atomic write, `--force`
 // branching, decision-5 registration. LIB-SIDE ONLY — clap wiring, `tools/`
-// dispatch, and the real overlap walk are Task 4/5.
+// dispatch, and the real overlap walk are Task 4/5 (walk landed in CR#8).
 // ---------------------------------------------------------------------------
 
 /// One area's preview line: name + pattern count (§4.3 step 6).
@@ -161,8 +161,8 @@ pub struct AreasSetPreview {
     pub would_overwrite: bool,
     pub registration: Option<AreasSetRegistrationPreview>,
     /// One line per detected overlap (§4.3 step-2 tail). Overlap is LEGAL.
-    /// Detection here means EXACT pattern-string equality only (m7, task-3
-    /// fold); the real §5.1a checkout-walk overlap detection is Task 5 scope.
+    /// Detection is WALK-based (§4.3.2, CR#8): a file under the checkout,
+    /// via the §5.1a walk, matched by patterns of two different areas.
     pub overlap_warnings: Vec<String>,
 }
 
@@ -410,9 +410,8 @@ pub fn areas_set(
     refuse_case_only_duplicates(&file.areas)?;
 
     // §4.3 step-2 tail: overlap warnings — overlap is LEGAL, one warning
-    // line per detection. Task-3 pure form over the parsed patterns; the
-    // real §5.1a checkout walk lands with Task 5.
-    let overlap_warnings = overlap_warnings(&file.areas);
+    // line per detection, WALK-based over the target's checkout (CR#8).
+    let overlap_warnings = overlap_warnings(&target, &file.areas);
 
     // §6.3: existence branching tests FILE EXISTENCE first — `Path::exists`
     // on the target; `load_areas_file`'s "areas file not found" is NOT the
@@ -522,22 +521,86 @@ fn refuse_case_only_duplicates(areas: &[(String, Vec<String>)]) -> Result<()> {
     Ok(())
 }
 
-/// §4.3 step-2 tail: one warning line per overlap — a pattern string shared
-/// by two different areas (first match in file order still wins). Task-3
-/// pure form over the parsed file's patterns; the real checkout walk (§5.1a
-/// form) lands with Task 5. Dedup via `BTreeSet` so repeated identical
-/// patterns still yield ONE line per (area-a, area-b, pattern).
-fn overlap_warnings(areas: &[(String, Vec<String>)]) -> Vec<String> {
+/// §4.3.2 / step-2 tail: one warning line per overlap, WALK-based. Overlap
+/// means a file on disk under the checkout — USING THE SAME WALK AS §5.1a
+/// (`walk_checkout_files`) — matched by patterns of two different areas
+/// (first match in file order still wins; overlap is legal). One line per
+/// (area-a, area-b, pattern-of-a) for every pattern of `a` that matches a
+/// file also matched by `b`; dedup via `BTreeSet` so many overlapping files
+/// still yield ONE line per triple. Truncation at the default cap is IGNORED
+/// (a warning pass, not a report). A missing checkout (nothing on disk to
+/// overlap) yields no warnings; a failed walk degrades to one explicit
+/// "skipped" line — never a silent drop, never a refusal.
+fn overlap_warnings(
+    target: &std::path::Path,
+    areas: &[(String, Vec<String>)],
+) -> Vec<String> {
+    use globset::{Glob, GlobSet, GlobSetBuilder};
+    let root = crate::config::hub_resolver::checkout_root(target);
+    if !root.is_dir() || areas.len() < 2 {
+        return Vec::new();
+    }
+    // Per area, per pattern: the compiled matcher (the patterns already
+    // passed `parse_areas_file`; a failure here degrades like a walk failure).
+    let mut compiled: Vec<Vec<(&str, GlobSet)>> = Vec::with_capacity(areas.len());
+    for (_, patterns) in areas {
+        let mut per_area = Vec::with_capacity(patterns.len());
+        for p in patterns {
+            let set = Glob::new(p)
+                .map_err(anyhow::Error::from)
+                .and_then(|g| Ok(GlobSetBuilder::new().add(g).build()?));
+            match set {
+                Ok(set) => per_area.push((p.as_str(), set)),
+                Err(e) => {
+                    return vec![format!(
+                        "warning: overlap detection skipped — pattern `{p}` did not compile: {e}"
+                    )]
+                }
+            }
+        }
+        compiled.push(per_area);
+    }
+    let files = match super::areas_check::walk_checkout_files(
+        target,
+        super::areas_check::DEFAULT_WALK_CAP,
+    ) {
+        Ok((files, _truncated)) => files,
+        Err(e) => {
+            return vec![format!(
+                "warning: overlap detection skipped — checkout walk failed: {e:#}"
+            )]
+        }
+    };
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    for (i, (a, pa)) in areas.iter().enumerate() {
-        for (b, pb) in areas.iter().skip(i + 1) {
-            for pat in pa {
-                if pb.contains(pat) && seen.insert((a.clone(), b.clone(), pat.clone())) {
-                    out.push(format!(
-                        "warning: pattern `{pat}` is matched by both areas `{a}` and \
-                         `{b}` — first match in file order wins (overlap is legal)"
-                    ));
+    for (_, rel) in &files {
+        // Patterns of each area that match THIS file (file order).
+        let matched: Vec<Vec<&str>> = compiled
+            .iter()
+            .map(|per_area| {
+                per_area
+                    .iter()
+                    .filter(|(_, set)| set.is_match(rel))
+                    .map(|(p, _)| *p)
+                    .collect()
+            })
+            .collect();
+        for (i, pats_a) in matched.iter().enumerate() {
+            if pats_a.is_empty() {
+                continue;
+            }
+            for (j, pats_b) in matched.iter().enumerate().skip(i + 1) {
+                if pats_b.is_empty() {
+                    continue;
+                }
+                let (a, b) = (&areas[i].0, &areas[j].0);
+                for pat in pats_a {
+                    if seen.insert((a.clone(), b.clone(), (*pat).to_string())) {
+                        out.push(format!(
+                            "warning: pattern `{pat}` is matched by both areas `{a}` and \
+                             `{b}` — first match in file order wins (overlap is legal)"
+                        ));
+                    }
                 }
             }
         }
@@ -934,6 +997,9 @@ mod tests {
         seed_entity(&conn, "ent-hub");
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         std::fs::write(&target, "areas:\n  old:\n    - \"**\"\n").unwrap();
+        // CR#8: overlap is WALK-based — a real file both areas match.
+        std::fs::create_dir_all(target.parent().unwrap().join("src")).unwrap();
+        std::fs::write(target.parent().unwrap().join("src/a.rs"), b"x").unwrap();
 
         let candidate = "# replaced — comments survive\nareas:\n  deploy:\n    - \"src/**\"\n  lib:\n    - \"src/**\"\n";
         let out = areas_set(
@@ -959,6 +1025,60 @@ mod tests {
         assert_eq!(s.overlap_warnings.len(), 1, "{:?}", s.overlap_warnings);
         let w = &s.overlap_warnings[0];
         assert!(w.contains("deploy") && w.contains("lib") && w.contains("src/**"), "{w}");
+    }
+
+    /// CR#8 unit pins for the walk-based `overlap_warnings`.
+    fn overlap_checkout(files: &[&str]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        for f in files {
+            let p = checkout.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"x").unwrap();
+        }
+        let target = checkout.join(".ct-areas.yaml");
+        (dir, target)
+    }
+
+    fn areas_of(spec: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
+        spec.iter()
+            .map(|(n, ps)| (n.to_string(), ps.iter().map(|p| p.to_string()).collect()))
+            .collect()
+    }
+
+    /// Non-identical patterns that both match one real file DO warn (the
+    /// old string-equality form missed this).
+    #[test]
+    fn overlap_walk_detects_distinct_patterns_matching_one_file() {
+        let (_d, target) = overlap_checkout(&["docs/b.md"]);
+        let areas = areas_of(&[("a", &["docs/**/*.md"]), ("b", &["**/b.md"])]);
+        let w = overlap_warnings(&target, &areas);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].contains("`docs/**/*.md`") && w[0].contains("`a`") && w[0].contains("`b`"),
+            "{w:?}"
+        );
+    }
+
+    /// An IDENTICAL pattern in two areas that matches no real file is NOT an
+    /// overlap (the old string-equality form falsely warned).
+    #[test]
+    fn overlap_walk_no_warning_when_no_file_matches_both() {
+        let (_d, target) = overlap_checkout(&["src/a.rs"]);
+        let areas = areas_of(&[("a", &["docs/**/*.md"]), ("b", &["docs/**/*.md"])]);
+        assert!(overlap_warnings(&target, &areas).is_empty());
+    }
+
+    /// Many overlapping files still yield ONE line per (a, b, pattern);
+    /// a missing checkout yields none.
+    #[test]
+    fn overlap_walk_dedups_per_triple_and_tolerates_missing_checkout() {
+        let (_d, target) = overlap_checkout(&["src/a.rs", "src/b.rs", "src/c.rs"]);
+        let areas = areas_of(&[("a", &["src/**"]), ("b", &["**/*.rs"])]);
+        assert_eq!(overlap_warnings(&target, &areas).len(), 1);
+        let missing = std::path::Path::new("/nonexistent-ct-overlap/checkout/.ct-areas.yaml");
+        assert!(overlap_warnings(missing, &areas).is_empty());
     }
 
     /// Test 4 (§4.3 step 4 / Decision 2): existing file without `--force`

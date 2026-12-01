@@ -88,36 +88,23 @@ pub fn areas_check_walk_capped(
     areas_check_walk_parsed(areas_path, &file, cap)
 }
 
-/// The walk over an ALREADY-PARSED areas file (T6 review m2 single-load).
-/// `pub(crate)`: the task-7 shell goes through `areas_check_hub`, not this.
-pub(crate) fn areas_check_walk_parsed(
+/// The ONE §5.1a checkout walk, shared by `check` (findings (a)/(b)) and
+/// `set` (walk-based overlap warnings, spec §4.3.2 — "using the same walk as
+/// section 5.1a"). Roots at the canonicalized checkout root (the areas
+/// file's parent directory), is gitignore-aware but NOT `.ignore`-aware,
+/// hard-skips [`HARD_SKIP_DIRS`] subtrees and the areas file itself, never
+/// follows links, and returns files in path-sorted order capped at `cap`.
+/// Returns `(relative-path pairs, truncated)`; a missing root is a walk
+/// error — callers that tolerate it (`set`) test the directory first.
+pub(crate) fn walk_checkout_files(
     areas_path: &std::path::Path,
-    file: &crate::config::hub_resolver::AreasFile,
     cap: usize,
-) -> Result<AreasWalkFindings> {
+) -> Result<(Vec<(String, std::path::PathBuf)>, bool)> {
     let root = canonicalize_lenient(&checkout_root(areas_path).to_string_lossy());
     let root_path = std::path::PathBuf::from(&root);
     // The areas file itself is always skipped; compare in the same
     // canonicalized form the walk produces.
     let areas_file_abs = canonicalize_lenient(&areas_path.to_string_lossy());
-
-    // Finding (b) compiles each pattern SEPARATELY, in FILE ORDER, from
-    // `AreasFile.areas` — matching only, not resolution.
-    let mut pattern_sets: Vec<(String, String, GlobSet)> = Vec::new();
-    if cap == 0 {
-        bail!("walk cap must be at least 1");
-    }
-    for (name, patterns) in &file.areas {
-        for p in patterns {
-            let g = Glob::new(p)
-                .with_context(|| format!("invalid glob pattern {p:?} in area {name:?}"))?;
-            let set = GlobSetBuilder::new()
-                .add(g)
-                .build()
-                .context("globset build failed")?;
-            pattern_sets.push((name.clone(), p.clone(), set));
-        }
-    }
 
     // Capped, gitignore-aware walk. Hard skips apply as a filter entry so a
     // skipped DIRECTORY prunes its whole subtree before it is descended.
@@ -191,6 +178,36 @@ pub(crate) fn areas_check_walk_parsed(
             .to_path_buf();
         rel_paths.push((rel.to_string_lossy().to_string(), rel));
     }
+
+    Ok((rel_paths, truncated))
+}
+
+/// The walk over an ALREADY-PARSED areas file (T6 review m2 single-load).
+/// `pub(crate)`: the task-7 shell goes through `areas_check_hub`, not this.
+pub(crate) fn areas_check_walk_parsed(
+    areas_path: &std::path::Path,
+    file: &crate::config::hub_resolver::AreasFile,
+    cap: usize,
+) -> Result<AreasWalkFindings> {
+    // Finding (b) compiles each pattern SEPARATELY, in FILE ORDER, from
+    // `AreasFile.areas` — matching only, not resolution.
+    let mut pattern_sets: Vec<(String, String, GlobSet)> = Vec::new();
+    if cap == 0 {
+        bail!("walk cap must be at least 1");
+    }
+    for (name, patterns) in &file.areas {
+        for p in patterns {
+            let g = Glob::new(p)
+                .with_context(|| format!("invalid glob pattern {p:?} in area {name:?}"))?;
+            let set = GlobSetBuilder::new()
+                .add(g)
+                .build()
+                .context("globset build failed")?;
+            pattern_sets.push((name.clone(), p.clone(), set));
+        }
+    }
+
+    let (rel_paths, truncated) = walk_checkout_files(areas_path, cap)?;
 
     // (b): a pattern matching only ignored/skipped files is dead — the
     // matched set is exactly the walked files.
