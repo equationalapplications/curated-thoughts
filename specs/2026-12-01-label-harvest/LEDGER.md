@@ -33,13 +33,21 @@ proposed readings, unchanged, and flags them for the controller:
 | 4 | tools-harvest; tools; clippy-tools; rustfmt --check harvest.rs | RED/GREEN phase written by run 1 before external kill (see interruption note); gates run by the CONTROLLER: tools-harvest 25/0 (+3: `pack_sources_one_trigger_two_evidence_in_order`, `pack_deleted_source_has_no_chunks`, `pack_chunks_in_position_order`); tools full 419/0 (+3); clippy clean; rustfmt clean. | gates by controller (~8 min) | (see git log: task 4) |
 | 5 | tools-harvest; tools; clippy-tools; rustfmt --check harvest.rs | RED 6/6 failing (stub `todo!`), then tools-harvest 31/0 (+6); tools 425/0 (+6); clippy clean; rustfmt clean | 688 s gates (run 1c) | (see git log: task 5) |
 | 6 | tools-harvest; tools; clippy-tools; rustfmt --check harvest.rs | RED 6/6 failing (stub `todo!`), then tools-harvest 37/0 (+6); tools 431/0 (+6); clippy clean; rustfmt clean | 471 s gates | (see git log: task 6) |
+| 7 | tools-harvest; tools; clippy-tools; rustfmt --check harvest.rs | RED 6/6 failing (stub `todo!`; run 1c before the disk stop), then after the controller resume: tools-harvest 43/0 (+6); tools 437/0 (+6); clippy clean; rustfmt clean | 450 s gates | (see git log: task 7) |
 
 ## Run 1c notes (continuation, Tasks 5-10)
 
 - Task 5: item order is `rowid` (stored insert order); the spec names none. An invalid `payload`, `edited_payload` or `evidence` column gives the typed `InvalidItemJson` error naming the item id. The corrupt-payload test uses raw SQL, commented: the real API always stores serialized JSON, so the state is unreachable through it.
 - Gate script `/tmp/ct-harvest-run2/gate.sh` (same pre-flight floor as the controller's script). The foreground tool cap is 600 s, so a full tools gate runs in the background and is awaited in the foreground; still one cargo process at a time.
-- Task 6 deviation (raw SQL): `system_duplicate_uses_effective_body` writes `edited_payload` on a rejected item with raw SQL, commented. The commit saves `edited_payload` only for an applied item, so the real API cannot reach a rejected item with one; the plan's general rule ("only for states the real API cannot reach, and a comment must say so") covers it, but the plan's enumerated list does not name it. Flagged for the controller.
+- Task 6 deviation (raw SQL): `system_duplicate_uses_effective_body` writes `edited_payload` on a rejected item with raw SQL, commented. The commit saves `edited_payload` only for an applied item, so the real API cannot reach a rejected item with one; the plan's general rule ("only for states the real API cannot reach, and a comment must say so") covers it, but the plan's enumerated list does not name it. Flagged for the controller. **Controller ruling (resume order): ACCEPTED, the commented raw-SQL rule covers it.**
 - Task 6: the known over-count (empty stored hash + live `chunk_id` flagged unverifiable) is stated in the `classify_items` doc comment; the README half lands in Task 11.
+
+## Stop note (run 1c, 2026-12-01 ~11:05 EST): disk floor
+
+Run 1c stopped cleanly at the Task 6 boundary (4c2a8e83, pushed). Before the Task 7 GREEN run, the pre-flight showed `/mnt/kv-work` at 30638 MiB free (floor 30720 MiB); a recheck gave the same value. `/` had 169984 MiB free. No cargo process was running. `.cargo-shared-target` is 9.1G, `debug/incremental` 3194 MiB; free space fell about 2.7G between the Task 6 gate (33336 MiB) and the stop. Part of that drop is likely this run's incremental cache; the sibling `/mnt/kv-work/build` is 66G. Per AGENTS.md no cache was deleted; that is the controller's call. To resume: free space, run `/tmp/ct-harvest-run2/gate.sh red reconcile_ unverifiable_counts` (GREEN), then the full tools gate, then commit as `feat(harvest): task 7 — reconciliation against the resolution event`. Tasks 8-10 not started.
+
+**Resumed** by controller order: the controller cleared this lane's `debug/incremental` cache; `/mnt/kv-work` showed 33450 MiB free at resume.
+- Task 7: reconciliation `paired` with a repeated or uncountable phrase sets that count to `None` and the pack unreconciled. The repeated-phrase test reaches the state through a real event, by putting the phrase twice in the entity name, which the summary embeds.
 
 ## Interruption note (controller, 2026-12-01 ~10:00 EST)
 

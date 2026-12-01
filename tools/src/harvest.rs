@@ -770,6 +770,126 @@ pub fn classify_items(
     Ok(())
 }
 
+/// The commit's resolution-event reconciliation (spec §4.3, r3-MAJOR-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Reconciliation {
+    /// `paired` | `none_by_design` | `missing` | `ambiguous`.
+    pub event: String,
+    /// Parsed from the paired event; `None` otherwise (or when the phrase
+    /// repeats or cannot be read).
+    pub event_duplicates: Option<u32>,
+    pub event_unanchored: Option<u32>,
+    /// Items with `system_duplicate`.
+    pub flagged_duplicates: u32,
+    /// Items with `system_unanchored` or `system_unanchored_unverifiable`.
+    pub flagged_unanchored: u32,
+    pub reconciled: bool,
+}
+
+/// Count phrases of the resolution summary. Pinned to the text written by
+/// `write_resolution_event` (`src-tauri/src/db/commit.rs:2807-2818`); keep
+/// in step on any change there.
+const PHRASE_DUPLICATES: &str = "duplicate fact(s) skipped";
+const PHRASE_UNANCHORED: &str = "unanchored fact(s) skipped";
+
+/// Read "N <phrase>" from a summary. An absent phrase is `Some(0)`. A phrase
+/// that occurs more than once, or without a count before it, is `None`.
+fn parse_count(summary: &str, phrase: &str) -> Option<u32> {
+    let hits: Vec<usize> = summary.match_indices(phrase).map(|(i, _)| i).collect();
+    match hits.as_slice() {
+        [] => Some(0),
+        [at] => {
+            let head = summary[..*at].strip_suffix(' ')?;
+            let start = head
+                .rfind(|c: char| !c.is_ascii_digit())
+                .map_or(0, |i| i + 1);
+            head[start..].parse().ok()
+        }
+        _ => None,
+    }
+}
+
+/// Pair a proposal with its resolution event and compare counts (spec
+/// §4.3). `items` must already carry their system flags.
+pub fn reconcile(
+    conn: &Connection,
+    row: &ProposalRow,
+    items: &[HarvestedItem],
+) -> Result<Reconciliation> {
+    let count = |flags: &[&str]| {
+        items
+            .iter()
+            .filter(|i| i.system_flag.as_deref().is_some_and(|f| flags.contains(&f)))
+            .count() as u32
+    };
+    let mut rec = Reconciliation {
+        event: "none_by_design".to_string(),
+        event_duplicates: None,
+        event_unanchored: None,
+        flagged_duplicates: count(&[FLAG_DUPLICATE]),
+        flagged_unanchored: count(&[FLAG_UNANCHORED, FLAG_UNVERIFIABLE]),
+        reconciled: true,
+    };
+    let Some(entity_id) = row.entity_id.as_deref() else {
+        // No entity at the end of the resolution: the commit wrote no
+        // event. Counts as reconciled (residual risk, spec §11).
+        return Ok(rec);
+    };
+    let summaries: Vec<String> = match row.resolved_at {
+        None => Vec::new(),
+        Some(secs) => {
+            // `resolved_at` (s) and the event's `created_at` (ms) come from
+            // one `now_timestamps()` call. The type filter excludes
+            // `approved_at_agent_tier`, which shares the timestamp.
+            let mut stmt = conn.prepare(
+                "SELECT summary FROM llm_wiki_events
+                  WHERE entity_id = ?1
+                    AND event_type IN ('approved','rejected')
+                    AND created_at BETWEEN ?2 * 1000 AND ?2 * 1000 + 999",
+            )?;
+            let found = stmt
+                .query_map(rusqlite::params![entity_id, secs], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            found
+        }
+    };
+    match summaries.as_slice() {
+        [] => {
+            rec.event = "missing".to_string();
+            rec.reconciled = false;
+        }
+        [summary] => {
+            rec.event = "paired".to_string();
+            rec.event_duplicates = parse_count(summary, PHRASE_DUPLICATES);
+            rec.event_unanchored = parse_count(summary, PHRASE_UNANCHORED);
+            rec.reconciled = match (rec.event_duplicates, rec.event_unanchored) {
+                (Some(dup), Some(un)) => {
+                    rec.flagged_duplicates >= dup && rec.flagged_unanchored >= un
+                }
+                _ => false,
+            };
+        }
+        _ => {
+            rec.event = "ambiguous".to_string();
+            rec.reconciled = false;
+        }
+    }
+    Ok(rec)
+}
+
+/// In an unreconciled pack, every rejected `fact_add` and `fact_update`
+/// item loses its label class (spec §4.3 "Effect").
+pub fn apply_reconciliation(items: &mut [HarvestedItem], rec: &Reconciliation) {
+    if rec.reconciled {
+        return;
+    }
+    for item in items.iter_mut() {
+        if item.status == "rejected" && is_fact_item(item) {
+            item.label_class = None;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2158,5 +2278,452 @@ mod tests {
             flags(&items),
             [(None, Some("keep")), (Some(FLAG_DUPLICATE), None)]
         );
+    }
+
+    // ---- Task 7: reconciliation against the resolution event (§4.3) ----
+
+    /// A fixed base second; every pairing test pins time relative to it.
+    const T: i64 = 1_700_000_000;
+
+    /// Raw SQL for time (plan exception): pin the most recent
+    /// `approved`/`rejected` event, the one the last real resolve wrote.
+    fn pin_last_event(conn: &Connection, ms: i64) {
+        conn.execute(
+            "UPDATE llm_wiki_events SET created_at = ?1 WHERE rowid =
+               (SELECT MAX(rowid) FROM llm_wiki_events WHERE event_type IN ('approved','rejected'))",
+            [ms],
+        )
+        .unwrap();
+    }
+
+    /// Pin a proposal's `resolved_at` to `secs` and its event inside that
+    /// second, right after its real resolve.
+    fn pin_resolution(conn: &Connection, id: &str, secs: i64) {
+        pin_resolved(conn, id, secs);
+        pin_last_event(conn, secs * 1000 + 500);
+    }
+
+    /// Raw SQL for time (plan exception): an extra event row for a pairing
+    /// state.
+    fn insert_event(conn: &Connection, ent: &str, event_type: &str, ms: i64) {
+        conn.execute(
+            "INSERT INTO llm_wiki_events (id, entity_id, event_type, summary, created_at)
+             VALUES (?1, ?2, ?3, 'extra event', ?4)",
+            rusqlite::params![format!("evt_x_{ms}_{event_type}"), ent, event_type, ms],
+        )
+        .unwrap();
+    }
+
+    fn row_of(conn: &Connection, id: &str) -> ProposalRow {
+        select_scope(conn, &id_filter(&[id], true))
+            .unwrap()
+            .remove(0)
+    }
+
+    /// Items with flags, the reconciliation, and its effect applied.
+    fn reconciled(conn: &Connection, id: &str) -> (Vec<HarvestedItem>, Reconciliation) {
+        let mut items = classified(conn, id);
+        let rec = reconcile(conn, &row_of(conn, id), &items).unwrap();
+        apply_reconciliation(&mut items, &rec);
+        (items, rec)
+    }
+
+    fn label(items: &[HarvestedItem], id: &str) -> Option<String> {
+        items
+            .iter()
+            .find(|i| i.id == id)
+            .unwrap()
+            .label_class
+            .clone()
+    }
+
+    #[test]
+    fn reconcile_rewritten_fact_is_unreconciled() {
+        let (_d, _db, mut conn) = brain();
+        seed_entity(&conn, "ent_rw");
+        seed_live_fact(&mut conn, "ent_rw", "p_f0", "fact F original");
+        pin_resolution(&conn, "p_f0", T - 10);
+        let (doc, h) = seed_doc(&conn, "notes/t7_rw.md", &["rw one", "rw two", "rw three"]);
+        seed_proposal(
+            &conn,
+            PSeed {
+                id: "p_rw",
+                entity_id: Some("ent_rw"),
+                sources: vec![(doc, ProposalSourceRole::Trigger)],
+                items: vec![
+                    fact("rw_new", "a new fact", &[&h[0]]),
+                    fact("rw_dup", "fact F original", &[&h[1]]),
+                ],
+            },
+        );
+        resolve(
+            &mut conn,
+            "p_rw",
+            &[("rw_new", true), ("rw_dup", true)],
+            Some(DESKTOP_REVIEWER),
+            true,
+            false,
+        );
+        pin_resolution(&conn, "p_rw", T);
+        assert_eq!(status_of(&conn, "p_rw"), "partial");
+        let (_, rec) = reconciled(&conn, "p_rw");
+        assert_eq!(
+            (
+                rec.event.as_str(),
+                rec.event_duplicates,
+                rec.flagged_duplicates
+            ),
+            ("paired", Some(1), 1)
+        );
+        assert!(rec.reconciled);
+
+        // A later fact_update, through the real commit, rewrites F's body.
+        let f_id: String = conn
+            .query_row(
+                "SELECT id FROM llm_wiki_entries WHERE body = 'fact F original'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        seed_proposal(
+            &conn,
+            PSeed {
+                id: "p_upd",
+                entity_id: Some("ent_rw"),
+                sources: vec![(doc, ProposalSourceRole::Evidence)],
+                items: vec![NewProposalItem {
+                    id: "upd_1".into(),
+                    item_type: "fact_update".into(),
+                    target_id: Some(f_id),
+                    payload: serde_json::json!({ "body": "fact F rewritten later" }),
+                    evidence: evidence(&[&h[2]]),
+                }],
+            },
+        );
+        resolve(
+            &mut conn,
+            "p_upd",
+            &[("upd_1", true)],
+            Some(DESKTOP_REVIEWER),
+            true,
+            false,
+        );
+        pin_resolution(&conn, "p_upd", T + 10);
+        assert_eq!(status_of(&conn, "p_upd"), "approved");
+
+        let (items, rec) = reconciled(&conn, "p_rw");
+        assert_eq!(
+            (
+                rec.event.as_str(),
+                rec.event_duplicates,
+                rec.flagged_duplicates
+            ),
+            ("paired", Some(1), 0)
+        );
+        assert!(!rec.reconciled);
+        assert_eq!(label(&items, "rw_dup"), None);
+        assert_eq!(label(&items, "rw_new").as_deref(), Some("keep"));
+    }
+
+    #[test]
+    fn reconcile_edited_into_duplicate_is_unreconciled() {
+        let (_d, _db, mut conn) = brain();
+        seed_entity(&conn, "ent_ed");
+        seed_live_fact(&mut conn, "ent_ed", "p_f0", "fact F known");
+        pin_resolution(&conn, "p_f0", T - 10);
+        let (doc, h) = seed_doc(&conn, "notes/t7_ed.md", &["ed one", "ed two"]);
+        seed_proposal(
+            &conn,
+            PSeed {
+                id: "p_ed",
+                entity_id: Some("ent_ed"),
+                sources: vec![(doc, ProposalSourceRole::Trigger)],
+                items: vec![
+                    fact("ed_keep", "a kept fact", &[&h[0]]),
+                    fact("ed_edit", "a novel draft", &[&h[1]]),
+                ],
+            },
+        );
+        let decisions = [
+            ItemDecision {
+                item_id: "ed_keep".into(),
+                decision: ItemDecisionKind::Accept,
+                edited_payload: None,
+            },
+            ItemDecision {
+                item_id: "ed_edit".into(),
+                decision: ItemDecisionKind::Accept,
+                edited_payload: Some(serde_json::json!({ "body": "fact F known" })),
+            },
+        ];
+        resolve_proposal(
+            &mut conn,
+            "p_ed",
+            &decisions,
+            None,
+            ResolveOptions {
+                auto_approve: false,
+                human_surface: true,
+                reviewed_by: Some(DESKTOP_REVIEWER.to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        pin_resolution(&conn, "p_ed", T);
+        assert_eq!(status_of(&conn, "p_ed"), "partial");
+        let (items, rec) = reconciled(&conn, "p_ed");
+        let edited = items.iter().find(|i| i.id == "ed_edit").unwrap();
+        assert_eq!(edited.status, "rejected");
+        assert_eq!(edited.edited_payload, None);
+        assert_eq!(edited.system_flag, None);
+        assert_eq!(
+            (
+                rec.event.as_str(),
+                rec.event_duplicates,
+                rec.flagged_duplicates
+            ),
+            ("paired", Some(1), 0)
+        );
+        assert!(!rec.reconciled);
+        assert_eq!(label(&items, "ed_edit"), None);
+    }
+
+    #[test]
+    fn reconcile_reanchored_is_unreconciled() {
+        let (_d, _db, mut conn) = brain();
+        let (doc, h) = seed_doc(&conn, "notes/t7_ra.md", &["ra one"]);
+        let later =
+            tauri_app_lib::db::chunk_hash::compute_chunk_hash("later text", "notes/t7_later.md", 0);
+        seed_entity(&conn, "ent_ra");
+        seed_proposal(
+            &conn,
+            PSeed {
+                id: "p_ra",
+                entity_id: Some("ent_ra"),
+                sources: vec![(doc, ProposalSourceRole::Trigger)],
+                items: vec![
+                    fact("ra_keep", "an anchored fact", &[&h[0]]),
+                    fact("ra_un", "an unanchored fact", &[&later]),
+                ],
+            },
+        );
+        resolve(
+            &mut conn,
+            "p_ra",
+            &[("ra_keep", true), ("ra_un", true)],
+            Some(DESKTOP_REVIEWER),
+            true,
+            false,
+        );
+        pin_resolution(&conn, "p_ra", T);
+        assert_eq!(status_of(&conn, "p_ra"), "partial");
+        let (_, rec) = reconciled(&conn, "p_ra");
+        assert_eq!(
+            (
+                rec.event.as_str(),
+                rec.event_unanchored,
+                rec.flagged_unanchored
+            ),
+            ("paired", Some(1), 1)
+        );
+        assert!(rec.reconciled);
+
+        // A later ingest lands a chunk with the same content hash.
+        let (_, lh) = seed_doc(&conn, "notes/t7_later.md", &["later text"]);
+        assert_eq!(lh[0], later);
+        let (items, rec) = reconciled(&conn, "p_ra");
+        assert_eq!(
+            (
+                rec.event.as_str(),
+                rec.event_unanchored,
+                rec.flagged_unanchored
+            ),
+            ("paired", Some(1), 0)
+        );
+        assert!(!rec.reconciled);
+        assert_eq!(label(&items, "ra_un"), None);
+    }
+
+    /// One accepted anchored fact + one accepted unanchored fact on its own
+    /// entity, resolved at `secs`: the event reads "1 unanchored".
+    fn seed_unanchored_partial(conn: &mut Connection, id: &str, secs: i64) {
+        let (doc, h) = seed_doc(conn, &format!("notes/{id}.md"), &[&format!("{id} text")]);
+        let ent = format!("ent_{id}");
+        seed_entity(conn, &ent);
+        seed_proposal(
+            conn,
+            PSeed {
+                id,
+                entity_id: Some(&ent),
+                sources: vec![(doc, ProposalSourceRole::Trigger)],
+                items: vec![
+                    fact(&format!("{id}_a"), &format!("{id} anchored"), &[&h[0]]),
+                    fact(&format!("{id}_u"), &format!("{id} unanchored"), &[NO_MATCH]),
+                ],
+            },
+        );
+        resolve(
+            conn,
+            id,
+            &[(&format!("{id}_a"), true), (&format!("{id}_u"), true)],
+            Some(DESKTOP_REVIEWER),
+            true,
+            false,
+        );
+        pin_resolution(conn, id, secs);
+    }
+
+    #[test]
+    fn reconcile_pairing_outcomes() {
+        let (_d, _db, mut conn) = brain();
+        // paired; an approved_at_agent_tier row in the same ms never pairs.
+        seed_unanchored_partial(&mut conn, "p_pa", T);
+        insert_event(&conn, "ent_p_pa", "approved_at_agent_tier", T * 1000 + 500);
+        let (_, rec) = reconciled(&conn, "p_pa");
+        assert_eq!(
+            rec,
+            Reconciliation {
+                event: "paired".into(),
+                event_duplicates: Some(0),
+                event_unanchored: Some(1),
+                flagged_duplicates: 0,
+                flagged_unanchored: 1,
+                reconciled: true,
+            }
+        );
+
+        // ambiguous: a second approved event for the entity in that second.
+        seed_unanchored_partial(&mut conn, "p_am", T + 100);
+        insert_event(&conn, "ent_p_am", "approved", (T + 100) * 1000 + 900);
+        let (_, rec) = reconciled(&conn, "p_am");
+        assert_eq!(rec.event, "ambiguous");
+        assert_eq!((rec.event_duplicates, rec.event_unanchored), (None, None));
+        assert!(!rec.reconciled);
+
+        // missing: the event sits outside the proposal's second.
+        seed_unanchored_partial(&mut conn, "p_mi", T + 200);
+        pin_last_event(&conn, (T + 210) * 1000);
+        let (_, rec) = reconciled(&conn, "p_mi");
+        assert_eq!(rec.event, "missing");
+        assert!(!rec.reconciled);
+
+        // none_by_design: a NULL entity_id, so the commit wrote no event.
+        let (doc, h) = seed_doc(&conn, "notes/t7_nb.md", &["nb text"]);
+        seed_proposal(
+            &conn,
+            PSeed {
+                id: "p_nb",
+                entity_id: None,
+                sources: vec![(doc, ProposalSourceRole::Trigger)],
+                items: vec![fact("nb_f", "a rejected new-entity fact", &[&h[0]])],
+            },
+        );
+        resolve(
+            &mut conn,
+            "p_nb",
+            &[("nb_f", false)],
+            Some(DESKTOP_REVIEWER),
+            true,
+            false,
+        );
+        pin_resolved(&conn, "p_nb", T + 300);
+        assert_eq!(row_of(&conn, "p_nb").entity_id, None);
+        let (_, rec) = reconciled(&conn, "p_nb");
+        assert_eq!(rec.event, "none_by_design");
+        assert!(rec.reconciled);
+    }
+
+    #[test]
+    fn reconcile_repeated_phrase_is_unreconciled() {
+        let (_d, _db, mut conn) = brain();
+        // The entity name lands in the real summary, so the duplicate phrase
+        // occurs twice in the real event.
+        let ent = "ent 2 duplicate fact(s) skipped 3 duplicate fact(s) skipped";
+        seed_entity(&conn, ent);
+        let (doc, h) = seed_doc(&conn, "notes/t7_rep.md", &["rep text"]);
+        seed_proposal(
+            &conn,
+            PSeed {
+                id: "p_rep",
+                entity_id: Some(ent),
+                sources: vec![(doc, ProposalSourceRole::Trigger)],
+                items: vec![fact("rep_f", "a rejected fact", &[&h[0]])],
+            },
+        );
+        resolve(
+            &mut conn,
+            "p_rep",
+            &[("rep_f", false)],
+            Some(DESKTOP_REVIEWER),
+            true,
+            false,
+        );
+        pin_resolution(&conn, "p_rep", T);
+        let summary: String = conn
+            .query_row(
+                "SELECT summary FROM llm_wiki_events WHERE entity_id = ?1 AND event_type = 'rejected'",
+                [ent],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(summary.matches(PHRASE_DUPLICATES).count(), 2, "{summary}");
+        let (items, rec) = reconciled(&conn, "p_rep");
+        assert_eq!(rec.event, "paired");
+        assert_eq!(rec.event_duplicates, None);
+        assert!(!rec.reconciled);
+        assert_eq!(label(&items, "rep_f"), None);
+        assert_eq!(
+            parse_count("Approved: 4 duplicate fact(s) skipped", PHRASE_DUPLICATES),
+            Some(4)
+        );
+        assert_eq!(parse_count("no counts here", PHRASE_UNANCHORED), Some(0));
+    }
+
+    #[test]
+    fn unverifiable_counts_toward_flagged_unanchored() {
+        let (_d, _db, mut conn) = brain();
+        let (doc, h) = seed_doc(&conn, "notes/t7_unv.md", &["unv text"]);
+        seed_entity(&conn, "ent_unv");
+        seed_proposal(
+            &conn,
+            PSeed {
+                id: "p_unv7",
+                entity_id: Some("ent_unv"),
+                sources: vec![(doc, ProposalSourceRole::Trigger)],
+                items: vec![
+                    fact("unv7_a", "an anchored fact", &[&h[0]]),
+                    fact("unv7_e", "an empty-hash fact", &[""]),
+                ],
+            },
+        );
+        resolve(
+            &mut conn,
+            "p_unv7",
+            &[("unv7_a", true), ("unv7_e", true)],
+            Some(DESKTOP_REVIEWER),
+            true,
+            false,
+        );
+        pin_resolution(&conn, "p_unv7", T);
+        assert_eq!(status_of(&conn, "p_unv7"), "partial");
+        let (items, rec) = reconciled(&conn, "p_unv7");
+        assert_eq!(
+            items
+                .iter()
+                .find(|i| i.id == "unv7_e")
+                .unwrap()
+                .system_flag
+                .as_deref(),
+            Some(FLAG_UNVERIFIABLE)
+        );
+        assert_eq!(
+            (
+                rec.event.as_str(),
+                rec.event_unanchored,
+                rec.flagged_unanchored
+            ),
+            ("paired", Some(1), 1)
+        );
+        assert!(rec.reconciled);
     }
 }
