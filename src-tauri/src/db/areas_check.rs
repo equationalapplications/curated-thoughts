@@ -5,9 +5,11 @@
 //! The walk roots at `canonicalize_lenient(checkout_root)` (the same form
 //! `match_area` strips at match time, `hub_resolver.rs`), so a symlinked
 //! configured path agrees between finding (a) and matching. It honors
-//! `.gitignore` through the `ignore` crate and ALWAYS hard-skips `.git/`,
-//! `.cargo-shared-target/`, `node_modules/`, `target/`, and the areas file
-//! itself, regardless of gitignore. Each path matches RELATIVE to the root.
+//! `.gitignore` through the `ignore` crate and ALWAYS hard-skips, regardless
+//! of gitignore: any dot-entry (`.git/`, `.cargo-shared-target/`, the
+//! `.gitignore` file itself — repo plumbing, delegated owner default Q1
+//! 2026-12-01, vetoable at the T5 review), `node_modules/`, `target/`, and
+//! the areas file itself. Each path matches RELATIVE to the root.
 //!
 //! Finding (a): files matching NO area pattern. Finding (b): patterns
 //! matching NOTHING on disk (a pattern matching only ignored/skipped files
@@ -25,8 +27,11 @@ use crate::config::canonicalize_lenient;
 use crate::config::hub_resolver::{checkout_root, load_areas_file};
 
 /// Directories ALWAYS excluded from the walk, whether or not gitignored
-/// (spec §5.1a). Matched as a path component at any depth.
-const HARD_SKIP_DIRS: [&str; 4] = [".git", ".cargo-shared-target", "node_modules", "target"];
+/// (spec §5.1a). Matched as a path component at any depth. Dot-entries are
+/// handled separately by the walk filter: any leading-`.` name (file OR
+/// directory, any depth) is repo plumbing and invisible to the walk — that
+/// subsumes `.git/` and `.cargo-shared-target/` here.
+const HARD_SKIP_DIRS: [&str; 2] = ["node_modules", "target"];
 
 /// Default walk cap (§5.1a): past the cap the walk stops and the report
 /// carries `truncated: true` — never unbounded.
@@ -96,11 +101,21 @@ pub fn areas_check_walk_capped(
     let mut walked: Vec<std::path::PathBuf> = Vec::new();
     let mut truncated = false;
     for entry in WalkBuilder::new(&root_path)
-        .hidden(false) // git tracks dotfiles; only the listed hard skips apply
+        .hidden(false) // git tracks dotfiles — visibility is the dot-entry
+                       // filter's job, not the ignore crate's
         .require_git(false) // honor .gitignore even in a non-git scratch tree
         .filter_entry(|e| {
             if e.depth() == 0 {
                 return true;
+            }
+            // Delegated owner default (lane 4 Q1, 2026-12-01, vetoable at
+            // the T5 review): dot-entries are repo plumbing — invisible at
+            // ANY depth, file or directory. Prunes `.git/`, nested dot-dirs,
+            // and stray `.gitignore`/`.editorconfig` files wholesale.
+            if let Some(name) = e.file_name().to_str() {
+                if name.starts_with('.') {
+                    return false;
+                }
             }
             let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
             if is_dir {
@@ -255,12 +270,11 @@ mod tests {
             Some("ign/\n"),
         );
         let f = areas_check_walk(&path).unwrap();
-        // `.gitignore` itself is walked (hidden(false) — ONLY the spec's
-        // explicit hard-skip list applies) and matches no pattern, so it is
-        // the entire uncovered list; the gitignored `ign/` dir contributes
-        // nothing. (Controller note: if the review rung rules .gitignore a
-        // hard skip, this assertion and the skip list change together.)
-        assert_eq!(f.uncovered_files, [".gitignore"], "{:?}", f.uncovered_files);
+        // Dot-entries are invisible (delegated owner default Q1, 2026-12-01:
+        // any leading-`.` name is repo plumbing), so `.gitignore` does NOT
+        // appear; the gitignored `ign/` dir contributes nothing either. The
+        // `src/**` pattern covers the only real file.
+        assert!(f.uncovered_files.is_empty(), "{:?}", f.uncovered_files);
     }
 
     /// Test 4: the hard-skipped `target/` is never uncovered, gitignore or
