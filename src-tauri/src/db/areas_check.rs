@@ -638,6 +638,7 @@ mod tests {
     /// and a pattern matching ONLY a symlink is reported dead even though
     /// `match_area` would route that path — a KNOWN walk/matcher exclusion
     /// (open question logged in LEDGER.md alongside the dot-file one).
+    #[cfg(unix)]
     #[test]
     fn symlinked_files_not_enumerated() {
         let dir = tempfile::tempdir().unwrap();
