@@ -290,7 +290,12 @@ fn check_out_dir_with(
     // 5. Refuse inside the canonical vault root.
     let target = canon.join(tail);
     if let Some(vault) = vault_root {
-        let vault = vault.canonicalize().unwrap_or_else(|_| vault.to_path_buf());
+        // Run 6 R24: the vault side fails closed like the target side: a
+        // raw (uncanonical) vault path can defeat the prefix match.
+        let vault = canonicalize(vault).map_err(|_| GuardRefusal {
+            rule: GuardRule::Uncanonical,
+            ancestor: vault.to_path_buf(),
+        })?;
         if target.starts_with(&vault) {
             return Err(GuardRefusal {
                 rule: GuardRule::InsideVault,
@@ -4347,5 +4352,23 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(names, [".p_c.json.partial"]);
+    }
+
+    // ---- Run 6 R24: the vault side of step 5 fails closed too ----
+
+    /// R24 (T4-6): a configured vault root that does not canonicalize (a
+    /// missing vault, possibly under a symlinked parent, defeats the prefix
+    /// match) refuses like the target side (R19), naming the vault path.
+    #[test]
+    fn path_guard_refuses_when_vault_does_not_canonicalize() {
+        let (_root_guard, root) = clean_root();
+        let target = root.join("packs");
+        let vault = root.join("no-such-vault");
+        let refusal = check_out_dir(&target, &root, Some(&vault))
+            .expect_err("an uncanonical vault root must refuse");
+        assert_eq!(refusal.rule, GuardRule::Uncanonical);
+        assert_eq!(refusal.ancestor, vault);
+        assert!(refusal.to_string().contains("canonical-ancestor"));
+        assert!(!target.exists());
     }
 }
