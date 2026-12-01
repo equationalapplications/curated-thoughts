@@ -151,6 +151,16 @@ pub(crate) fn walk_checkout_files(
         .build()
     {
         let entry = entry.context("checkout walk failed")?;
+        // CodeRabbit re-review N1: a per-entry read error (an UNREADABLE
+        // nested `.gitignore` is the real case — the `ignore` crate yields
+        // the directory entry as Ok with the error attached) must fail the
+        // walk LOUDLY, not silently drop that directory's ignore rules:
+        // otherwise git-ignored files surface as false uncovered findings,
+        // false overlap warnings, or false LIVE patterns (a false clean,
+        // §5.4).
+        if let Some(err) = entry.error() {
+            bail!("checkout walk hit an unreadable ignore rule or entry: {err}");
+        }
         if entry.depth() == 0 {
             continue;
         }
