@@ -366,7 +366,9 @@ pub fn areas_set(
         candidate.write(paths).map_err(|e| anyhow!(
             "set partially applied: areas file written to {}, but the \
              wisdom.areas_paths registration write failed: {e} — the areas file is \
-             NOT rolled back",
+             NOT rolled back; re-run with `--force --yes --file {}` to rewrite it \
+             and retry registration",
+            target.display(),
             target.display()
         ))?;
         brain_cfg.wisdom = candidate.wisdom;
@@ -1320,6 +1322,14 @@ mod tests {
         assert!(
             err.contains("malformed config.json"),
             "config error surfaced honestly: {err}"
+        );
+        // T3 cycle-1 fold 4: the refusal names the recovery step.
+        assert!(
+            err.contains("NOT rolled back")
+                && err.contains("--force --yes --file")
+                && err.contains(&explicit.display().to_string())
+                && err.contains("retry registration"),
+            "recovery step named: {err}"
         );
         assert!(
             explicit.exists(),
