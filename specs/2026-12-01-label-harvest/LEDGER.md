@@ -100,6 +100,7 @@ Controller rulings (finding-disposition SOP): all five Task 16 review findings a
 |---|---|---|---|---|---|
 | R1 | (see git log: R1) | `out_refuses_when_config_exists_but_vault_unreadable` FAILS at `expect_err` (corrupt config accepted by the lenient read) | tools-harvest | 61/0 (58 lib + 3 bin; +1). New `GuardRule::VaultUnreadable` (rule name `outside-vault`; message "vault root unreadable; cannot verify the pack is outside it", names the config file). `guard_vault_root`: `Err` + file exists → refuse; `Err` + no file / `Ok(None)` → E3 skip. The test also proves exit 1, nothing written, DB bytes identical, and the absent-config E3 path exits 0. | 106 s RED + 58 s GREEN |
 | R2 | (see git log: R2) | `leave_out_harvested_loader_rejects_empty_phrase` FAILS (a whitespace-only phrase loads; no keep label, so rule 5 cannot mask it) | lib-harvest; gate-identity | 9/0/1 ignored (+1); identity OK (0 / 0, one appended hunk); hunk rustfmt-clean. Assert sits first in the per-phrase loop: "harvested fixture {name} label {id}: empty or whitespace-only key phrase". | 48 s RED + 47 s GREEN |
+| R4 | (see git log: R4) | `leave_out_harvested_loader_rejects_duplicate_label_ids` FAILS (two `L7` labels load) | lib-harvest; gate-identity | 10/0/1 ignored (+1); identity OK (0 / 0, one appended hunk); hunk rustfmt-clean. Uniqueness check runs before the per-label rules: "harvested fixture {name}: duplicate label id {id}". | 45 s RED + 45 s GREEN |
 
 ## Stop note (run 2, 2026-12-01): disk floor — RESOLVED
 

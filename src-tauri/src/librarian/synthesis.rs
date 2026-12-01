@@ -8684,6 +8684,16 @@ mod tests {
             let labels: HarvestedLabels = serde_json::from_slice(&labels_bytes)
                 .unwrap_or_else(|e| panic!("harvested fixture {name}: bad labels.json: {e}"));
             let norm_body = normalize(&body);
+            // Run 3 R4: label ids are unique within a fixture; the journal
+            // key is `<name>#<id>`, so a duplicate would collapse.
+            let mut seen_ids = std::collections::HashSet::new();
+            for label in &labels.labels {
+                assert!(
+                    seen_ids.insert(label.id.as_str()),
+                    "harvested fixture {name}: duplicate label id {}",
+                    label.id
+                );
+            }
             for label in &labels.labels {
                 let id = &label.id;
                 // Rule 1.
@@ -9589,6 +9599,25 @@ mod tests {
             write_harvested(root.path(), "hv_001", HV_DOC, &labels, |_| {});
             let msg = harvested_load_panic(root.path()).expect("an empty phrase must be refused");
             for needle in ["hv_001", "L2", "empty"] {
+                assert!(msg.contains(needle), "{msg:?} must name {needle:?}");
+            }
+        }
+
+        /// Run 3 R4 (review N2): duplicate label ids inside one fixture
+        /// would collapse under the journal's last-line-per-key rule
+        /// (`<name>#<id>`); the loader refuses them, naming the fixture and
+        /// the duplicated id.
+        #[test]
+        fn leave_out_harvested_loader_rejects_duplicate_label_ids() {
+            let root = tempfile::TempDir::new().unwrap();
+            let labels = serde_json::json!({ "labels": [
+                { "id": "L7", "class": "leave_out", "key_phrases": ["the cache was warm"] },
+                { "id": "L7", "class": "keep", "key_phrases": ["one shared target directory"] }
+            ]});
+            write_harvested(root.path(), "hv_001", HV_DOC, &labels, |_| {});
+            let msg =
+                harvested_load_panic(root.path()).expect("duplicate label ids must be refused");
+            for needle in ["hv_001", "L7", "duplicate label id"] {
                 assert!(msg.contains(needle), "{msg:?} must name {needle:?}");
             }
         }
