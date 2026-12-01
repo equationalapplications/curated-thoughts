@@ -1164,8 +1164,22 @@ fn create_out_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
+/// Write one pack through a sibling temp file, then rename it into place
+/// (run 4 R14): a crash mid-write never leaves a truncated pack under the
+/// final name. A stale temp from a crashed run is removed first, so the
+/// temp is always created fresh with mode 0600. The caller has already
+/// pre-checked that no final pack exists (spec §4.4).
 fn write_pack_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("pack path has no file name"))?;
+    let tmp = path.with_file_name(format!(".{}.partial", name.to_string_lossy()));
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -1173,9 +1187,16 @@ fn write_pack_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut f = opts.open(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()
+    let written = (|| {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Run `ct proposals harvest` (spec §4, §7). Returns the exit code; refusals
@@ -3984,5 +4005,43 @@ mod tests {
         assert_eq!(by_id("p_desk_r16")[12], "y", "{stdout}");
         assert_eq!(by_id("p_agent_r16")[3], "other", "{stdout}");
         assert_eq!(by_id("p_agent_r16")[12], "n", "{stdout}");
+    }
+
+    // ---- Run 4 R14: packs are written through a sibling temp file ----
+
+    /// R14: each pack is written to `.<id>.json.partial` (0600) and renamed
+    /// into place, so a crash mid-write never leaves a truncated pack under
+    /// the final name. A stale temp file from a crashed run is replaced and
+    /// gone afterwards. The spec §4.4 refusal of an existing final pack is
+    /// unchanged (`out_existing_pack_writes_nothing`).
+    #[test]
+    #[cfg(unix)]
+    fn out_writes_through_temp_and_replaces_stale_temp() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, db, mut conn) = brain();
+        seed_rejected(&mut conn, "p_tmp", Some(DESKTOP_REVIEWER));
+        drop(conn);
+        let (_root_guard, root) = clean_root();
+        let dir = root.join("packs");
+        std::fs::create_dir(&dir).unwrap();
+        let stale = dir.join(".p_tmp.json.partial");
+        std::fs::write(&stale, "truncated half-pack from a crashed run").unwrap();
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (code, _) = run_mode(&db, Mode::Out(dir.clone()), Filter::default());
+        assert_eq!(code, 0);
+        assert!(!stale.exists(), "the temp file must be renamed away");
+        let pack_path = dir.join("p_tmp.json");
+        let pack: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&pack_path).unwrap()).unwrap();
+        assert_eq!(pack["proposal_id"], "p_tmp");
+        assert_eq!(
+            std::fs::metadata(&pack_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["p_tmp.json"]);
     }
 }
