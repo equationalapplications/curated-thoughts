@@ -434,7 +434,12 @@ fn same_survivor_collision_refuses_exit_one() {
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO entity_redirects (entity_id, merged_into) VALUES ('ent-b', 'ent-a')",
+                // Controller fixup (T7 gate 1, 12/2): the seeded V30 brain's
+                // entity_redirects carries NOT NULL created_at — the raw
+                // 2-column INSERT here failed the constraint (the child
+                // modeled its pre-V30 scratch schema instead). Same fix as
+                // the engine's own merge() (areas_check.rs:793).
+                "INSERT INTO entity_redirects (entity_id, merged_into, created_at) VALUES ('ent-b', 'ent-a', 1)",
                 [],
             )
             .unwrap();
@@ -505,7 +510,10 @@ fn dead_hub_refuses_exit_one() {
         );
         brain_db()
             .execute(
-                "INSERT INTO entity_redirects (entity_id, merged_into) VALUES ('ent-hub', 'ent-gone')",
+                // Controller fixup (T7 gate 1, 12/2): NOT NULL created_at on
+                // the seeded V30 brain's entity_redirects (see the collision
+                // test's fixup note).
+                "INSERT INTO entity_redirects (entity_id, merged_into, created_at) VALUES ('ent-hub', 'ent-gone', 1)",
                 params![],
             )
             .unwrap();
