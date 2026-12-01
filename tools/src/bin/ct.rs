@@ -1210,8 +1210,6 @@ fn run(cmd: Cmd) -> Result<i32> {
     }
 }
 
-/// `ct proposals list` — pending proposals, oldest first. Empty list is the
-/// no-results case (exit 2), matching search/recall.
 /// `ct proposals harvest` (spec §4). `--since` is parsed before anything
 /// opens (plan E1); the `--out` path guard runs inside `harvest::run` before
 /// the database opens. Clap guarantees exactly one of `--list` / `--out`.
@@ -1256,6 +1254,8 @@ fn proposals_harvest(
     )
 }
 
+/// `ct proposals list` — pending proposals, oldest first. Empty list is the
+/// no-results case (exit 2), matching search/recall.
 fn proposals_list(json_mode: bool) -> Result<i32> {
     let brain = cli_common::resolve()?;
     let conn = cli_common::open_ro(&brain)?;
