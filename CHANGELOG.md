@@ -1,3 +1,26 @@
+## [3.24.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.23.0...v3.24.0) (2026-12-01)
+
+### Features
+
+* **config:** librarian_guidance setting, resolution, cap, watermark exclusion (task 5) ([4b800c3](https://github.com/equationalapplications/curated-thoughts/commit/4b800c3e76065a3f1c24c95e78e2db90399ea035))
+* **db,synthesis:** deposit kind binds okf_type, outbox parity, recall/brief surface (task 3) ([3280404](https://github.com/equationalapplications/curated-thoughts/commit/3280404ee78ec6d373f34863b870913199058e7c))
+* **librarian:** deposit_kind_from_content, deposit-path gated (task 2) ([8d35742](https://github.com/equationalapplications/curated-thoughts/commit/8d357429162f8be465a7e2a785f846aace16c4e8))
+* **synthesis:** brain-guidance prompt section, Synthesize only (task 6) ([6ce6347](https://github.com/equationalapplications/curated-thoughts/commit/6ce634718aed4a4d58f2b62a93adc39084092cef))
+* **synthesis:** built-in leave-out rule in both prompt bases (task 4) ([ec3128b](https://github.com/equationalapplications/curated-thoughts/commit/ec3128b0b03bfa93bdecdb796d7d37a6925caa35))
+* **tools:** ct librarian set — guidance, tiers, schema, json surface (task 7) ([552db68](https://github.com/equationalapplications/curated-thoughts/commit/552db6850f336836a0fb2bb1034470403524b18a))
+* **wisdom-deposit:** deposit kind param, vocab door, frontmatter render (task 1) ([683cb67](https://github.com/equationalapplications/curated-thoughts/commit/683cb676c00bd4d0d7b5032798e66fe5eb24d808))
+
+### Bug Fixes
+
+* **config:** fold T3-1b — spec tests 2/14/16 end-to-end (kind-to-row, cross-machine parity, brief tier order), Q3 guidance_malformed + guidance_unknown_key diagnostics, docs arm-c caution, spec status Implemented (M5, m1, m2, m3, m4, m6) ([2bb6c1a](https://github.com/equationalapplications/curated-thoughts/commit/2bb6c1a6e564116149de39af74e0d9f42c19da07))
+* **config:** fold T3-1c — cycle-2 minors (m-A malformed_keys serde-skip, m-B --schema conditional watermark wording, m-C generate_summary_with kind-derivation test, n-1 plan warning parity) ([9ca751f](https://github.com/equationalapplications/curated-thoughts/commit/9ca751f2873064e22d1654680b3e9995d0494008))
+* **config:** real watermark-invariance test + deduped over-cap load diagnostic (task 5 fold) ([9dcbb26](https://github.com/equationalapplications/curated-thoughts/commit/9dcbb26a5317bb91370852a1703cb428aa4a2404))
+* **gate:** fold T3-1d — Fable c1 fixes (M1 shared c3_pass predicate, M2 skip-never-fail, m2 null-guidance loader, m3 glob seam narrowed, m4 print-once diagnostics, m5 kind vocab discovery, m6 schedule wording, m7 stale labels) ([3b72f9b](https://github.com/equationalapplications/curated-thoughts/commit/3b72f9b9450ea0d3735748586626b96157a19ddd))
+* **synthesis:** lost-kind diagnostic names the deposit (task 3 fold m-1) ([761b6da](https://github.com/equationalapplications/curated-thoughts/commit/761b6da542f89d41dd3853dc9b6eaacb44cc1187))
+* **tools:** ct librarian set fold — atomic single write, clean --json stdout, clear-scope ruling ([5acb5e3](https://github.com/equationalapplications/curated-thoughts/commit/5acb5e3b7509ae3813dfb911e09168054e54723a))
+* **tools:** fold T3-1a — ct librarian set review fixes (M1 degraded-ingest refusal, M2 glob refusal, M3 --schema writes ontology.schema per spec D intent, m5 flag-name) + errata adjudication ([3e8b632](https://github.com/equationalapplications/curated-thoughts/commit/3e8b63230dff90a521b8f8428a685d8291a85580))
+* **tools:** fold T3-1e — Fable delta-c2 fixes (M1 plan-path read-only schema open, dm1 docs seam wording, dm2 empty-kind degrade, dm3 non-string-kind log, dm4 keyed print-once latch, dm5 null folders, dm6 removal wording, dm7 per-run gate wording, errata UTC) + controller fixups (LazyLock latch static, sidecar-parity assertion corrected to WAL-reader semantics) ([64fa2b6](https://github.com/equationalapplications/curated-thoughts/commit/64fa2b6b23736eeb27e4f670b81f1b5f23aeaf98))
+
 ## [3.23.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.22.0...v3.23.0) (2026-11-30)
 
 ### Features

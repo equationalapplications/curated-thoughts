@@ -1,7 +1,7 @@
 {
   "name": "curated-thoughts",
   "private": true,
-  "version": "3.23.0",
+  "version": "3.24.0",
   "packageManager": "pnpm@10.33.2",
   "pnpm": {
     "overrides": {
