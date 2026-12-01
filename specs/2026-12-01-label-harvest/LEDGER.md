@@ -86,6 +86,20 @@ Run 1c stopped cleanly at the Task 6 boundary (4c2a8e83, pushed). Before the Tas
   - Note: the schema gate runs before the snapshot opens (harmless; its result does not depend on the snapshot).
 - Controller work left (plan Task 16): flip the spec status to `Implemented`; delete `plan.md` + `LEDGER.md` in the PR's cleanup commit; no INTENT.md edit. Live replay has nothing to score until the first owner-approved fixture lands.
 
+## Run 3 — review-finding fold (controller FIX ORDER, 2026-12-01)
+
+Controller rulings (finding-disposition SOP): all five Task 16 review findings adjudicated REAL, disposition **FIX IN LANE**, one commit per finding, RED-first where a behavior changes:
+
+- **R1 (= S1):** `--out` guard step 5 fails closed: when the config file EXISTS but `VaultConfig::get_vault_path()` errs, exit 1; the refusal names the rule (vault root unreadable; cannot verify the pack is outside it). No config file keeps the recorded E3 reading (steps 1-4 run, step 5 skips).
+- **R2 (= S2):** `load_one_harvested` rejects an empty or whitespace-only key phrase after normalization (names fixture + label).
+- **R3 (= N1):** `ct.rs`: the `proposals_list` doc comment moves back onto `proposals_list`.
+- **R4 (= N2):** the loader rejects duplicate label ids within one fixture (names fixture + the duplicated id).
+- **R5 (= N3):** `wiki_bodies` loads once per run, not once per pack; no behavior change; existing tests unchanged.
+
+| R | Commit | RED | Gate (targeted) | Result | Wall |
+|---|---|---|---|---|---|
+| R1 | (see git log: R1) | `out_refuses_when_config_exists_but_vault_unreadable` FAILS at `expect_err` (corrupt config accepted by the lenient read) | tools-harvest | 61/0 (58 lib + 3 bin; +1). New `GuardRule::VaultUnreadable` (rule name `outside-vault`; message "vault root unreadable; cannot verify the pack is outside it", names the config file). `guard_vault_root`: `Err` + file exists → refuse; `Err` + no file / `Ok(None)` → E3 skip. The test also proves exit 1, nothing written, DB bytes identical, and the absent-config E3 path exits 0. | 106 s RED + 58 s GREEN |
+
 ## Stop note (run 2, 2026-12-01): disk floor — RESOLVED
 
 Run 2 stopped before the Task 11 full gates. The pre-flight before the full `lib` gate showed `/mnt/kv-work` at **30630 MiB** free (floor 30720 MiB); a recheck gave the same value. `/` had 169978 MiB free. No cargo/rustc process was running. `.cargo-shared-target` is 8866 MiB. `/mnt/kv-work` was 31294 MiB at run start; the ~660 MiB drop is this run's two `synthesis.rs` lib-test rebuilds. Per AGENTS.md no cache was deleted.

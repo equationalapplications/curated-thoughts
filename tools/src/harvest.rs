@@ -122,6 +122,9 @@ pub enum GuardRule {
     GitTree,
     /// Step 5: the path lies inside the canonical vault root.
     InsideVault,
+    /// Step 5 cannot run: the config file exists but its vault root cannot
+    /// be read, so the guard cannot verify the path is outside the vault.
+    VaultUnreadable,
 }
 
 impl GuardRule {
@@ -130,6 +133,7 @@ impl GuardRule {
             Self::DotDotTail => "no-dotdot-tail",
             Self::GitTree => "outside-git-tree",
             Self::InsideVault => "outside-vault",
+            Self::VaultUnreadable => "outside-vault",
         }
     }
 }
@@ -163,6 +167,12 @@ impl fmt::Display for GuardRefusal {
                 f,
                 "--out refused (rule {rule}): the path lies inside the vault root {anc}; a pack \
                  there would be ingested as a new document. Choose a directory outside the vault."
+            ),
+            GuardRule::VaultUnreadable => write!(
+                f,
+                "--out refused (rule {rule}): vault root unreadable; cannot verify the pack is \
+                 outside it. The config file {anc} exists but its vault path cannot be read. \
+                 Open the app once to repair the config, then retry."
             ),
         }
     }
@@ -973,6 +983,22 @@ pub fn build_pack(conn: &Connection, row: &ProposalRow) -> Result<Pack> {
     })
 }
 
+/// The vault root for guard step 5, read from the config only (the
+/// database stays closed). No config file, or no vault path in it: step 5
+/// has nothing to refuse (plan E3). A config file that EXISTS but fails to
+/// load fails closed (run 3 R1): the guard cannot verify the pack is
+/// outside the vault.
+fn guard_vault_root(config_path: &Path) -> Result<Option<PathBuf>, GuardRefusal> {
+    match tauri_app_lib::vault::VaultConfig::new(config_path.to_path_buf()).get_vault_path() {
+        Ok(vault) => Ok(vault.map(PathBuf::from)),
+        Err(_) if config_path.exists() => Err(GuardRefusal {
+            rule: GuardRule::VaultUnreadable,
+            ancestor: config_path.to_path_buf(),
+        }),
+        Err(_) => Ok(None),
+    }
+}
+
 /// `--list` or `--out DIR` (spec §4.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
@@ -1093,16 +1119,18 @@ pub fn run(
     out: &mut dyn std::io::Write,
 ) -> Result<i32> {
     // 1. The guard runs before the database opens. Vault read is config
-    //    only, as `ct.rs` reads it for the MCP context; unconfigured or
-    //    unreadable means step 5 has nothing to refuse (plan E3).
+    //    only; unconfigured means step 5 has nothing to refuse (plan E3),
+    //    an existing but unreadable config fails closed (run 3 R1).
     let out_dir = match &opts.mode {
         Mode::List => None,
         Mode::Out(dir) => {
-            let vault = tauri_app_lib::vault::VaultConfig::new(config_path.to_path_buf())
-                .get_vault_path()
-                .ok()
-                .flatten()
-                .map(PathBuf::from);
+            let vault = match guard_vault_root(config_path) {
+                Ok(vault) => vault,
+                Err(refusal) => {
+                    eprintln!("{refusal}");
+                    return Ok(1);
+                }
+            };
             match check_out_dir(dir, cwd, vault.as_deref()) {
                 Ok(target) => Some(target),
                 Err(refusal) => {
@@ -3703,5 +3731,50 @@ mod tests {
             );
         }
         // 9. Every file lives under temp dirs dropped at test end.
+    }
+
+    // ---- Run 3 R1: guard step 5 fails closed on an unreadable config ----
+
+    /// R1 (review S1): a config file that EXISTS but whose vault root
+    /// cannot be read refuses `--out` with exit 1, before the database
+    /// opens; a missing config keeps the E3 reading (step 5 skips).
+    #[test]
+    fn out_refuses_when_config_exists_but_vault_unreadable() {
+        let (_d, db, mut conn) = brain();
+        seed_rejected(&mut conn, "p_cfg", Some(DESKTOP_REVIEWER));
+        drop(conn);
+        let cfg = TempDir::new().unwrap();
+        let corrupt = cfg.path().join("config.json");
+        std::fs::write(&corrupt, "{ this is not json").unwrap();
+        let refusal = guard_vault_root(&corrupt).expect_err("corrupt config must refuse");
+        assert_eq!(refusal.rule, GuardRule::VaultUnreadable);
+        assert_eq!(refusal.ancestor, corrupt);
+        let msg = refusal.to_string();
+        assert!(msg.contains("outside-vault"), "{msg}");
+        assert!(msg.contains("vault root unreadable"), "{msg}");
+        assert!(
+            msg.contains("cannot verify the pack is outside it"),
+            "{msg}"
+        );
+
+        let (_root_guard, root) = clean_root();
+        let dir = root.join("packs");
+        let bytes_before = std::fs::read(&db).unwrap();
+        let opts = HarvestOpts {
+            mode: Mode::Out(dir.clone()),
+            filter: Filter::default(),
+        };
+        let mut buf = Vec::new();
+        assert_eq!(run(&opts, &db, &corrupt, cfg.path(), &mut buf).unwrap(), 1);
+        assert!(buf.is_empty());
+        assert!(!dir.exists(), "nothing written");
+        assert_eq!(std::fs::read(&db).unwrap(), bytes_before);
+
+        // No config file: the recorded E3 reading, step 5 skips.
+        let absent = cfg.path().join("absent.json");
+        assert_eq!(guard_vault_root(&absent), Ok(None));
+        let mut buf = Vec::new();
+        assert_eq!(run(&opts, &db, &absent, cfg.path(), &mut buf).unwrap(), 0);
+        assert!(dir.join("p_cfg.json").exists());
     }
 }
