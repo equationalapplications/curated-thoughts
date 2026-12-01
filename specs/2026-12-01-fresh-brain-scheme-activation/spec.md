@@ -1,9 +1,13 @@
 # Spec — #414: activate the `instr1` read scheme on read-write brain open (Direction D)
 
 **Date:** 2026-12-01
-**Status:** Draft (r3)
+**Status:** Draft (r4)
 
 **Revision history** (newest first)
+- r4 (2026-12-01): benchmark waiver GRANTED by the owner (in-thread msg
+  `1577429400364777525`), rationale recorded verbatim in §"Open questions"
+  item 2; the ruling's precondition assumption verified against the §1 probe
+  predicate. No owner open questions remain. Spec goes to the Tier-4 gate.
 - r3 (2026-12-01): cycle-3 delta re-review fold (APPROVE WITH NITS, $0.68/19t;
   receipt `spec-opus-r2-delta.json`). m1 `AppDb::open` routed through
   `open_with_config_without_activation` (no callers today; keeps a future
@@ -975,12 +979,24 @@ Open questions for the owner:
    by hand or #415 lands the `:instr1` floor row (§8). This silence is the
    ruling's own consequence, not an open decision; recorded here so the PR
    and release notes state it plainly.
-2. **Benchmark waiver (STILL OPEN — awaiting owner answer).** The matcher SQL
-   stays byte-identical. Only the stored read scheme changes, and only onto
-   keys that already have benchmarks. Asked in-thread 2026-12-01: does the
-   owner grant the 2026-11-27 waiver of the LongMemEval, abstention and
-   paraphrase runs for this change? If yes, the spec and the PR body must
-   record it.
+2. **RESOLVED — benchmark waiver GRANTED (Kurt, in-thread msg
+   `1577429400364777525`, 2026-12-01). VERBATIM rationale for the record:**
+   "Waiver granted for #414 — you may skip the LongMemEval, abstention-rate,
+   and paraphrase runs. Rationale for the spec record: matcher SQL and the
+   #417-calibrated floors (0.64 / 4b, 0.63 / 8b) are unchanged, and flipping
+   the stored read-scheme to `instr1` brings affected brains into the exact
+   `instr1` state #417 already measured (assuming the flip precondition
+   strictly verifies existing vectors were written under `instr1`). Proceed
+   through the Tier-4 gate with the 14-case test plan and live repro."
+   The ruling's stated assumption HOLDS by construction: the flip
+   precondition is zero unstamped rows (§1), where an unstamped row is a live
+   row with a non-null `embedding_blob` whose `embed_scheme` is not `instr1`
+   — the same predicate as `count_unstamped_entries`
+   (`embed_sweep.rs:279-287`, independently confirmed by both review
+   cycles). A brain flips only when every live embedded vector is verified
+   as `instr1`-stamped; NULL-blob rows carry no vector and are stamped when
+   their embed lands. The PR body must record the waiver next to the test
+   plan.
 
 ## Author notes to reviewer
 
