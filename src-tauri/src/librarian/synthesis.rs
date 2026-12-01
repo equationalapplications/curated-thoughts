@@ -8584,10 +8584,8 @@ mod tests {
         #[derive(Debug, Deserialize)]
         #[serde(deny_unknown_fields)]
         struct HarvestedMeta {
-            #[allow(dead_code)] // allow-listed provenance; not scored
             name: String,
             source: String,
-            #[allow(dead_code)] // allow-listed provenance; not scored
             decision: String,
             doc_hashes: Vec<String>,
             redacted: bool,
@@ -8672,6 +8670,17 @@ mod tests {
             assert!(
                 meta.source == "harvested",
                 "harvested fixture {name}: HARVESTED.json source must be exactly \"harvested\""
+            );
+            // Run 4 R13: `name` is the fixture directory; `decision` is a
+            // harvested proposal status (spec §3.1, §4.1).
+            assert!(
+                meta.name == name,
+                "harvested fixture {name}: HARVESTED.json name {:?} must equal the directory name",
+                meta.name
+            );
+            assert!(
+                meta.decision == "rejected" || meta.decision == "partial",
+                "harvested fixture {name}: HARVESTED.json decision must be \"rejected\" or \"partial\""
             );
             // Rule 7.
             assert!(
@@ -9390,6 +9399,41 @@ mod tests {
             let text = fs::read_to_string(&journal).unwrap();
             assert!(!text.contains("stale"), "the stale run must be truncated");
             assert_eq!(text.lines().count(), 4, "exactly one run: 4 labels");
+        }
+
+        /// Run 4 R13: `HARVESTED.json` `name` must equal the fixture
+        /// directory, and `decision` must be a harvested proposal status
+        /// (`rejected` or `partial`, spec §3.1 / §4.1).
+        #[test]
+        fn leave_out_harvested_loader_validates_name_and_decision() {
+            let name_case = tempfile::TempDir::new().unwrap();
+            write_harvested(name_case.path(), "hv_001", HV_DOC, &hv_labels(), |m| {
+                m["name"] = serde_json::json!("hv_002");
+            });
+            let msg = harvested_load_panic(name_case.path()).expect("a mismatched name must fail");
+            for needle in ["hv_001", "name", "hv_002"] {
+                assert!(msg.contains(needle), "{msg:?} must name {needle:?}");
+            }
+
+            for bad in ["approved", "pending", ""] {
+                let case = tempfile::TempDir::new().unwrap();
+                write_harvested(case.path(), "hv_001", HV_DOC, &hv_labels(), |m| {
+                    m["decision"] = serde_json::json!(bad);
+                });
+                let msg = harvested_load_panic(case.path())
+                    .unwrap_or_else(|| panic!("decision {bad:?} must fail"));
+                assert!(
+                    msg.contains("hv_001") && msg.contains("decision"),
+                    "{msg:?}"
+                );
+            }
+            for good in ["rejected", "partial"] {
+                let case = tempfile::TempDir::new().unwrap();
+                write_harvested(case.path(), "hv_001", HV_DOC, &hv_labels(), |m| {
+                    m["decision"] = serde_json::json!(good);
+                });
+                assert_eq!(harvested_load_panic(case.path()), None, "{good}");
+            }
         }
 
         /// Run 4 R12: only `hv_*` directories and the `README.md` file may
