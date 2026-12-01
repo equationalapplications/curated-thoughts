@@ -266,6 +266,31 @@ fn unconfigured_areas_paths_refuses_with_parseable_error() {
     });
 }
 
+/// CR#12 (spec §6.1): `wisdom` PRESENT with an EMPTY `areas_paths` map is
+/// the UNCONFIGURED row of §9 — not the check-7 unknown-hub refusal (which
+/// would list zero "configured keys").
+#[test]
+fn empty_areas_paths_map_refuses_as_unconfigured() {
+    with_seeded_brain(|| {
+        let brain_dir = std::env::var("CURATED_BRAIN_DIR").unwrap();
+        std::fs::write(
+            PathBuf::from(&brain_dir).join("config.json"),
+            serde_json::json!({ "vault_path": null, "wisdom": { "areas_paths": {} } })
+                .to_string(),
+        )
+        .unwrap();
+        let out = run_ct(&["wisdom", "areas", "check", "--hub", "ent-hub"]);
+        assert_eq!(out.status.code(), Some(1), "stderr={}", stderr(&out));
+        let err = stderr(&out);
+        assert!(err.contains("not configured"), "stderr={err}");
+        assert!(!err.contains("configured keys"), "wrong refusal row: {err}");
+        assert!(
+            !err.contains("dropped"),
+            "an empty map is NOT a dropped block — no drop diagnostic: {err}"
+        );
+    });
+}
+
 // ---- spec §9 ct_areas_check 7: unknown hub key ----
 
 /// Unknown `--hub` id: exit 1; the refusal lists ALL configured keys

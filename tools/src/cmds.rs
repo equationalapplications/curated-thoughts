@@ -2951,6 +2951,21 @@ pub fn wisdom_areas_check_cmd(hub: &str, json: bool) -> Result<i32> {
         }
     };
 
+    // CR#12 (§6.1): `wisdom` present with an EMPTY `areas_paths` map is the
+    // same UNCONFIGURED row as an absent block — never the check-7
+    // unknown-hub refusal. (No drop diagnostic: nothing was dropped.) Mirrors
+    // the engine's set flow (`areas_set.rs`).
+    if cfg.wisdom.as_ref().is_some_and(|w| w.areas_paths.is_empty()) {
+        return refused(
+            json,
+            &format!(
+                "check refused: wisdom.areas_paths is not configured in {} \
+                 — there is no hub to check against",
+                paths.config_path.display()
+            ),
+        );
+    }
+
     let Some(wisdom) = cfg.wisdom.as_ref() else {
         // §6.1: a wisdom block DROPPED fail-closed at load (duplicate
         // areas-file directories, or a relative areas path) must never
