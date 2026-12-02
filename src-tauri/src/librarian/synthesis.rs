@@ -6249,8 +6249,11 @@ mod tests {
                     // to invalid JSON under the lock (observed once as a
                     // flaky parallel-libtest failure, PR #418 run 7;
                     // reproducibly re-triggered on demand by
-                    // `scratch_brain_env_read_is_lock_scoped`, issue #425).
-                    // The value is process-global, so leaving it unset in
+                    // `scratch_brain_env_read_is_lock_scoped`, issue #425;
+                    // evidence: reverting only the fix hunk fails this
+                    // test in 0.24s with the predicted panic (receipt
+                    // t15-prefix-evidence.out, 2026-12-02).
+                    // The value is process-global, so leaving it out of
                     // the `with_vars` list preserves controller injection:
                     // an unlisted var passes through to the closure
                     // unchanged.
@@ -6258,7 +6261,7 @@ mod tests {
                     // crate's parking_lot ReentrantMutex, which is
                     // poison-free — a panicking test releases the lock
                     // cleanly, so sibling with_vars callers are never
-                    // wedged by a panic here (T1.5 r3).
+                    // wedged by a panic here.
                     write_scratch_config(brain.path());
                     // Routing proof: inside `f`, resolution must land on the
                     // scratch config — never the live one.
@@ -6362,7 +6365,7 @@ mod tests {
         /// `CT_GATE_GENERATION_JSON` UNDER the `temp_env` lock. Pre-fix,
         /// `with_scratch_brain` called `write_scratch_config` before taking
         /// the lock, so a parallel test holding invalid JSON under the lock
-        /// (`invalid_env_json_panics_naming_env_var`) could poison the
+        /// (`invalid_env_json_panics_naming_env_var`) could be observed by the
         /// outside-lock read — observed once as a flaky
         /// `factadd_item_type_scores_through_the_real_write_path` failure
         /// under parallel libtest (issue #425, PR #418 run 7 battery).
@@ -6371,6 +6374,12 @@ mod tests {
         /// hold widens the pre-fix race window; post-fix the hold is
         /// irrelevant because the reader's read happens under the same
         /// lock the writer holds.
+        ///
+        /// Deliberate pressure, accepted: for its few seconds of runtime
+        /// the writer grabs the process-wide `temp_env` lock every ~200µs
+        /// and streams continuous `setenv` traffic, adding contention for
+        /// parallel `with_vars` users (harmless per T3 aggregate review;
+        /// revisit only if the suite becomes timing-sensitive).
         #[test]
         fn scratch_brain_env_read_is_lock_scoped() {
             use std::sync::atomic::{AtomicBool, Ordering};
@@ -6382,7 +6391,7 @@ mod tests {
                 while !stop_writer.load(Ordering::Relaxed) {
                     // Yield OUTSIDE the lock so the writer cannot barge
                     // straight back in and starve the reader (unfair-mutex
-                    // liveness nit, T1.5 r1).
+                    // liveness fix).
                     std::thread::yield_now();
                     temp_env::with_vars(
                         [("CT_GATE_GENERATION_JSON", Some("{not json"))],
@@ -6394,7 +6403,7 @@ mod tests {
                     );
                 }
             });
-            // T1.5 r2 fold: stop/join used to live on the success path
+            // Fold: stop/join used to live on the success path
             // only. If `with_scratch_brain` panics below (i.e. the bug
             // this stress test guards against regresses), the writer
             // would keep looping and re-setting the poisoned value
