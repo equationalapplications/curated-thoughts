@@ -1960,6 +1960,8 @@ fn run(opts: WatchOpts) -> Result<(), WatchError> {
         tauri_app_lib::db::connection::migrate_open_db(&probe, brain.db_path.parent()).map_err(
             |e| WatchError::Db(e.context("brain.db migration failed at watcher startup")),
         )?;
+        // H3: activate the embedding scheme on open (logs, never fails).
+        let _ = tauri_app_lib::db::connection::activate_scheme_on_open(&probe, &brain.config_path);
     }
 
     let lock = match VaultLock::acquire(&brain.brain_dir) {
