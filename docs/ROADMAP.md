@@ -11,7 +11,7 @@
 >
 > v1.1 amendment (2026-12-01): the owner approved the sequence and ruled
 > all eleven open questions in the same sitting (same decision log,
-> entries D1–D12). The open-questions section became the owner-rulings
+> entries D1–D13, plus the D7 extension). The open-questions section became the owner-rulings
 > record, the affected gates name their ruling, and the working-memory
 > spec-folder cleanup folded in here (D7). No order change.
 >
@@ -87,8 +87,9 @@ scheme #414 sets up.
 instr1), #415 (calibrate the local `nomic-embed-code` recall cutoffs).
 **Promise:** **BINDING**.
 
-#414 in progress: Tasks 1–2 accepted on branch
-`lane-414-fresh-brain-scheme`, no PR yet.
+#414 note (dated fact, 2026-12-01): tasks 1–2 of its implementation were
+accepted that day on branch `lane-414-fresh-brain-scheme`; no pull
+request existed then.
 
 ### Step 2 — Strict privacy and agent trust boundaries hold
 
@@ -104,12 +105,12 @@ step covers is closed: #393 cuts the embedding path (item 5 of #363),
 but items 1–4 leave other Strict-mode paths open, so rule 11's "cuts all
 networking" claim stays false until they land too — D5's flip-in-the-
 same-PR ruling holds only if the step's whole networking set closes in
-one pull request (CodeRabbit round 1, major — folded). #396 is ruled a
+one pull request. #396 is ruled a
 bug:
 the deposit ledger advances on successful synthesis (D11). #327's item 2
-is ruled: block the pseudo-terminal route — the spec must preserve
-legitimate human sessions over `tmux`, `ssh`, and standard terminal
-emulators, which are PTYs too (D12).
+is ruled: block PTY-driven automation of `ct proposals review` — the
+spec must preserve legitimate human sessions over `tmux`, `ssh`, and
+standard terminal emulators, which are PTYs too (D12).
 **Absorbs:** #363 (items 1–4; item 5 moves to #393), #393, #397, #396,
 #327.
 **Promise:** **BINDING**.
@@ -132,17 +133,18 @@ conditionally.
 
 ### Step 4 — Reconcile never throws away good facts
 
-*Why here:* **reconcile** is the Librarian's upkeep job (its legacy name
-is "heal"). Today its sweep can retire many facts at once even though
+*Why here:* **reconcile** is the Librarian's upkeep job (part of it was
+formerly called "heal"). Today its sweep can retire many facts at once even though
 the text they quote still exists in their source file. That is the
 largest live risk to the brain's data.
 
 **Gate:** the heal → reconcile rename lands as the first commit of this
-step's pull request (D6) — scoped to the Librarian job's naming (docs,
-messages, and spec text). `ct heal` keeps its name: INTENT keeps it for
-the separate ontology-repair command, which the rename does not touch
-(CodeRabbit round 1, minor — folded). #410 waits on its Step-0 dry run —
-a count,
+step's pull request (D6) — covering the Librarian job's names everywhere
+they appear: docs, user-facing messages, spec text, and the app UI
+(including the "Heal Database" button and the database heal pass, which
+INTENT names explicitly). `ct heal` keeps its name: INTENT keeps it for
+the separate ontology-repair command, which the rename does not touch.
+#410 waits on its Step-0 dry run — a count,
 taken before any code changes, of how many facts the new rule would
 treat differently. #341 needs the owner to pick option (a), (b) or (c).
 #331's retry policy is ruled (D9): stamp a "dropped" marker, auto-retry
@@ -227,7 +229,7 @@ may start now; no production switch until about 100,000 facts.
   step): #382 and #385 (PR #389), #326 (PR #407), #376 (PRs #379, #395,
   #402; its one leftover moves to #390), #356 (PRs #408 and #417; the
   rest is #414 and #415).
-- **Closed by owner ruling (2026-12-01):** #125 — accepted risk per the
+- **Closed by owner ruling (2026-12-01, D13):** #125 — accepted risk per the
   2026-09-03 remediation spec (the owner confirmed after the full
   explanation; the race is real but unreachable, and the honest fix
   costs Medium effort for no exposure). Closes when this pull request
@@ -238,7 +240,7 @@ may start now; no production switch until about 100,000 facts.
 All eleven questions were ruled by Kurt VanDusen on 2026-12-01, together
 with his approval of the sequence. Full record: company vault decision
 log `records/decision-logs/2026-12-01-ct-roadmap-pr426-owner-rulings.md`
-(entries D1–D12).
+(entries D1–D13, plus the D7 extension).
 
 1. **#346 vs rule 4 (D2).** Rule 4 intact: agent notes never auto-retire
    human-attested/confirmed facts; contradictions against human-tier
@@ -263,8 +265,9 @@ log `records/decision-logs/2026-12-01-ct-roadmap-pr426-owner-rulings.md`
    commit step stays config-free.
 10. **#396 (D11).** A bug: the deposit ledger advances on successful
     synthesis.
-11. **#327 item 2 (D12).** Block the pseudo-terminal route; require an
-    interactive terminal and log refused attempts. The spec must
+11. **#327 item 2 (D12).** Block PTY-driven automation of
+    `ct proposals review`: require an interactive terminal and log
+    refused attempts. The spec must
     preserve legitimate human sessions over `tmux`, `ssh`, and standard
     terminal emulators — they are PTYs too; do not treat only `/dev/tty*`
     hardware consoles as human.
