@@ -1,0 +1,147 @@
+# fresh-brain scheme activation (issue #414) Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** A read-write host that opens a brain runs the existing fail-closed `activate_instr1` check when the read scheme is still `raw`, so fresh, cleared, and restored brains on calibrated profiles recall again without a manual command (Direction D, owner-ruled).
+
+**Architecture:** One public `activate_instr1_on_open` in `embed_scheme.rs` (ordered steps: readonly guard → scheme resolve → profile load → floor check → unlocked `EXISTS` probe → locked `activate_instr1`). Three shared hook helpers in `db/connection.rs` run it at exactly three hook points: H1 `AppDb::open_with_config` (split so non-host callers bypass), H2 `migrate_and_activate_brain_db` (sidecar + `wisdom_ctx`), H3 `ct watch` startup. No marker: the condition is brain state, re-evaluated at every hooked open. Every non-`Activated` outcome writes nothing.
+
+**Tech Stack:** Rust, `src-tauri/` and `tools/` standalone crates, SQLite via rusqlite, `ct` CLI, MCP sidecar. No new dependencies.
+
+**Spec:** `specs/2026-12-01-fresh-brain-scheme-activation/spec.md` (Status: Reviewed, r6 — the binding authority; on conflict the spec wins; every test U1–U16 / I1–I10 is fully defined there).
+
+## Global Constraints
+
+- Branch `lane-414-fresh-brain-scheme`, worktree `/mnt/kv-work/ct-414-scheme`, 11 docs-only commits ahead of `origin/main` (bb46486f), UNPUSHED. Push + `gh pr create --draft` happen ONLY at Task 9, after implementation + independent review converge.
+- **Fail-closed law:** every non-`Activated` outcome writes nothing — no meta key, no row, no lock beyond step 6's `BEGIN IMMEDIATE`. NO MARKER exists (owner constraint 1): the only row the whole lane may write is `wisdom_active_scheme = 'instr1'` through `activate_instr1`.
+- `activate_instr1_locked` stays private and unchanged. `activate_instr1` (public) is reused, not copied (spec §1 Decision).
+- Files that must NOT change: `db/queries.rs` (`clear_vault_tables` + meta-keep test), the V27 body in `connection.rs`, `WISDOM_GATE_FLOORS`, the doctor, every reader SQL statement, `CHANGELOG.md` (semantic-release generates it).
+- Read-only openers and scheme-admin commands never call the hook (spec §2 "must NOT run" list). The step-1 `SkippedReadOnly` guard is the only protection for the 0444-file `migrate_brain_db` path — it must come before any scheme read.
+- Steady state takes no write lock and, once `instr1`, reads no config (spec §9.1 table). Tests U7/U11 pin this.
+- Cargo is SERIAL machine-wide. Before ANY cargo run: `df -h /mnt/kv-work` must be ≥ 30G (floor is `-ge 30`), and check the `heavy-build.owner` flock per `heavy-build-resource-coordination.md`. Full suite gates run ONLY through `~/.hermes/bin/heavy-build` (systemd-oomd kills raw background cargo; proven exit -9). Proven form: `heavy-build --need-mb 3500 --mem-high 4500 --mem-max 6000 -- bash -c 'export CARGO_TARGET_DIR=/mnt/kv-work/ct-414-scheme/.cargo-shared-target CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0; cargo test ... -j 2 -- --test-threads=1'`.
+- The repo is NOT a cargo workspace — always `--manifest-path`: `cargo --manifest-path src-tauri/Cargo.toml test --lib --features test-utils`, `cargo --manifest-path tools/Cargo.toml test ...`. Never `-p`.
+- Commits are conventional. The behavior commit uses type `fix(scheme):` so semantic-release carries it. Spec-and-code in separate commits; never `git add -A` (`.hermes/spec1/`, `.hermes/step0/`, `specs/2026-12-01-fresh-brain-scheme-activation/.hermes/` are scratch).
+- All tests use scratch brains (INTENT item 5). Never the live brain. Unit/integration tests are offline (floors are static rows; open-time activation embeds nothing).
+- Sibling lanes today: Lane 4 (#409) and label-harvest (#418) own `/mnt/kv-work/ct-356` and `/mnt/kv-work/ct-label-harvest` — do not touch. Axon probe HOLD in force (macbook-01); #415 stays parked.
+
+---
+
+### Task 1: The unlocked probe `has_unstamped_entries` (spec §1.1, test U15)
+
+**Files:**
+- Modify: `src-tauri/src/embed_sweep.rs` (beside `count_unstamped_entries`, `:279-287`)
+- Test: `src-tauri/src/embed_sweep.rs` (`#[cfg(test)]` module)
+
+**Interfaces:** Produces: `pub fn has_unstamped_entries(conn: &Connection) -> Result<bool>` — consumed by Task 2 step 5. The WHERE predicate must be byte-identical in intent to `count_unstamped_entries` (`deleted_at IS NULL AND embedding_blob IS NOT NULL AND embed_scheme != WRITE_SCHEME`).
+
+- [ ] **Step 1: Write the failing test U15** — for each fixture (empty; `instr1` only; NULL-blob `raw`; soft-deleted `raw`; live `raw`; live `some_future_scheme`): assert `has_unstamped_entries(conn)? == (count_unstamped_entries(conn)? > 0)`. Reuse the existing `seed_with_blob` helper pattern (`embed_scheme.rs:912-924`) and `open_in_memory`.
+- [ ] **Step 2: Run** `cargo --manifest-path src-tauri/Cargo.toml test --lib --features test-utils unstamped 2>&1 | tee .hermes/plan1/u15.log` — FAIL (function not defined).
+- [ ] **Step 3: Implement** — the single `SELECT EXISTS(SELECT 1 FROM llm_wiki_entries WHERE deleted_at IS NULL AND embedding_blob IS NOT NULL AND embed_scheme != ?1)` statement with `?1 = WRITE_SCHEME`, exactly as spec §1.1 shows. The statement names `embed_scheme`, so the reader inventory test (`embed_scheme.rs:663`) stays green.
+- [ ] **Step 4: Run** — PASS. **Step 5: Commit** `git add src-tauri/src/embed_sweep.rs && git commit -m "feat(scheme): unstamped-row EXISTS probe beside count_unstamped_entries (issue #414)"`.
+
+### Task 2: `OpenActivation` + `activate_instr1_on_open` (spec §1, tests U1–U14, U16)
+
+**Files:**
+- Modify: `src-tauri/src/embed_scheme.rs` (next to `activate_instr1`, `:240-264`; `activate_instr1_locked` `:267-281` stays private and untouched)
+- Test: `src-tauri/src/embed_scheme.rs` test module
+
+**Interfaces:** Produces: `pub enum OpenActivation` with exactly the ten variants of spec §1 (`Activated { gate_key: String }`, `SkippedReadOnly`, `SkippedPreV27`, `SkippedSchemeUnreadable`, `SkippedAlreadyInstr1`, `SkippedProfileUnavailable`, `SkippedProfileUncalibrated { gate_key: String }`, `SkippedUnstampedRows`, `AlreadyActive`, `Refused { outstanding: usize }`) and `pub fn activate_instr1_on_open(conn: &Connection, load_profile: impl FnOnce() -> anyhow::Result<EmbedProfile>, stub: Option<&str>) -> anyhow::Result<OpenActivation>` — consumed by Task 3's `activate_scheme_on_open_with`.
+
+- [ ] **Step 1: Write the failing tests U1–U14 and U16** per the spec's Test plan §Unit tests, verbatim in content: step order, outcome, gate key, and the "meta unchanged" assertion (full `llm_wiki_meta` row set identical before/after) on every refusal case (U3, U5, U6, U8, U10, U13 refusal leg, U14 twin). U7 asserts the `load_profile` closure flag stays false. U11 follows `activate_holds_the_write_lock_from_count_through_flip` (`embed_scheme.rs:993-1019`): second connection holds `BEGIN IMMEDIATE`, `busy_timeout(0)`; `Ok(Skipped…)` for the three no-lock rows, `Err` + meta unchanged + `is_autocommit()` true for the flip-eligible row. U10 covers both `SQLITE_OPEN_READ_ONLY` and the 0444 + `SQLITE_OPEN_READ_WRITE` production path; restore write access and assert meta unchanged. "Calibrated" = external 4b profile with `stub = None`; "uncalibrated" = `local:nomic-embed-code` with `stub = None`.
+- [ ] **Step 2: Run** `cargo --manifest-path src-tauri/Cargo.toml test --lib --features test-utils open_activation 2>&1 | tee .hermes/plan1/u-core.log` — FAIL.
+- [ ] **Step 3: Implement** `activate_instr1_on_open` with the spec's exact step order (§1 steps 1–6). Step 2 resolves the scheme in the three sub-steps (2a `ddl_compat::existing_columns` → `SkippedPreV27`; 2b raw `Option<String>` meta read, same query as `read_scheme` `:119-125`, missing key = `raw`; 2c `Scheme::parse` — parse failure only is `SkippedSchemeUnreadable`; I/O errors from 2a/2b propagate as `Err`). Steps 1–5 take no write lock; only step 6 (`activate_instr1(conn, WRITE_SCHEME)`) takes `BEGIN IMMEDIATE`. The caller must be in autocommit. `Activated` carries the step-4 gate key.
+- [ ] **Step 4: Run** the full `--lib` suite (`... test --lib --features test-utils 2>&1 | tee .hermes/plan1/u-full.log`) — PASS, U12's pre-existing `activate_*` tests (`:935-1034`) unchanged and green.
+- [ ] **Step 5: Commit** `git add src-tauri/src/embed_scheme.rs && git commit -m "feat(scheme): fail-closed open-time activation check activate_instr1_on_open (issue #414)"`.
+
+### Task 3: Hook helpers + H1 split + non-host reroutes (spec §2 H1, test I10)
+
+**Files:**
+- Modify: `src-tauri/src/db/connection.rs` (`AppDb::open_with_config` `:3034-3074`, add the two helpers; `AppDb::open` `:3025-3028` rerouted), `src-tauri/src/lib.rs` (`release_global_db_lock` stub swap `:975-976`)
+- Modify: `tools/src/bin/semantic_search_bench.rs` (`:187`, `:353`), `tools/src/bin/semantic_search_profile.rs` (`:40`), `tools/src/bin/bulk_reindex.rs` (`:91`)
+- Test: `src-tauri/tests/scheme_open_activation.rs` (new file; I10's source-level leg lives here)
+
+**Interfaces:** Consumes: Task 2's `activate_instr1_on_open`. Produces: `pub fn activate_scheme_on_open_with(conn: &Connection, load_profile: impl FnOnce() -> anyhow::Result<EmbedProfile>, stub: Option<&str>) -> anyhow::Result<OpenActivation>` (pure — reads no process state; writes the §10 log line for its outcome) and `pub fn activate_scheme_on_open(conn: &Connection, config_path: &Path) -> OpenActivationReport` (alias `anyhow::Result<OpenActivation>`; the ONLY place reading process globals: `|| retrieval::load_embed_profile(config_path)` + `embedder::active_embed_stub().as_deref()`). Both later tasks (H2, H3) call `activate_scheme_on_open`.
+
+- [ ] **Step 1: Split H1** — move today's `open_with_config` body unchanged into `pub async fn open_with_config_without_activation`; `open_with_config` calls it, then calls `activate_scheme_on_open` before returning (preserves the order pinned by `open_with_config_runs_migrate_then_ensure_then_okf_migration_in_order`). Reroute the non-host callers: `AppDb::open` (`:3025-3028`), the `release_global_db_lock` stub swap (`lib.rs:975-976`), and the three bench/maintenance bins → `open_with_config_without_activation`. Leave test callers on `open_with_config`.
+- [ ] **Step 2: Write the failing I10 test** in `src-tauri/tests/scheme_open_activation.rs`: (a) run the stub-swap open shape (`open_with_config_without_activation` on an empty temporary database) with a calibrated config — assert the stub's read scheme stays `raw` and meta unchanged; (b) a source-level inventory check in the style of the existing inventory tests asserting `release_global_db_lock` and the three bins call `open_with_config_without_activation`, not `open_with_config`.
+- [ ] **Step 3: Run** `cargo --manifest-path src-tauri/Cargo.toml test --features test-utils --test scheme_open_activation 2>&1 | tee .hermes/plan1/i10.log` — FAIL before Step 1's helpers exist, PASS after; then the `--lib` suite for the split regression — PASS.
+- [ ] **Step 4: Implement** the two helpers per the spec's §2 signatures and §10 logging (unconditional `eprintln!`: one line on `Activated`, one warning on `Err`; `SkippedSchemeUnreadable` warns once per process — a `OnceLock`/`AtomicBool` flag; nothing for other outcomes). The helper never fails the open.
+- [ ] **Step 5: Run** — PASS. **Step 6: Commit** `git add -u src-tauri tools && git status --short` (verify no scratch swept) `&& git commit -m "feat(scheme): open-time activation hooks — H1 split + non-host reroutes (issue #414)"`.
+
+### Task 4: H2 — `migrate_and_activate_brain_db` + sidecar + `wisdom_ctx` (spec §2 H2)
+
+**Files:**
+- Modify: `src-tauri/src/db/connection.rs` (add `pub fn migrate_and_activate_brain_db(db_path: &Path, config_path: &Path)`; `migrate_brain_db` `:3111-3138` keeps signature and behavior), `src-tauri/src/mcp_server.rs` (`migrate_brain_for_mcp` `:350-352` takes `p.config_path` as a new argument, called at `:377`), `tools/src/bin/ct.rs` (`wisdom_ctx` `:636`; profile load moves above the migrate call per `ct.rs:645`)
+- Test: with Task 6's integration file (I8, I9 exercise this task's surface)
+
+**Interfaces:** Consumes: Task 3's `activate_scheme_on_open`. Produces: `migrate_and_activate_brain_db` — runs the `migrate_brain_db` body; when `migrate_open_db` returns `Ok`, calls the helper on the same read-write connection. Implementer MAY pass the already-loaded profile to `activate_scheme_on_open_with` instead of reloading config (identical behavior; spec §2 H2 allows both).
+
+- [ ] **Step 1: Write the failing test I8** (in the Task 6 integration file): on a flip-eligible brain, `migrate_and_activate_brain_db` flips it; on a twin, plain `migrate_brain_db` does not.
+- [ ] **Step 2: Run** — FAIL. **Step 3: Implement** — new fn mirroring the `migrate_brain_db` body + helper call on the `Ok` path; switch `migrate_brain_for_mcp` and `wisdom_ctx` to it. `wisdom_ctx` mirrors the sidecar open sequence (`ct.rs:620-622`) — both must run the same steps.
+- [ ] **Step 4: Run** `cargo --manifest-path src-tauri/Cargo.toml check 2>&1 | tee .hermes/plan1/h2-check.log` and the `--lib` suite — PASS. **Step 5: Commit** `git commit -m "feat(scheme): H2 — sidecar startup and wisdom_ctx activate on open (issue #414)"`.
+
+### Task 5: H3 — `ct watch` startup (spec §2 H3)
+
+**Files:**
+- Modify: `tools/src/cmds.rs` (after the probe migration succeeds, `:1960-1962`)
+
+**Interfaces:** Consumes: Task 3's `activate_scheme_on_open`. The probe connection comes from `write::open_rw` (`tools/src/write.rs:69-71`, 5-second busy timeout already set before the helper runs). Config path: `brain.config_path` (`tools/src/paths.rs:21-23`).
+
+- [ ] **Step 1: Implement** — call `activate_scheme_on_open(&probe_conn, &brain.config_path)` after the probe migration succeeds; ignore the returned value. One-line change.
+- [ ] **Step 2: Run** `cargo --manifest-path tools/Cargo.toml check 2>&1 | tee .hermes/plan1/h3-check.log` — PASS. **Step 3: Commit** `git commit -m "feat(scheme): H3 — ct watch startup activates on open (issue #414)"`.
+
+### Task 6: Integration tests — brain/config-file coverage of H1, H2, and the constraint surfaces (spec §Integration tests)
+
+**Files:**
+- Create: `src-tauri/tests/scheme_open_activation.rs` (I1, I4, I6, I7, I8, I9 — I10/I8 land here via Tasks 3–4)
+- Modify: `src-tauri/src/lib.rs` (tests module — I2, I3 ONLY here: `switch_reopen_paths` is `pub(crate)` at `lib.rs:2157`, invisible from `tests/`)
+- Modify: `tools/tests/ct_wisdom_scheme.rs` (I5; the doctor leg calls `tauri_app_lib::doctor::run_doctor`, reachable from tools tests per spec Files-touched table)
+
+**Interfaces:** Consumes: Tasks 1–5. Integration tests write a temporary `config.json` and open the brain through the real hook points.
+
+- [ ] **Step 1: I1** — fresh external-4b brain (config `qwen/qwen3-embedding-4b`, `CURATED_EMBED_STUB=constant8`, `temp_env`-scoped per leg): (a) open through `AppDb::open_with_config` → scheme `instr1`; write one fact via the production fact writer statement (`db/commit.rs:1737-1751`); `ct wisdom match` path opens and delivers. (b) pre-fix populated variant via `open_app_db` (no hook) → gate closes; then open through H1 → flips, gate delivers. (c) activity leg (r6-m2): entry point `two_stage_pre_embed_check` (`wisdom_match.rs:1802`) with `QueryKind::Activity`, assert projected cell 2 + `TwoStageEmbedPlan::None` (offline), external profile so keys come from the profile; gate reports `gate_uncalibrated`, delivers nothing.
+- [ ] **Step 2: I2, I3** (in `lib.rs` tests module) — I2: clear-branch vault switch re-fires (`clear_vault_tables` then `switch_reopen_paths` → `instr1`, meta count still the same four rows). I3: `.bak` restore of a pre-fix populated brain via the `restore_sync` stage helpers (`lib.rs:2303-2330`) → reopen flips, gate delivers, `brain.db.bak` bytes unchanged (INTENT rule 11).
+- [ ] **Step 3: I4, I6** — deliberately-`raw` brain and uncalibrated-profile brain (config with no `embed_profile` key, no stub): open through H1 and H2; meta and rows unchanged after each (no marker).
+- [ ] **Step 4: I7** — activated brain, second connection holding `BEGIN IMMEDIATE`, `busy_timeout(0)`, `activate_scheme_on_open_with` returns `Ok(SkippedAlreadyInstr1)`; second connection's transaction still commits.
+- [ ] **Step 5: I9** — V27+ flip-eligible brain file at mode 0444 through `migrate_and_activate_brain_db`; accept BOTH valid paths (migrate `Ok` → `SkippedReadOnly`, or migrate `Err` → helper never runs); assert only: no panic, no flip, meta unchanged after restoring write access. Skip when running as root.
+- [ ] **Step 6: I5** (`tools/tests/ct_wisdom_scheme.rs`) — flip-eligible brain, calibrated config: `ct wisdom match`, `ct wisdom brief`, `ct wisdom scheme status`, and `run_doctor` each leave the scheme `raw`; then `ct wisdom pending` (H2 via `wisdom_ctx`) flips it to `instr1`.
+- [ ] **Step 7: Run** both crates' new/changed tests, then the suites that must stay green (spec §Suites): `scheme_sweep_tests.rs`, existing `ct_wisdom_scheme.rs` cases, `clear_vault_tables` test, `restore_sync` tests, `wisdom_floor_state` tests, both inventory tests, and the waiver-kept INTENT item-4 suites. Log to `.hermes/plan1/i-suite.log`. **Step 8: Commit** `git commit -m "test(scheme): integration coverage I1-I10 for open-time activation (issue #414)"`.
+
+### Task 7: M2 test-fallout audit + fixture fixes + full serial gates (spec §Files touched "Known test fallout", r5-M2)
+
+**Files:**
+- Modify: `tools/tests/ct_wisdom_match.rs` (confirmed: fixture at `:452-459`, asserts at `:67-68`, `:87-88`), `tools/tests/common/mod.rs` (`:27`, `:68` shared fixtures), and every file the audit names (probable: `cli_wisdom_two_stage.rs`, `ct_status.rs`, `activity_helper_parity.rs`, `ct_watch_e2e.rs`, `ct_write_cmds.rs`)
+
+**Interfaces:** Consumes: Tasks 3–6 (hooks live). Deterministic failure mode: `stub:constant8:instr1` has a production floor (`wisdom_match.rs:94`), so any test that sets `CURATED_EMBED_STUB=constant8` and opens an empty brain through a hooked host flips at fixture time.
+
+- [ ] **Step 1: Audit** — (1) `grep -rn 'open_with_config(' src-tauri tools` covering `tools/tests/**` incl. `common/`; (2) every test spawning a hooked `ct` command with the stub set; (3) run both suites serially and collect every failure. The implementer produces the FULL list — never trust the spec's probable list as complete.
+- [ ] **Step 2: Fix per the spec's resolution classes** — `raw`-behavior tests seed/stamp explicitly AFTER the open or use `open_with_config_without_activation`; working-brain tests assert the `instr1` outcome production now gives; activation tests call `activate_scheme_on_open_with` with explicit loader + stub, never environment. FORBIDDEN: weakening production activation to make a test pass.
+- [ ] **Step 3: Full gates through heavy-build** (floor + flock checks first): src-tauri `--lib` + all test targets, and tools tests, both with `-- --test-threads=1`, exit codes read explicitly (`; echo EXIT=$?`). A clean serial run alone is NOT sufficient audit evidence — the grep audit + the runs together are.
+- [ ] **Step 4: Commit** `git commit -m "test(scheme): M2 fallout audit — fixtures assert post-flip state (issue #414)"`.
+
+### Task 8: `docs/config-reference.md` operator contract rewrite (spec §10)
+
+**Files:**
+- Modify: `docs/config-reference.md` (section "Wisdom gate floors and `activate_instr1`", `:120-130`)
+
+- [ ] **Step 1: Rewrite** the section to state all seven facts of spec §10 verbatim in substance: (1) auto-activation at the first read-write open by the listed hosts on calibrated profiles; (2) unstamped-rows brains keep the E7 contract (sweep, then manual activate); (3) uncalibrated profiles keep the E7 contract, gate still abstains; (4) rollback = #265 mechanism 4 AMENDED order (install rollback build without hooks → sweep under `raw` → set read scheme `raw`; hand SQL forbidden); (5) missing facts after an upgrade → `ct wisdom scheme status` then `ct wisdom scheme sweep`; (6) re-evaluation only at a hooked open — restart the host or run a hooked command after profile changes/sweeps; (7) the flip makes the message gate deliver — the activity gate still abstains (`gate_uncalibrated`) until `:activity:instr1` floors exist.
+- [ ] **Step 2: Consistency sweep** — grep the doc for the old E7 sentence context; it stays true for uncalibrated profiles, unstamped brains, never-opened brains, and the activity gate on every profile. Verify no other doc section contradicts the new order. **Step 3: Commit** `git commit -m "docs(scheme): operator contract for open-time instr1 activation (issue #414)"`.
+
+### Task 9: Acceptance repro + PR assembly + push (controller-owned)
+
+**Files:**
+- Scratch: `/mnt/kv-work/scratch/tmp/ct414-accept/` (fresh brain; external 4b profile; `privacy.mode = "ephemeral"`; NEVER the live brain)
+
+- [ ] **Step 1: Acceptance check** — build this branch and re-run the investigation repro (spec §Acceptance check): all five transcript checklist boxes (status `raw` before / `instr1` after first hooked open; message gate delivers on the fact's own wording; activity `--path` probe `gate_uncalibrated` with no entries; the one stderr activation line). Record the transcript for the PR body.
+- [ ] **Step 2: Independent review cycle** (Kurt Aug 29 2026 directive) — dispatch an INDEPENDENT reviewer over the full branch diff vs spec/plan; re-run suites from real output; `git status --short` for remnants; adjudicate every deviation; fix with new commits until clean.
+- [ ] **Step 3: File the follow-up issue** for `:activity:instr1` + `:instr1:two-stage:*` floor rows (out-of-scope item, r5-M1).
+- [ ] **Step 4: Push + open the DRAFT PR** — `git push origin lane-414-fresh-brain-scheme` (verify remote tip read-back) and `gh pr create --draft`. Body MUST record: waiver verbatim rationale + the 26-case superset note; the activity-gate silent→abstaining consequence (fail-safe per E9, not a regression); OQ1 default-install silence until #415; the follow-up issue link; the acceptance transcript. No CodeRabbit re-request, ever.
+- [ ] **Step 5: Lane closeout prep** — status flip to `Implemented` + plan/LEDGER deletion happen LATER in the same-PR cleanup commit (Step-8 of the flow), after bot review + CI green; NOT in this task.
+
+---
+
+## Self-review notes (controller, at authoring time)
+
+- Spec coverage: §1/§1.1 → Task 1–2; §2 H1 → Task 3, H2 → Task 4, H3 → Task 5, "must NOT run" list → Task 3 Step 1 reroutes + I5/I10; §3/§3.1 → no-marker behavior asserted by U3/U5/U13/U14/I2/I4 + docs Task 8; §4 → U10/I9; §5 → U5/U6/U16/I6; §6 table → outcome assertions across U/I tests; §7 invariant → nothing to build (raw stays; no writer of `raw` exists — asserted by U13 refusal leg); §8 → I1(c) + Task 8 fact 7 + PR body; §9 → U4, I2, I3, §9.1 → U7/U11/I7; §10 → logging in Task 3 Step 4 + Task 8; §11 → waiver record lives in the PR body (Task 9).
+- Every U/I test ID 1–16 / 1–10 has a home: U1–U16 → Tasks 1–2; I1–I10 → Tasks 3–6.
+- Type consistency: `OpenActivationReport` alias, helper signatures, and variant fields match spec §1/§2 exactly.

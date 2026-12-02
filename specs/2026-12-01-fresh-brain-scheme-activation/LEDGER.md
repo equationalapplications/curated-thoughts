@@ -1,0 +1,17 @@
+# LEDGER — fresh-brain scheme activation (#414)
+
+One checkbox per plan task. Evidence link per tick. "What's in flight": Tasks 1–9 of `plan.md`, serial (cargo discipline). Lane: `lane-414-fresh-brain-scheme`, worktree `/mnt/kv-work/ct-414-scheme`. Spec: Reviewed r6 (T4 gate CLOSED). Plan phase: authored 2026-12-01, pending owner approval (phase boundary).
+
+- [ ] Task 1 — `has_unstamped_entries` EXISTS probe + U15 — evidence: (log `.hermes/plan1/u15.log`, commit SHA)
+- [ ] Task 2 — `OpenActivation` + `activate_instr1_on_open` + U1–U14, U16 — evidence: (log `.hermes/plan1/u-core.log` / `u-full.log`, commit SHA)
+- [ ] Task 3 — hook helpers + H1 split + non-host reroutes + I10 — evidence: (log `.hermes/plan1/i10.log`, commit SHA)
+- [ ] Task 4 — H2 `migrate_and_activate_brain_db` (sidecar + `wisdom_ctx`) + I8 — evidence: (log `.hermes/plan1/h2-check.log`, commit SHA)
+- [ ] Task 5 — H3 `ct watch` startup — evidence: (log `.hermes/plan1/h3-check.log`, commit SHA)
+- [ ] Task 6 — integration tests I1–I10 + green-suite sweep — evidence: (log `.hermes/plan1/i-suite.log`, commit SHA)
+- [ ] Task 7 — M2 fallout audit + fixture fixes + full serial heavy-build gates — evidence: (audit grep output + gate logs, commit SHA)
+- [ ] Task 8 — `docs/config-reference.md` operator contract rewrite — evidence: (commit SHA)
+- [ ] Task 9 — acceptance repro + independent review + follow-up issue + push + draft PR — evidence: (transcript path, PR number)
+
+## Working notes
+
+- Plan authored 2026-12-01 by Tessera (thread 1576792477128589464) from spec r6 (Reviewed). Next: Tier-3 Opus plan review cycle to convergence (Kurt 2026-11-19 directive), then owner plan approval (phase boundary), then implementation.
