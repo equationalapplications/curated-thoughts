@@ -929,6 +929,61 @@ fn reprefuse_registered_hub_with_file_refuses_repoint() {
     });
 }
 
+/// T4 cycle-1 fold m3: a registered hub given an EQUIVALENT but
+/// differently-spelled `--file` (`<brain>/other/../no-such-dir/...`, a
+/// lexical `..` component that raw `Path ==` does NOT fold) whose parent
+/// is missing must be treated as the SAME
+/// path — the shell's set-11 "parent directory … does not exist" refusal
+/// naming the directory, NOT the raw atomic-write IO error that leaked
+/// when the shell compared raw `Path` equality while the engine
+/// normalizes.
+#[test]
+fn registered_hub_equivalent_spelling_missing_parent_refuses_naming_directory() {
+    with_seeded_brain(|| {
+        let brain_dir = std::env::var("CURATED_BRAIN_DIR").unwrap();
+        let missing_root = PathBuf::from(&brain_dir).join("no-such-dir");
+        let areas_path = missing_root.join(".ct-areas.yaml");
+        std::fs::write(
+            PathBuf::from(&brain_dir).join("config.json"),
+            serde_json::json!({
+                "vault_path": null,
+                "wisdom": {
+                    "areas_paths": { "ent-hub": areas_path.display().to_string() }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let equivalent = PathBuf::from(&brain_dir)
+            .join("other")
+            .join("..")
+            .join("no-such-dir")
+            .join(".ct-areas.yaml");
+        assert_ne!(equivalent, areas_path, "fixture must differ in raw spelling");
+        let out = run_ct_stdin(
+            &[
+                "wisdom",
+                "areas",
+                "set",
+                "--hub",
+                "ent-hub",
+                "--stdin",
+                "--yes",
+                "--file",
+                equivalent.to_str().unwrap(),
+            ],
+            VALID_YAML,
+        );
+        assert_eq!(out.status.code(), Some(1), "stderr={}", stderr(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains("parent directory") && err.contains(missing_root.to_str().unwrap()),
+            "set-11 refusal naming the missing directory (not a raw IO error): {err}"
+        );
+        assert!(!areas_path.exists(), "nothing written");
+    });
+}
+
 /// A configured key + `--file` at the SAME path is not a re-point and not a
 /// registration: the areas file is written and `config.json` is
 /// byte-unchanged (the "no config write" case).

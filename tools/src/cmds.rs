@@ -2703,6 +2703,30 @@ pub struct AreasSetCli<'a> {
     pub file: Option<&'a str>,
 }
 
+/// Local lexical path normalization for the `set` shell's `--file` vs
+/// configured-path comparison (T4 cycle-1 fold m3). Mirrors the engine's
+/// `absolute_normalized` (`src-tauri/src/config/mod.rs`, `pub(crate)` — NOT
+/// callable across the crate boundary, hence this local copy): resolve
+/// against the cwd (`std::path::absolute`), drop `.` components, and fold
+/// `..` lexically (symlinks deliberately NOT resolved). Raw `Path ==` does
+/// not fold `..` or resolve relative spellings, so an equivalent
+/// differently-spelled registered path would skip the parent-dir pre-check.
+fn lexically_normalized(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = std::path::PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 pub fn wisdom_areas_set_cmd(cli: AreasSetCli<'_>) -> Result<i32> {
     let AreasSetCli {
         hub,
@@ -2806,7 +2830,11 @@ pub fn wisdom_areas_set_cmd(cli: AreasSetCli<'_>) -> Result<i32> {
         // Unregistered hub + absolute `--file`: registration target.
         (Some(f), None) => Some(std::path::Path::new(f)).filter(|p| p.is_absolute()),
         // Registered hub + `--file` at the SAME path: writes the configured path.
-        (Some(f), Some(c)) if std::path::Path::new(f) == c => Some(c),
+        (Some(f), Some(c))
+            if lexically_normalized(std::path::Path::new(f)) == lexically_normalized(c) =>
+        {
+            Some(c)
+        }
         // Registered hub + a different `--file`: engine re-point refusal.
         (Some(_), Some(_)) => None,
         // No `--file`: the configured path (if any) is the target.
