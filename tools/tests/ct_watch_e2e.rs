@@ -202,18 +202,22 @@ fn ct_watch_startup_activates_instr1_on_a_flip_eligible_brain() {
                 )
                 .expect("non-activating fixture open");
             }
-            let read_scheme = || -> Option<String> {
+            let read_scheme = || -> String {
                 let conn = rusqlite::Connection::open(brain_path.join("brain.db")).unwrap();
                 conn.query_row(
                     "SELECT value FROM llm_wiki_meta WHERE key = 'wisdom_active_scheme'",
                     [],
                     |r| r.get(0),
                 )
-                .ok()
+                // No `.ok()` here (rung-2 fold): swallowing a read error into
+                // None would let the pre-assert pass vacuously. The fixture
+                // open has already migrated, so the row must exist — a read
+                // failure should fail loudly, not silently.
+                .expect("wisdom_active_scheme row readable")
             };
             assert_ne!(
-                read_scheme().as_deref(),
-                Some("instr1"),
+                read_scheme().as_str(),
+                "instr1",
                 "precondition: the fixture must not be activated before the watcher starts"
             );
 
@@ -228,8 +232,8 @@ fn ct_watch_startup_activates_instr1_on_a_flip_eligible_brain() {
                 String::from_utf8_lossy(&out.stderr)
             );
             assert_eq!(
-                read_scheme().as_deref(),
-                Some("instr1"),
+                read_scheme().as_str(),
+                "instr1",
                 "H3: watcher startup must activate instr1 on a flip-eligible brain; stderr={}",
                 String::from_utf8_lossy(&out.stderr)
             );
