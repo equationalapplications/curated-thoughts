@@ -156,13 +156,17 @@ pub enum GuardRule {
     DotDotTail,
     /// Step 4: an ancestor holds a `.git` entry (directory or worktree file).
     GitTree,
-    /// Step 5: the path lies inside the canonical vault root.
+    /// Step 5: the path lies inside a canonical vault root (the config
+    /// root or the `CURATED_VAULT_ROOT` root).
     InsideVault,
     /// Step 5 cannot run: the config file exists but its vault root cannot
     /// be read, so the guard cannot verify the path is outside the vault.
     VaultUnreadable,
-    /// Step 3 cannot run: the nearest existing ancestor does not
-    /// canonicalize (it vanished mid-guard, or a symlink loops).
+    /// A path the guard must resolve does not canonicalize (it vanished
+    /// mid-guard, or a symlink loops). Step 3: the nearest existing
+    /// ancestor. Step 5: the config vault root (Rev 6), or the
+    /// `CURATED_VAULT_ROOT` value, which also refuses when it is not
+    /// absolute (Rev 7; see `EnvVaultRefusal`).
     Uncanonical,
 }
 
@@ -226,12 +230,14 @@ impl fmt::Display for GuardRefusal {
 
 impl std::error::Error for GuardRefusal {}
 
-/// The `--out` path guard (spec §6.2). Pure: reads the filesystem, writes
-/// nothing, and runs before the database opens. Returns the absolute target
-/// directory (canonical existing ancestor + the not-yet-existing tail).
+/// Single-root test wrapper around [`check_out_dir_roots`]: one configured
+/// vault root with the default canonicalize (tests exercise refusal shapes
+/// against a single root). The guard contract doc lives on
+/// `check_out_dir_roots`.
 ///
-/// `vault_root` is the configured vault path; the caller canonicalizes it.
+/// `vault_root` is the configured vault path; the guard canonicalizes it.
 /// `None` (no vault configured) leaves step 5 nothing to refuse (spec §6.2 step 5).
+#[cfg(test)]
 pub fn check_out_dir(
     dir: &Path,
     cwd: &Path,
@@ -240,12 +246,39 @@ pub fn check_out_dir(
     check_out_dir_with(dir, cwd, vault_root, |p| p.canonicalize())
 }
 
+/// The `--out` path guard (spec §6.2). Pure: reads the filesystem, writes
+/// nothing, and runs before the database opens. Returns the absolute target
+/// directory (canonical existing ancestor + the not-yet-existing tail),
+/// refusing containment in any configured vault root.
+///
+/// Checks every step-5 vault root (spec §6.2 step 5, Rev 7): the config
+/// root and the `CURATED_VAULT_ROOT` root. Containment in any root refuses;
+/// an empty slice leaves step 5 nothing to refuse.
+pub fn check_out_dir_roots(
+    dir: &Path,
+    cwd: &Path,
+    vault_roots: &[&Path],
+) -> Result<PathBuf, GuardRefusal> {
+    check_out_dir_roots_with(dir, cwd, vault_roots, |p| p.canonicalize())
+}
+
 /// `check_out_dir` with an injectable canonicalize (tests simulate an
-/// ancestor that vanishes mid-guard, fix R19).
+/// ancestor that vanishes mid-guard, fix R19). Test-only: production goes
+/// through `check_out_dir_roots`.
+#[cfg(test)]
 fn check_out_dir_with(
     dir: &Path,
     cwd: &Path,
     vault_root: Option<&Path>,
+    canonicalize: impl Fn(&Path) -> std::io::Result<PathBuf>,
+) -> Result<PathBuf, GuardRefusal> {
+    check_out_dir_roots_with(dir, cwd, vault_root.as_slice(), canonicalize)
+}
+
+fn check_out_dir_roots_with(
+    dir: &Path,
+    cwd: &Path,
+    vault_roots: &[&Path],
     canonicalize: impl Fn(&Path) -> std::io::Result<PathBuf>,
 ) -> Result<PathBuf, GuardRefusal> {
     // 1. Absolute against the current directory.
@@ -287,9 +320,9 @@ fn check_out_dir_with(
         }
     }
 
-    // 5. Refuse inside the canonical vault root.
+    // 5. Refuse inside any canonical vault root (Rev 7: config and env).
     let target = canon.join(tail);
-    if let Some(vault) = vault_root {
+    for &vault in vault_roots {
         // Fix R24: the vault side fails closed like the target side: a
         // raw (uncanonical) vault path can defeat the prefix match.
         let vault = canonicalize(vault).map_err(|_| GuardRefusal {
@@ -1151,6 +1184,53 @@ fn guard_vault_root(config_path: &Path) -> Result<Option<PathBuf>, GuardRefusal>
     }
 }
 
+/// A refused `CURATED_VAULT_ROOT` value (spec §6.2 step 5, Rev 7). The
+/// inner refusal keeps rule `Uncanonical` (`canonical-ancestor`) and the raw
+/// value as the ancestor; the message names the variable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EnvVaultRefusal(GuardRefusal);
+
+impl fmt::Display for EnvVaultRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let rule = self.0.rule.name();
+        let value = self.0.ancestor.display();
+        write!(
+            f,
+            "--out refused (rule {rule}): CURATED_VAULT_ROOT={value} is not an absolute path \
+             that resolves to a canonical directory, so the guard cannot verify the pack is \
+             outside the watched vault. Set CURATED_VAULT_ROOT to an absolute, resolvable \
+             path; unset it only when no `ct watch` process is using this value."
+        )
+    }
+}
+
+/// The `CURATED_VAULT_ROOT` vault root for guard step 5 (spec §6.2 step 5,
+/// Rev 7). `ct watch` takes its vault root from this variable, so a pack
+/// inside it would be ingested. Empty or unset: no env root. It is read up
+/// front with the config, before steps 1-5. A relative value refuses (T3
+/// MINOR-1): it would resolve against this process's cwd, not the cwd
+/// `ct watch` resolved it against. A value that does not canonicalize
+/// refuses. Returns the canonical root.
+fn guard_env_vault_root() -> Result<Option<PathBuf>, EnvVaultRefusal> {
+    let Some(raw) = std::env::var_os("CURATED_VAULT_ROOT").filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let root = PathBuf::from(raw);
+    let refuse = |root: PathBuf| {
+        EnvVaultRefusal(GuardRefusal {
+            rule: GuardRule::Uncanonical,
+            ancestor: root,
+        })
+    };
+    if !root.is_absolute() {
+        return Err(refuse(root));
+    }
+    match root.canonicalize() {
+        Ok(canon) => Ok(Some(canon)),
+        Err(_) => Err(refuse(root)),
+    }
+}
+
 /// `--list` or `--out DIR` (spec §4.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
@@ -1358,8 +1438,9 @@ pub fn run(
     out: &mut dyn std::io::Write,
 ) -> Result<i32> {
     // 1. The guard runs before the database opens. Vault read is config
-    //    only; unconfigured means step 5 has nothing to refuse (spec §6.2 step 5),
-    //    an existing but unreadable config fails closed (fix R1).
+    //    and `CURATED_VAULT_ROOT` only (Rev 7); no root means step 5 has
+    //    nothing to refuse (spec §6.2 step 5), an existing but unreadable
+    //    config fails closed (fix R1).
     let out_dir = match &opts.mode {
         Mode::List => None,
         Mode::Out(dir) => {
@@ -1370,7 +1451,19 @@ pub fn run(
                     return Ok(1);
                 }
             };
-            match check_out_dir(dir, cwd, vault.as_deref()) {
+            let env_vault = match guard_env_vault_root() {
+                Ok(env_vault) => env_vault,
+                Err(refusal) => {
+                    eprintln!("{refusal}");
+                    return Ok(1);
+                }
+            };
+            let roots: Vec<&Path> = vault
+                .iter()
+                .chain(&env_vault)
+                .map(PathBuf::as_path)
+                .collect();
+            match check_out_dir_roots(dir, cwd, &roots) {
                 Ok(target) => Some(target),
                 Err(refusal) => {
                     eprintln!("{refusal}");
@@ -3474,18 +3567,22 @@ mod tests {
     // ---- --list / --out output and the orchestrator (§4.4) ----
 
     /// `run` against `db` with no vault configured. Returns the exit code
-    /// and stdout.
+    /// and stdout. `CURATED_VAULT_ROOT` is cleared under the `temp_env`
+    /// lock: `run` reads it on every `--out` (spec §6.2 step 5), so an
+    /// ambient value or a parallel env test must not leak in.
     fn run_mode(db: &Path, mode: Mode, filter: Filter) -> (i32, String) {
         let cfg = TempDir::new().unwrap();
         let opts = HarvestOpts { mode, filter };
         let mut buf = Vec::new();
-        let code = run(
-            &opts,
-            db,
-            &cfg.path().join("config.json"),
-            cfg.path(),
-            &mut buf,
-        )
+        let code = temp_env::with_var("CURATED_VAULT_ROOT", None::<&str>, || {
+            run(
+                &opts,
+                db,
+                &cfg.path().join("config.json"),
+                cfg.path(),
+                &mut buf,
+            )
+        })
         .unwrap();
         (code, String::from_utf8(buf).unwrap())
     }
@@ -4032,7 +4129,10 @@ mod tests {
             filter: Filter::default(),
         };
         let mut buf = Vec::new();
-        assert_eq!(run(&opts, &db, &corrupt, cfg.path(), &mut buf).unwrap(), 1);
+        let code = temp_env::with_var("CURATED_VAULT_ROOT", None::<&str>, || {
+            run(&opts, &db, &corrupt, cfg.path(), &mut buf)
+        });
+        assert_eq!(code.unwrap(), 1);
         assert!(buf.is_empty());
         assert!(!dir.exists(), "nothing written");
         assert_eq!(std::fs::read(&db).unwrap(), bytes_before);
@@ -4041,8 +4141,164 @@ mod tests {
         let absent = cfg.path().join("absent.json");
         assert_eq!(guard_vault_root(&absent), Ok(None));
         let mut buf = Vec::new();
-        assert_eq!(run(&opts, &db, &absent, cfg.path(), &mut buf).unwrap(), 0);
+        let code = temp_env::with_var("CURATED_VAULT_ROOT", None::<&str>, || {
+            run(&opts, &db, &absent, cfg.path(), &mut buf)
+        });
+        assert_eq!(code.unwrap(), 0);
         assert!(dir.join("p_cfg.json").exists());
+    }
+
+    // ---- Issue #420 item 1: guard step 5 also checks CURATED_VAULT_ROOT ----
+
+    /// Issue #420 item 1 (spec §6.2 step 5, Rev 7): `ct watch` takes its
+    /// vault root from `CURATED_VAULT_ROOT`, so step 5 refuses `--out`
+    /// inside that root too, with or without a config vault. An env root
+    /// that does not canonicalize refuses (fail closed). An empty or unset
+    /// value means no env root.
+    #[test]
+    fn out_refuses_inside_env_vault_root() {
+        let (_d, db, mut conn) = brain();
+        seed_rejected(&mut conn, "p_env", Some(DESKTOP_REVIEWER));
+        drop(conn);
+        let cfg = TempDir::new().unwrap();
+        let absent = cfg.path().join("absent.json");
+        let (_root_guard, root) = clean_root();
+        let env_vault = root.join("env-vault");
+        let cfg_vault = root.join("cfg-vault");
+        std::fs::create_dir_all(&env_vault).unwrap();
+        std::fs::create_dir_all(&cfg_vault).unwrap();
+        let env_str = env_vault.display().to_string();
+        let out = |dir: &Path| HarvestOpts {
+            mode: Mode::Out(dir.to_path_buf()),
+            filter: Filter::default(),
+        };
+        let bytes_before = std::fs::read(&db).unwrap();
+
+        // Env-only root, no config vault: `--out` inside it refuses.
+        let dir = env_vault.join("packs");
+        temp_env::with_var("CURATED_VAULT_ROOT", Some(&env_str), || {
+            // The env root run resolves is the fixture root (Rev 7 fold).
+            assert_eq!(
+                guard_env_vault_root().unwrap(),
+                Some(env_vault.canonicalize().unwrap())
+            );
+            let mut buf = Vec::new();
+            assert_eq!(
+                run(&out(&dir), &db, &absent, cfg.path(), &mut buf).unwrap(),
+                1
+            );
+            assert!(buf.is_empty());
+        });
+        assert!(!dir.exists(), "nothing written");
+        assert_eq!(std::fs::read(&db).unwrap(), bytes_before);
+        // The refusal names the step-5 rule and the env root.
+        let msg = check_out_dir(&dir, cfg.path(), Some(&env_vault))
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("outside-vault"), "{msg}");
+        assert!(msg.contains(&env_str), "{msg}");
+
+        // Both roots set: containment in either one refuses.
+        let with_cfg = cfg.path().join("config.json");
+        tauri_app_lib::vault::VaultConfig::new(with_cfg.clone())
+            .set_vault_path(&cfg_vault.display().to_string())
+            .unwrap();
+        let in_cfg = cfg_vault.join("packs");
+        temp_env::with_var("CURATED_VAULT_ROOT", Some(&env_str), || {
+            for target in [&dir, &in_cfg] {
+                let mut buf = Vec::new();
+                assert_eq!(
+                    run(&out(target), &db, &with_cfg, cfg.path(), &mut buf).unwrap(),
+                    1,
+                    "{}",
+                    target.display()
+                );
+            }
+        });
+        assert!(!dir.exists() && !in_cfg.exists(), "nothing written");
+        // The multi-root assembly names the containing root, whichever it is.
+        let roots: [&Path; 2] = [&cfg_vault, &env_vault];
+        for (target, vault) in [(&dir, &env_vault), (&in_cfg, &cfg_vault)] {
+            let r = check_out_dir_roots(target, cfg.path(), &roots).unwrap_err();
+            assert_eq!(r.rule, GuardRule::InsideVault, "{}", target.display());
+            assert_eq!(&r.ancestor, vault);
+            let msg = r.to_string();
+            assert!(msg.contains("outside-vault"), "{msg}");
+            assert!(msg.contains(&vault.display().to_string()), "{msg}");
+        }
+        assert!(check_out_dir_roots(&root.join("packs"), cfg.path(), &roots).is_ok());
+
+        // A relative env root fails closed (T3 MINOR-1), even one that
+        // resolves here: "." names this process's cwd, not `ct watch`'s.
+        let packs = root.join("packs");
+        temp_env::with_var("CURATED_VAULT_ROOT", Some("."), || {
+            let r = guard_env_vault_root().expect_err("a relative env root must refuse");
+            assert_eq!(r.0.rule, GuardRule::Uncanonical);
+            assert_eq!(r.0.ancestor, PathBuf::from("."));
+            let msg = r.to_string();
+            for needle in ["canonical-ancestor", "CURATED_VAULT_ROOT=.", "absolute"] {
+                assert!(msg.contains(needle), "{msg:?} must name {needle:?}");
+            }
+            let mut buf = Vec::new();
+            assert_eq!(
+                run(&out(&packs), &db, &absent, cfg.path(), &mut buf).unwrap(),
+                1
+            );
+            assert!(buf.is_empty());
+        });
+        assert!(!packs.exists(), "nothing written");
+
+        // An env root that does not canonicalize fails closed.
+        let missing = root.join("no-such-vault").display().to_string();
+        let elsewhere = root.join("packs");
+        temp_env::with_var("CURATED_VAULT_ROOT", Some(&missing), || {
+            let r = guard_env_vault_root().expect_err("an unresolvable env root must refuse");
+            assert_eq!(r.0.rule, GuardRule::Uncanonical);
+            assert_eq!(r.0.ancestor, PathBuf::from(&missing));
+            let msg = r.to_string();
+            assert!(
+                msg.contains(&format!("CURATED_VAULT_ROOT={missing}")),
+                "{msg}"
+            );
+            let mut buf = Vec::new();
+            assert_eq!(
+                run(&out(&elsewhere), &db, &absent, cfg.path(), &mut buf).unwrap(),
+                1
+            );
+            assert!(buf.is_empty());
+        });
+        assert!(!elsewhere.exists(), "nothing written");
+
+        // Empty or unset: no env root, behavior unchanged.
+        for value in [Some(""), None] {
+            temp_env::with_var("CURATED_VAULT_ROOT", value, || {
+                let mut buf = Vec::new();
+                assert_eq!(
+                    run(&out(&dir), &db, &absent, cfg.path(), &mut buf).unwrap(),
+                    0
+                );
+            });
+            assert!(dir.join("p_env.json").exists(), "{value:?}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        // Positive control (T4 MINOR-3): the both-roots refusals above must
+        // be containment, not a config-load failure (`run` also returns 1
+        // when the config read fails). The same setup -- with_cfg loaded,
+        // env root set -- must harvest cleanly just outside both roots.
+        temp_env::with_var("CURATED_VAULT_ROOT", Some(&env_str), || {
+            let ok_target = root.join("packs");
+            let mut buf = Vec::new();
+            assert_eq!(
+                run(&out(&ok_target), &db, &with_cfg, cfg.path(), &mut buf).unwrap(),
+                0,
+                "the same setup outside both roots must harvest cleanly"
+            );
+            assert!(
+                ok_target.join("p_env.json").exists(),
+                "the positive control must actually write the pack"
+            );
+        });
     }
 
     // ---- Fix R7: UTF-8-safe count parsing ----

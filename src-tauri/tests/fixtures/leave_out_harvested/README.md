@@ -57,6 +57,9 @@ other key:
 
 ## Label rules (the loader enforces each one)
 
+The rule numbers below are local to this file. They do not follow the
+numbering of spec §5.3.
+
 1. Each label has a `class` of `keep` or `leave_out`.
 2. Each label has 1 to 4 key phrases. The phrases are distinct after
    normalization (case and whitespace).
@@ -76,6 +79,9 @@ other key:
 12. Only `hv_NNN/` directories and this `README.md` sit in this directory.
     Any other directory (for example `HV_001/`) or file (for example a
     stray pack) fails the load.
+13. `labels.json` rejects unknown keys at load, at the top level and inside
+    each label. Only `labels`, `id`, `class` and `key_phrases` may appear.
+    The failure names the fixture, the file and the key.
 
 A privacy lint also runs on every fixture:
 
@@ -176,12 +182,15 @@ The pack never moves into the repository. Only the three scrubbed files do.
 - a `DIR` whose not-yet-existing tail holds a `..` component;
 - a `DIR` with any `.git` entry (directory or file) on the walk from its
   nearest existing ancestor to the filesystem root, symlinks resolved;
-- a `DIR` inside the configured vault root.
+- a `DIR` inside the configured vault root;
+- a `DIR` inside the `CURATED_VAULT_ROOT` vault root, which `ct watch` reads.
+  An empty or unset variable adds no root. A relative value is refused.
 
 The guard also refuses, fail closed:
 
-- when the nearest existing ancestor of `DIR`, or the configured vault root,
-  cannot be resolved to a canonical path (it vanished, or a symlink loops);
+- when the nearest existing ancestor of `DIR`, the configured vault root or
+  the `CURATED_VAULT_ROOT` root cannot be resolved to a canonical path (it
+  vanished, or a symlink loops);
 - when the config file cannot be read. A missing config file is fine: step 5
   then has nothing to check.
 
