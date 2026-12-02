@@ -1,5 +1,5 @@
 use anyhow::{bail, Result};
-use clap::{ArgGroup, Parser, Subcommand};
+use clap::{ArgGroup, CommandFactory, FromArgMatches, Parser, Subcommand};
 use curated_thoughts_tools::cli_common::{self, print_json, redact_home};
 use serde_json::json;
 use std::path::PathBuf;
@@ -567,7 +567,7 @@ enum WisdomCmd {
         #[command(subcommand)]
         cmd: SchemeCmd,
     },
-    /// Areas administration (spec 2026-11-14-areas §12): rename.
+    /// Areas administration (specs 2026-11-14-areas §12 + 2026-11-28-wisdom-areas-cli): set / check / rename.
     Areas {
         #[command(subcommand)]
         cmd: AreasCmd,
@@ -591,6 +591,52 @@ enum AreasCmd {
         /// Execute the rename. Without it: read-only preview.
         #[arg(long)]
         yes: bool,
+    },
+    /// Set the hub's areas file (spec 2026-11-28-wisdom-areas-cli §4):
+    /// validate the candidate, then write it — dry-run preview by default,
+    /// `--yes` executes, `--force` replaces an existing file (never merge).
+    Set {
+        /// The hub's entity id, named DIRECTLY by its configured
+        /// `wisdom.areas_paths` key (no path resolution on a write).
+        #[arg(long)]
+        hub: String,
+        /// Read the candidate areas YAML from stdin (bytes written VERBATIM
+        /// after validation — comments survive).
+        #[arg(long, conflicts_with_all = ["area", "pattern"])]
+        stdin: bool,
+        /// Inline input: repeatable area name. Each `--pattern` binds to the
+        /// most recent `--area`.
+        #[arg(long)]
+        area: Vec<String>,
+        /// Inline input: pattern for the most recent `--area`.
+        #[arg(long)]
+        pattern: Vec<String>,
+        /// Replace an EXISTING areas file (whole-file replace, never merge).
+        #[arg(long)]
+        force: bool,
+        /// Execute the write. Without it: validated preview, writes NOTHING.
+        #[arg(long)]
+        yes: bool,
+        /// Print the preview/result as one JSON object.
+        #[arg(long)]
+        json: bool,
+        /// Register an UNREGISTERED hub at this ABSOLUTE path
+        /// (decision 5): `wisdom.areas_paths[<hub>] = <path>` is written on
+        /// `--yes`; a registered hub is never re-pointed.
+        #[arg(long = "file")]
+        file: Option<String>,
+    },
+    /// Check one hub's areas file against the disk and the brain (lane 4).
+    /// Exit 0 when clean; exit 3 when any finding exists or the walk was
+    /// truncated; exit 1 on refusal or error. See section 5.3.
+    Check {
+        /// The hub's entity id, named DIRECTLY by its configured
+        /// `wisdom.areas_paths` key.
+        #[arg(long)]
+        hub: String,
+        /// Print the report as JSON (owner decision 4, section 12).
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -627,6 +673,61 @@ fn require_yes(yes: bool, what: &str) -> Result<()> {
         bail!("refusing: {what} is a write; pass --yes to proceed");
     }
     Ok(())
+}
+
+/// Reconstruct the inline `--area`/`--pattern` interleaving for
+/// `wisdom areas set` (spec 2026-11-28-wisdom-areas-cli §4).
+///
+/// clap's two `Vec<String>` fields lose WHICH `--pattern` followed WHICH
+/// `--area`, so pair them back from the raw argument indices: each flag's
+/// value indices (`ArgMatches::indices_of`) live in one shared index space
+/// per subcommand, so merging both streams in index order recovers the
+/// typed order. Each `--pattern` binds to the most recent `--area`; a
+/// `--pattern` before any `--area` is the only arity error.
+fn areas_set_inline_pairs(matches: &clap::ArgMatches) -> Result<Vec<(String, Vec<String>)>> {
+    let Some(sm) = matches
+        .subcommand_matches("wisdom")
+        .and_then(|w| w.subcommand_matches("areas"))
+        .and_then(|a| a.subcommand_matches("set"))
+    else {
+        bail!("internal error: `wisdom areas set` dispatch without its matches");
+    };
+    let mut events: Vec<(usize, bool, String)> = Vec::new();
+    // T4 delta fold (review m2): the zip below assumes exactly ONE index per
+    // value — true while `area`/`pattern` stay single-value Append args. A
+    // future `num_args`/`value_delimiter` would break the pairing silently;
+    // the debug assert makes it loud in tests instead.
+    debug_assert_eq!(
+        sm.indices_of("area").map(|i| i.count()),
+        sm.get_many::<String>("area").map(|v| v.count()),
+        "clap area arg must stay single-value for index pairing"
+    );
+    debug_assert_eq!(
+        sm.indices_of("pattern").map(|i| i.count()),
+        sm.get_many::<String>("pattern").map(|v| v.count()),
+        "clap pattern arg must stay single-value for index pairing"
+    );
+    if let (Some(idx), Some(vals)) = (sm.indices_of("area"), sm.get_many::<String>("area")) {
+        events.extend(idx.zip(vals).map(|(i, v)| (i, true, v.clone())));
+    }
+    if let (Some(idx), Some(vals)) = (sm.indices_of("pattern"), sm.get_many::<String>("pattern")) {
+        events.extend(idx.zip(vals).map(|(i, v)| (i, false, v.clone())));
+    }
+    events.sort_by_key(|(i, _, _)| *i);
+    let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
+    for (_, is_area, value) in events {
+        if is_area {
+            pairs.push((value, Vec::new()));
+        } else {
+            let Some((_, pats)) = pairs.last_mut() else {
+                bail!(
+                    "set refused: --pattern before any --area — each --pattern binds to the most recent --area"
+                );
+            };
+            pats.push(value);
+        }
+    }
+    Ok(pairs)
 }
 
 /// clap value parser for `--exclude`: `^[A-Za-z0-9._:-]{1,128}$`.
@@ -809,8 +910,14 @@ fn wisdom_pending_cmd(json: bool) -> Result<i32> {
 }
 
 fn main() {
-    let cmd = match Ct::try_parse() {
-        Ok(ct) => ct.cmd,
+    // T4 fold (review M1): parse once into raw `ArgMatches` so the
+    // `wisdom areas set` arm can reconstruct the `--area`/`--pattern`
+    // interleaving from argument indices (clap's two `Vec<String>`s drop
+    // which pattern followed which area); the typed `Ct` is then built
+    // from the same matches. Error handling is identical to the former
+    // `Ct::try_parse()` path.
+    let matches = match Ct::command().try_get_matches() {
+        Ok(m) => m,
         Err(e) => {
             // --help is a successful invocation: print help, exit 0.
             if e.kind() == clap::error::ErrorKind::DisplayHelp {
@@ -823,7 +930,14 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let code = match run(cmd) {
+    let cmd = match Ct::from_arg_matches(&matches) {
+        Ok(ct) => ct.cmd,
+        Err(e) => {
+            let _ = e.print();
+            std::process::exit(1);
+        }
+    };
+    let code = match run(cmd, &matches) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e:#}");
@@ -835,7 +949,7 @@ fn main() {
 
 /// One dispatch path; returns the process exit code
 /// (0 ok, 1 error, 2 no results).
-fn run(cmd: Cmd) -> Result<i32> {
+fn run(cmd: Cmd, matches: &clap::ArgMatches) -> Result<i32> {
     match cmd {
         Cmd::Status { json } => status(json),
         Cmd::Search { query, k, json } => cli_common::search_cmd(&query, k, json),
@@ -1028,7 +1142,10 @@ fn run(cmd: Cmd) -> Result<i32> {
                     "message"
                 };
                 let (kind, target) = if let Some(t) = path.as_deref() {
-                    (tauri_app_lib::wisdom_match::QueryKind::Activity, t.to_owned())
+                    (
+                        tauri_app_lib::wisdom_match::QueryKind::Activity,
+                        t.to_owned(),
+                    )
                 } else if let Some(t) = command {
                     (tauri_app_lib::wisdom_match::QueryKind::Activity, t)
                 } else if let Some(t) = pattern {
@@ -1062,9 +1179,39 @@ fn run(cmd: Cmd) -> Result<i32> {
                 }
                 SchemeCmd::Activate { target } => cli_common::wisdom_scheme_activate_cmd(&target),
             },
-            WisdomCmd::Areas {
-                cmd: AreasCmd::Rename { hub, old, new, yes },
-            } => curated_thoughts_tools::cmds::wisdom_areas_rename_cmd(&hub, &old, &new, yes),
+            WisdomCmd::Areas { cmd } => match cmd {
+                AreasCmd::Rename { hub, old, new, yes } => {
+                    curated_thoughts_tools::cmds::wisdom_areas_rename_cmd(&hub, &old, &new, yes)
+                }
+                AreasCmd::Set {
+                    hub,
+                    stdin,
+                    force,
+                    yes,
+                    json,
+                    file,
+                    ..
+                } => {
+                    // T4 fold (review M1): the ordered `--area`/`--pattern`
+                    // pairing comes from the raw matches, not from the two
+                    // derive vectors (which drop the interleaving).
+                    let pairs = areas_set_inline_pairs(matches)?;
+                    curated_thoughts_tools::cmds::wisdom_areas_set_cmd(
+                        curated_thoughts_tools::cmds::AreasSetCli {
+                            hub: &hub,
+                            stdin,
+                            pairs: &pairs,
+                            force,
+                            yes,
+                            json,
+                            file: file.as_deref(),
+                        },
+                    )
+                }
+                AreasCmd::Check { hub, json } => {
+                    curated_thoughts_tools::cmds::wisdom_areas_check_cmd(&hub, json)
+                }
+            },
         },
         Cmd::Drift { json } => curated_thoughts_tools::drift::drift_cmd(json),
         Cmd::Reindex { cmd } => match cmd {

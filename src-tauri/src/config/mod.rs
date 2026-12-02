@@ -1410,6 +1410,14 @@ impl serde::Serialize for WisdomConfig {
 /// diagnostics line naming both ids.
 const WISDOM_DUP_DROP_PREFIX: &str = "wisdom block dropped: duplicate areas-file directory";
 
+/// The complete set of MODELED `wisdom` keys — the single source of truth
+/// shared by the `Serialize` impl (which emits exactly these) and
+/// `write()`'s modeled-keys-never-merge skip list. The exactness test
+/// (`wisdom_serialize_yields_exactly_known_keys`) pins the `Serialize`
+/// impl to this list in BOTH directions; adding a modeled field without
+/// updating this const fails that test.
+const KNOWN_WISDOM_KEYS: [&str; 2] = ["areas_paths", "org_entity_id"];
+
 /// The duplicate-areas-directory diagnostic with its directory removed
 /// (`<prefix> (ids: a, b)`), for surfaces that never print a path
 /// (`ct wisdom brief`, spec 2026-11-28-wisdom-brief 3.2). Any other
@@ -1439,7 +1447,7 @@ const WISDOM_REL_DROP_PREFIX: &str = "wisdom block dropped: relative areas-file 
 /// (spec §3.3); symlink-level equality is enforced at RESOLUTION time
 /// (Task 3) — a load-time `fs::canonicalize` would re-target the check
 /// behind the user's back and is deliberately NOT used here.
-fn absolute_normalized(path: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn absolute_normalized(path: &std::path::Path) -> std::path::PathBuf {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut out = std::path::PathBuf::new();
     for comp in abs.components() {
@@ -1693,6 +1701,17 @@ pub struct BrainConfig {
     /// silently discarded.
     #[serde(skip)]
     pub raw_ingest: Option<serde_json::Value>,
+    /// VERBATIM on-disk `wisdom` block marker, set ONLY when the load was
+    /// degraded (`WisdomConfig::from_value` rejected the block — duplicate
+    /// checkout-root prefix, relative path, non-object). While set, `write()`
+    /// LEAVES THE ON-DISK `wisdom` VALUE UNTOUCHED (the `raw_ingest`
+    /// precedent): re-emitting a typed default would replace the user's
+    /// whole `wisdom` object and permanently delete every other
+    /// registration. ALL wisdom-mutating writers (`areas_set` registration /
+    /// re-point) must REFUSE while this is set — the guard in `write()` is
+    /// the backstop, and callers check the flag first.
+    #[serde(skip)]
+    pub raw_wisdom: Option<serde_json::Value>,
     /// VERBATIM on-disk `ontology` block marker, set when the ontology block
     /// failed to parse. While set, `write()` leaves the on-disk `ontology`
     /// value untouched — otherwise any unrelated writer overwrites the bad
@@ -2148,6 +2167,12 @@ impl BrainConfig {
                 Ok(c) => report.config.wisdom = c,
                 Err(e) => {
                     let msg = format!("{e}");
+                    // B1 (task-3 fold): capture the VERBATIM on-disk value so
+                    // `write()` leaves the degraded block untouched and
+                    // wisdom-mutating writers (`areas_set` registration /
+                    // re-point) refuse — the `raw_ingest` precedent. A
+                    // non-degraded load leaves it `None`.
+                    report.config.raw_wisdom = Some(w.clone());
                     if msg.starts_with(WISDOM_DUP_DROP_PREFIX) {
                         report.diagnostics.push(msg);
                     } else {
@@ -2949,6 +2974,47 @@ impl BrainConfig {
             "trusted_links".to_string(),
             serde_json::to_value(&self.trusted_links)?,
         );
+
+        // Decision-5 carrier (wisdom-areas lane 4, task 3): persist the typed
+        // wisdom block when present, via the ordered-map `WisdomConfig`
+        // `Serialize` impl (the round-trip form `from_value` parses). `None`
+        // leaves the ON-DISK `wisdom` value in `root` untouched — the
+        // `skip_serializing_if` posture on the field: pre-wisdom configs
+        // stay byte-shaped through a write. TWO guards (B1/M2, task-3
+        // fold): when the load was degraded (`raw_wisdom` set) the on-disk
+        // `wisdom` value is left untouched ENTIRELY (the `raw_ingest`
+        // precedent — typed mutations are refused upstream by the writers;
+        // the guard here is the backstop); otherwise UNKNOWN keys nested in
+        // the on-disk `wisdom` block survive the round-trip via the
+        // `entry().or_insert` merge below — MODELED keys never merge.
+        // Modeled wins BOTH ways (task-3 fold 2, M2): present in the typed
+        // form → typed wins (or_insert is a no-op); `None` in the typed
+        // form → the typed key is ABSENT from the serialized object, so
+        // letting the on-disk key through `or_insert` would RESURRECT a
+        // value the writer deliberately cleared — hence the skip list: a
+        // cleared `org_entity_id` must actually come off disk. `KNOWN_WISDOM_KEYS`
+        // (module-level, single source of truth shared with the `Serialize`
+        // impl — see the exactness test below) is the modeled-key list.
+        if self.raw_wisdom.is_none() {
+            if let Some(ref wisdom) = self.wisdom {
+                let mut wisdom_value = serde_json::to_value(wisdom)?;
+                if let (Some(w_obj), Some(on_disk_obj)) = (
+                    wisdom_value.as_object_mut(),
+                    obj.get("wisdom").and_then(|v| v.as_object()),
+                ) {
+                    for (k, v) in on_disk_obj {
+                        if KNOWN_WISDOM_KEYS.contains(&k.as_str()) {
+                            // Modeled key: the typed form wins BOTH ways —
+                            // present → typed value stands; absent → the
+                            // on-disk value is DROPPED, not resurrected.
+                            continue;
+                        }
+                        w_obj.entry(k.clone()).or_insert(v.clone());
+                    }
+                }
+                obj.insert("wisdom".to_string(), wisdom_value);
+            }
+        }
 
         // Merge preserved top-level keys back in.
         if let Some(ref preserved) = self.preserved_keys {
@@ -5115,6 +5181,125 @@ mod tests {
             .expect("from_value must accept our own output")
             .expect("non-empty areas_paths yields Some");
         assert_eq!(back, cfg);
+    }
+
+    /// M2 (fold 2): clearing `org_entity_id` in the typed config must
+    /// actually clear it ON DISK — the modeled-keys-never-merge invariant.
+    /// Modeled wins BOTH ways: present in typed form → typed wins; `None`
+    /// in typed form → the on-disk value is DROPPED, not resurrected by the
+    /// unknown-key merge. An unknown nested key still survives (the other
+    /// side of the invariant).
+    #[test]
+    fn wisdom_org_entity_id_clear_survives_write_without_resurrection() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = BrainPaths {
+            brain_dir: tmp.path().to_path_buf(),
+            config_path: tmp.path().join("config.json"),
+            db_path: tmp.path().join("brain.db"),
+        };
+        std::fs::write(
+            &paths.config_path,
+            r#"{"vault_path":"/tmp/v","generation":{"provider":"ollama"},"wisdom":{"areas_paths":{"hub-a":"/repo/a/.ct-areas.yaml"},"org_entity_id":"org-1","some_future_key":{"a":1}}}"#,
+        )
+        .unwrap();
+        let mut cfg = BrainConfig::load(&paths).unwrap();
+        assert_eq!(
+            cfg.wisdom.as_ref().unwrap().org_entity_id.as_deref(),
+            Some("org-1")
+        );
+
+        // The writer clears the org id and reports success.
+        cfg.wisdom.as_mut().unwrap().org_entity_id = None;
+        cfg.write(&paths).unwrap();
+
+        // Reload: the old org id must NOT have been resurrected by the
+        // merge, and an unknown nested key must still have survived.
+        let after = BrainConfig::load(&paths).unwrap();
+        let w = after.wisdom.as_ref().expect("wisdom still present");
+        assert!(
+            w.org_entity_id.is_none(),
+            "cleared org_entity_id must stay cleared on disk"
+        );
+        assert_eq!(w.areas_paths.as_slice(), &[(
+            "hub-a".to_string(),
+            std::path::PathBuf::from("/repo/a/.ct-areas.yaml")
+        )]);
+
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&paths.config_path).unwrap()).unwrap();
+        assert!(
+            raw["wisdom"].get("org_entity_id").is_none(),
+            "no org_entity_id key on disk: {}",
+            raw["wisdom"]
+        );
+        assert_eq!(
+            raw["wisdom"]["some_future_key"],
+            serde_json::json!({ "a": 1 }),
+            "unknown nested wisdom key survives the write"
+        );
+    }
+
+    /// Minor 1 (fold 3): single source of truth for the modeled wisdom
+    /// keys — `serde_json::to_value` of a FULLY populated `WisdomConfig`
+    /// must yield EXACTLY `KNOWN_WISDOM_KEYS`: no missing key, no extra
+    /// key. Pins the `Serialize` impl to the same const `write()` skips
+    /// on, so a modeled field added without updating the const fails here.
+    #[test]
+    fn wisdom_serialize_yields_exactly_known_keys() {
+        let cfg = WisdomConfig {
+            areas_paths: vec![(
+                "hub-a".to_string(),
+                std::path::PathBuf::from("/tmp/repo-a/.ct-areas.yaml"),
+            )],
+            org_entity_id: Some("org-1".to_string()),
+        };
+        let v = serde_json::to_value(&cfg).expect("serialize");
+        let obj = v.as_object().expect("wisdom serializes as an object");
+        let mut got: Vec<&str> = obj.keys().map(String::as_str).collect();
+        got.sort_unstable();
+        let mut want = KNOWN_WISDOM_KEYS.to_vec();
+        want.sort_unstable();
+        assert_eq!(got, want, "serialized keys must equal KNOWN_WISDOM_KEYS");
+    }
+
+    /// Minor 3 (fold 3): typed-wins regression. The on-disk wisdom block
+    /// carries `org_entity_id = "old"` while the typed loaded form says
+    /// `Some("new")`; after `write()` + reload the on-disk value must be
+    /// `"new"` — the modeled key never merges from disk (the direction the
+    /// modeled-keys skip-list comment promises).
+    #[test]
+    fn wisdom_typed_org_entity_id_wins_over_disk_on_write() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = BrainPaths {
+            brain_dir: tmp.path().to_path_buf(),
+            config_path: tmp.path().join("config.json"),
+            db_path: tmp.path().join("brain.db"),
+        };
+        std::fs::write(
+            &paths.config_path,
+            r#"{"vault_path":"/tmp/v","generation":{"provider":"ollama"},"wisdom":{"areas_paths":{"hub-a":"/repo/a/.ct-areas.yaml"},"org_entity_id":"old"}}"#,
+        )
+        .unwrap();
+        let mut cfg = BrainConfig::load(&paths).unwrap();
+        assert_eq!(
+            cfg.wisdom.as_ref().unwrap().org_entity_id.as_deref(),
+            Some("old")
+        );
+
+        // The typed form was updated (by the writer) to `new`; disk still
+        // says `old` until the write.
+        cfg.wisdom.as_mut().unwrap().org_entity_id = Some("new".to_string());
+        cfg.write(&paths).unwrap();
+
+        let after = BrainConfig::load(&paths).unwrap();
+        assert_eq!(
+            after.wisdom.as_ref().unwrap().org_entity_id.as_deref(),
+            Some("new"),
+            "typed value must win over the on-disk value"
+        );
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&paths.config_path).unwrap()).unwrap();
+        assert_eq!(raw["wisdom"]["org_entity_id"], serde_json::json!("new"));
     }
 
     // ---- librarian_guidance: config + resolution + cap + watermark

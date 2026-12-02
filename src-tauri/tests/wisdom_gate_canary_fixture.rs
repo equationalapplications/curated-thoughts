@@ -44,19 +44,15 @@ fn wisdom_canary_fixture_shape() {
 
     let prefix = tauri_app_lib::embed_scheme::QUERY_INSTRUCTION_PREFIX;
     let instr1_key = tauri_app_lib::embed_scheme::WRITE_SCHEME;
-    let raw_gate_key = tauri_app_lib::wisdom_match::WISDOM_GATE_FLOORS
-        .iter()
-        .map(|(k, _)| *k)
-        // Test-only `stub:` keys carry no provider model (same exclusion as
-        // the bench's snapshot-coverage check).
-        .filter(|k| !k.starts_with("stub:"))
-        .find(|k| k.ends_with(&format!(":{instr1_key}")))
-        .map(|k| &k[..k.len() - instr1_key.len() - 1])
-        .unwrap_or_else(|| panic!("WISDOM_GATE_FLOORS must contain a `:{instr1_key}` floor key"));
-    assert_eq!(
-        raw_gate_key,
-        format!("external:{CANARY_MODEL}"),
-        "canary model constant must track the RAW gate key that owns the instr1 floor"
+    // Pin the canary's raw+instr1 key pair EXPLICITLY — a `.find()` over the
+    // table would silently re-point at whichever instr1 row comes first once
+    // more models calibrate (qwen3-8b landed 2026-11-30 alongside 4b).
+    let raw_gate_key = format!("external:{CANARY_MODEL}");
+    assert!(
+        tauri_app_lib::wisdom_match::WISDOM_GATE_FLOORS
+            .iter()
+            .any(|(k, _)| *k == format!("{raw_gate_key}:{instr1_key}")),
+        "WISDOM_GATE_FLOORS must contain the `:{instr1_key}` floor key that owns the canary's raw gate key"
     );
 
     let mut seen_ids = std::collections::HashSet::new();
