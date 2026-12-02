@@ -164,15 +164,14 @@ heal → reconcile rename lands as the first commit of this step's pull
 request (D6) — covering the Librarian job's names everywhere they
 appear: docs, user-facing messages, spec text, and the app UI (including
 the "Heal Database" button and the database heal pass, which INTENT
-names explicitly). One owner ruling is open on the rename's CLI edge
-(Fable round 1, M1): in the code, `ct heal` is the CLI entry to the
-Librarian's database heal sweep itself — it runs the source-heal first
-and the ontology section after it — so "keeps its name" cannot be
-assumed the way INTENT's gloss suggests. The ruling decides between
-splitting the sweep out of `ct heal` (with a deprecation alias, and
-persisted identifiers like the `healed` event kind in scope) and naming
-`ct heal` a standing exception. Until it lands, the rename does not
-assume `ct heal`'s fate. #410 waits on its Step-0 dry run — a count,
+names explicitly). The CLI edge is ruled (2026-12-01, D14): the Librarian database sweep
+moves to its reconcile-facing command (`ct reconcile`), with `ct heal`
+kept as a non-breaking deprecated alias pointing at it; the ontology
+repair section splits onto its own explicitly named subcommand;
+INTENT.md's mismatched `ct heal` gloss is corrected in this step so
+charter and CLI match; and persisted DB/event identifiers (such as the
+`healed` event kind in the events table) are historical storage schema —
+stored event strings are not migrated or renamed. #410 waits on its Step-0 dry run — a count,
 taken before any code changes, of how many facts the new rule would
 treat differently. #341 needs the owner to pick option (a), (b) or (c).
 #331's retry policy is ruled (D9): stamp a "dropped" marker, auto-retry
