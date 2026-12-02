@@ -431,7 +431,7 @@ The loader enforces each rule. A violation fails loud and names the fixture and 
 The **author** is the person or agent who builds a harvested fixture. An agent may author a scrubbed draft (owner OQ-4). The owner reviews the diff and approves each promotion PR before any fixture commits to git. The author works only from packs harvested without `--include-agent-reviews` (owner OQ-5).
 
 1. Run `ct proposals harvest --list`. Choose proposals with `promotable` = `y`.
-2. Run `ct proposals harvest --out <DIR> --id <PROPOSAL_ID>`. `DIR` must be outside every git working tree (§6.2).
+2. Run `ct proposals harvest --out <DIR> --id <PROPOSAL_ID>`. `DIR` must be outside every git working tree (§6.2). `--list` and `--out` read separate snapshots: if the trigger could have changed since the listing, check the pack's own `promotable` and `not_promotable_reason` (for example `no_live_trigger`), or re-run `--out`, before drafting.
 3. Read the pack. Build `doc.md` from the chunks of the first live trigger source, in `position` order.
 4. Scrub `doc.md`. Remove names, emails, paths, account names and any content the owner marks private.
 5. Write the labels. Use only items with a `label_class` and no `system_flag`. Prefer items with an `evidence_resolution` entry whose `role` is `trigger`. For a leave-out label, choose phrases from `doc.md` that the rejected item body restates.

@@ -100,7 +100,10 @@ is strictly human-labeled.
    `y`.
 2. Run `ct proposals harvest --out <DIR> --id <PROPOSAL_ID>`. `DIR` must be
    outside every git working tree and outside the vault (see "The `--out`
-   guard").
+   guard"). `--list` and `--out` read separate snapshots: if the trigger
+   could have changed since the listing, check the pack's own `promotable`
+   and `not_promotable_reason` (for example `no_live_trigger`), or re-run
+   `--out`, before drafting.
 3. Read the pack. Build `doc.md` from the chunks of the first live trigger
    source, in `position` order.
 4. Scrub `doc.md`. Remove names, emails, paths, account names and any
