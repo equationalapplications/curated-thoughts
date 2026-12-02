@@ -159,7 +159,10 @@ pub(crate) fn walk_checkout_files(
         // false overlap warnings, or false LIVE patterns (a false clean,
         // §5.4).
         if let Some(err) = entry.error() {
-            bail!("checkout walk hit an unreadable ignore rule or entry: {err}");
+            // T4 cycle-1 fold m2: `entry.error()` carries ignore-file PARSE
+            // errors as well as unreadable files/entries — the message names
+            // both causes. Fail-loud behavior is unchanged (§5.4).
+            bail!("checkout walk hit an unreadable or unparseable ignore rule: {err}");
         }
         if entry.depth() == 0 {
             continue;
