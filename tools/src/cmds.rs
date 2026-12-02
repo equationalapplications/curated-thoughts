@@ -1960,7 +1960,9 @@ fn run(opts: WatchOpts) -> Result<(), WatchError> {
         tauri_app_lib::db::connection::migrate_open_db(&probe, brain.db_path.parent()).map_err(
             |e| WatchError::Db(e.context("brain.db migration failed at watcher startup")),
         )?;
-        // H3: activate the embedding scheme on open (logs, never fails).
+        // Activate the instr1 embed scheme on open so the watcher's writes
+        // land on a stamped brain (#414). Errors are logged inside the
+        // helper and must not fail startup.
         let _ = tauri_app_lib::db::connection::activate_scheme_on_open(&probe, &brain.config_path);
     }
 
