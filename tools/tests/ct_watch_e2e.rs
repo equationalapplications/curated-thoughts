@@ -209,10 +209,10 @@ fn ct_watch_startup_activates_instr1_on_a_flip_eligible_brain() {
                     [],
                     |r| r.get(0),
                 )
-                // No `.ok()` here (rung-2 fold): swallowing a read error into
-                // None would let the pre-assert pass vacuously. The fixture
-                // open has already migrated, so the row must exist — a read
-                // failure should fail loudly, not silently.
+                // Don't swallow read errors into `None`: the fixture open has
+                // already migrated, so the row must exist — a missing or
+                // unreadable row should fail loudly, not pass the
+                // precondition vacuously.
                 .expect("wisdom_active_scheme row readable")
             };
             assert_ne!(
