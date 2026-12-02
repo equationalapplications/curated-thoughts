@@ -972,7 +972,10 @@ fn release_global_db_lock(db_state: &DbState) -> Result<PathBuf, String> {
     // config path so open_with_config reads a (likely absent) config.json
     // and falls through to a vault_root = None migration, which is safe
     // for an empty stub DB.
-    let stub = AppDb::open_with_config_without_activation(&stub_path, VaultConfig::default_config_path())
+    let stub = AppDb::open_with_config_without_activation(
+        &stub_path,
+        VaultConfig::default_config_path(),
+    )
         .map_err(|e| e.to_string())?;
     let mut guard = db_state.0.lock().unwrap();
     let prev = std::mem::replace(&mut *guard, stub);
@@ -7669,6 +7672,10 @@ mod i10_stub_swap_tests {
     }
 
     #[test]
+    // Structural guard: pins the stub swap on the NON-activating path. The
+    // positive control (the same setup flips through the activating host
+    // path) is integration test I1(b), landed with Task 6 per the spec's
+    // test plan — not in this task's scope.
     fn i10_stub_swap_stays_raw() {
         let tmp = TempDir::new().unwrap();
         let config_path = tmp.path().join("config.json");
@@ -7694,6 +7701,9 @@ mod i10_stub_swap_tests {
     }
 
     #[test]
+    // Text-based structural guard (include_str! + contains): catches direct
+    // call-site drift, not refactors through a helper. Deliberate — the
+    // behavior guards live in the I-tests.
     fn i10_inventory_without_activation() {
         let lib = include_str!("lib.rs");
         let start = lib.find("fn release_global_db_lock").expect("fn present");

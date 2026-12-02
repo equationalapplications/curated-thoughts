@@ -3068,6 +3068,11 @@ impl AppDb {
     /// All new callers should use [`AppDb::open_with_config`] directly so the
     /// config path is explicit; this thin wrapper preserves the historical
     /// single-arg API while routing through the unified resolver.
+    ///
+    /// Non-host open (#414): routes through
+    /// [`AppDb::open_with_config_without_activation`], so it does NOT run
+    /// open-time scheme activation. A future host caller must use
+    /// [`AppDb::open_with_config`] (or call the activation helper itself).
     pub fn open(path: &Path) -> Result<Self> {
         let paths = crate::retrieval::resolve_brain_paths();
         Self::open_with_config_without_activation(path, &paths.config_path)
