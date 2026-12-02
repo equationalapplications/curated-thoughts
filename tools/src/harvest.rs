@@ -4168,6 +4168,11 @@ mod tests {
         // Env-only root, no config vault: `--out` inside it refuses.
         let dir = env_vault.join("packs");
         temp_env::with_var("CURATED_VAULT_ROOT", Some(&env_str), || {
+            // The env root run resolves is the fixture root (Rev 7 fold).
+            assert_eq!(
+                guard_env_vault_root().unwrap(),
+                Some(env_vault.canonicalize().unwrap())
+            );
             let mut buf = Vec::new();
             assert_eq!(
                 run(&out(&dir), &db, &absent, cfg.path(), &mut buf).unwrap(),

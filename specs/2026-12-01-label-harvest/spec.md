@@ -53,6 +53,8 @@
 - **Rev 7 (2026-12-02, owner ruling on T4-2 and T4-3, Discord msg 1577453749121712200, issue #420).** The status stays Implemented. The owner ruled both open questions as fixes:
   - **T4-2 — guard step 5 (§6.2).** Step 5 also reads the `CURATED_VAULT_ROOT` environment variable, because `ct watch` takes its vault root from it. The guard refuses `DIR` inside the config vault root or the environment vault root. An environment vault root that is relative or does not canonicalize refuses. An empty or unset variable adds no root.
   - **T4-3 — strict label parsing (§5.2, §5.3).** The loader parses `labels.json` with `deny_unknown_fields` on the file object and on each label. New rule 14: every committed JSON file rejects unknown keys at load.
+  - **Scope note.** The fold also corrected the stale `ct watch` error text at `cmds.rs:1898` ("or pass --vault"): the command has no `--vault` flag. Both review rungs flagged it; §6.2 cites this line.
+  - **Decision record (§6.2).** A relative vault path in `config.json` still resolves against the harvest process's working directory. Only the environment root refuses relative values. Rev 7 records this asymmetry; it does not fix it.
 
 ## 1. Problem
 
