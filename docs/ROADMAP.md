@@ -11,9 +11,10 @@
 >
 > v1.1 amendment (2026-12-01): the owner approved the sequence and ruled
 > all eleven open questions in the same sitting (same decision log,
-> entries D1–D13, plus the D7 extension). The open-questions section became the owner-rulings
-> record, the affected gates name their ruling, and the working-memory
-> spec-folder cleanup folded in here (D7). No order change.
+> entries D1–D13, plus the D7 extension). The open-questions section
+> became the owner-rulings record, the affected gates name their
+> ruling, and the working-memory spec-folder cleanup folded in here
+> (D7). No order change.
 >
 > This file is the plan's status carrier (Kurt, 2026-11-05; ratified and
 > recorded in the company vault, session record
@@ -105,9 +106,8 @@ wording flip from PR #394 is keyed to the last cut (D5, amended
 Strict-mode networking path — #393's embedding cut together with #363
 items 1–4 — whether those ship in one pull request or sequentially
 across small ones; the flip is atomic with the final networking cut and
-never before it. #396 is ruled a
-bug:
-the deposit ledger advances on successful synthesis (D11). #327's item 2
+never before it. #396 is ruled a bug: the deposit ledger advances on
+successful synthesis (D11). #327's item 2
 is ruled: block PTY-driven automation of `ct proposals review` — the
 spec must preserve legitimate human sessions over `tmux`, `ssh`, and
 standard terminal emulators, which are PTYs too (D12).
