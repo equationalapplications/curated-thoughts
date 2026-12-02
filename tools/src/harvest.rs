@@ -1248,9 +1248,12 @@ fn create_out_dir(dir: &Path) -> std::io::Result<()> {
 /// Write one pack through a sibling temp file, then hard-link it into place
 /// (fix R14, fix R17): a crash mid-write never leaves a truncated pack
 /// under the final name, and an existing final file is never replaced.
-/// A stale temp from a crashed run is removed first, so the
-/// temp is always created fresh with mode 0600. The caller has already
-/// pre-checked that no final pack exists (spec §4.4).
+/// Only a stale temp under THIS run's own per-pid name is removed first
+/// (possible via pid reuse after a crash), so creation always starts fresh
+/// with mode 0600. A crashed run's temp carries a DIFFERENT pid: it is
+/// never touched here and must be removed by hand (it is a hidden raw-pack
+/// copy). The caller has already pre-checked that no final pack exists
+/// (spec §4.4).
 fn write_pack_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let name = path
@@ -4162,14 +4165,16 @@ mod tests {
 
     // ---- Fix R14: packs are written through a sibling temp file ----
 
-    /// R14: each pack is written to `.<id>.json.partial` (0600) and renamed
-    /// into place, so a crash mid-write never leaves a truncated pack under
-    /// the final name. A stale temp file from a crashed run is replaced and
-    /// gone afterwards. The spec §4.4 refusal of an existing final pack is
-    /// unchanged (`out_existing_pack_writes_nothing`).
+    /// R14: each pack is written to `.<id>.json.<pid>.partial` (0600) and
+    /// hard-linked into place, so a crash mid-write never leaves a truncated
+    /// pack under the final name. A stale temp under THIS run's own temp
+    /// name (possible via pid reuse after a crash) is replaced and gone
+    /// afterwards; a DIFFERENT pid's temp is left untouched (run 7 CR6).
+    /// The spec §4.4 refusal of an existing final pack is unchanged
+    /// (`out_existing_pack_writes_nothing`).
     #[test]
     #[cfg(unix)]
-    fn out_writes_through_temp_and_replaces_stale_temp() {
+    fn out_writes_through_temp_and_replaces_same_pid_temp() {
         use std::os::unix::fs::PermissionsExt;
         let (_d, db, mut conn) = brain();
         seed_rejected(&mut conn, "p_tmp", Some(DESKTOP_REVIEWER));
@@ -4180,9 +4185,12 @@ mod tests {
         let stale = dir.join(temp_name("p_tmp.json"));
         std::fs::write(&stale, "truncated half-pack from a crashed run").unwrap();
         std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let other_pid = dir.join(".p_tmp.json.999999.partial");
+        std::fs::write(&other_pid, "another run's in-flight temp").unwrap();
         let (code, _) = run_mode(&db, Mode::Out(dir.clone()), Filter::default());
         assert_eq!(code, 0);
-        assert!(!stale.exists(), "the temp file must be renamed away");
+        assert!(!stale.exists(), "the same-pid temp must be renamed away");
+        assert!(other_pid.exists(), "another pid's temp must be left untouched");
         let pack_path = dir.join("p_tmp.json");
         let pack: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&pack_path).unwrap()).unwrap();
@@ -4191,11 +4199,14 @@ mod tests {
             std::fs::metadata(&pack_path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        let names: Vec<String> = std::fs::read_dir(&dir)
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
-        assert_eq!(names, ["p_tmp.json"]);
+        names.sort();
+        // The run's own temp is gone; another live run's per-pid temp
+        // legitimately coexists (run 7 CR6: temps are never cross-pid).
+        assert_eq!(names, [".p_tmp.json.999999.partial", "p_tmp.json"]);
     }
 
     // ---- Fix R6: reconcile follows the entity redirect chain ----

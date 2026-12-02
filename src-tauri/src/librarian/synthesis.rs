@@ -8917,7 +8917,7 @@ mod tests {
                     _ => p.to_path_buf(),
                 }
             };
-            if path == gate || resolve(&path) == resolve(&gate) {
+            if resolve(&path) == resolve(&gate) {
                 return Err(format!(
                     "{HARVEST_JOURNAL_ENV} resolves to the gate journal ({JOURNAL_ENV}, {}); \
                      choose a different file, the replay never writes the gate journal",
