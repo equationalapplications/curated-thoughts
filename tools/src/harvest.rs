@@ -3512,18 +3512,22 @@ mod tests {
     // ---- --list / --out output and the orchestrator (§4.4) ----
 
     /// `run` against `db` with no vault configured. Returns the exit code
-    /// and stdout.
+    /// and stdout. `CURATED_VAULT_ROOT` is cleared under the `temp_env`
+    /// lock: `run` reads it on every `--out` (spec §6.2 step 5), so an
+    /// ambient value or a parallel env test must not leak in.
     fn run_mode(db: &Path, mode: Mode, filter: Filter) -> (i32, String) {
         let cfg = TempDir::new().unwrap();
         let opts = HarvestOpts { mode, filter };
         let mut buf = Vec::new();
-        let code = run(
-            &opts,
-            db,
-            &cfg.path().join("config.json"),
-            cfg.path(),
-            &mut buf,
-        )
+        let code = temp_env::with_var("CURATED_VAULT_ROOT", None::<&str>, || {
+            run(
+                &opts,
+                db,
+                &cfg.path().join("config.json"),
+                cfg.path(),
+                &mut buf,
+            )
+        })
         .unwrap();
         (code, String::from_utf8(buf).unwrap())
     }
@@ -4070,7 +4074,10 @@ mod tests {
             filter: Filter::default(),
         };
         let mut buf = Vec::new();
-        assert_eq!(run(&opts, &db, &corrupt, cfg.path(), &mut buf).unwrap(), 1);
+        let code = temp_env::with_var("CURATED_VAULT_ROOT", None::<&str>, || {
+            run(&opts, &db, &corrupt, cfg.path(), &mut buf)
+        });
+        assert_eq!(code.unwrap(), 1);
         assert!(buf.is_empty());
         assert!(!dir.exists(), "nothing written");
         assert_eq!(std::fs::read(&db).unwrap(), bytes_before);
@@ -4079,7 +4086,10 @@ mod tests {
         let absent = cfg.path().join("absent.json");
         assert_eq!(guard_vault_root(&absent), Ok(None));
         let mut buf = Vec::new();
-        assert_eq!(run(&opts, &db, &absent, cfg.path(), &mut buf).unwrap(), 0);
+        let code = temp_env::with_var("CURATED_VAULT_ROOT", None::<&str>, || {
+            run(&opts, &db, &absent, cfg.path(), &mut buf)
+        });
+        assert_eq!(code.unwrap(), 0);
         assert!(dir.join("p_cfg.json").exists());
     }
 
@@ -4146,6 +4156,17 @@ mod tests {
             }
         });
         assert!(!dir.exists() && !in_cfg.exists(), "nothing written");
+        // The multi-root assembly names the containing root, whichever it is.
+        let roots: [&Path; 2] = [&cfg_vault, &env_vault];
+        for (target, vault) in [(&dir, &env_vault), (&in_cfg, &cfg_vault)] {
+            let r = check_out_dir_roots(target, cfg.path(), &roots).unwrap_err();
+            assert_eq!(r.rule, GuardRule::InsideVault, "{}", target.display());
+            assert_eq!(&r.ancestor, vault);
+            let msg = r.to_string();
+            assert!(msg.contains("outside-vault"), "{msg}");
+            assert!(msg.contains(&vault.display().to_string()), "{msg}");
+        }
+        assert!(check_out_dir_roots(&root.join("packs"), cfg.path(), &roots).is_ok());
 
         // An env root that does not canonicalize fails closed.
         let missing = root.join("no-such-vault").display().to_string();

@@ -10076,7 +10076,10 @@ mod tests {
                 write_harvested(root.path(), "hv_001", HV_DOC, &labels, |_| {});
                 let msg = harvested_load_panic(root.path())
                     .unwrap_or_else(|| panic!("unknown key {key:?} must be refused"));
-                for needle in ["hv_001", "labels.json", key] {
+                // Pin serde's phrasing: a bare `key` needle would also match
+                // `key_phrases` in serde's expected-field list.
+                let unknown = format!("unknown field `{key}`");
+                for needle in ["hv_001", "labels.json", unknown.as_str()] {
                     assert!(msg.contains(needle), "{msg:?} must name {needle:?}");
                 }
             }
