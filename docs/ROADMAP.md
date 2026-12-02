@@ -41,7 +41,10 @@
   heading — `Done — merged YYYY-MM-DD, PR #N, spec <link>` — written only
   in a pull request that works on the step: the completing PR's cleanup
   commit, or an absorbing PR's cleanup commit for its part.
-  Dates are Eastern. A step that ships as several pull requests lists
+  Dates are Eastern. The date is the merge day; a cleanup commit written
+  before the merge records the day it expects, and a line whose date
+  turned out wrong is corrected in the next pull request that works on
+  this file. A step that ships as several pull requests lists
   several; when one pull request absorbs part of a step, its cleanup
   commit may carry a dated per-issue line under that step. Never a
   status-only pull request.
