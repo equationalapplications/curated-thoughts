@@ -75,11 +75,11 @@
 
 **Interfaces:** Consumes: Task 3's `activate_scheme_on_open`. Produces: `migrate_and_activate_brain_db` — runs the `migrate_brain_db` body; when `migrate_open_db` returns `Ok`, calls the helper on the same read-write connection. Implementer MAY pass the already-loaded profile to `activate_scheme_on_open_with` instead of reloading config (identical behavior; spec §2 H2 allows both).
 
-- [ ] **Step 1: Write the failing test I8** (create `src-tauri/tests/scheme_open_activation.rs`): on a flip-eligible brain, `migrate_and_activate_brain_db` flips it; on a twin, plain `migrate_brain_db` does not.
-- [ ] **Step 2: Run** `cargo test --manifest-path src-tauri/Cargo.toml --test scheme_open_activation 2>&1 | tee .hermes/plan1/i8.log` — FAIL (function not defined).
-- [ ] **Step 3: Implement** — new fn mirroring the `migrate_brain_db` body + helper call on the `Ok` path; switch `migrate_brain_for_mcp` and `wisdom_ctx` to it. `wisdom_ctx` mirrors the sidecar open sequence (`ct.rs:620-622`) — both must run the same steps.
-- [ ] **Step 4: Run** `cargo test --manifest-path src-tauri/Cargo.toml --test scheme_open_activation 2>&1 | tee .hermes/plan1/i8-green.log` — I8 PASS (RED in Step 2, GREEN here); then `cargo check --manifest-path src-tauri/Cargo.toml 2>&1 | tee .hermes/plan1/h2-check.log` and the `--lib` suite — PASS; then `cargo check --manifest-path tools/Cargo.toml 2>&1 | tee .hermes/plan1/h2-tools-check.log` — PASS (`ct.rs` changed in this task).
-- [ ] **Step 5: Commit** `git add src-tauri/src/db/connection.rs src-tauri/src/mcp_server.rs tools/src/bin/ct.rs src-tauri/tests/scheme_open_activation.rs && git status --short && git commit -m "fix(scheme): H2 — sidecar startup and wisdom_ctx activate on open (issue #414)"`.
+- [x] **Step 1: Write the failing test I8** (create `src-tauri/tests/scheme_open_activation.rs`): on a flip-eligible brain, `migrate_and_activate_brain_db` flips it; on a twin, plain `migrate_brain_db` does not.
+- [x] **Step 2: Run** `cargo test --manifest-path src-tauri/Cargo.toml --test scheme_open_activation 2>&1 | tee .hermes/plan1/i8.log` — FAIL (function not defined).
+- [x] **Step 3: Implement** — new fn mirroring the `migrate_brain_db` body + helper call on the `Ok` path; switch `migrate_brain_for_mcp` and `wisdom_ctx` to it. `wisdom_ctx` mirrors the sidecar open sequence (`ct.rs:620-622`) — both must run the same steps.
+- [x] **Step 4: Run** `cargo test --manifest-path src-tauri/Cargo.toml --test scheme_open_activation 2>&1 | tee .hermes/plan1/i8-green.log` — I8 PASS (RED in Step 2, GREEN here); then `cargo check --manifest-path src-tauri/Cargo.toml 2>&1 | tee .hermes/plan1/h2-check.log` and the `--lib` suite — PASS; then `cargo check --manifest-path tools/Cargo.toml 2>&1 | tee .hermes/plan1/h2-tools-check.log` — PASS (`ct.rs` changed in this task).
+- [x] **Step 5: Commit** `git add src-tauri/src/db/connection.rs src-tauri/src/mcp_server.rs tools/src/bin/ct.rs src-tauri/tests/scheme_open_activation.rs && git status --short && git commit -m "fix(scheme): H2 — sidecar startup and wisdom_ctx activate on open (issue #414)"`.
 
 ### Task 5: H3 — `ct watch` startup (spec §2 H3)
 
