@@ -48,8 +48,11 @@
   - **Classification precedence (§4.3).** It mirrors the commit, verified in the tree: the duplicate check runs before the anchor check (`commit.rs:1653-1676` returns `Duplicate` before `:1693-1697` returns `SkippedUnanchored`). T4-1 proposed anchor-first; that premise did not hold, so the precedence is unchanged.
   - **Reconciliation (§4.3).** It pairs events on every id of the stored `entity_id`'s `entity_redirects` chain, because the commit writes the event under the redirect survivor.
   - **OPEN OWNER QUESTIONS (merge ask; not implemented):**
-    - **T4-2:** a vault root configured only through the `CURATED_VAULT_ROOT` environment variable is invisible to guard step 5, which reads `config.json` only.
-    - **T4-3:** should `deny_unknown_fields` extend to the label structs (`labels.json`)? The run-2 ruling kept it on `HARVESTED.json` only; the banned-key lint now covers the privacy keys.
+    - **T4-2:** a vault root configured only through the `CURATED_VAULT_ROOT` environment variable is invisible to guard step 5, which reads `config.json` only. Resolved in Rev 7.
+    - **T4-3:** should `deny_unknown_fields` extend to the label structs (`labels.json`)? The run-2 ruling kept it on `HARVESTED.json` only; the banned-key lint now covers the privacy keys. Resolved in Rev 7.
+- **Rev 7 (2026-12-02, owner ruling on T4-2 and T4-3, Discord msg 1577453749121712200, issue #420).** The status stays Implemented. The owner ruled both open questions as fixes:
+  - **T4-2 — guard step 5 (§6.2).** Step 5 also reads the `CURATED_VAULT_ROOT` environment variable, because `ct watch` takes its vault root from it. The guard refuses `DIR` inside the config vault root or the environment vault root. An environment vault root that does not canonicalize refuses. An empty or unset variable adds no root.
+  - **T4-3 — strict label parsing (§5.2, §5.3).** The loader parses `labels.json` with `deny_unknown_fields` on the file object and on each label. New rule 14: every committed JSON file rejects unknown keys at load.
 
 ## 1. Problem
 
@@ -132,7 +135,7 @@ Every leave-out fixture is one or two sentences and cites its record in-text (`d
 | Directive | Resolution |
 |---|---|
 | 1. Wrong benchmark target | §3: option (a). Harvested fixtures join a new leave-out realism corpus. No retrieval fixture is built. Only reviewer decisions become labels (§1.2, §4.3). |
-| 2. Git privacy boundary | §6: the `--out` path guard, no-commit rule, scrub-before-promotion rule, `HARVESTED.json` key allow-list. |
+| 2. Git privacy boundary | §6: the `--out` path guard, no-commit rule, scrub-before-promotion rule, strict key parsing of `HARVESTED.json` and `labels.json`. |
 | 3. 1:N sources | §4.3: `sources: Vec<HarvestedSource>`; §5.2: `doc_hashes: Vec<String>`. |
 | 4. Read-only open, CLI ergonomics | §4.1, §4.2: `open_ro` (`SQLITE_OPEN_READ_ONLY`), no migration; `--list` `conflicts_with` `--out`; `--id`, `--since`. |
 | 5. Drop `-- --harvested` | Resolved; owner confirmed the in-crate form (§12, OQ-2). §8.3: only standard libtest flags. §8.4 explains why the form is `--lib` with a filter, not `--test`. |
@@ -377,7 +380,7 @@ src-tauri/tests/fixtures/leave_out_harvested/
 
 ### 5.2 Files
 
-`labels.json`:
+`labels.json`. The loader parses the file object and each label with `#[serde(deny_unknown_fields)]`, so any other key fails the load (Rev 7):
 
 ```json
 {
@@ -425,6 +428,7 @@ The loader enforces each rule. A violation fails loud and names the fixture and 
 11. Only `hv_*` directories and `README.md` sit in the corpus directory.
 12. No key phrase is empty or whitespace-only after normalization.
 13. Label ids are unique within a fixture.
+14. Each committed JSON file parses strictly: `labels.json` and `HARVESTED.json` must reject unknown keys at load. The failure names the fixture, the file and the key (Rev 7). We rejected the banned-key lint (rule 8) as the only check. It names known keys only, so a typo or a new unredacted key would load clean.
 
 ### 5.4 Authoring path
 
@@ -484,7 +488,11 @@ The guard runs before the database opens:
 2. Refuse `DIR` when its not-yet-existing tail contains a `..` component.
 3. Find the nearest existing ancestor of `DIR`. Canonicalize it, which resolves symlinks. If it does not canonicalize (it vanished, or a symlink loops), refuse.
 4. Walk from that ancestor to the filesystem root. Refuse when any directory on the walk holds an entry named `.git`. The entry may be a directory or a file; a worktree uses a file.
-5. Read the configured vault path (`VaultConfig::get_vault_path`, `src-tauri/src/vault/config.rs:78`). Refuse when `DIR` is inside the canonical vault root. A pack inside the vault would be ingested as a new document. When no vault path is configured (no config file, or none set in it), this step has nothing to refuse, and steps 1-4 still run. When the config cannot be read (any read error other than a missing file), the guard refuses: it cannot verify that `DIR` is outside the vault. When the configured vault root does not canonicalize, the guard refuses too (Rev 6).
+5. Collect the vault roots from two sources (Rev 7):
+   - The configured vault path (`VaultConfig::get_vault_path`, `src-tauri/src/vault/config.rs:78`).
+   - The `CURATED_VAULT_ROOT` environment variable. `ct watch` takes its vault root from this variable (`tools/src/cmds.rs:1896`).
+
+   Refuse with rule `outside-vault` when `DIR` is inside the canonical form of either root. `ct watch` would ingest a pack inside a watched vault as a new document. When both sources give a root, the guard checks both. When no vault path is configured (no config file, or none set in it), the config adds no root. An empty or unset `CURATED_VAULT_ROOT` adds no root. When neither source gives a root, this step has nothing to refuse, and steps 1-4 still run. When the config read fails with any error other than a missing file, the guard refuses. The guard then cannot verify that `DIR` is outside the vault. When either root does not canonicalize, the guard refuses with rule `canonical-ancestor` (Rev 6, Rev 7). We rejected a config-only check (Rev 6 behavior). A headless setup that sets only `CURATED_VAULT_ROOT` would get no refusal.
 
 The refusal message names the rule and the offending ancestor. The guard applies to every git working tree, not only this repository. The vault is a git repository too.
 
@@ -555,7 +563,7 @@ Each test seeds a scratch database through `migrate_brain_db` on a temp file. No
 6. `--id` with an unknown id exits 2. `--id` with an `approved` proposal exits 1.
 7. `--since` keeps proposals resolved at or after 00:00 UTC of the date and drops earlier ones.
 8. Clap refuses `--list --out`, neither flag, and `--id` with `--since`.
-9. The path guard refuses: a `.git` directory ancestor, a `.git` file ancestor, a symlink into such a tree, a path inside the vault root, and a `..` tail. It accepts a plain temp directory.
+9. The path guard refuses: a `.git` directory ancestor, a `.git` file ancestor, a symlink into such a tree, a path inside the vault root, and a `..` tail. It accepts a plain temp directory. With `CURATED_VAULT_ROOT` set, it refuses a path inside that root, with or without a config vault. It refuses an environment vault root that does not canonicalize (Rev 7).
 10. Read-only proof: the database file bytes and `PRAGMA user_version` are identical before and after `--list` and `--out`. The harvest connection reports `PRAGMA busy_timeout` = 5000.
 11. Schema gate: a database without `curated_proposals.reviewed_by` exits 1 and names the column. A database without `curated_proposal_deleted_sources` exits 1 and names the table. Both checks use `sqlite_master` and `pragma_table_info`. A `user_version` stamp that disagrees with the objects does not change the outcome. The file bytes stay identical in each case.
 12. An existing pack file exits 1 and writes no pack.
@@ -581,7 +589,7 @@ Tests #28-#32 continue the §8.1 list. They are numbered after §8.2 so that ear
 
 21. **Live brain untouched (r2-M1, r3-MINOR-4).** The test points `CURATED_BRAIN_DIR` at a sentinel directory holding a sentinel `config.json` and `brain.db`. It must set that variable with `temp_env::with_vars`, the same mechanism `with_scratch_brain` uses (`synthesis.rs:6238-6243`). `temp_env` serializes every such override under one lock, so the test cannot race other env-mutating tests in a parallel libtest run. Inside the run, the test asserts that `resolve_brain_paths()` returns a path that differs from the sentinel and lies in the scratch directory. It runs the replay core with the stub completer on one temp fixture. The sentinel files stay byte-identical. `CT_ALLOW_LIVE_BRAIN` stays unset.
 22. `leave_out_harvested_fixtures_are_well_formed` loads the committed corpus and enforces §5.3. It passes with zero fixtures.
-23. Loader rejection tests on temp corpora: a sha256 mismatch, an unknown `HARVESTED.json` key (`doc_path`), a `source` other than `"harvested"` (for example `harvested:prop_1`), `redacted: false`, a phrase not in the body, cross-class phrase containment, and zero leave-out labels.
+23. Loader rejection tests on temp corpora: a sha256 mismatch, an unknown `HARVESTED.json` key (`doc_path`), an unknown `labels.json` key at the top level or inside a label (Rev 7), a `source` other than `"harvested"` (for example `harvested:prop_1`), `redacted: false`, a phrase not in the body, cross-class phrase containment, and zero leave-out labels.
 24. The lint rejects an absolute home path (`/home/`, `/Users/`, `C:\Users\`) and an email address in `doc.md` or `labels.json`.
 25. The replay core with the deterministic stub completer scores each label correctly. The test proves that the gate journal path stays untouched.
 26. `leave_out_harvested_live_replay` skips without `CT_LIVE_LLM`.
