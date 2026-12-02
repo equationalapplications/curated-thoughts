@@ -6230,11 +6230,6 @@ mod tests {
         fn with_scratch_brain<T>(f: impl FnOnce() -> T) -> T {
             let brain = tempfile::TempDir::new().unwrap();
             let brain_str = brain.path().to_string_lossy().into_owned();
-            // Controller delta (micro-fold 5 review): route through
-            // write_scratch_config so CT_GATE_GENERATION_JSON (the
-            // controller-injected gate profile) is merged into the scratch
-            // config. The helper is what the live path must actually use.
-            write_scratch_config(brain.path());
             temp_env::with_vars(
                 [
                     ("CURATED_BRAIN_DIR", Some(brain_str.as_str())),
@@ -6242,6 +6237,24 @@ mod tests {
                     ("CURATED_BRAIN_DB", None::<&str>),
                 ],
                 || {
+                    // Controller delta (micro-fold 5 review): route through
+                    // write_scratch_config so CT_GATE_GENERATION_JSON (the
+                    // controller-injected gate profile) is merged into the
+                    // scratch config. The helper is what the live path must
+                    // actually use.
+                    //
+                    // Issue #425: the call must run INSIDE the lock —
+                    // write_scratch_config READS CT_GATE_GENERATION_JSON, and
+                    // reading it before `temp_env::with_vars` acquired the
+                    // lock raced a parallel test that sets that same variable
+                    // to invalid JSON under the lock (observed once as a
+                    // flaky parallel-libtest failure, PR #418 run 7; now
+                    // deterministically reproduced by
+                    // `scratch_brain_env_read_is_lock_scoped`). The value is
+                    // process-global, so leaving it unset in the `with_vars`
+                    // list preserves controller injection: an unlisted var
+                    // passes through to the closure unchanged.
+                    write_scratch_config(brain.path());
                     // Routing proof: inside `f`, resolution must land on the
                     // scratch config — never the live one.
                     let paths = crate::retrieval::resolve_brain_paths();
@@ -6338,6 +6351,46 @@ mod tests {
                     write_scratch_config(brain.path());
                 },
             );
+        }
+
+        /// #425 regression stress: the scratch-brain harness must read
+        /// `CT_GATE_GENERATION_JSON` UNDER the `temp_env` lock. Pre-fix,
+        /// `with_scratch_brain` called `write_scratch_config` before taking
+        /// the lock, so a parallel test holding invalid JSON under the lock
+        /// (`invalid_env_json_panics_naming_env_var`) could poison the
+        /// outside-lock read — observed once as a flaky
+        /// `factadd_item_type_scores_through_the_real_write_path` failure
+        /// under parallel libtest (issue #425, PR #418 run 7 battery).
+        /// Post-fix the read is lock-scoped: a concurrent setter can never
+        /// be observed, so this test passes deterministically. The writer's
+        /// 200µs hold widens the pre-fix window only; post-fix the hold is
+        /// irrelevant because the reader blocks on the lock first.
+        #[test]
+        fn scratch_brain_env_read_is_lock_scoped() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::Arc;
+            use std::time::Duration;
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_writer = Arc::clone(&stop);
+            let writer = std::thread::spawn(move || {
+                while !stop_writer.load(Ordering::Relaxed) {
+                    temp_env::with_vars(
+                        [("CT_GATE_GENERATION_JSON", Some("{not json"))],
+                        || {
+                            // Hold the poisoned value under the lock briefly
+                            // so an outside-lock read collides with it.
+                            std::thread::sleep(Duration::from_micros(200));
+                        },
+                    );
+                }
+            });
+            for _ in 0..200 {
+                // Pre-fix: panics "CT_GATE_GENERATION_JSON is not valid JSON"
+                // whenever the read collides with the writer's lock hold.
+                with_scratch_brain(|| {});
+            }
+            stop.store(true, Ordering::Relaxed);
+            writer.join().unwrap();
         }
 
         #[derive(serde::Deserialize)]
