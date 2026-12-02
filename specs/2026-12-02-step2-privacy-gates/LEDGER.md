@@ -14,7 +14,9 @@
 | Plan rev 4 (r3 findings folded: runtime-generic seam, env isolation) | done | (this commit) | Dispositions: `plan-review-r3-dispositions.md` |
 | Opus delta round 4 | done | — | REQUEST CHANGES ($0.61): BLOCKER real-keyring-token deletion + test-mechanics majors |
 | Plan rev 5 (r4 findings folded: injected token store, sync-guarded test, local states, pub result) | done | (this commit) | Dispositions: `plan-review-r4-dispositions.md` |
-| Opus delta round 5 (FINAL — cap extended 3→5, $8 ceiling unchanged) | pending | — | cap $1.50; if not APPROVE, handoff carries exact open state |
+| Opus delta round 5 (FINAL) | done | — | REQUEST CHANGES ($0.53): 3 mechanical (bridge-state visibility, token-store threading ×2 uses, mode assert type) |
+| Plan rev 6 (r5 findings folded — all 5 rounds' findings closed) | done | (this commit) | Dispositions: `plan-review-r5-dispositions.md`. Cycle: 5 rounds, $3.28/$8 |
+| Confirmation delta round 6 (NEXT SESSION, gate before impl) | pending | — | cap $1.50; APPROVE → dispatch T1→T5 |
 | T1 #397 readiness refactor | pending | — | |
 | T2 #363 build gate | pending | — | plan Task 2 |
 | T3 #363 set_privacy_mode transitions | pending | — | plan Task 3 |

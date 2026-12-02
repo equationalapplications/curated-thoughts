@@ -462,16 +462,26 @@ pub async fn set_privacy_mode_inner<R: tauri::Runtime>(
 // apply_privacy_transition call, bridge stop/start, the
 // provider-ready-on-Rebuilt emit, and the privacy-mode-changed emit.
 // The bridge-start helper (start_cloud_bridge_if_configured_unlocked)
-// gets the SAME token_store threaded through (mechanical signature
-// change, single caller chain) so an injected fake isolates the whole
-// path. The #[tauri::command] set_privacy_mode is a THIN wrapper:
+// gets the SAME token_store threaded through — CAREFUL (r5 finding 2):
+// the helper has THREE callers (lib.rs:512 start_cloud_bridge_if_
+// configured, :5380 set_privacy_mode, :5562 the other command — the
+// latter two pass &KeyringPairingTokenStore), and the keyring is used
+// TWICE inside it (resolve_privacy_state(.., &KeyringPairingTokenStore)
+// at :471 AND KeyringPairingTokenStore.get() at :489). BOTH uses take
+// the injected store; if only :471 is swapped, the seam test's Connected
+// leg still reads the real keyring at :489 and could spawn a live
+// bridge. The #[tauri::command] set_privacy_mode is a THIN wrapper:
 // resolve brain dir via get_brain_dir_inner(), pass
 // &KeyringPairingTokenStore, fetch managed states, delegate.
 
-// lib.rs — visibility (review r4 finding 4): SetPrivacyModeResult and
-// PrivacyStatePayload become `pub` with `pub` fields (they are returned
-// from a pub fn already; private fields would be unreadable by the
-// external test crate).
+// lib.rs — visibility (r4 finding 4 + r5 finding 1): SetPrivacyModeResult
+// and PrivacyStatePayload become `pub` with `pub` fields, AND the two
+// bridge states become nameable/constructible by the external test crate:
+//   pub struct CloudBridgeState(pub std::sync::Mutex<Option<cloud_bridge::CloudBridgeHandle>>);
+//   pub struct CloudBridgeLifecycle(pub tokio::sync::Mutex<()>);
+// (currently private with private tuple fields, lib.rs:331-332 — the test
+// would hit E0603/E0451 otherwise, and pub fn set_privacy_mode_inner
+// would carry private types in its signature = private_interfaces lint).
 
 // inference/mod.rs — unchanged from rev 2:
 pub enum RebuiltProvider { EvictedToUnconfigured, Rebuilt, RebuildFailed, Untouched }
@@ -633,14 +643,14 @@ fn set_privacy_mode_seam_transitions_state_and_pins_events() {
         api_key: Some("sk-test".into()),
         model_name: "gpt-test".into(),
     }));
-    // Bridge/lifecycle states built as LOCALS (r4 finding 3:
-    // make_test_app manages only DbState/VaultConfigState/
-    // EmbedProfileState/PipelineHolder — app.state::<InferenceState>()
-    // et al. would PANIC). The inner fn takes plain references, so the
-    // app is needed only for its handle (emit + listen_any). Construct
-    // the two bridge locals per their definitions in lib.rs.
-    let bridge_state = /* CloudBridgeState::default-equivalent per lib.rs */;
-    let lifecycle = /* CloudBridgeLifecycle per lib.rs */;
+    // Bridge/lifecycle states built as LOCALS (r4 finding 3 + r5 finding
+    // 1: make_test_app manages only DbState/VaultConfigState/
+    // EmbedProfileState/PipelineHolder, and the two bridge structs are
+    // only constructible after the visibility widening above). The inner
+    // fn takes plain references, so the app is needed only for its
+    // handle (emit + listen_any).
+    let bridge_state = CloudBridgeState(std::sync::Mutex::new(None));
+    let lifecycle = CloudBridgeLifecycle(tokio::sync::Mutex::new(()));
 
     // r4 BLOCKER: the keyring pairing store is GLOBAL, not brain-scoped —
     // a tmp brain does NOT isolate it, and a Strict transition calls
@@ -668,8 +678,11 @@ fn set_privacy_mode_seam_transitions_state_and_pins_events() {
                 &inference, &bridge_state, &lifecycle,
                 &tokens, app.handle(),
             ).await.expect("strict set");
-            assert!(res.state.chosen);           // NOT the double negative
-            // (stronger: assert res.state.mode == Strict)
+            assert!(res.state.chosen);
+            // mode is &'static str on PrivacyStatePayload (lib.rs:5309) —
+            // r5 finding 3: confirm the exact string privacy_state_payload
+            // produces for Strict, then:
+            assert_eq!(res.state.mode, "strict");
             assert!(matches!(*inference.0.lock().unwrap(),
                              GenerationProvider::Unconfigured));
             assert_eq!(ready_count.load(Relaxed), 0, "eviction emits NOTHING");
