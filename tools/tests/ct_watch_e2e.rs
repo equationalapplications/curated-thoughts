@@ -170,7 +170,9 @@ fn ct_watch_e2e_emits_event_and_flips_db_row_to_pending() {
 }
 
 /// #414 H3 call-site test: `ct watch` startup on a flip-eligible brain
-/// (empty wisdom table, calibrated stub) activates `instr1` at the open.
+/// (empty wisdom table, constant8 stub — flip-eligible because the stub
+/// profile's floor `stub:constant8:instr1` is calibrated, `wisdom_match.rs:94`)
+/// activates `instr1` at the open.
 /// The fixture is created through the NON-activating opener so the brain is
 /// provably not `instr1` until the watcher starts.
 #[test]
