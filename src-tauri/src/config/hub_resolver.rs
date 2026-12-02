@@ -101,13 +101,6 @@ pub fn parse_areas_file(text: &str) -> Result<AreasFile> {
             bail!("area name must not be empty (quoted-empty key in areas file)");
         }
         let pats = v.as_sequence().context("area patterns must be a list")?;
-        // T5 review m1 fold: an EMPTY pattern list parses but can never
-        // match anything — refuse here so BOTH input forms refuse (the
-        // inline `--area` render refuses earlier with CLI wording; this is
-        // the engine backstop for `--stdin` bytes).
-        if pats.is_empty() {
-            bail!("area `{name}` has no patterns — every area needs at least one pattern");
-        }
         let mut ps = Vec::new();
         for p in pats {
             let pat = p
@@ -646,15 +639,20 @@ mod checkout_root_tests {
         assert_eq!(root, PathBuf::from("repo/.ct"));
     }
 
-    /// T5 review m1 fold: an EMPTY pattern list is a parse error — both
-    /// input forms (inline render + `--stdin` bytes) refuse an area that
-    /// can never match anything.
+    /// T4 cycle-1 fold M1 regression pin: the SHARED parser (and so the
+    /// runtime `load_areas_file` path) ACCEPTS a pre-existing file with an
+    /// empty pattern list — the area simply never matches (spec §3 "No new
+    /// validation vocabulary"; empty-list refusal is AUTHORING-only, in
+    /// `areas_set`).
     #[test]
-    fn parse_areas_file_refuses_empty_pattern_list() {
-        let err = parse_areas_file("areas:\n  docs: []\n").expect_err("empty list must refuse");
-        assert!(
-            err.to_string().contains("has no patterns"),
-            "err={err}"
-        );
+    fn parse_and_load_accept_empty_pattern_list() {
+        let parsed = parse_areas_file("areas:\n  docs: []\n").expect("empty list must parse");
+        assert_eq!(parsed.areas, vec![("docs".to_string(), Vec::<String>::new())]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".ct-areas.yaml");
+        std::fs::write(&path, "areas:\n  docs: []\n  src:\n    - \"src/**\"\n").unwrap();
+        let loaded = load_areas_file(&path).expect("load must accept an empty pattern list");
+        assert_eq!(loaded.areas.len(), 2);
     }
 }

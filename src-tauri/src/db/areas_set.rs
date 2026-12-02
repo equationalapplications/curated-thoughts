@@ -294,6 +294,15 @@ pub fn areas_set(
         anyhow!("set refused: candidate areas file is invalid: {e}")
     })?;
     refuse_case_only_duplicates(&file.areas)?;
+    // T4 cycle-1 fold M1: an area with an EMPTY pattern list can never match
+    // anything — refuse it at AUTHORING time only. The shared parser stays
+    // permissive (runtime loads of existing files must not change).
+    if let Some((name, _)) = file.areas.iter().find(|(_, pats)| pats.is_empty()) {
+        bail!(
+            "set refused: area `{name}` has an empty pattern list — remove the area or \
+             give it at least one pattern"
+        );
+    }
 
     // §4.3 step-2 tail: overlap warnings — overlap is LEGAL, one warning
     // line per detection, WALK-based over the target's checkout (CR#8).
@@ -730,6 +739,29 @@ mod tests {
             dry_run(&conn, dir.path(), &cfg, "ent-hub", candidate).unwrap_err()
         );
         assert!(err.contains("set refused") && err.contains("invalid glob"), "{err}");
+    }
+
+    /// T4 cycle-1 fold M1: the AUTHORING path refuses an area with an empty
+    /// pattern list (it could never match anything). The refusal lives here,
+    /// NOT in the shared parser — runtime loads of pre-existing files with
+    /// `docs: []` must keep working (spec: no new validation vocabulary).
+    #[test]
+    fn empty_pattern_list_refuses() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_with_hub(dir.path(), VALID_YAML);
+        seed_entity(&conn, "ent-hub");
+        let candidate = "areas:\n  src:\n    - \"src/**\"\n  docs: []\n";
+        let err = format!(
+            "{}",
+            dry_run(&conn, dir.path(), &cfg, "ent-hub", candidate).unwrap_err()
+        );
+        assert!(
+            err.contains("set refused")
+                && err.contains("`docs`")
+                && err.contains("empty pattern list"),
+            "{err}"
+        );
     }
 
     /// Test 5: unknown hub refuses, ALL configured keys listed.

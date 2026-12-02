@@ -548,6 +548,20 @@ mod tests {
 
     const YAML_SRC_ONLY: &str = "areas:\n  src:\n    - \"src/**\"\n";
 
+    /// T4 cycle-1 fold M1: an area with an EMPTY pattern list (legal at
+    /// runtime — only `areas set` refuses it) matches nothing: its files
+    /// surface as uncovered and it contributes no dead-pattern entries.
+    #[test]
+    fn empty_pattern_area_matches_nothing_files_uncovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = "areas:\n  src:\n    - \"src/**\"\n  docs: []\n";
+        let path = fixture(dir.path(), yaml, &["src/a.rs", "docs/readme.md"], None);
+        let f = areas_check_walk(&path).unwrap();
+        assert_eq!(f.uncovered_files, vec!["docs/readme.md".to_string()]);
+        assert!(f.dead_patterns.is_empty());
+        assert!(!f.truncated);
+    }
+
     /// Test 1: an uncovered file is reported with its RELATIVE path.
     #[test]
     fn uncovered_file_reported_with_relative_path() {
