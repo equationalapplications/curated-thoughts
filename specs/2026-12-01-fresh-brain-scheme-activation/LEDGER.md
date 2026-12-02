@@ -14,4 +14,4 @@ One checkbox per plan task. Evidence link per tick. "What's in flight": Tasks 1�
 
 ## Working notes
 
-- Plan authored 2026-12-01 by Tessera (thread 1576792477128589464) from spec r6 (Reviewed). Next: Tier-3 Opus plan review cycle to convergence (Kurt 2026-11-19 directive), then owner plan approval (phase boundary), then implementation.
+- Plan authored 2026-12-01 by Tessera (thread 1576792477128589464) from spec r6 (Reviewed). Plan review ladder CLOSED 2026-12-01: Opus r1 REQUEST CHANGES ($0.71) → r2 delta REQUEST CHANGES ($0.53, 9/10 folds CONFIRMED) → r3 delta APPROVE WITH NITS ($0.39, all folds CONFIRMED, no regressions); final nit folded controller-side → plan r4 Reviewed. Ladder spend $1.63, every rung under its $4 cap. NEXT: owner plan approval (phase boundary), then implementation via subagents.
