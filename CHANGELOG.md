@@ -1,3 +1,14 @@
+## [3.26.1](https://github.com/equationalapplications/curated-thoughts/compare/v3.26.0...v3.26.1) (2026-12-02)
+
+### Bug Fixes
+
+* **harvest:** env vault-root refusals name CURATED_VAULT_ROOT; doc sync ([6cb4bf0](https://github.com/equationalapplications/curated-thoughts/commit/6cb4bf03ead52bce012ead4533600f3d30b1834e)), closes [#420](https://github.com/equationalapplications/curated-thoughts/issues/420)
+* **harvest:** guard step 5 also refuses --out inside CURATED_VAULT_ROOT ([56f937d](https://github.com/equationalapplications/curated-thoughts/commit/56f937df0ac1679ba8960c843f9a3247403ad73f)), closes [#420](https://github.com/equationalapplications/curated-thoughts/issues/420)
+* **harvest:** refuse relative env vault roots; correct stale watch error string ([02738e8](https://github.com/equationalapplications/curated-thoughts/commit/02738e8ba0bed75d9338b237dcc9137a44b3811e)), closes [#420](https://github.com/equationalapplications/curated-thoughts/issues/420) [#9](https://github.com/equationalapplications/curated-thoughts/issues/9)
+* **harvest:** T4 Fable cycle-1 fold — all six minors from the Tier-4 full pass ([c0934f5](https://github.com/equationalapplications/curated-thoughts/commit/c0934f5198197f0ce5c56b125ddbccb93a93884a)), closes [#414](https://github.com/equationalapplications/curated-thoughts/issues/414)
+* **synthesis:** read CT_GATE_GENERATION_JSON under the temp_env lock ([#425](https://github.com/equationalapplications/curated-thoughts/issues/425)) ([28bc82c](https://github.com/equationalapplications/curated-thoughts/commit/28bc82ca1c6686ac1118b034ce4ad07387e9dc7a)), closes [#418](https://github.com/equationalapplications/curated-thoughts/issues/418)
+* **synthesis:** reject unknown keys in harvested labels.json ([9405c24](https://github.com/equationalapplications/curated-thoughts/commit/9405c24eeb609fcd5c6c69d1a12358d7cb996fa8)), closes [#420](https://github.com/equationalapplications/curated-thoughts/issues/420)
+
 ## [3.26.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.25.0...v3.26.0) (2026-12-02)
 
 ### Features
