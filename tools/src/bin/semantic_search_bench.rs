@@ -184,7 +184,7 @@ fn build(args: &Args) -> anyhow::Result<()> {
     if let Some(parent) = args.db_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let db = AppDb::open_with_config(&args.db_path, &paths.config_path)
+    let db = AppDb::open_with_config_without_activation(&args.db_path, &paths.config_path)
         .map_err(|e| anyhow::anyhow!("open db at {}: {e}", args.db_path.display()))?;
     let conn = &db.0;
 
@@ -350,7 +350,7 @@ fn percentile(sorted: &[f64], pct: f64) -> f64 {
 
 fn measure(args: &Args) -> anyhow::Result<()> {
     let paths = resolve_brain_paths();
-    let db = AppDb::open_with_config(&args.db_path, &paths.config_path)
+    let db = AppDb::open_with_config_without_activation(&args.db_path, &paths.config_path)
         .map_err(|e| anyhow::anyhow!("open db at {}: {e}", args.db_path.display()))?;
     let conn = &db.0;
 

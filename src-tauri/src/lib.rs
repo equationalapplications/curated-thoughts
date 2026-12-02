@@ -972,7 +972,7 @@ fn release_global_db_lock(db_state: &DbState) -> Result<PathBuf, String> {
     // config path so open_with_config reads a (likely absent) config.json
     // and falls through to a vault_root = None migration, which is safe
     // for an empty stub DB.
-    let stub = AppDb::open_with_config(&stub_path, VaultConfig::default_config_path())
+    let stub = AppDb::open_with_config_without_activation(&stub_path, VaultConfig::default_config_path())
         .map_err(|e| e.to_string())?;
     let mut guard = db_state.0.lock().unwrap();
     let prev = std::mem::replace(&mut *guard, stub);
@@ -7643,5 +7643,80 @@ mod cloud_bridge_ctx_tests {
             !legacy_msg.contains("not available to cloud-bridge sessions"),
             "capability gate must be scoped to curated_* tools, got: {legacy_msg}"
         );
+    }
+}
+
+/// #414 I10 — the stub swap and the bench/maintenance bins are not brains:
+/// they must open through `open_with_config_without_activation`.
+#[cfg(test)]
+mod i10_stub_swap_tests {
+    use crate::db::AppDb;
+    use crate::embed_scheme::{read_scheme, Scheme};
+    use crate::embedder::{EmbedProfile, ExternalEmbedProfile};
+    use crate::vault::VaultConfig;
+    use tempfile::TempDir;
+
+    fn meta_rows(conn: &rusqlite::Connection) -> Vec<(String, String)> {
+        let mut stmt = conn
+            .prepare("SELECT key, value FROM llm_wiki_meta ORDER BY key")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        rows
+    }
+
+    #[test]
+    fn i10_stub_swap_stays_raw() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.json");
+        VaultConfig::new(config_path.clone())
+            .set_embed_profile(EmbedProfile::External {
+                profile: ExternalEmbedProfile {
+                    base_url: "http://localhost".into(),
+                    model: "qwen/qwen3-embedding-4b".into(),
+                    api_key: None,
+                },
+            })
+            .unwrap();
+        let stub_path = tmp.path().join("stub.db");
+        let stub = AppDb::open_with_config_without_activation(&stub_path, &config_path)
+            .expect("stub open");
+        assert_eq!(read_scheme(&stub.0).unwrap(), Scheme::Raw);
+        let before = meta_rows(&stub.0);
+        drop(stub);
+        let again = AppDb::open_with_config_without_activation(&stub_path, &config_path)
+            .expect("stub reopen");
+        assert_eq!(read_scheme(&again.0).unwrap(), Scheme::Raw);
+        assert_eq!(meta_rows(&again.0), before, "meta must be unchanged");
+    }
+
+    #[test]
+    fn i10_inventory_without_activation() {
+        let lib = include_str!("lib.rs");
+        let start = lib.find("fn release_global_db_lock").expect("fn present");
+        let end = lib.find("fn cleanup_temp_stub_db").expect("next fn present");
+        let body = &lib[start..end];
+        assert!(body.contains("open_with_config_without_activation("));
+        assert!(!body.contains("open_with_config("));
+        for (name, src) in [
+            (
+                "semantic_search_bench",
+                include_str!("../../tools/src/bin/semantic_search_bench.rs"),
+            ),
+            (
+                "semantic_search_profile",
+                include_str!("../../tools/src/bin/semantic_search_profile.rs"),
+            ),
+            (
+                "bulk_reindex",
+                include_str!("../../tools/src/bin/bulk_reindex.rs"),
+            ),
+        ] {
+            assert!(src.contains("open_with_config_without_activation("), "{name}");
+            assert!(!src.contains("AppDb::open_with_config("), "{name}");
+        }
     }
 }

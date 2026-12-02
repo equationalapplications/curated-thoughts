@@ -3013,6 +3013,52 @@ pub(crate) fn warn_on_malformed_source_refs(conn: &Connection) -> usize {
     }
 }
 
+/// Result of the production activation helper, returned as a value so tests
+/// assert on it instead of log output (#414 r2-n1).
+pub type OpenActivationReport = anyhow::Result<crate::embed_scheme::OpenActivation>;
+
+static SCHEME_UNREADABLE_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Injectable core of open-time scheme activation (#414 §2). Reads no process
+/// state. Logs per spec §10 (unconditional `eprintln!`) and returns the
+/// outcome; callers must never fail an open on an `Err` here.
+pub fn activate_scheme_on_open_with(
+    conn: &Connection,
+    load_profile: impl FnOnce() -> anyhow::Result<crate::embedder::EmbedProfile>,
+    stub: Option<&str>,
+) -> anyhow::Result<crate::embed_scheme::OpenActivation> {
+    use crate::embed_scheme::OpenActivation;
+    let result = crate::embed_scheme::activate_instr1_on_open(conn, load_profile, stub);
+    match &result {
+        Ok(OpenActivation::Activated { .. }) => eprintln!(
+            "[curated-thoughts] embed scheme: activated instr1 read scheme on open (zero unstamped rows; issue #414)"
+        ),
+        Ok(OpenActivation::SkippedSchemeUnreadable) => {
+            if !SCHEME_UNREADABLE_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "[curated-thoughts] WARNING: stored embed scheme value is unreadable; open-time activation skipped (issue #414)"
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!(
+            "[curated-thoughts] WARNING: open-time embed scheme activation failed ({e:#}); continuing (issue #414)"
+        ),
+    }
+    result
+}
+
+/// Production wrapper used at H1, H2 and H3: the only place that reads the
+/// process globals (config-derived profile, `CURATED_EMBED_STUB`).
+pub fn activate_scheme_on_open(conn: &Connection, config_path: &Path) -> OpenActivationReport {
+    activate_scheme_on_open_with(
+        conn,
+        || crate::retrieval::load_embed_profile(config_path),
+        crate::embedder::active_embed_stub().as_deref(),
+    )
+}
+
 #[allow(dead_code)]
 pub struct AppDb(pub Connection);
 
@@ -3024,14 +3070,30 @@ impl AppDb {
     /// single-arg API while routing through the unified resolver.
     pub fn open(path: &Path) -> Result<Self> {
         let paths = crate::retrieval::resolve_brain_paths();
-        Self::open_with_config(path, &paths.config_path)
+        Self::open_with_config_without_activation(path, &paths.config_path)
     }
 
     /// Open the brain database, resolving the vault root from an explicit
     /// config path. Callers that honor split `CURATED_BRAIN_DB` /
     /// `CURATED_BRAIN_CONFIG` environments must use this instead of [`AppDb::open`],
     /// which derives config.json from the database's parent directory.
+    ///
+    /// Host open (#414 H1): runs open-time scheme activation after the
+    /// migrate → ensure → okf order. Non-host callers (stub swap, bench and
+    /// maintenance bins) use [`AppDb::open_with_config_without_activation`].
     pub fn open_with_config(path: &Path, config_path: impl AsRef<Path>) -> Result<Self> {
+        let db = Self::open_with_config_without_activation(path, config_path.as_ref())?;
+        // Outcome is returned as a value for tests; the open never fails on it.
+        let _ = activate_scheme_on_open(&db.0, config_path.as_ref());
+        Ok(db)
+    }
+
+    /// Today's `open_with_config` body, with no open-time scheme activation
+    /// (#414 r2-m1). For openers that are not brains.
+    pub fn open_with_config_without_activation(
+        path: &Path,
+        config_path: impl AsRef<Path>,
+    ) -> Result<Self> {
         let mut conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout = 5000;")?;
         let vault_roots = VaultConfig::new(config_path.as_ref().to_path_buf())
