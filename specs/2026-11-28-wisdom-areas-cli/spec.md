@@ -320,7 +320,7 @@ group. The dispatch arms live at `tools/src/bin/ct.rs:956-958`:
   "truncated": false,
   "uncovered_files": ["<relative path>"],
   "dead_patterns": [{"area": "<name>", "pattern": "<glob>"}],
-  "unknown_stored_areas": [{"area": "<name>", "fact_rows": 3}]
+  "unknown_stored_areas": [{"area": "<name>", "fact_rows": 3, "case_only": false}]
 }
 ```
 
