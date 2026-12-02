@@ -295,3 +295,37 @@ fn i9_write_protected_brain_is_not_flipped_and_does_not_panic() {
         assert_eq!(meta_rows(&db), before, "meta unchanged");
     });
 }
+
+/// T6 review fold (I1 drift guard): `write_fact` above hand-rolls the INSERT
+/// it mirrors — the production fact writer is crate-private, so these
+/// integration tests stamp rows the way the writer does. The regression this
+/// guards (the writer starts stamping a scheme the read gate filters out) is
+/// invisible to the tests above, which supply the stamp themselves. This
+/// inventory assertion pins the writer's statement in `db/commit.rs`: the
+/// same 20-column list, and the `embed_scheme` param bound to `WRITE_SCHEME`
+/// (never a literal) — if the writer drifts, update the `write_fact` mirror
+/// in the same change.
+#[test]
+fn i1_writer_mirror_source_inventory_commit_rs() {
+    let src = include_str!("../src/db/commit.rs");
+    let insert = src
+        .find("INSERT INTO llm_wiki_entries (")
+        .expect("fact-writer INSERT present in db/commit.rs");
+    let window = &src[insert..(insert + 1600).min(src.len())];
+    for line in [
+        "id, entity_id, title, body, tags, confidence, source_type,",
+        "source_hash, source_ref, okf_type, created_at, updated_at, last_accessed_at,",
+        "access_count, deleted_at, embedding_blob, embed_scheme, embedding, tier, area",
+    ] {
+        assert!(
+            window.contains(line),
+            "fact-writer column list drifted; update the write_fact mirror in \
+             scheme_open_activation.rs too: {line:?}"
+        );
+    }
+    assert!(
+        window.contains("crate::embed_scheme::WRITE_SCHEME"),
+        "fact writer must bind crate::embed_scheme::WRITE_SCHEME for embed_scheme, \
+         not a literal scheme"
+    );
+}

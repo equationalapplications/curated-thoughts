@@ -238,16 +238,25 @@ fn i5_read_only_openers_leave_raw_then_pending_flips() {
         assert_eq!(stored_scheme(), "raw", "wisdom match must not activate");
 
         let out = run_ct(&["wisdom", "brief", "--json"]);
-        eprintln!("brief exit: {:?}", out.status.code());
+        // Exit asserted (review fold): Some(0) proves `brief` ran to
+        // completion on this fixture, so the raw-scheme check below is not
+        // vacuous — an early error would exit nonzero and fail here first.
+        assert_eq!(out.status.code(), Some(0), "brief: {:?}", out);
         assert_eq!(stored_scheme(), "raw", "wisdom brief must not activate");
 
         let out = run_ct(&["wisdom", "scheme", "status", "--json"]);
         assert_eq!(out.status.code(), Some(0), "status: {:?}", out);
         assert_eq!(stored_scheme(), "raw", "scheme status must not activate");
 
+        // `doctor` is a config-only diagnostic: it resolves the brain paths
+        // and reports on the config file, but never opens the DB (doctor/
+        // mod.rs returns at the config gates). On this block-less fixture it
+        // exits 3 before any DB access, so the no-activation property holds
+        // structurally — there is no open to assert against. Pin the
+        // documented exit contract instead of a vacuous stored_scheme check
+        // (review fold; probe showed Ok(3) on this fixture).
         let code = tauri_app_lib::doctor::run_doctor().unwrap();
-        eprintln!("doctor exit: {code}");
-        assert_eq!(stored_scheme(), "raw", "run_doctor must not activate");
+        assert_eq!(code, 3, "doctor on a block-less fixture must exit 3 (blocks absent)");
 
         // The fixture config has no vault root, so V22 defers and the later
         // migrations never create `deposit_kick_state`: `pending`'s query may
