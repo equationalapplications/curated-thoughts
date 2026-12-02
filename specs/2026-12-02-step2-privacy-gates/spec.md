@@ -1,7 +1,8 @@
 # Spec: Step 2 strict-privacy networking cuts — #363 items 1–4 + #397
 
 **Date:** 2026-12-02
-**Status:** Draft
+**Status:** Reviewed (owner-approved 2026-12-02, conditional on four fixes —
+all folded in this revision; see §4 and §8).
 **Issues:** #363 (items 1–4 only; item 5 lives in #393), #397 (refactor-only).
 **Lane:** kanban `t_2c9dbddc`, branch `lane/step2-privacy-363-397`, base `c4308c50`.
 
@@ -91,33 +92,73 @@ so the call-time gate must ship.
 
 1. Add `pub(crate) enum LlmGenerationReadiness { Usable, Unconfigured,
    PrivacyBlocked }` in `src-tauri/src/librarian/synthesis.rs`.
-2. Change `llm_generation_configured` to return
-   `LlmGenerationReadiness` from ONE config load. The existing
-   `build_llm_completer` call decides the variant: `Ok(Some(_))` →
-   `Usable`; `Ok(None)` with the privacy cause → `PrivacyBlocked`;
-   otherwise `Unconfigured`. Keep the existing eprintln diagnostics.
-3. Derive the marker from the readiness value. `llm_generation_privacy_blocked`
-   keeps its `bool` signature for any remaining callers and reads the same
-   single load (or is derived); no second config.json read.
-4. Add `fn kick_error_marker(generation_configured: bool) -> Option<&'static str>`
-   in `src-tauri/src/wisdom_deposit.rs`. Both seed lanes
-   (`wisdom_deposit.rs:1154` and `wisdom_deposit.rs:1468`) call it. The
-   marker text stays `"blocked_by_privacy_mode"`.
+2. Change `llm_generation_configured` to return `LlmGenerationReadiness`
+   from ONE config load. The existing `build_llm_completer` call decides
+   the variant: `Ok(Some(_))` → `Usable`; `Ok(None)` with the privacy
+   cause → `PrivacyBlocked`; otherwise `Unconfigured`. Keep the existing
+   eprintln diagnostics. The one caller that consumes the old `bool`
+   (`wisdom_deposit.rs:723`) uses
+   `!matches!(readiness, LlmGenerationReadiness::Usable)`.
+3. Remove `llm_generation_privacy_blocked` (`synthesis.rs:1548`) and its
+   re-export (`librarian/mod.rs:15`). Verified dead after step 2: its
+   only live callers are the two seed lanes this task rewires, plus the
+   re-export. Update the doc comments that cite it
+   (`wisdom_deposit.rs:865` and the removed fn's own doc).
+4. Add `fn kick_error_marker(readiness: LlmGenerationReadiness) ->
+   Option<&'static str>` in `src-tauri/src/wisdom_deposit.rs`. It returns
+   `Some("blocked_by_privacy_mode")` only for `PrivacyBlocked`; the
+   readiness variant already carries the cause, so NO second config
+   read. Both seed lanes (`wisdom_deposit.rs:1154` and
+   `wisdom_deposit.rs:1468`) call `llm_generation_configured` ONCE,
+   pass `matches!(readiness, LlmGenerationReadiness::Usable)` to
+   `initial_kick_state`, and pass `readiness` to `kick_error_marker`.
 5. Refactor only. Ledger states, schema, and re-drive semantics do not
    change.
 
 ### T2 — #363 item 4: `set_privacy_mode` resets `InferenceState`
 
-After `set_privacy_mode_config` succeeds and before the event emit,
-`set_privacy_mode` (`src-tauri/src/lib.rs:5359`) rebuilds `InferenceState`
-through `initialize_provider` with the current brain config:
+After `set_privacy_mode_config` succeeds, `set_privacy_mode`
+(`src-tauri/src/lib.rs:5359`) transitions `InferenceState` in EXACTLY two
+cases. It never touches the state otherwise:
 
-- The rebuild result replaces the state contents (provider or
-  `Unconfigured` on failure).
-- A privacy refusal (T3's gate) lands as `Unconfigured`, so the frontend
-  sees `provider-not-ready` semantics, not a stale External provider.
-- Emit the existing `provider-ready` / `provider-error` events the setup
-  hook already uses, so the UI refreshes.
+1. Entering Strict while the installed provider is
+   `GenerationProvider::External`: replace it with `Unconfigured`. Do not
+   rebuild through `initialize_provider`; do not attempt a substitute
+   provider.
+2. Leaving Strict while the installed provider is `Unconfigured` AND the
+   on-disk config resolves to External: rebuild through
+   `initialize_provider` so the External provider returns. A rebuild
+   failure leaves `Unconfigured`.
+
+In both directions an active `Sidecar` provider is NEVER torn down or
+respawned — `set_privacy_mode` leaves a Sidecar installation untouched
+(matching §7's rejected alternative; a Sidecar is loopback-only and needs
+no reset).
+
+Event UX (owner condition 2, verified from code): `provider-error` has no
+toast consumer — its listeners set error badges/state
+(`useProviderHealth` → StatusBar, BrainMode, ConnectionsPanel,
+SearchResults; `GenerationPanel` status; `StepModel`). And
+`provider-ready` makes the UI re-read `get_provider_config`
+(`inference/mod.rs:348`), which reads the ON-DISK config, not
+`InferenceState` — it would report the still-configured External provider
+as "ok". A privacy refusal is the user's intentional policy, not a
+failure, so:
+
+- The Strict eviction in case 1 emits NO `provider-ready` and NO
+  `provider-error`. The mode UI already refreshes through the existing
+  `privacy-mode-changed` emit.
+- The case-2 rebuild emits `provider-ready` on success as usual.
+- The startup path's existing `provider-error` on genuine build failures
+  stays. The genuine-failure vs privacy-refusal distinction rides the
+  stable refusal message (see T3).
+
+Known limitation, accepted: provider-health badges keep reflecting the
+on-disk config ("configured"), not callability, so an on-disk External
+provider under Strict still shows as configured until config changes or
+restart. This badge semantics is pre-existing and unchanged; an honest
+"privacy-gated" health state is frontend work that belongs with the
+Strict-card copy flip (#355/#393, D5 amendment) — NOT this lane.
 
 ### T3 — #363 items 1+2: call-time gate on provider build
 
@@ -134,30 +175,61 @@ through `initialize_provider` with the current brain config:
    refusal in `update_provider_with_brain_path` stays (defense in depth).
 3. Gate ordering: check privacy before any URL validation that could
    early-return a different error, so the refusal message stays stable.
+4. Fail-closed (owner condition 3): if `resolve_privacy_state` errors —
+   corrupt or unreadable `config.json`, unresolvable brain path — the
+   provider build refuses the External arm (install ends `Unconfigured`,
+   never a networked provider). Verified agreement on malformed config:
+   the `synthesis.rs` raw-config check fails closed the same way — a hard
+   `load_lenient` error fails the completer build (`Err` → no
+   generation), and a missing privacy block falls to `effective_mode`'s
+   Strict default (`privacy/mod.rs:42-44`) on BOTH paths. The two
+   resolvers may transiently disagree only on the unchosen-config
+   auto-upgrade (pairing token), already documented in the synthesis
+   gate's NOTE — that posture stays.
 
 ### T4 — #363 item 3: `generate_text` call-time gate
 
 1. `generate_text` (`src-tauri/src/inference/mod.rs:89`) must resolve the
    brain dir through the canonical resolver
-   (`crate::retrieval::resolve_brain_paths()`, the path `get_privacy_mode`
-   uses) and check the CURRENT mode before any POST.
-2. For an HTTP route under Strict, it must return
+   (`crate::retrieval::resolve_brain_paths()`, the resolver
+   `get_provider_config` uses) and check the CURRENT mode before any
+   POST.
+2. Gate on the INSTALLED PROVIDER VARIANT, not on `RouteInfo::Http`.
+   Verified: `RouteInfo` has exactly `Unconfigured` and `Http` variants
+   (`inference/mod.rs:38-45`), and `Sidecar` maps to `Http` on the
+   loopback URL `http://127.0.0.1:<port>/v1/chat/completions`
+   (`inference/mod.rs:51-53`). A naive HTTP-route gate would block the
+   local Sidecar. Rule: under Strict, refuse ONLY when the installed
+   provider is `GenerationProvider::External`; a `Sidecar` route
+   proceeds under any mode (loopback, same posture as the synthesis
+   gate's ungated Sidecar arm).
+3. For a refused call it must return
    `Err("privacy-mode-strict: external generation is disabled")` and make
    no network call.
-3. The check happens per call, from live config. It is the last line of
+4. Fail-closed (owner condition 3): if the config load fails (corrupt or
+   unreadable `config.json`, unresolvable brain path), the gate refuses
+   the External route — it never falls open. A load failure does not
+   block a `Sidecar` route (the Sidecar posture needs no mode
+   resolution).
+5. The check happens per call, from live config. It is the last line of
    defense against a stale `InferenceState` (item 4's failure window).
 
 ## 5. Files touched
 
 - `src-tauri/src/librarian/synthesis.rs` — readiness enum, single-load
-  refactor.
-- `src-tauri/src/wisdom_deposit.rs` — `kick_error_marker`, both seed
-  lanes, callers of the readiness API.
+  refactor; `llm_generation_privacy_blocked` removed.
+- `src-tauri/src/librarian/mod.rs` — drop the
+  `llm_generation_privacy_blocked` re-export.
+- `src-tauri/src/wisdom_deposit.rs` — `kick_error_marker(readiness)`,
+  both seed lanes, the `:723` caller, doc comments citing the removed
+  helper.
 - `src-tauri/src/inference/mod.rs` — build gate, call-time gate.
-- `src-tauri/src/lib.rs` — `set_privacy_mode` state rebuild.
+- `src-tauri/src/lib.rs` — `set_privacy_mode` state transitions.
 - Tests in `src-tauri/tests/` (new file `provider_privacy_gates.rs` or
   alongside the precedents `provider_rollback.rs` / `panel_api_key.rs`)
   and in-module unit tests.
+- No frontend files. The event-UX ruling (T2) requires zero frontend
+  changes.
 
 ## 6. Test plan
 
@@ -176,12 +248,21 @@ Every gate site must show block-under-Strict AND work-under-Connected:
 4. State reset: install an External provider, call `set_privacy_mode`
    with Strict through the command seam, assert `InferenceState` no
    longer serves the External route; switch back to Connected and assert
-   it rebuilds (MockRuntime pattern per `make_test_app`).
+   it rebuilds (MockRuntime pattern per `make_test_app`). Add: with a
+   Sidecar provider installed, the same toggle leaves the Sidecar
+   process untouched (no teardown, no respawn — assert the state still
+   serves the Sidecar route). Add: the Strict eviction emits no
+   `provider-error` and no `provider-ready` event.
 5. #397: unit tests pin the readiness variants from one config load
    (block under Strict → `PrivacyBlocked`; no config → `Unconfigured`;
    valid External under Connected → `Usable`) and pin
-   `kick_error_marker` outputs for both seed lanes' inputs.
-6. Re-baseline `cargo test` lib counts at lane start on `c4308c50`.
+   `kick_error_marker` outputs for both seed lanes' inputs
+   (`PrivacyBlocked` → the marker; `Unconfigured`/`Usable` → `None`).
+6. Fail-closed: with a corrupt `config.json`, `initialize_provider`
+   refuses the External arm (never installs a networked provider) and
+   `generate_text` refuses an installed External route; a Sidecar route
+   still proceeds.
+7. Re-baseline `cargo test` lib counts at lane start on `c4308c50`.
    The stale `1909/0` baseline (2026-11-28) must not be inherited.
 
 ## 7. Rejected alternatives
@@ -203,13 +284,23 @@ Every gate site must show block-under-Strict AND work-under-Connected:
 
 ## 8. Out of scope (do not absorb)
 
-- #363 item 5 (External embedder) → #393.
+- #363 item 5 (External embedder) → #393. Verified 2026-12-02 (owner
+  condition 4): the #393 issue body carries item 5's requirements
+  self-contained — Strict gating of external embedders, ingest-completes
+  with FTS-only degradation, and the settings + `ct doctor` warning — so
+  closing #363 loses nothing.
 - The #393 spec and its search-only fallback.
 - #396 (D11: ruled a bug; needs the two-machine benchmark).
 - #327 item 2 (D12: PTY spec work).
 - The Strict card copy flip and the no-egress check (flip-PR duties).
 - Any Step-2 done-mark in `docs/ROADMAP.md` — Step 2 is NOT complete
   after this lane.
+- Aborting an already in-flight socket POST mid-request. The T2/T4 gates
+  apply to all SUBSEQUENT `generate_text` calls immediately; a request
+  already on the wire when the user flips to Strict runs to completion.
+- A "privacy-gated" provider-health badge state (frontend) — deferred to
+  the Strict-card copy flip lane (#355/#393); see T2's known-limitation
+  note.
 
 ## 9. Bindings carried from the owner
 
