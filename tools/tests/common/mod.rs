@@ -111,6 +111,10 @@ pub fn with_seeded_brain<F: FnOnce()>(f: F) {
         [
             ("CURATED_BRAIN_DIR", Some(brain_path_str.as_str())),
             ("CURATED_EMBED_STUB", Some("constant8")),
+            // The engine honors these (inference/mod.rs, retrieval/mod.rs);
+            // a developer's exported values must not leak into spawned `ct`.
+            ("CURATED_BRAIN_CONFIG", None),
+            ("CURATED_BRAIN_DB", None),
         ],
         move || {
             seed_vault(&brain_path);
