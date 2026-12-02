@@ -1210,6 +1210,23 @@ fn run(cmd: Cmd) -> Result<i32> {
     }
 }
 
+/// Parse `--since` (spec §4.1, E1: exit 1 outside `YYYY-MM-DD`). chrono's
+/// numeric parser accepts unpadded fields (`2026-1-05`), so the exact shape
+/// is checked first (run 7 CR5), then the date's validity.
+fn parse_since(raw: &str) -> std::result::Result<chrono::NaiveDate, String> {
+    let shaped = raw.len() == 10
+        && raw.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        });
+    shaped
+        .then(|| chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok())
+        .flatten()
+        .ok_or_else(|| {
+            format!("harvest: --since {raw:?} is not a date in the exact YYYY-MM-DD form")
+        })
+}
+
 /// `ct proposals harvest` (spec §4). `--since` is parsed before anything
 /// opens (spec §4.1); the `--out` path guard runs inside `harvest::run` before
 /// the database opens. Clap guarantees exactly one of `--list` / `--out`.
@@ -1222,10 +1239,10 @@ fn proposals_harvest(
     use curated_thoughts_tools::harvest;
     let since = match since {
         None => None,
-        Some(raw) => match chrono::NaiveDate::parse_from_str(&raw, "%Y-%m-%d") {
+        Some(raw) => match parse_since(&raw) {
             Ok(date) => Some(date),
-            Err(_) => {
-                eprintln!("harvest: --since {raw:?} is not a date; use YYYY-MM-DD");
+            Err(msg) => {
+                eprintln!("{msg}");
                 return Ok(1);
             }
         },
@@ -1804,5 +1821,24 @@ mod tests {
         assert_eq!(ids, ["a", "b"]);
         assert!(include_agent_reviews);
         assert_eq!(since, None);
+    }
+
+    /// Run 7 CR5: `--since` must be exactly `YYYY-MM-DD` (spec §4.1 E1);
+    /// chrono alone accepts unpadded fields.
+    #[test]
+    fn harvest_since_requires_exact_shape() {
+        assert!(parse_since("2026-1-05").is_err(), "unpadded month");
+        assert!(parse_since("2026-01-5").is_err(), "unpadded day");
+        assert!(parse_since("2026-13-40").is_err(), "invalid date");
+        assert!(parse_since(" 2026-01-05").is_err(), "leading space");
+        let msg = parse_since("2026-1-05").unwrap_err();
+        assert!(
+            msg.contains("2026-1-05") && msg.contains("YYYY-MM-DD"),
+            "{msg}"
+        );
+        assert_eq!(
+            parse_since("2026-01-05").unwrap(),
+            chrono::NaiveDate::from_ymd_opt(2026, 1, 5).unwrap()
+        );
     }
 }
