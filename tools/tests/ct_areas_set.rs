@@ -291,10 +291,11 @@ fn pattern_before_area_refuses() {
     });
 }
 
-/// T5 delta m4 fold: the ENGINE-level empty-list refusal is reachable
-/// end-to-end through the CLI's `--stdin` form (not just the parse unit
-/// pin) — `--stdin` bytes with an empty pattern list refuse with the
-/// engine's wording, nothing written.
+/// T5 delta m4 fold (re-homed by T4 cycle-1 fold M1): the empty-list
+/// refusal is reachable end-to-end through the CLI's `--stdin` form (not
+/// just the lib unit pin) — `--stdin` bytes with an empty pattern list
+/// refuse with `areas_set`'s wording (the refusal moved out of the shared
+/// parser), nothing written.
 #[test]
 fn stdin_empty_pattern_list_refuses() {
     with_seeded_brain(|| {
@@ -305,7 +306,7 @@ fn stdin_empty_pattern_list_refuses() {
         );
         assert_ne!(out.status.code(), Some(0), "stderr={}", stderr(&out));
         let err = stderr(&out);
-        assert!(err.contains("has no patterns"), "stderr={err}");
+        assert!(err.contains("empty pattern list"), "stderr={err}");
         assert!(!areas_path.exists(), "nothing written");
     });
 }
