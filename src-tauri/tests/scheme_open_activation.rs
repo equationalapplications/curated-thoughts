@@ -103,7 +103,7 @@ fn profile_of(cfg: &Path) -> EmbedProfile {
 /// text. Mirrors the production fact writer's INSERT (the `db/commit.rs`
 /// add-fact statement; the writer fn itself is private to the crate, so this
 /// integration binary reuses the same column list and `WRITE_SCHEME`).
-fn write_fact(db: &Path, _cfg: &Path, id: &str, scheme: &str) {
+fn write_fact(db: &Path, id: &str, scheme: &str) {
     let text = format!("T {id}");
     // The constant8 stub vector for a single-text batch (no embed call).
     let vec = [1e-4_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
@@ -147,7 +147,7 @@ fn i1_fresh_external_brain_recalls_after_first_write() {
     temp_env::with_vars([("CURATED_EMBED_STUB", Some(STUB))], || {
         drop(AppDb::open_with_config(&db_a, &cfg).unwrap());
         assert_scheme(&db_a, Scheme::Instr1);
-        write_fact(&db_a, &cfg, "fact_a", WRITE_SCHEME);
+        write_fact(&db_a, "fact_a", WRITE_SCHEME);
         let m = run_gate(&db_a, &cfg, "T fact_a");
         assert_eq!(
             m.entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
@@ -160,7 +160,7 @@ fn i1_fresh_external_brain_recalls_after_first_write() {
     let db_b = dir.path().join("b.db");
     temp_env::with_vars([("CURATED_EMBED_STUB", Some(STUB))], || {
         drop(open_app_db(&db_b, None).unwrap());
-        write_fact(&db_b, &cfg, "fact_b", WRITE_SCHEME);
+        write_fact(&db_b, "fact_b", WRITE_SCHEME);
         assert_scheme(&db_b, Scheme::Raw);
         assert!(
             run_gate(&db_b, &cfg, "T fact_b").entries.is_empty(),
@@ -212,7 +212,7 @@ fn i4_deliberately_raw_brain_is_untouched_with_no_marker() {
     temp_env::with_vars([("CURATED_EMBED_STUB", None::<&str>)], || {
         let dir = tempfile::tempdir().unwrap();
         let (db, cfg) = eligible_brain(dir.path(), "r");
-        write_fact(&db, &cfg, "fact_raw", "raw");
+        write_fact(&db, "fact_raw", "raw");
         let (meta_before, rows_before) = (meta_rows(&db), entry_rows(&db));
         assert_eq!(stored_scheme(&db).as_deref(), Some("raw"));
 
@@ -235,7 +235,7 @@ fn i6_uncalibrated_profile_brain_is_untouched_with_no_marker() {
         let cfg = dir.path().join("config.json");
         std::fs::write(&cfg, UNCALIBRATED_CONFIG).unwrap();
         drop(AppDb::open_with_config_without_activation(&db, &cfg).unwrap());
-        write_fact(&db, &cfg, "fact_i", WRITE_SCHEME);
+        write_fact(&db, "fact_i", WRITE_SCHEME);
         let (meta_before, rows_before) = (meta_rows(&db), entry_rows(&db));
 
         drop(AppDb::open_with_config(&db, &cfg).unwrap());
@@ -311,7 +311,16 @@ fn i1_writer_mirror_source_inventory_commit_rs() {
     let insert = src
         .find("INSERT INTO llm_wiki_entries (")
         .expect("fact-writer INSERT present in db/commit.rs");
-    let window = &src[insert..(insert + 1600).min(src.len())];
+    // End the window at THIS statement's closing `)?;` (the `conn.execute`
+    // call's tail) rather than a fixed byte span: a reformatted comment or a
+    // longer SQL string can no longer push the `WRITE_SCHEME` binding out of
+    // view. First `)?;` after the INSERT is the statement tail — the SQL
+    // string itself contains none.
+    let stmt_end = insert
+        + src[insert..]
+            .find(")?;")
+            .expect("fact-writer execute statement tail present");
+    let window = &src[insert..stmt_end];
     for line in [
         "id, entity_id, title, body, tags, confidence, source_type,",
         "source_hash, source_ref, okf_type, created_at, updated_at, last_accessed_at,",

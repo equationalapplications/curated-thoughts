@@ -254,8 +254,11 @@ fn i5_read_only_openers_leave_raw_then_pending_flips() {
         // exits 3 before any DB access, so the no-activation property holds
         // structurally — there is no open to assert against. Pin the
         // documented exit contract instead of a vacuous stored_scheme check
-        // (review fold; probe showed Ok(3) on this fixture).
-        let code = tauri_app_lib::doctor::run_doctor().unwrap();
+        // (review fold; probe showed Ok(3) on this fixture). The `_to`
+        // variant captures the report instead of writing to stdout, keeping
+        // the test output clean.
+        let mut report = Vec::new();
+        let code = tauri_app_lib::doctor::run_doctor_to(&mut report).unwrap();
         assert_eq!(code, 3, "doctor on a block-less fixture must exit 3 (blocks absent)");
 
         // The fixture config has no vault root, so V22 defers and the later
