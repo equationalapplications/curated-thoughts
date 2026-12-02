@@ -299,7 +299,7 @@ uncovered (N): <relative path>
   ...
 dead patterns (N): <area>: <pattern>
   ...
-unknown stored areas (N): <name> (M fact rows)
+unknown stored areas (N): <name> (M fact rows)[ [case-only]]
   ...
 check: N finding(s)
 ```
@@ -653,3 +653,12 @@ the in-flight LEDGER carrying them is deleted in the same cleanup commit.
    a regular file, so a dotfiles-managed areas file must be re-linked after
    `set`. Owner-confirmable; follow-the-link or refuse-on-symlink are the
    alternatives.
+5. **Empty pattern list — the loader accepts; `set` refuses.** An
+   intermediate delivery fold briefly rejected an empty pattern list
+   (`docs: []`) inside the SHARED parser, changing load-time behavior for
+   pre-existing areas files — a violation of this spec's VISIBILITY-ONLY
+   contract for `hub_resolver.rs` (§8). Reverted at T4 review (Fable,
+   cycle 1). Shipped behavior: the loader ACCEPTS an empty pattern list
+   (the area matches nothing; its files surface as uncovered findings),
+   while `set` REFUSES an area with no patterns at authoring time
+   ("remove the area or give it at least one pattern"). Owner-confirmable.
