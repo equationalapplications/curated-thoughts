@@ -6248,8 +6248,8 @@ mod tests {
                     // reading it before `temp_env::with_vars` acquired the
                     // lock raced a parallel test that sets that same variable
                     // to invalid JSON under the lock (observed once as a
-                    // flaky parallel-libtest failure, PR #418 run 7; now
-                    // deterministically reproduced by
+                    // flaky parallel-libtest failure, PR #418 run 7;
+                    // reproducibly re-triggered on demand by
                     // `scratch_brain_env_read_is_lock_scoped`). The value is
                     // process-global, so leaving it unset in the `with_vars`
                     // list preserves controller injection: an unlisted var
@@ -6362,9 +6362,10 @@ mod tests {
         /// `factadd_item_type_scores_through_the_real_write_path` failure
         /// under parallel libtest (issue #425, PR #418 run 7 battery).
         /// Post-fix the read is lock-scoped: a concurrent setter can never
-        /// be observed, so this test passes deterministically. The writer's
-        /// 200µs hold widens the pre-fix window only; post-fix the hold is
-        /// irrelevant because the reader blocks on the lock first.
+        /// be observed, so this test passes reliably. The writer's 200µs
+        /// hold widens the pre-fix race window; post-fix the hold is
+        /// irrelevant because the reader's read happens under the same
+        /// lock the writer holds.
         #[test]
         fn scratch_brain_env_read_is_lock_scoped() {
             use std::sync::atomic::{AtomicBool, Ordering};
@@ -6374,6 +6375,10 @@ mod tests {
             let stop_writer = Arc::clone(&stop);
             let writer = std::thread::spawn(move || {
                 while !stop_writer.load(Ordering::Relaxed) {
+                    // Yield OUTSIDE the lock so the writer cannot barge
+                    // straight back in and starve the reader (unfair-mutex
+                    // liveness nit, T1.5 r1).
+                    std::thread::yield_now();
                     temp_env::with_vars(
                         [("CT_GATE_GENERATION_JSON", Some("{not json"))],
                         || {
