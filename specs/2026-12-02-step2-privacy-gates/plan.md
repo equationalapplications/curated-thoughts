@@ -268,9 +268,11 @@ Update the `:865` doc comment to cite `kick_error_marker` /
 **Files:**
 - Modify: `src-tauri/src/inference/mod.rs` (`initialize_provider_inner`,
   ~line 142, External arm; new `pub fn initialize_provider_headless`)
-- Test: `src-tauri/tests/provider_privacy_gates.rs` (new; headless seams
-  only — NO `make_test_app`, NO AppHandle, so the tests compile without
-  the `test-utils` feature and without a MockRuntime/Wry type clash)
+- Test: `src-tauri/tests/provider_privacy_gates.rs` (new; THIS task's
+  tests are headless seams only — no `make_test_app`, no AppHandle, no
+  `test-utils` feature needed). Task 3 later appends a
+  `#[cfg(feature = "test-utils")]`-gated command-seam test to this same
+  file; that is expected and does not affect this task's headless tests.
 
 **Interfaces:**
 - Consumes: `privacy::resolve_privacy_state`,
@@ -426,30 +428,37 @@ do not refactor it in this lane.
 - Modify: `src-tauri/src/inference/mod.rs` (new `pub fn
   apply_privacy_transition` + `pub enum RebuiltProvider` beside
   `InferenceState`)
-- Modify: `src-tauri/src/lib.rs` (`set_privacy_mode` ~line 5359 wiring)
+- Modify: `src-tauri/src/lib.rs` (`set_privacy_mode` ~line 5359: extract
+  `pub async fn set_privacy_mode_inner<R: tauri::Runtime>`, command
+  becomes a thin wrapper)
 - Test: `src-tauri/tests/provider_privacy_gates.rs` (append). NOTE: the
-  helper and enum are `pub` — integration tests are an external crate and
-  cannot see `pub(crate)` items.
+  helpers/enums are `pub` — integration tests are an external crate and
+  cannot see `pub(crate)` items. The command-seam test at the end of this
+  task is `#[cfg(feature = "test-utils")]`-gated (it uses
+  `make_test_app`); all other tests in this task are headless.
 
 **Interfaces:**
 
 ```rust
-pub enum RebuiltProvider {
-    /// A refusing mode evicted an External provider to Unconfigured.
-    /// Caller emits NOTHING.
-    EvictedToUnconfigured,
-    /// Leaving a refusing mode rebuilt the External provider from disk.
-    /// Caller emits `provider-ready`.
-    Rebuilt,
-    /// The rebuild was attempted and failed (unreadable config or
-    /// provider error): state left Unconfigured. Caller emits NOTHING —
-    /// a failed rebuild under an allowed mode surfaces on the next
-    /// explicit user action, not as a startup error event.
-    RebuildFailed,
-    /// Nothing matched the two pinned cases. Caller emits NOTHING.
-    Untouched,
-}
+// lib.rs — runtime-generic extraction (review r3: the command takes the
+// concrete AppHandle<Wry> and is private, so a MockRuntime test can call
+// neither; the inner fn fixes both).
+pub async fn set_privacy_mode_inner<R: tauri::Runtime>(
+    mode: String,
+    brain_dir: &Path, // caller-resolved; command passes get_brain_dir_inner()
+    inference: &InferenceState,
+    bridge_state: &CloudBridgeState,
+    lifecycle: &CloudBridgeLifecycle,
+    app: &tauri::AppHandle<R>,
+) -> Result<SetPrivacyModeResult, String>
+// ALL logic lives here: parse, set_privacy_mode_config, the
+// apply_privacy_transition call, bridge stop/start, the
+// provider-ready-on-Rebuilt emit, and the privacy-mode-changed emit.
+// The #[tauri::command] set_privacy_mode is a THIN wrapper: resolve
+// brain dir via get_brain_dir_inner(), fetch managed states, delegate.
 
+// inference/mod.rs — unchanged from rev 2:
+pub enum RebuiltProvider { EvictedToUnconfigured, Rebuilt, RebuildFailed, Untouched }
 pub fn apply_privacy_transition(
     state: &InferenceState,
     new_mode: PrivacyMode,
@@ -586,36 +595,62 @@ fn privacy_transition_rebuild_failure_is_rebuild_failed() {
 ```
 
 Command-seam + event pin (spec §6.4 — REQUIRED, this is the test that
-covers the `lib.rs` wiring the variant assertions above cannot see):
+covers the `set_privacy_mode_inner` wiring the variant assertions above
+cannot see). Gated `#[cfg(feature = "test-utils")]` (uses
+`make_test_app`, which is behind that feature):
 
 ```rust
-#[test]
-fn set_privacy_mode_command_seam_transitions_state_and_emits_no_error_events() {
-    // feature = "test-utils" (make_test_app is gated behind it) — the
-    // Task 5 run command already passes --features test-utils.
-    let tmp = strict_brain();
-    let app = tauri_app_lib::make_test_app(tmp.path());
-    // Install an External provider into the managed InferenceState
-    // (overwrite whatever make_test_app manages).
-    // Record events: register listeners for "provider-ready" and
-    // "provider-error" via the MockRuntime listener harness BEFORE the
-    // call (counters in shared state).
-    //
-    // Call the set_privacy_mode command fn directly with the app's
-    // managed states (same direct-command pattern the existing
-    // command-level tests use): Strict.
-    // ASSERT: InferenceState no longer serves the External route
-    // (Unconfigured); provider-ready count == 0; provider-error count
-    // == 0 (the eviction is silent — spec §4 T2 event rule).
-    //
-    // Then switch back to Connected through the same seam:
-    // ASSERT: InferenceState serves External again; provider-ready
-    // count incremented by exactly 1.
+#[cfg(feature = "test-utils")]
+#[tokio::test]
+async fn set_privacy_mode_seam_transitions_state_and_pins_events() {
+    use tauri::Listener; // app.listen_any
+    use tauri_app_lib::set_privacy_mode_inner;
+
+    // Isolation (review r3: the command path reads get_brain_dir_inner,
+    // which falls back to ~/.brain — pin the env FIRST, under the
+    // existing env-serialization mutex, to the tmp path make_test_app
+    // gets). NEVER let this test touch the real brain.
+    temp_env::with_var("CURATED_BRAIN_DIR", Some(tmp.path()), || async {
+        let app = tauri_app_lib::make_test_app(tmp.path());
+        // Install an External provider into the managed InferenceState.
+        // Event counters: two Arc<AtomicUsize>, registered via
+        // app.listen_any("provider-ready"/"provider-error") BEFORE the
+        // calls.
+        //
+        // Bridge inertness: the tmp brain has NO pairing token and no
+        // cloud-bridge config, so set_privacy_mode_config reports
+        // disconnected_bridge=false and
+        // start_cloud_bridge_if_configured_unlocked finds nothing to
+        // start — the Connected leg stays inert by construction. Assert
+        // nothing bridge-related; the tmp isolation is the guard.
+        //
+        // Leg 1 — Strict via the INNER seam:
+        let res = set_privacy_mode_inner(
+            "strict".to_string(), tmp.path(),
+            app.state::<InferenceState>().inner(),
+            app.state::<CloudBridgeState>().inner(),
+            app.state::<CloudBridgeLifecycle>().inner(),
+            app.handle(),
+        ).await.expect("strict set");
+        assert!(!res.state.chosen == false); // mode applied
+        assert!(matches!(*app.state::<InferenceState>().0.lock().unwrap(),
+                         GenerationProvider::Unconfigured));
+        assert_eq!(ready_count.load(Relaxed), 0, "eviction emits NOTHING");
+        assert_eq!(error_count.load(Relaxed), 0, "eviction is NOT an error");
+        //
+        // Leg 2 — Connected via the same seam (rebuild path):
+        // assert InferenceState serves External again AND
+        // ready_count incremented by EXACTLY 1.
+    });
 }
 ```
 
 This seam test is the owner-ruled §6.4 requirement — the variant-level
-tests above are necessary but not sufficient; do not skip it.
+tests above are necessary but not sufficient; do not skip it. If the
+exact harness shape fights the MockRuntime API (state `.inner()` vs
+`State<'_, _>` borrowing), adapt the call mechanics — the ASSERTION
+contract (silent eviction, single ready on rebuild, state transitions
+both ways) is the deliverable and must not be weakened.
 
 - [ ] **Step 2: Run to verify failure.** Expected: compile error —
       `apply_privacy_transition` does not exist.
@@ -626,14 +661,18 @@ tests above are necessary but not sufficient; do not skip it.
       `report.config.generation.provider`; load `Err` → `RebuildFailed`
       (fail closed).
 
-      Rewire `set_privacy_mode` (`lib.rs:5359`): add
-      `inference: tauri::State<'_, InferenceState>` to the signature. After
+      Rewire `set_privacy_mode` (`lib.rs:5359`): extract
+      `set_privacy_mode_inner<R: tauri::Runtime>` carrying ALL current
+      logic (parse, `set_privacy_mode_config`, transition, bridge
+      stop/start, `privacy-mode-changed` emit) plus the new
+      `InferenceState` access; the `#[tauri::command]` becomes a thin
+      wrapper that resolves the brain dir via `get_brain_dir_inner()` and
+      delegates. Inside the inner fn, after
       `set_privacy_mode_config` succeeds (mode already persisted):
 
 ```rust
-let outcome = crate::inference::apply_privacy_transition(
-    &inference, privacy_state.mode, &brain_dir);
-// crate:: path — this code lives INSIDE the crate.
+let outcome = apply_privacy_transition(
+    inference, privacy_state.mode, brain_dir);
 if matches!(outcome, crate::inference::RebuiltProvider::Rebuilt) {
     let _ = app.emit("provider-ready", ());
 }
@@ -796,7 +835,9 @@ if is_external {
 
 Keep the lock scope exactly as today (clone under lock, network outside
 the lock). `generate_text` (the command) delegates to the inner fn with
-the brain dir it resolves today.
+`crate::retrieval::resolve_brain_paths().brain_dir` — the canonical
+resolver per the Interfaces section, NEVER `get_brain_dir_inner` (spec
+§4 T4.1).
 
 - [ ] **Step 4: Run to verify pass.** New tests PASS; full lib suite ≥
       baseline.
