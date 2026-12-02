@@ -633,7 +633,10 @@ fn wisdom_ctx() -> Result<(
             paths.db_path.display()
         );
     }
-    tauri_app_lib::db::connection::migrate_and_activate_brain_db(&paths.db_path, &paths.config_path);
+    tauri_app_lib::db::connection::migrate_and_activate_brain_db(
+        &paths.db_path,
+        &paths.config_path,
+    );
 
     let conn = rusqlite::Connection::open_with_flags(
         &paths.db_path,

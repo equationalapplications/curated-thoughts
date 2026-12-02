@@ -3018,6 +3018,9 @@ pub(crate) fn warn_on_malformed_source_refs(conn: &Connection) -> usize {
 pub type OpenActivationReport = anyhow::Result<crate::embed_scheme::OpenActivation>;
 
 static SCHEME_UNREADABLE_WARNED: std::sync::atomic::AtomicBool =
+    // Warns ONCE PER PROCESS: a long-lived desktop app that switches vaults
+    // warns only for the first brain with an unreadable scheme. Intended —
+    // the outcome is also returned as a value on every open.
     std::sync::atomic::AtomicBool::new(false);
 
 /// Injectable core of open-time scheme activation (#414 §2). Reads no process
@@ -3086,6 +3089,12 @@ impl AppDb {
     /// Host open (#414 H1): runs open-time scheme activation after the
     /// migrate → ensure → okf order. Non-host callers (stub swap, bench and
     /// maintenance bins) use [`AppDb::open_with_config_without_activation`].
+    ///
+    /// NOTE: activation reads the resolved embed profile, which honors
+    /// `CURATED_EMBED_STUB` — a set stub re-keys the gate to the calibrated
+    /// `stub:constant8` floor, so whether a given open flips depends on that
+    /// env var. Tests asserting on the stored scheme must pin it
+    /// (`temp_env::with_vars`) or run serially.
     pub fn open_with_config(path: &Path, config_path: impl AsRef<Path>) -> Result<Self> {
         let db = Self::open_with_config_without_activation(path, config_path.as_ref())?;
         // Outcome is returned as a value for tests; the open never fails on it.

@@ -126,8 +126,10 @@ scheme activated for them automatically (issue #414). Operator contract:
 1. **Auto-activation.** A brain on a calibrated profile with zero unstamped
    rows activates `instr1` automatically at the first read-write open by the
    app, the sidecar, `ct watch`, `ct ingest`, `ct librarian run`,
-   `ct proposals review`, or a `ct wisdom` deposit, status, supersession or
-   pending command. One stderr line records the activation.
+   `ct proposals review`, or the hooked `ct wisdom` commands `ct wisdom
+   status`, `ct wisdom pending`, and the deposit/supersession paths. One
+   stderr line records the activation. (The admin command `ct wisdom scheme
+   status` is deliberately NOT hooked — see fact 5.)
 2. **Unstamped rows.** A brain with unstamped rows keeps the E7 operator
    contract: run `ct wisdom scheme sweep`, then
    `ct wisdom scheme activate instr1`.
@@ -142,7 +144,8 @@ scheme activated for them automatically (issue #414). Operator contract:
    `ct wisdom scheme sweep`.
 6. **Re-evaluation timing.** Activation is evaluated only when a host opens
    the brain. After a profile change or a completed sweep, restart the host
-   or run a hooked command (a `ct wisdom` deposit, status or supersession, or
+   or run a hooked command (`ct wisdom status` — NOT the admin `ct wisdom
+   scheme status` — a `ct wisdom` deposit or supersession, or
    `ct wisdom pending`).
 7. **Activity gate.** The flip makes the message gate deliver. The activity
    gate (`--path`, `--command`, `--pattern`) still abstains with
