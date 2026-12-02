@@ -8594,13 +8594,16 @@ mod tests {
             labels_sha256: String,
         }
 
-        /// `labels.json` (spec §5.2).
+        /// `labels.json` (spec §5.2). `deny_unknown_fields` here and on
+        /// each label: any other key fails the load (spec §5.3 rule 14).
         #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct HarvestedLabels {
             labels: Vec<HarvestedLabel>,
         }
 
         #[derive(Debug, Clone, Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct HarvestedLabel {
             id: String,
             class: String,
@@ -10042,6 +10045,40 @@ mod tests {
                 harvested_load_panic(root.path()).expect("duplicate label ids must be refused");
             for needle in ["hv_001", "L7", "duplicate label id"] {
                 assert!(msg.contains(needle), "{msg:?} must name {needle:?}");
+            }
+        }
+
+        /// Issue #420 item 2 (spec §5.3, Rev 7): `labels.json` parses
+        /// strictly. An unknown key, at the top level or inside a label,
+        /// fails the load and names the fixture and the key.
+        #[test]
+        fn leave_out_harvested_loader_rejects_unknown_label_keys() {
+            let cases = [
+                (
+                    "note",
+                    serde_json::json!({
+                        "labels": [
+                            { "id": "L1", "class": "leave_out", "key_phrases": ["the cache was warm"] }
+                        ],
+                        "note": "hand edit"
+                    }),
+                ),
+                (
+                    "key_phrase",
+                    serde_json::json!({ "labels": [
+                        { "id": "L1", "class": "leave_out", "key_phrases": ["the cache was warm"],
+                          "key_phrase": ["the cache was warm"] }
+                    ]}),
+                ),
+            ];
+            for (key, labels) in cases {
+                let root = tempfile::TempDir::new().unwrap();
+                write_harvested(root.path(), "hv_001", HV_DOC, &labels, |_| {});
+                let msg = harvested_load_panic(root.path())
+                    .unwrap_or_else(|| panic!("unknown key {key:?} must be refused"));
+                for needle in ["hv_001", "labels.json", key] {
+                    assert!(msg.contains(needle), "{msg:?} must name {needle:?}");
+                }
             }
         }
 
