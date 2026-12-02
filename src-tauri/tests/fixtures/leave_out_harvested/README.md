@@ -208,6 +208,14 @@ CT_LIVE_LLM=1 cargo test --manifest-path src-tauri/Cargo.toml --lib --features t
 Without `CT_LIVE_LLM=1` it skips and passes. With zero fixtures it prints
 "no harvested fixtures".
 
+With a nonempty corpus the replay needs `CT_GATE_GENERATION_JSON` to supply
+the generation profile: it runs in a scratch brain and never reads your
+normal brain config. For example:
+
+```bash
+CT_GATE_GENERATION_JSON='{"provider":"external","model_name":"<model>","external_url":"<url>/v1","api_key":"<key>"}'
+```
+
 The replay writes one journal line per label to the absolute path in
 `CT_HARVEST_JOURNAL`, or to `<temp>/ct-harvest-journal.jsonl`. It truncates
 that file at the start of each run, before it builds the completer. It
