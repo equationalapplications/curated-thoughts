@@ -11,7 +11,9 @@
 >
 > v1.1 amendment (2026-12-01): the owner approved the sequence and ruled
 > all eleven open questions in the same sitting (same decision log,
-> entries D1–D13, plus the D7 extension). The open-questions section
+> entries D1–D13, plus the D7 extension), then added two follow-up
+> rulings from the review rounds that evening (the D5 amendment and
+> D14; the log carries entries D1–D14, plus the D7 extension). The open-questions section
 > became the owner-rulings record, the affected gates name their
 > ruling, and the working-memory spec-folder cleanup folded in here
 > (D7). No order change.
@@ -26,7 +28,8 @@
 ## How status works in this file
 
 - **Promise class** (open steps only, required):
-  **BINDING** (ruled — it will be built, in this order),
+  **BINDING** (ruled — it will be built, in the priority order defined
+  below),
   **PLANNED** (decided — awaiting its slot),
   **EXPLORATORY** (a spike or an open question).
   The owner approved the sequence on 2026-12-01, so the classes are in
@@ -36,7 +39,8 @@
   starts. No step carries a forecast date.
 - **Done mark**: when a step completes, dated line(s) go under its
   heading — `Done — merged YYYY-MM-DD, PR #N, spec <link>` — written only
-  in a pull request that completes the step, in its cleanup commit.
+  in a pull request that works on the step: the completing PR's cleanup
+  commit, or an absorbing PR's cleanup commit for its part.
   Dates are Eastern. A step that ships as several pull requests lists
   several; when one pull request absorbs part of a step, its cleanup
   commit may carry a dated per-issue line under that step. Never a
@@ -52,8 +56,8 @@
 - **Precedence** when surfaces disagree: `main` (the code) → the step's
   spec → this file → the vault record. INTENT.md sits above all of them
   on *intent*. This ordering governs status facts; for owner rulings,
-  the decision log's verbatim text wins over this file's summary (the
-  amended D5 was settled exactly that way).
+  the decision log's verbatim text wins over this file's summary; a
+  conflict with the log returns to the owner (as the D5 amendment did).
 
 Curated Thoughts (CT) is a private, local-first second brain. Files go
 into the **vault** (the folder CT reads). The **Active Librarian** turns
@@ -74,9 +78,10 @@ into an ordered plan for the open issues.
   after a merge, and every merged spec's status line tells the truth
   (AGENTS.md lifecycle). *Why:* a stale "Draft" or a leftover ledger
   misleads the next reader about what shipped. *Current state:* the known
-  violations are corrected in this pull request (owner ruling D7 of
-  2026-12-01, extended by the owner in the same session and by the Fable
-  round): `specs/2026-11-13-working-memory-age/` — honest status line,
+  violations are corrected in PR #426 (owner ruling D7 of 2026-12-01,
+  extended by the owner in the same session to the engine9x folder; the
+  third folder rests on the AGENTS.md lifecycle rule and was found by
+  the Fable round): `specs/2026-11-13-working-memory-age/` — honest status line,
   plan and ledger deleted; `specs/engine9x-followups/` — ledger deleted,
   status line records PR #379 merged 2026-11-25 Eastern (`02f05b8e`);
   and `specs/2026-11-28-expo-llm-wiki-9.20-bump-fmt-ci/` — status line
@@ -142,7 +147,7 @@ review leftovers from piling up.
 **Gate:** #297, #296's UX half and #420 start now — #420's parent, PR
 #418, has merged, and D8 settles #296's summaries half. #390, #367 and
 #351's condition start now too; #324 needs a short spec first. #354's
-doc corrections fold into this roadmap pull request (D7); its residual
+doc corrections fold into PR #426 (D7); its residual
 ask — opt-in to search older records — stays here. #351 joins only if
 one green CI log shows the test still fails; otherwise it closes.
 **Absorbs:** #420, #390 (plus the one leftover from #376: engine
@@ -160,8 +165,8 @@ largest live risk to the brain's data.
 
 **Gate:** every ingest or reconcile change in this step runs INTENT's
 two-machine benchmark (only the ingesting machine retires a fact). The
-heal → reconcile rename lands as the first commit of this step's pull
-request (D6) — covering the Librarian job's names everywhere they
+heal → reconcile rename lands as the first commit of the step's first
+pull request (D6) — covering the Librarian job's names everywhere they
 appear: docs, user-facing messages, spec text, and the app UI (including
 the "Heal Database" button and the database heal pass, which INTENT
 names explicitly). The CLI edge is ruled (2026-12-01, D14): the Librarian database sweep
@@ -171,7 +176,9 @@ repair section splits onto its own explicitly named subcommand;
 INTENT.md's mismatched `ct heal` gloss is corrected in this step so
 charter and CLI match; and persisted DB/event identifiers (such as the
 `healed` event kind in the events table) are historical storage schema —
-stored event strings are not migrated or renamed. #410 waits on its Step-0 dry run — a count,
+stored event strings are not migrated or renamed. The spec states
+whether the deprecated alias still runs the ontology section, or the
+question returns to the owner. #410 waits on its Step-0 dry run — a count,
 taken before any code changes, of how many facts the new rule would
 treat differently. #341 needs the owner to pick option (a), (b) or (c).
 #331's retry policy is ruled (D9): stamp a "dropped" marker, auto-retry
@@ -268,7 +275,7 @@ may start now; no production switch until about 100,000 facts.
 All eleven questions were ruled by Kurt VanDusen on 2026-12-01, together
 with his approval of the sequence. Full record: company vault decision
 log `records/decision-logs/2026-12-01-ct-roadmap-pr426-owner-rulings.md`
-(entries D1–D13, plus the D7 extension).
+(entries D1–D14, plus the D7 extension).
 
 1. **#346 vs rule 4 (D2).** Rule 4 intact: agent notes never auto-retire
    human-attested/confirmed facts; contradictions against human-tier
@@ -285,7 +292,7 @@ log `records/decision-logs/2026-12-01-ct-roadmap-pr426-owner-rulings.md`
    request or several small ones; it never flips before the last cut.
 5. **heal → reconcile rename (D6).** First commit of step 4's own pull
    request.
-6. **#354 cleanup (D7).** Folded into this pull request; the residual
+6. **#354 cleanup (D7).** Folded into PR #426; the residual
    ask (opt-in to search older records) stays tracked by #354 in step 3.
 7. **#296 summaries (D8).** Agent-written session summaries stay agent
    tier and never surface in the human confirm queue.
@@ -296,15 +303,20 @@ log `records/decision-logs/2026-12-01-ct-roadmap-pr426-owner-rulings.md`
 10. **#396 (D11).** A bug: the deposit ledger advances on successful
     synthesis.
 11. **#327 item 2 (D12).** Block PTY-driven automation of
-    `ct proposals review`: require an interactive terminal and log
-    refused attempts. The spec must
-    preserve legitimate human sessions over `tmux`, `ssh`, and standard
-    terminal emulators — they are PTYs too; do not treat only `/dev/tty*`
-    hardware consoles as human.
+    `ct proposals review`; require an interactive terminal and log
+    refused attempts, preserving legitimate human sessions over `tmux`,
+    `ssh`, and standard terminal emulators — they are PTYs too; do not
+    treat only `/dev/tty*` hardware consoles as human.
+12. **`ct heal` CLI edge (D14).** The sweep moves to `ct reconcile`
+    with `ct heal` kept as a non-breaking deprecated alias; the ontology
+    repair section splits onto its own explicitly named subcommand;
+    INTENT's `ct heal` gloss is corrected in step 4; persisted DB/event
+    identifiers (the `healed` event kind) are historical storage schema
+    and are never migrated or renamed.
 
 ## Where progress goes
 
 When a step completes, its dated done mark is written under its heading
-here, only in the pull request that completes the step, in that pull
-request's cleanup commit — never in a separate status pull request, and
-never in INTENT.md.
+here, only in a pull request that works on the step — the completing
+PR's cleanup commit, or an absorbing PR's cleanup commit for its part —
+never in a separate status pull request, and never in INTENT.md.
