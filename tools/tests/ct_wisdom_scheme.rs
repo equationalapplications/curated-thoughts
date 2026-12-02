@@ -207,3 +207,53 @@ fn scheme_commands_migrate_a_pre_v27_brain_first() {
         assert_status_counts(0, 1);
     });
 }
+
+fn stored_scheme() -> String {
+    brain_db()
+        .query_row(
+            "SELECT value FROM llm_wiki_meta WHERE key = 'wisdom_active_scheme'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// I5 (#414): read-only openers run no write check; only the H2 opener
+/// (`ct wisdom pending` through `wisdom_ctx`) activates.
+#[test]
+fn i5_read_only_openers_leave_raw_then_pending_flips() {
+    with_seeded_brain(|| {
+        // The fixture's seeding open is itself an activating host open (H1),
+        // so put the flip-eligible brain back on `raw` (zero live rows;
+        // the stub's `stub:constant8:instr1` floor is calibrated).
+        brain_db()
+            .execute(
+                "UPDATE llm_wiki_meta SET value = 'raw' WHERE key = 'wisdom_active_scheme'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(stored_scheme(), "raw");
+        let out = run_ct(&["wisdom", "match", "--json", "--", "q"]);
+        assert_eq!(out.status.code(), Some(0), "match: {:?}", out);
+        assert_eq!(stored_scheme(), "raw", "wisdom match must not activate");
+
+        let out = run_ct(&["wisdom", "brief", "--json"]);
+        eprintln!("brief exit: {:?}", out.status.code());
+        assert_eq!(stored_scheme(), "raw", "wisdom brief must not activate");
+
+        let out = run_ct(&["wisdom", "scheme", "status", "--json"]);
+        assert_eq!(out.status.code(), Some(0), "status: {:?}", out);
+        assert_eq!(stored_scheme(), "raw", "scheme status must not activate");
+
+        let code = tauri_app_lib::doctor::run_doctor().unwrap();
+        eprintln!("doctor exit: {code}");
+        assert_eq!(stored_scheme(), "raw", "run_doctor must not activate");
+
+        // The fixture config has no vault root, so V22 defers and the later
+        // migrations never create `deposit_kick_state`: `pending`'s query may
+        // exit 1 AFTER its H2 open. Only the activation is asserted here.
+        let out = run_ct(&["wisdom", "pending"]);
+        eprintln!("pending exit: {:?}", out.status.code());
+        assert_eq!(stored_scheme(), "instr1", "pending (H2) activates");
+    });
+}

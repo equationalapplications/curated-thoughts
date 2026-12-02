@@ -7731,3 +7731,138 @@ mod i10_stub_swap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod i2_i3_reopen_tests {
+    use super::switch_reopen_paths;
+    use crate::db::connection::open_app_db;
+    use crate::db::AppDb;
+    use crate::embed_scheme::{read_scheme, Scheme, WRITE_SCHEME};
+    use crate::embedder::{EmbedProfile, ExternalEmbedProfile};
+    use crate::vault::VaultConfig;
+    use rusqlite::Connection;
+    use std::path::Path;
+    use tempfile::TempDir;
+
+    const STUB_VEC: [f32; 8] = [1e-4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+
+    fn calibrated_config(dir: &Path) -> std::path::PathBuf {
+        let config_path = dir.join("config.json");
+        VaultConfig::new(config_path.clone())
+            .set_embed_profile(EmbedProfile::External {
+                profile: ExternalEmbedProfile {
+                    base_url: "http://127.0.0.1:9".into(),
+                    model: "qwen/qwen3-embedding-4b".into(),
+                    api_key: None,
+                },
+            })
+            .unwrap();
+        config_path
+    }
+
+    fn meta_rows(conn: &Connection) -> Vec<(String, String)> {
+        let mut stmt = conn
+            .prepare("SELECT key, value FROM llm_wiki_meta ORDER BY key")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        rows
+    }
+
+    fn insert_row(conn: &Connection, id: &str, scheme: &str) {
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (id, entity_id, title, body, tags, confidence,
+                source_type, created_at, updated_at, access_count, embedding_blob, embed_scheme)
+             VALUES (?1, 'ent', ?2, ?2, '[]', 'inferred', 'librarian_inferred',
+                     100, 100, 0, ?3, ?4)",
+            rusqlite::params![
+                id,
+                format!("T {id}"),
+                crate::wiki_graph::f32_vec_to_blob(&STUB_VEC),
+                scheme
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn i2_clear_branch_vault_switch_fires_again() {
+        temp_env::with_vars([("CURATED_EMBED_STUB", None::<&str>)], || {
+            let tmp = TempDir::new().unwrap();
+            let config_path = calibrated_config(tmp.path());
+            let db_path = tmp.path().join("brain.db");
+            drop(AppDb::open_with_config_without_activation(&db_path, &config_path).unwrap());
+            {
+                let conn = Connection::open(&db_path).unwrap();
+                insert_row(&conn, "fact_raw", "raw");
+            }
+
+            // Leg 1: H1 leaves the live-raw brain on `raw`; meta unchanged.
+            let before = {
+                let conn = Connection::open(&db_path).unwrap();
+                meta_rows(&conn)
+            };
+            let db = AppDb::open_with_config(&db_path, &config_path).unwrap();
+            assert_eq!(read_scheme(&db.0).unwrap(), Scheme::Raw);
+            assert_eq!(meta_rows(&db.0), before, "meta unchanged by H1");
+            drop(db);
+
+            // Leg 2: the clear branch, then the REAL reopen the switch uses.
+            {
+                let mut conn = Connection::open(&db_path).unwrap();
+                crate::db::queries::clear_vault_tables(&mut conn, 1_000).unwrap();
+            }
+            let db = switch_reopen_paths(&db_path, &config_path).unwrap();
+            assert_eq!(read_scheme(&db.0).unwrap(), Scheme::Instr1);
+            let after = meta_rows(&db.0);
+            assert_eq!(after.len(), before.len(), "no new meta key: {after:?}");
+            let keys = |v: &[(String, String)]| v.iter().map(|r| r.0.clone()).collect::<Vec<_>>();
+            assert_eq!(keys(&after), keys(&before));
+        });
+    }
+
+    #[test]
+    fn i3_bak_restore_of_prefix_populated_brain_flips_and_delivers() {
+        temp_env::with_vars([("CURATED_EMBED_STUB", Some("constant8"))], || {
+            let tmp = TempDir::new().unwrap();
+            let config_path = calibrated_config(tmp.path());
+
+            // Pre-fix populated brain: raw-seeded, instr1 rows, built with no hook.
+            let src = tmp.path().join("src.db");
+            drop(open_app_db(&src, None).unwrap());
+            {
+                let conn = Connection::open(&src).unwrap();
+                insert_row(&conn, "fact_bak", WRITE_SCHEME);
+                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            }
+            let backup = tmp.path().join("brain.db.bak");
+            std::fs::copy(&src, &backup).unwrap();
+            let bak_bytes = std::fs::read(&backup).unwrap();
+
+            // The current brain the restore replaces.
+            let db_path = tmp.path().join("brain.db");
+            drop(AppDb::open_with_config_without_activation(&db_path, &config_path).unwrap());
+
+            // The restore branch's stage + commit helpers (switch_vault).
+            let staged = crate::db::restore_sync::stage_backup(&backup, &db_path).unwrap();
+            crate::db::restore_sync::write_install_marker(&db_path, "~/vault").unwrap();
+            crate::db::restore_sync::clear_staged_rederive_stamp(&staged).unwrap();
+            crate::db::restore_sync::commit_staged_backup(&staged, &db_path).unwrap();
+
+            let db = switch_reopen_paths(&db_path, &config_path).unwrap();
+            assert_eq!(read_scheme(&db.0).unwrap(), Scheme::Instr1);
+            let profile = VaultConfig::new(config_path.clone())
+                .get_embed_profile()
+                .unwrap();
+            let key = crate::wisdom_match::gate_model_key(&profile, Some("constant8"));
+            let m = crate::wisdom_match::wisdom_match(&db.0, &STUB_VEC, &key, 5, &[], 1_000_000)
+                .unwrap();
+            assert_eq!(m.entries.len(), 1, "gate delivers the restored fact");
+            assert_eq!(m.entries[0].id, "fact_bak");
+            assert_eq!(std::fs::read(&backup).unwrap(), bak_bytes, ".bak bytes unchanged");
+        });
+    }
+}
