@@ -63,12 +63,13 @@ into an ordered plan for the open issues.
 - **Spec-folder tidiness.** No `plan.md` or `LEDGER.md` stays on `main`
   after a merge, and every merged spec's status line tells the truth
   (AGENTS.md lifecycle). *Why:* a stale "Draft" or a leftover ledger
-  misleads the next reader about what shipped. *Current state:* one live
-  violation remains: `specs/engine9x-followups/LEDGER.md` is still on
-  `main`, and its spec still says "awaiting owner merge" although PR
-  #379 merged — it needs its own owner-sanctioned corrective pull
-  request. (The other known violation, the working-memory spec folder,
-  is corrected in this pull request, owner ruling D7 of 2026-12-01.)
+  misleads the next reader about what shipped. *Current state:* both
+  known violations are corrected in this pull request (owner ruling D7
+  of 2026-12-01, extended to the engine9x folder by the owner in the
+  same session): `specs/2026-11-13-working-memory-age/` — honest status
+  line, plan and ledger deleted — and `specs/engine9x-followups/` —
+  ledger deleted, status line now records PR #379 merged 2026-11-26
+  (`02f05b8e`).
 
 ## The plan
 
@@ -216,8 +217,11 @@ may start now; no production switch until about 100,000 facts.
   step): #382 and #385 (PR #389), #326 (PR #407), #376 (PRs #379, #395,
   #402; its one leftover moves to #390), #356 (PRs #408 and #417; the
   rest is #414 and #415).
-- **Close after the owner's nod:** #125, as an accepted risk per the
-  2026-09-03 remediation spec. No step until the owner confirms.
+- **Closed by owner ruling (2026-12-01):** #125 — accepted risk per the
+  2026-09-03 remediation spec (the owner confirmed after the full
+  explanation; the race is real but unreachable, and the honest fix
+  costs Medium effort for no exposure). Closes when this pull request
+  merges.
 
 ## Owner rulings (2026-12-01)
 
