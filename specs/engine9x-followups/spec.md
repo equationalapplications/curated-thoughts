@@ -1,6 +1,6 @@
 # Spec: engine-9.x follow-ups (vault-switch residue + drift gate + hygiene) — issue #376
 
-**Status:** Implemented (T3 REQUEST_CHANGES folded; T4 APPROVE 2026-11-25) · awaiting owner merge · **Branch:** `chore/engine9x-followups`
+**Status:** Implemented — merged 2026-11-25 Eastern, PR #379 (`02f05b8e`, branch `chore/engine9x-followups`). (This status line was corrected and LEDGER removed 2026-12-01 in PR #426, owner ruling D7 — the same-PR cleanup was missed.)
 **Backbone:** `specs/engine9x-followups/investigation.md` (same dir) — 8 review rounds (Opus medium/low, Fable step-0 + 4 deltas, final Opus consistency), every premise verified against the tree at `10e9b006` and the installed 9.18.0 dist. Line cites refer to that base.
 
 ## 1. Problem

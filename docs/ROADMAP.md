@@ -1,0 +1,325 @@
+# ROADMAP — what gets built, in what order
+
+> **ROADMAP.md** · v1.1 · 2026-12-01 ·
+> Authority: derived from [INTENT.md](../INTENT.md) and the live list of
+> open issues in this repository on the date above. The nine-step
+> sequence was proposed by an independent Opus consult (IOC) and
+> adjudicated by Equational Applications' engineering AI (Tessera), and
+> **approved by Kurt VanDusen on 2026-12-01** (on the record in the
+> company vault, decision log
+> `records/decision-logs/2026-12-01-ct-roadmap-pr426-owner-rulings.md`).
+>
+> v1.1 amendment (2026-12-01): the owner approved the sequence and ruled
+> all eleven open questions in the same sitting (same decision log,
+> entries D1–D13, plus the D7 extension), then added two follow-up
+> rulings from the review rounds that evening (the D5 amendment and
+> D14; the log carries entries D1–D14, plus the D7 extension). The open-questions section
+> became the owner-rulings record, the affected gates name their
+> ruling, and the working-memory spec-folder cleanup folded in here
+> (D7). No order change.
+>
+> This file is the plan's status carrier (Kurt, 2026-11-05; ratified and
+> recorded in the company vault, session record
+> `2026-11-05-roadmap-status-ratification`). Steps carry
+> dated done marks here; INTENT.md stays static and never records
+> progress (Kurt, 2026-11-04, see AGENTS.md). Changing the order is an
+> amendment: say so in the pull request, don't drift.
+
+## How status works in this file
+
+- **Promise class** (open steps only, required):
+  **BINDING** (ruled — it will be built, in the priority order defined
+  below),
+  **PLANNED** (decided — awaiting its slot),
+  **EXPLORATORY** (a spike or an open question).
+  The owner approved the sequence on 2026-12-01, so the classes are in
+  effect as proposed. The earliest ruling was #410 in step 4, whose fix
+  shape the owner approved on 2026-11-28.
+- **Gates, not dates.** Each step names what must be true before it
+  starts. No step carries a forecast date.
+- **Done mark**: when a step completes, dated line(s) go under its
+  heading — `Done — merged YYYY-MM-DD, PR #N, spec <link>` — written only
+  in a pull request that works on the step: the completing PR's cleanup
+  commit, or an absorbing PR's cleanup commit for its part.
+  Dates are Eastern. The date is the merge day; a cleanup commit written
+  before the merge records the day it expects, and a line whose date
+  turned out wrong is corrected in the next pull request that works on
+  this file. A step that ships as several pull requests lists
+  several; when one pull request absorbs part of a step, its cleanup
+  commit may carry a dated per-issue line under that step. Never a
+  status-only pull request.
+- **Past tense only.** This file records facts that are already true,
+  never forecasts. A step's body freezes when the step is done; the
+  shipping story lives in the spec and the recorded decision history,
+  not here.
+- **Order.** The step numbers are priority, not a strict sequence: a
+  lane may start any step whose gate is met, and when several are
+  gate-ready the lowest-numbered one goes first. Changing the order is
+  an amendment: say so in the pull request, don't drift.
+- **Precedence** when surfaces disagree: `main` (the code) → the step's
+  spec → this file → the vault record. INTENT.md sits above all of them
+  on *intent*. This ordering governs status facts; for owner rulings,
+  the decision log's verbatim text wins over this file's summary; a
+  conflict with the log returns to the owner (as the D5 amendment did).
+
+Curated Thoughts (CT) is a private, local-first second brain. Files go
+into the **vault** (the folder CT reads). The **Active Librarian** turns
+them into short facts in the **brain** (CT's database), and those facts
+form the **wisdom layer** that agents recall. This file turns INTENT.md
+into an ordered plan for the open issues.
+
+## Standing items (not steps)
+
+- **Release-build alignment gate (#307).** A cheap check on every pull
+  request that the app's npm packages and Rust crates are on matching
+  versions. *Why:* it catches the "green pull request, empty release"
+  failure before a release, not after. *Current state:* not built. Only
+  `build.yml` runs the Tauri release build; pull-request CI has no
+  npm↔crate alignment check. **PLANNED** until it lands, then a
+  permanent gate.
+- **Spec-folder tidiness.** No `plan.md` or `LEDGER.md` stays on `main`
+  after a merge, and every merged spec's status line tells the truth
+  (AGENTS.md lifecycle). *Why:* a stale "Draft" or a leftover ledger
+  misleads the next reader about what shipped. *Current state:* the known
+  violations are corrected in PR #426 (owner ruling D7 of 2026-12-01,
+  extended by the owner in the same session to the engine9x folder; the
+  third folder rests on the AGENTS.md lifecycle rule and was found by
+  the Fable round): `specs/2026-11-13-working-memory-age/` — honest status line,
+  plan and ledger deleted; `specs/engine9x-followups/` — ledger deleted,
+  status line records PR #379 merged 2026-11-25 Eastern (`02f05b8e`);
+  and `specs/2026-11-28-expo-llm-wiki-9.20-bump-fmt-ci/` — status line
+  corrected to PR #411's 2026-11-28 Eastern merge, found by the Fable
+  round with the same stale line the other two had.
+
+## The plan
+
+### Step 1 — Recall works on a fresh install
+
+*Why here:* it is already in progress, and it carries the flagship
+promise — facts arrive on their own — for users on default settings.
+Today a fresh brain returns nothing from recall until a manual step.
+
+**Gate:** none for #414. #415 waits on two things: the macbook-01
+LaunchAgent being restarted (so local Ollama is available to measure
+against), and #414 merging, because #415's local floors depend on the
+scheme #414 sets up.
+**Absorbs:** #414 (fresh brains read raw while every writer stamps
+instr1), #415 (calibrate the local `nomic-embed-code` recall cutoffs).
+**Promise:** **BINDING**.
+
+#414 note (dated fact, 2026-12-01): tasks 1–2 of its implementation were
+accepted that day on branch `lane-414-fresh-brain-scheme`, which lives in
+the lane worktree (not on origin); no pull request existed then.
+
+### Step 2 — Strict privacy and agent trust boundaries hold
+
+*Why here:* INTENT rule 11 says strict privacy mode cuts all networking,
+and today outbound embedding calls and call-time text generation still
+break that. Rules 1 and 9 (agents never write facts directly; agents
+only add files to their deposit folder) are safety rules too.
+
+**Gate:** #363 items 1–4 and #397 can start now. #393 needs a spec first
+(a search-only fallback when embeddings are blocked). The Strict-card
+wording flip from PR #394 is keyed to the last cut (D5, amended
+2026-12-01): it flips in the pull request that closes the LAST remaining
+Strict-mode networking path — #393's embedding cut together with #363
+items 1–4 — whether those ship in one pull request or sequentially
+across small ones; the flip is atomic with the final networking cut and
+never before it. The flip pull request must carry a no-egress check — a
+test or audit showing nothing networks under Strict — keyed to INTENT
+rule 11's "cuts all networking", with #393 plus #363 items 1–4 as the
+known set. #396 is ruled a bug: the deposit ledger advances on
+successful synthesis (D11); the ledger change touches ingest records, so
+it runs INTENT's two-machine benchmark too. #327's item 2
+is ruled (D12): the goal is blocking PTY-driven automation of
+`ct proposals review`, and the must-not-break set is legitimate human
+sessions over `tmux`, `ssh`, and standard terminal emulators — they are
+PTYs too. The existing `is_terminal()` check already ships and its own
+comment says a PTY-allocating agent defeats it, so the gate is: the spec
+must name a concrete signal that separates agent PTYs from human PTYs,
+and return to the owner if none is robust.
+**Absorbs:** #363 (items 1–4; item 5 moves to #393), #393, #397, #396,
+#327.
+**Promise:** **BINDING**.
+
+### Step 3 — Cheap tidy-ups from past reviews
+
+*Why here:* small fixes that are already ruled; doing them early stops
+review leftovers from piling up.
+
+**Gate:** #297, #296's UX half and #420 start now — #420's parent, PR
+#418, has merged, and D8 settles #296's summaries half. #390, #367 and
+#351's condition start now too; #324 needs a short spec first. #354's
+doc corrections fold into PR #426 (D7); its residual
+ask — opt-in to search older records — stays here. #351 joins only if
+one green CI log shows the test still fails; otherwise it closes.
+**Absorbs:** #420, #390 (plus the one leftover from #376: engine
+columns lost on wipe-and-reinsert; #390's item 4 is "keep as-is" and
+drops out of scope), #367, #324, #297, #296, #354, and #351
+conditionally.
+**Promise:** **PLANNED**.
+
+### Step 4 — Reconcile never throws away good facts
+
+*Why here:* **reconcile** is the Librarian's upkeep job (part of it was
+formerly called "heal"). Today its sweep can retire many facts at once even though
+the text they quote still exists in their source file. That is the
+largest live risk to the brain's data.
+
+**Gate:** every ingest or reconcile change in this step runs INTENT's
+two-machine benchmark (only the ingesting machine retires a fact). The
+heal → reconcile rename lands as the first commit of the step's first
+pull request (D6) — covering the Librarian job's names everywhere they
+appear: docs, user-facing messages, spec text, and the app UI (including
+the "Heal Database" button and the database heal pass, which INTENT
+names explicitly). The CLI edge is ruled (2026-12-01, D14): the Librarian database sweep
+moves to its reconcile-facing command (`ct reconcile`), with `ct heal`
+kept as a non-breaking deprecated alias pointing at it; the ontology
+repair section splits onto its own explicitly named subcommand;
+INTENT.md's mismatched `ct heal` gloss is corrected in this step so
+charter and CLI match; and persisted DB/event identifiers (such as the
+`healed` event kind in the events table) are historical storage schema —
+stored event strings are not migrated or renamed. The spec states
+whether the deprecated alias still runs the ontology section, or the
+question returns to the owner. #410 waits on its Step-0 dry run — a count,
+taken before any code changes, of how many facts the new rule would
+treat differently. #341 needs the owner to pick option (a), (b) or (c).
+#331's retry policy is ruled (D9): stamp a "dropped" marker, auto-retry
+once, park the document for human review after a second failure — its
+spec encodes that. #413 still needs its own spec. #410 goes before #341
+because they change the same code.
+**Absorbs:** #410, #341, #413, #331.
+**Promise:** **BINDING** for #410 (fix shape owner-approved
+2026-11-28); **PLANNED** for #341, #413 and #331 inside the step.
+
+### Step 5 — The rejected-proposal test set is trustworthy
+
+*Why here:* PR #418 shipped a benchmark built from rejected Librarian
+proposals, and its labels are only as good as these fixes. The fixes
+need a schema change on the side that records decisions, so they come
+after the safety steps.
+
+**Gate:** the owner picks how decisions are recorded for #423 and the
+truncation contract for #422 (cut the check to the 4,000-character
+window the model sees — the constant is named BYTE_LIMIT but cuts
+characters — or document it as a whole-document check). #424 waits on
+#423's recording shape. The owner deferred #423 and #424 out
+of #418 on 2026-12-01; the ruling is recorded on the issues themselves
+(#423 and #424 both carry "Owner ruling (2026-12-01) … DEFERRED").
+**Absorbs:** #422, #423, #424.
+**Promise:** **PLANNED**.
+
+### Step 6 — Switching vaults and renaming areas leave nothing stale
+
+*Why here:* these are integrity edges that need design choices first;
+neither is urgent.
+
+**Gate:** #380 needs a choice among its design options (a), (b) and
+(c); PR #389 fixed only the restore path, not the live-writer window.
+#365 is ruled (D10): sweep pending proposal payloads at rename time;
+the commit step stays config-free.
+**Absorbs:** #380, #365.
+**Promise:** **PLANNED**.
+
+### Step 7 — The Librarian applies replacements by fixed rules
+
+*Why here:* **supersession** — marking an old fact as replaced instead
+of deleting it — and contradiction handling are the core of the
+Librarian's job (rule 4). The owner ruled the #346 conflicts on
+2026-12-01: rule 4 stands — agent notes can never auto-retire
+human-attested/confirmed facts, so contradictions against human-tier
+facts route to the proposal queue, and #346's automatic supersession is
+scoped strictly to agent-vs-agent (D2). #346's contradiction-strict mode, if built, labels
+and surfaces but never withholds delivery; rule 10 stands unchanged
+(D3). No INTENT amendment is needed.
+
+**Gate:** a spec for #328 and #346 inside those rulings.
+**Absorbs:** #328, #346.
+**Promise:** **PLANNED**.
+
+### Step 8 — Many machines, project scoping, and the remaining INTENT gaps
+
+*Why here:* large and research-shaped. Ingest and reconcile changes
+here must pass INTENT's two-machine benchmark (only the ingesting
+machine retires a fact; the same file ingested twice makes no
+duplicates).
+
+**Gate:** #330 splits into one piece per INTENT rule as each piece is
+picked up. #329 travels with #330's rule-5 piece, the record of which
+machine ingested each fact, because they share that root cause.
+**Absorbs:** #329, #330 (its "only `ct wisdom match` skips superseded
+facts" line is out of date — PRs #404 and #407 fixed it).
+**Promise:** **EXPLORATORY**.
+
+### Step 9 — Fast search at large scale
+
+*Why here:* expensive research, and INTENT defers it: the design target
+is about 10,000 live facts, and approximate nearest-neighbor search
+"can wait until about 100,000."
+
+**Gate:** ruled (D4): exploratory — a feasibility spike for `sqlite-vec`
+may start now; no production switch until about 100,000 facts.
+**Absorbs:** #412.
+**Promise:** **EXPLORATORY**.
+
+### Outside the steps
+
+- **Landing with PR #426's merge** (already fixed by merged work, so no
+  step): #382 and #385 (PR #389), #326 (PR #407), #376 (PRs #379, #395,
+  #402; its one leftover moves to #390), #356 (PRs #408 and #417; the
+  rest is #414 and #415).
+- **Closed by owner ruling (2026-12-01, D13):** #125 — accepted risk per the
+  2026-09-03 remediation spec (the owner confirmed after the full
+  explanation; the race is real but unreachable, and the honest fix
+  costs Medium effort for no exposure). Closes on PR #426's merge.
+
+## Owner rulings (2026-12-01)
+
+All eleven questions were ruled by Kurt VanDusen on 2026-12-01, together
+with his approval of the sequence. Full record: company vault decision
+log `records/decision-logs/2026-12-01-ct-roadmap-pr426-owner-rulings.md`
+(entries D1–D14, plus the D7 extension).
+
+1. **#346 vs rule 4 (D2).** Rule 4 intact: agent notes never auto-retire
+   human-attested/confirmed facts; contradictions against human-tier
+   facts route to the proposal queue; #346's automatic supersession is
+   scoped strictly to agent-vs-agent.
+2. **#346 strict mode vs rule 10 (D3).** No delivery gating, ever:
+   recall always flows; strict mode, if built, is visible flags, not a
+   hold.
+3. **#412 vs the scale target (D4).** Step 9 stays exploratory: a spike
+   is allowed now, no production switch until about 100,000 facts.
+4. **#393 / Strict card copy (D5, amended 2026-12-01).** The card copy
+   flips atomically with the pull request that closes the LAST remaining
+   Strict-mode networking path (#393 plus #363 items 1–4) — one pull
+   request or several small ones; it never flips before the last cut.
+5. **heal → reconcile rename (D6).** First commit of step 4's own pull
+   request.
+6. **#354 cleanup (D7).** Folded into PR #426; the residual
+   ask (opt-in to search older records) stays tracked by #354 in step 3.
+7. **#296 summaries (D8).** Agent-written session summaries stay agent
+   tier and never surface in the human confirm queue.
+8. **#331 retry policy (D9).** Stamp a "dropped" marker, auto-retry
+   once, park the document for human review after a second failure.
+9. **#365 (D10).** Sweep pending proposal payloads at rename time; the
+   commit step stays config-free.
+10. **#396 (D11).** A bug: the deposit ledger advances on successful
+    synthesis.
+11. **#327 item 2 (D12).** Block PTY-driven automation of
+    `ct proposals review`; require an interactive terminal and log
+    refused attempts, preserving legitimate human sessions over `tmux`,
+    `ssh`, and standard terminal emulators — they are PTYs too; do not
+    treat only `/dev/tty*` hardware consoles as human.
+12. **`ct heal` CLI edge (D14).** The sweep moves to `ct reconcile`
+    with `ct heal` kept as a non-breaking deprecated alias; the ontology
+    repair section splits onto its own explicitly named subcommand;
+    INTENT's `ct heal` gloss is corrected in step 4; persisted DB/event
+    identifiers (the `healed` event kind) are historical storage schema
+    and are never migrated or renamed.
+
+## Where progress goes
+
+When a step completes, its dated done mark is written under its heading
+here, only in a pull request that works on the step — the completing
+PR's cleanup commit, or an absorbing PR's cleanup commit for its part —
+never in a separate status pull request, and never in INTENT.md.
