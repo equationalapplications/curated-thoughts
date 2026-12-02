@@ -533,7 +533,10 @@ fn privacy_transition_leaves_sidecar_untouched_under_strict() {
         GenerationProvider::Sidecar { process, .. } => {
             assert_eq!(process.port, 45999, "same port = same process, no respawn");
         }
-        other => panic!("sidecar must survive the transition, got {other:?}"),
+        // NOTE: GenerationProvider derives NO Debug (deliberate — it
+        // carries api_key; adding Debug would leak keys into logs). Use a
+        // plain panic message; never add #[derive(Debug)] in this lane.
+        _ => panic!("sidecar must survive the privacy transition"),
     }
     drop(guard);
     assert!(matches!(outcome, RebuiltProvider::Untouched));
@@ -582,13 +585,37 @@ fn privacy_transition_rebuild_failure_is_rebuild_failed() {
 }
 ```
 
-Event contract note (spec §6.4's "emits no provider-error/provider-ready"
-pin): emission lives in the `lib.rs` CALLER and is decided purely by the
-outcome variant — the caller is one line per variant:
-`EvictedToUnconfigured | RebuildFailed | Untouched` → emit nothing;
-`Rebuilt` → `app.emit("provider-ready", ())`. The variant-level assertions
-above ARE the pin; the caller wiring stays a single trivial `matches!`
-line by design, so no AppHandle-bearing test is needed.
+Command-seam + event pin (spec §6.4 — REQUIRED, this is the test that
+covers the `lib.rs` wiring the variant assertions above cannot see):
+
+```rust
+#[test]
+fn set_privacy_mode_command_seam_transitions_state_and_emits_no_error_events() {
+    // feature = "test-utils" (make_test_app is gated behind it) — the
+    // Task 5 run command already passes --features test-utils.
+    let tmp = strict_brain();
+    let app = tauri_app_lib::make_test_app(tmp.path());
+    // Install an External provider into the managed InferenceState
+    // (overwrite whatever make_test_app manages).
+    // Record events: register listeners for "provider-ready" and
+    // "provider-error" via the MockRuntime listener harness BEFORE the
+    // call (counters in shared state).
+    //
+    // Call the set_privacy_mode command fn directly with the app's
+    // managed states (same direct-command pattern the existing
+    // command-level tests use): Strict.
+    // ASSERT: InferenceState no longer serves the External route
+    // (Unconfigured); provider-ready count == 0; provider-error count
+    // == 0 (the eviction is silent — spec §4 T2 event rule).
+    //
+    // Then switch back to Connected through the same seam:
+    // ASSERT: InferenceState serves External again; provider-ready
+    // count incremented by exactly 1.
+}
+```
+
+This seam test is the owner-ruled §6.4 requirement — the variant-level
+tests above are necessary but not sufficient; do not skip it.
 
 - [ ] **Step 2: Run to verify failure.** Expected: compile error —
       `apply_privacy_transition` does not exist.
@@ -640,11 +667,22 @@ EXACTLY as they are.
   Result<String, String>` — explicit brain dir: testable, no env reads, no
   live-brain risk. The `#[tauri::command] generate_text` delegates:
   `generate_text_inner(system_prompt, user_prompt, &state,
-  &brain_dir_it_resolves_today)`. The command's existing signature and
-  `provider-not-ready` semantics unchanged.
+  &crate::retrieval::resolve_brain_paths().brain_dir)` — the CANONICAL
+  resolver, never `get_brain_dir_inner` (spec §4 T4.1; keeps the gate on
+  the same config `get_provider_config` reads). `resolve_brain_paths()`
+  is infallible, so the delegation cannot block the Sidecar route. The
+  command's existing signature and `provider-not-ready` semantics
+  unchanged.
 - Consumes: Task 2's failure contract (same refusal message).
 
 **Design (verified + review-folded):**
+- The EXISTING `route_info()` pipeline is untouched — it is what
+  normalizes the External URL (`resolve_chat_completions_url`), applies
+  the `"default"` model-name fallback, and builds the Sidecar loopback
+  URL (`inference/mod.rs:47-74`). The gate ADDS a mode check before the
+  existing `match route`; it does NOT re-derive the route. (Plan rev 2's
+  sketch re-derived the route and broke all three — regression caught in
+  review round 2, finding 1.)
 - Gate keys on the INSTALLED PROVIDER VARIANT via the pure
   `call_refused(provider, mode)`: true only for
   `GenerationProvider::External` under a refusing mode. A `Sidecar` route
@@ -731,17 +769,15 @@ async fn generate_text_sidecar_route_proceeds_under_strict() {
       External:
 
 ```rust
-let external_route = {
+let (is_external, route) = {
     let guard = state.0.lock().unwrap();
-    match &*guard {
-        GenerationProvider::Unconfigured => return Err("provider-not-ready".to_string()),
-        GenerationProvider::Sidecar { .. } => None, // loopback: never gated
-        GenerationProvider::External { base_url, api_key, model_name } => {
-            Some((base_url.clone(), api_key.clone(), model_name.clone()))
-        }
-    }
+    (
+        matches!(*guard, GenerationProvider::External { .. }),
+        guard.route_info(), // EXISTING pipeline: URL normalization,
+                            // "default" model fallback, Sidecar loopback URL
+    )
 };
-if let Some((base_url, api_key, model)) = external_route {
+if is_external {
     let paths = crate::retrieval::brain_paths_for(brain_dir);
     // RAW-config read (fail-closed posture, no per-call side effects —
     // same NOTE as the synthesis gate). NOT resolve_privacy_state.
@@ -752,8 +788,10 @@ if let Some((base_url, api_key, model)) = external_route {
     if !crate::privacy::allows_external_generation(mode) {
         return Err("privacy-mode-strict: external generation is disabled".to_string());
     }
-    // …existing request build, using base_url/api_key/model…
 }
+// EXISTING match route continues UNCHANGED below (Unconfigured →
+// provider-not-ready; Http → the request build). Do not move it inside
+// the External branch — Sidecar must keep its request path.
 ```
 
 Keep the lock scope exactly as today (clone under lock, network outside

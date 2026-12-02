@@ -7,8 +7,10 @@
 | Spec rev 1 (kickoff) | done | `582c7095` | Draft → owner review |
 | Spec rev 2 (owner conditions 1–4 folded) | done | `f19bc081` | Status → Reviewed |
 | Plan rev 1 | done | `1986c9db` | Opus r1: REQUEST CHANGES ($0.85) |
-| Plan rev 2 (13 findings folded) | done | (this commit) | Dispositions: `plan-review-r1-dispositions.md` |
-| Opus delta round 2 | pending | — | cap $1.50 |
+| Plan rev 2 (13 findings folded) | done | `77e4b00f` | Dispositions: `plan-review-r1-dispositions.md` |
+| Opus delta round 2 | done | — | REQUEST CHANGES ($0.71): 1 regression, 2 minors, 1 spec-deviation |
+| Plan rev 3 (r2 findings 1-4 folded; §6.4 seam test restored) | done | (this commit) | Dispositions: `plan-review-r2-dispositions.md` |
+| Opus delta round 3 | pending | — | cap $1.50 |
 | T1 #397 readiness refactor | pending | — | |
 | T2 #363 build gate | pending | — | plan Task 2 |
 | T3 #363 set_privacy_mode transitions | pending | — | plan Task 3 |
