@@ -129,6 +129,15 @@ is strictly human-labeled.
 9. Open a promotion PR. The owner reviews the full diff of `doc.md` and
    `labels.json` before merge.
 
+**Keep target passages inside the synthesis window.** Synthesis truncates
+the assembled model prompt at 4000 bytes (`CONTEXT_BYTE_LIMIT`,
+`src-tauri/src/librarian/synthesis.rs`). Phrase matching scores the whole
+`doc.md`, but passages past that window are never seen by the model during
+a replayed gate run. When trimming and scrubbing `doc.md`, keep the text
+your key phrases target — the rejected restatement and the keep anchors —
+inside the first 4000 bytes. Tracked as a gate-fidelity question in
+issue #422.
+
 The pack never moves into the repository. Only the three scrubbed files do.
 
 ## Privacy rules
