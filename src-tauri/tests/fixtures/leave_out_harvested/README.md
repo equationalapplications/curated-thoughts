@@ -129,18 +129,27 @@ is strictly human-labeled.
 9. Open a promotion PR. The owner reviews the full diff of `doc.md` and
    `labels.json` before merge.
 
-**Keep target passages inside the synthesis window.** Synthesis truncates
-the assembled model prompt at 4000 bytes (`CONTEXT_BYTE_LIMIT`,
-`src-tauri/src/librarian/synthesis.rs`). Phrase matching scores the whole
-`doc.md`, but passages past that window are never seen by the model during
-a replayed gate run. When trimming and scrubbing `doc.md`, keep the text
-your key phrases target — the rejected restatement and the keep anchors —
-inside the first 4000 bytes. Tracked as a gate-fidelity question in
-issue #422.
+**Keep target passages inside the synthesis window.** Synthesis gives the
+model a 4000-character context (`truncate_context`,
+`src-tauri/src/librarian/synthesis.rs`); the window also holds a candidates
+header and a `[label] ` prefix per chunk on top of the document text, so
+only roughly the first ~3800 characters of `doc.md` make it in. Phrase
+matching scores the whole `doc.md`, but passages past that window are never
+seen by the model during a replayed gate run. When trimming and scrubbing
+`doc.md`, keep the text your key phrases target — the rejected restatement
+and the keep anchors — inside that head of the file. Tracked as a
+gate-fidelity question in tracking issue
+equationalapplications/curated-thoughts#422 (a repository issue, not a PR).
 
 The pack never moves into the repository. Only the three scrubbed files do.
 
 ## Privacy rules
+
+- **A crashed `--out` run leaves a hidden raw-pack copy.** The in-flight
+  temp file is named `.<id>.json.<pid>.partial` and holds unscrubbed pack
+  text. A crashed run's temp carries that run's pid, so later runs never
+  touch it: remove leftover `.partial` files by hand once no harvest is
+  running.
 
 - **Packs never enter git.** A pack is the raw export of one proposal. It
   holds private source text, document paths and the reviewer stamp. Never
@@ -222,8 +231,12 @@ the generation profile: it runs in a scratch brain and never reads your
 normal brain config. For example:
 
 ```bash
-CT_GATE_GENERATION_JSON='{"provider":"external","model_name":"<model>","external_url":"<url>/v1","api_key":"<key>"}'
+# keep the key out of shell history: put the JSON in a 0600 file and load it
+CT_GATE_GENERATION_JSON="$(cat ~/.config/ct/gate-generation.json)"
 ```
+
+The JSON file holds `{"provider":"external","model_name":"<model>",
+"external_url":"<url>/v1","api_key":"<key>"}`.
 
 The replay writes one journal line per label to the absolute path in
 `CT_HARVEST_JOURNAL`, or to `<temp>/ct-harvest-journal.jsonl`. It truncates
