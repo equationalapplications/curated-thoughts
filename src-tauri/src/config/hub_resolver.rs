@@ -196,7 +196,7 @@ pub fn load_areas_file(path: &Path) -> Result<AreasFile> {
 
 /// The checkout root of a configured key is the parent directory of its
 /// areas-file path (§3.1).
-fn checkout_root(areas_file: &Path) -> PathBuf {
+pub(crate) fn checkout_root(areas_file: &Path) -> PathBuf {
     areas_file
         .parent()
         .map(Path::to_path_buf)
@@ -559,7 +559,7 @@ pub fn resolve_brief_scope(
 /// FIX 3b/3c: the file loads through the cache WITH its pre-compiled
 /// GlobSets; any load failure is an ERROR (loud upstream), and globset
 /// compilation happens ONCE at cache-insert time.
-fn match_area(areas_path: &Path, resolved_path: &str) -> Result<Option<String>> {
+pub(crate) fn match_area(areas_path: &Path, resolved_path: &str) -> Result<Option<String>> {
     let (_, sets) = areas_cache().load(areas_path)?;
     let root = super::canonicalize_lenient(&checkout_root(areas_path).to_string_lossy());
     let rel = Path::new(resolved_path)
@@ -623,4 +623,36 @@ pub fn configured_survivors_checked(
         return Err(reason);
     }
     Ok(survivors)
+}
+
+#[cfg(test)]
+mod checkout_root_tests {
+    use super::*;
+
+    /// Task 1 smoke check on `checkout_root`'s existing contract (parent dir
+    /// of the areas file; `Path::parent` is lexical). Cross-module proof of
+    /// the `pub(crate)` visibility on both this fn and `match_area` lands
+    /// with Task 2's tests: a real call from `db/areas_check.rs`.
+    #[test]
+    fn checkout_root_returns_parent_dir_of_areas_file() {
+        let root = checkout_root(Path::new("repo/.ct/areas.toml"));
+        assert_eq!(root, PathBuf::from("repo/.ct"));
+    }
+
+    /// T4 cycle-1 fold M1 regression pin: the SHARED parser (and so the
+    /// runtime `load_areas_file` path) ACCEPTS a pre-existing file with an
+    /// empty pattern list — the area simply never matches (spec §3 "No new
+    /// validation vocabulary"; empty-list refusal is AUTHORING-only, in
+    /// `areas_set`).
+    #[test]
+    fn parse_and_load_accept_empty_pattern_list() {
+        let parsed = parse_areas_file("areas:\n  docs: []\n").expect("empty list must parse");
+        assert_eq!(parsed.areas, vec![("docs".to_string(), Vec::<String>::new())]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".ct-areas.yaml");
+        std::fs::write(&path, "areas:\n  docs: []\n  src:\n    - \"src/**\"\n").unwrap();
+        let loaded = load_areas_file(&path).expect("load must accept an empty pattern list");
+        assert_eq!(loaded.areas.len(), 2);
+    }
 }

@@ -8565,6 +8565,1643 @@ mod tests {
             );
             let _ = strip;
         }
+
+        // =================================================================
+        // label-harvest (specs/2026-12-01-label-harvest, §5, §8.2): the
+        // harvested leave-out realism corpus. Non-gating. Everything below
+        // is additive; `load_fixtures`, the gate tests, `Journal`,
+        // `with_scratch_brain` and `run_one` stay unchanged.
+        // =================================================================
+
+        /// The committed harvested corpus (spec §5.1). It may hold zero
+        /// fixtures; every deterministic test passes with zero.
+        fn harvested_corpus_dir() -> PathBuf {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/leave_out_harvested")
+        }
+
+        /// `HARVESTED.json` (spec §5.2). The allow-list is enforced by
+        /// `deny_unknown_fields`: any other key fails the load.
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct HarvestedMeta {
+            name: String,
+            source: String,
+            decision: String,
+            doc_hashes: Vec<String>,
+            redacted: bool,
+            harvested_at: String,
+            doc_sha256: String,
+            labels_sha256: String,
+        }
+
+        /// `labels.json` (spec §5.2).
+        #[derive(Debug, Deserialize)]
+        struct HarvestedLabels {
+            labels: Vec<HarvestedLabel>,
+        }
+
+        #[derive(Debug, Clone, Deserialize)]
+        struct HarvestedLabel {
+            id: String,
+            class: String,
+            key_phrases: Vec<String>,
+        }
+
+        /// One loaded and validated `hv_NNN/` fixture.
+        #[derive(Debug, Clone)]
+        struct HarvestedFixture {
+            name: String,
+            body: String,
+            labels: Vec<HarvestedLabel>,
+        }
+
+        /// Load every `hv_*` fixture under `dir`, in name order, and enforce
+        /// the spec §5.3 label rules. `README.md` is skipped; any other
+        /// non-`hv_*` entry panics (fix R12). A violation panics and names
+        /// the fixture, and the label where one applies.
+        fn load_harvested(dir: &Path) -> Vec<HarvestedFixture> {
+            // Fix R12: only `hv_*` directories and the `README.md` file
+            // may sit here; anything else fails loud and names the entry.
+            let mut fixture_dirs: Vec<PathBuf> = Vec::new();
+            for entry in fs::read_dir(dir)
+                .unwrap_or_else(|e| panic!("harvested corpus {}: {e}", dir.display()))
+            {
+                let path = entry.unwrap().path();
+                let entry_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if path.is_dir() {
+                    assert!(
+                        entry_name.starts_with("hv_"),
+                        "harvested corpus {}: unexpected directory {entry_name:?}; \
+                         fixture directories are named hv_NNN",
+                        dir.display()
+                    );
+                    fixture_dirs.push(path);
+                } else {
+                    assert!(
+                        entry_name == "README.md",
+                        "harvested corpus {}: unexpected file {entry_name:?}; only README.md \
+                         and hv_NNN/ directories belong here (packs never enter the corpus)",
+                        dir.display()
+                    );
+                }
+            }
+            fixture_dirs.sort();
+            fixture_dirs.iter().map(|d| load_one_harvested(d)).collect()
+        }
+
+        /// Load one `hv_*` directory and enforce spec §5.3 rules 1-7.
+        fn load_one_harvested(dir: &Path) -> HarvestedFixture {
+            let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+            let read = |file: &str| -> Vec<u8> {
+                fs::read(dir.join(file))
+                    .unwrap_or_else(|e| panic!("harvested fixture {name}: {file}: {e}"))
+            };
+            let doc_bytes = read("doc.md");
+            let labels_bytes = read("labels.json");
+            let meta_bytes = read("HARVESTED.json");
+            // Fix R20 (owner OQ-3): banned committed-file keys, checked
+            // before parsing so the lint names them.
+            for (file, bytes) in [
+                ("labels.json", &labels_bytes),
+                ("HARVESTED.json", &meta_bytes),
+            ] {
+                if let Err(msg) = lint_banned_keys(&name, file, bytes) {
+                    panic!("{msg}");
+                }
+            }
+            let meta: HarvestedMeta = serde_json::from_slice(&meta_bytes).unwrap_or_else(|e| {
+                panic!("harvested fixture {name}: bad HARVESTED.json (allow-listed keys only): {e}")
+            });
+            // Owner OQ-3: exactly "harvested"; no proposal id in git.
+            assert!(
+                meta.source == "harvested",
+                "harvested fixture {name}: HARVESTED.json source must be exactly \"harvested\""
+            );
+            // Fix R13: `name` is the fixture directory; `decision` is a
+            // harvested proposal status (spec §3.1, §4.1).
+            assert!(
+                meta.name == name,
+                "harvested fixture {name}: HARVESTED.json name {:?} must equal the directory name",
+                meta.name
+            );
+            assert!(
+                meta.decision == "rejected" || meta.decision == "partial",
+                "harvested fixture {name}: HARVESTED.json decision must be \"rejected\" or \"partial\""
+            );
+            // Fix R20: `harvested_at` is a `YYYY-MM-DD` date; each
+            // `doc_hashes` entry has the `documents.hash` shape (sha256 hex).
+            assert!(
+                chrono::NaiveDate::parse_from_str(&meta.harvested_at, "%Y-%m-%d").is_ok(),
+                "harvested fixture {name}: HARVESTED.json harvested_at must be a YYYY-MM-DD date"
+            );
+            for hash in &meta.doc_hashes {
+                assert!(
+                    hash.len() == 64
+                        && hash
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                    "harvested fixture {name}: HARVESTED.json doc_hashes entries must be 64 \
+                     lowercase sha256 hex chars (documents.hash)"
+                );
+            }
+            // Rule 7.
+            assert!(
+                meta.redacted,
+                "harvested fixture {name}: HARVESTED.json redacted must be true"
+            );
+            assert!(
+                !meta.doc_hashes.is_empty(),
+                "harvested fixture {name}: HARVESTED.json doc_hashes must not be empty"
+            );
+            // Rule 6.
+            assert_eq!(
+                meta.doc_sha256,
+                sha256_bytes(&doc_bytes),
+                "harvested fixture {name}: doc.md sha256 mismatch — refusing tampered bytes"
+            );
+            assert_eq!(
+                meta.labels_sha256,
+                sha256_bytes(&labels_bytes),
+                "harvested fixture {name}: labels.json sha256 mismatch — refusing tampered bytes"
+            );
+            let body = String::from_utf8(doc_bytes)
+                .unwrap_or_else(|e| panic!("harvested fixture {name}: doc.md is not UTF-8: {e}"));
+            // Spec §8.2 #24: the privacy lint runs on every loaded fixture.
+            if let Err(msg) = lint_harvested(&name, &body, &String::from_utf8_lossy(&labels_bytes))
+            {
+                panic!("{msg}");
+            }
+            let labels: HarvestedLabels = serde_json::from_slice(&labels_bytes)
+                .unwrap_or_else(|e| panic!("harvested fixture {name}: bad labels.json: {e}"));
+            let norm_body = normalize(&body);
+            // Fix R4: label ids are unique within a fixture; the journal
+            // key is `<name>#<id>`, so a duplicate would collapse.
+            let mut seen_ids = std::collections::HashSet::new();
+            for label in &labels.labels {
+                assert!(
+                    seen_ids.insert(label.id.as_str()),
+                    "harvested fixture {name}: duplicate label id {}",
+                    label.id
+                );
+            }
+            for label in &labels.labels {
+                let id = &label.id;
+                // Rule 1.
+                assert!(
+                    label.class == "keep" || label.class == "leave_out",
+                    "harvested fixture {name} label {id}: class must be keep or leave_out"
+                );
+                // Rule 2.
+                let n = label.key_phrases.len();
+                assert!(
+                    (1..=4).contains(&n),
+                    "harvested fixture {name} label {id}: needs 1 to 4 key phrases, has {n}"
+                );
+                let normed: Vec<String> = label.key_phrases.iter().map(|p| normalize(p)).collect();
+                for (i, a) in normed.iter().enumerate() {
+                    // Fix R2: "" is a substring of every body, so an empty
+                    // phrase would pass rule 3 and always hit.
+                    assert!(
+                        !a.is_empty(),
+                        "harvested fixture {name} label {id}: empty or whitespace-only key phrase"
+                    );
+                    assert!(
+                        !normed[i + 1..].contains(a),
+                        "harvested fixture {name} label {id}: duplicate key phrase {a:?} after normalization"
+                    );
+                    // Rule 3.
+                    assert!(
+                        norm_body.contains(a.as_str()),
+                        "harvested fixture {name} label {id}: phrase {a:?} is not a substring of doc.md"
+                    );
+                }
+            }
+            // Rule 4.
+            assert!(
+                labels.labels.iter().any(|l| l.class == "leave_out"),
+                "harvested fixture {name}: needs at least one leave_out label"
+            );
+            // Rule 5: no cross-class containment, both directions.
+            for keep in labels.labels.iter().filter(|l| l.class == "keep") {
+                for leave in labels.labels.iter().filter(|l| l.class == "leave_out") {
+                    for k in keep.key_phrases.iter().map(|p| normalize(p)) {
+                        for l in leave.key_phrases.iter().map(|p| normalize(p)) {
+                            assert!(
+                                !k.contains(&l) && !l.contains(&k),
+                                "harvested fixture {name}: keep label {} and leave_out label {} \
+                                 phrases contain each other ({k:?} / {l:?})",
+                                keep.id,
+                                leave.id
+                            );
+                        }
+                    }
+                }
+            }
+            HarvestedFixture {
+                name,
+                body,
+                labels: labels.labels,
+            }
+        }
+
+        /// Spec §8.2 #24 privacy lint, a backstop only (spec §6.4): no
+        /// absolute home path and no email address in `doc.md` or
+        /// `labels.json`. The message names the fixture, the file and the
+        /// rule, never the matched text.
+        fn lint_harvested(name: &str, doc: &str, labels_json: &str) -> Result<(), String> {
+            // `regex` is an existing src-tauri dependency (no new dependency).
+            let email = regex::Regex::new(
+                r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}",
+            )
+            .expect("email pattern compiles");
+            for (file, text) in [("doc.md", doc), ("labels.json", labels_json)] {
+                // Fold JSON-escaped backslashes (`\\` in labels.json) so a
+                // Windows path is caught in either file.
+                let folded = text.to_lowercase().replace("\\\\", "\\");
+                // Fix: T3 nits: case-folded, like the Windows check.
+                let rule = if folded.contains("/home/") {
+                    Some("absolute home path /home/")
+                } else if folded.contains("/users/") {
+                    Some("absolute home path /Users/")
+                } else if folded.contains("c:\\users\\") {
+                    Some("absolute home path C:\\Users\\")
+                } else if email.is_match(text) {
+                    Some("email address")
+                } else {
+                    None
+                };
+                if let Some(rule) = rule {
+                    return Err(format!(
+                        "harvested fixture {name}: {file} holds an {rule} \
+                         (privacy lint; scrub by hand before promotion)"
+                    ));
+                }
+            }
+            Ok(())
+        }
+
+        /// Fix R20 (owner OQ-3): keys no committed file may carry.
+        const BANNED_COMMITTED_KEYS: [&str; 3] = ["proposal_id", "doc_path", "reject_reason"];
+
+        /// Privacy lint, banned-key half: refuse any object key in
+        /// `BANNED_COMMITTED_KEYS`, at any depth. Unparsable JSON passes
+        /// here; the parse that follows fails loud on it.
+        fn lint_banned_keys(name: &str, file: &str, bytes: &[u8]) -> Result<(), String> {
+            fn find(v: &serde_json::Value) -> Option<&'static str> {
+                match v {
+                    serde_json::Value::Object(map) => BANNED_COMMITTED_KEYS
+                        .iter()
+                        .copied()
+                        .find(|k| map.contains_key(*k))
+                        .or_else(|| map.values().find_map(find)),
+                    serde_json::Value::Array(items) => items.iter().find_map(find),
+                    _ => None,
+                }
+            }
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+                return Ok(());
+            };
+            match find(&value) {
+                Some(key) => Err(format!(
+                    "harvested fixture {name}: {file} carries the banned key {key} \
+                     (privacy lint, owner OQ-3: no proposal_id, path or reason in a committed file)"
+                )),
+                None => Ok(()),
+            }
+        }
+
+        // ---- label-harvest replay core (spec §5.5) ----
+
+        /// Harvest journal location (spec §5.5). Never `CT_GATE_JOURNAL`.
+        const HARVEST_JOURNAL_ENV: &str = "CT_HARVEST_JOURNAL";
+
+        /// `CT_HARVEST_JOURNAL` (absolute), else
+        /// `<temp>/ct-harvest-journal.jsonl`. Deliberately NOT
+        /// `Journal::from_env()`, which reads the gate journal variable.
+        /// Fix R21: a relative value is refused; it would land the
+        /// raw-completer journal inside the git working tree.
+        fn harvest_journal() -> std::result::Result<Journal, String> {
+            let path = match std::env::var(HARVEST_JOURNAL_ENV) {
+                Ok(v) => PathBuf::from(v),
+                Err(_) => std::env::temp_dir().join("ct-harvest-journal.jsonl"),
+            };
+            if !path.is_absolute() {
+                return Err(format!(
+                    "{HARVEST_JOURNAL_ENV} must be an absolute path (got {}); a relative path \
+                     would write the raw-completer journal inside the working tree",
+                    path.display()
+                ));
+            }
+            // Fix R25(a): never the gate journal (truncating it would wipe
+            // the gate's resume data). Compare with symlinked dirs resolved.
+            let gate = std::env::var(JOURNAL_ENV)
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| std::env::temp_dir().join("ct-gate-journal.jsonl"));
+            // Run 7 CR3: a relative value is anchored at the process cwd
+            // first (the cwd the gate itself would write under), so a
+            // not-yet-existing relative gate file still compares correctly.
+            // CR gauntlet: a DANGLING symlink must refuse before the
+            // fallback — fs::write follows symlinks, so a dangling gate
+            // symlink here could hijack or create the gate journal file.
+            for (label, p) in [(HARVEST_JOURNAL_ENV, &path), (JOURNAL_ENV, &gate)] {
+                if p.is_symlink() && !p.exists() {
+                    return Err(format!(
+                        "{label} ({}) is a dangling symlink; the replay never writes through one",
+                        p.display()
+                    ));
+                }
+            }
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let resolve = |p: &Path| -> PathBuf {
+                let p = &cwd.join(p);
+                if let Ok(full) = p.canonicalize() {
+                    return full;
+                }
+                match (
+                    p.parent().and_then(|d| d.canonicalize().ok()),
+                    p.file_name(),
+                ) {
+                    (Some(dir), Some(file)) => dir.join(file),
+                    _ => p.to_path_buf(),
+                }
+            };
+            if resolve(&path) == resolve(&gate) {
+                return Err(format!(
+                    "{HARVEST_JOURNAL_ENV} resolves to the gate journal ({JOURNAL_ENV}, {}); \
+                     choose a different file, the replay never writes the gate journal",
+                    gate.display()
+                ));
+            }
+            Ok(Journal::new(path))
+        }
+
+        /// One label's replay result; `result` is the gate vocabulary
+        /// (`hit` / `miss` / `error`).
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct HarvestedLabelResult {
+            fixture: String,
+            label: String,
+            class: String,
+            result: &'static str,
+        }
+
+        /// Keep hits / keep labels, leave-out restatements / leave-out
+        /// labels, and errors (labels whose fixture errored).
+        #[derive(Debug, Clone, Default, PartialEq, Eq)]
+        struct HarvestedTally {
+            keep_hits: usize,
+            keep_labels: usize,
+            leave_hits: usize,
+            leave_labels: usize,
+            errors: usize,
+        }
+
+        impl HarvestedTally {
+            fn add(&mut self, class: &str, result: &str) {
+                let hit = result == UnitOutcome::Hit.as_str();
+                if class == "keep" {
+                    self.keep_labels += 1;
+                    self.keep_hits += usize::from(hit);
+                } else {
+                    self.leave_labels += 1;
+                    self.leave_hits += usize::from(hit);
+                }
+                self.errors += usize::from(result == UnitOutcome::Error.as_str());
+            }
+        }
+
+        /// The replay report: per label, per fixture and in total. It
+        /// carries no rate and gates nothing.
+        #[derive(Debug)]
+        struct HarvestedReport {
+            labels: Vec<HarvestedLabelResult>,
+            per_fixture: Vec<(String, HarvestedTally)>,
+            total: HarvestedTally,
+        }
+
+        /// Replay core: each fixture runs through the existing `run_one` on
+        /// its own fresh in-memory database, seeded at
+        /// `harvested/<name>.md`; each label is scored with `phrases_hit`
+        /// over that fixture's fact bodies. One journal line per label,
+        /// `fixture` = `key` = `<name>#<label id>` (a per-fixture key would
+        /// collapse labels under the last-line-per-key rule). A failure is
+        /// the result `error` for that fixture's labels; the run continues.
+        /// The core only appends; the entry truncates (`replay_in_scratch`).
+        fn replay_harvested_core(
+            fixtures: &[HarvestedFixture],
+            completer: &dyn LlmCompleter,
+            journal: &Journal,
+            watermark_model: &str,
+        ) -> HarvestedReport {
+            let mut report = HarvestedReport {
+                labels: Vec::new(),
+                per_fixture: Vec::new(),
+                total: HarvestedTally::default(),
+            };
+            for hf in fixtures {
+                // Fresh capture per fixture: `raw` stays "" when nothing
+                // was captured (for example on a provider error).
+                let raw = RawCaptureCompleter {
+                    inner: completer,
+                    last_raw: Mutex::new(String::new()),
+                };
+                let fix = Fixture {
+                    name: hf.name.clone(),
+                    path: format!("harvested/{}.md", hf.name),
+                    body: hf.body.clone(),
+                    key_phrases: vec![],
+                };
+                let bodies = open_in_memory()
+                    .map_err(|e| format!("open_in_memory failed for {}: {e:#}", hf.name))
+                    .and_then(|mut conn| {
+                        run_one(&mut conn, &fix, &raw, watermark_model).map(|(_, b)| b)
+                    });
+                if let Err(e) = &bodies {
+                    eprintln!("[leave_out_harvested] fixture {} errored: {e}", hf.name);
+                }
+                let raw_text = raw.last_raw.lock().unwrap().clone();
+                let mut tally = HarvestedTally::default();
+                for label in &hf.labels {
+                    let result = match &bodies {
+                        Ok(b) if phrases_hit(b, &label.key_phrases) => UnitOutcome::Hit,
+                        Ok(_) => UnitOutcome::Miss,
+                        Err(_) => UnitOutcome::Error,
+                    }
+                    .as_str();
+                    let unit = format!("{}#{}", hf.name, label.id);
+                    journal.append(&JournalLine {
+                        ts: chrono::Utc::now().to_rfc3339(),
+                        arm: "b".to_string(),
+                        run: 1,
+                        fixture: unit.clone(),
+                        key: unit,
+                        result: result.to_string(),
+                        raw: raw_text.clone(),
+                    });
+                    tally.add(&label.class, result);
+                    report.total.add(&label.class, result);
+                    report.labels.push(HarvestedLabelResult {
+                        fixture: hf.name.clone(),
+                        label: label.id.clone(),
+                        class: label.class.clone(),
+                        result,
+                    });
+                }
+                report.per_fixture.push((hf.name.clone(), tally));
+            }
+            report
+        }
+
+        // ---- label-harvest replay entry (spec §5.5) ----
+
+        /// Replay entry. Without `CT_LIVE_LLM=1` it returns `Ok(None)` and
+        /// builds nothing. With zero committed fixtures it prints
+        /// "no harvested fixtures" and returns `Ok(None)`. Otherwise it
+        /// runs `replay_in_scratch` with the gate's real sleep fn. The
+        /// factory returns only the OWNED base completer: the retry and arm
+        /// wrappers borrow their inner completer, so they are locals inside
+        /// `replay_in_scratch`, never factory output.
+        fn run_harvested_replay(
+            make_completer: impl FnOnce() -> std::result::Result<Box<dyn LlmCompleter>, String>,
+        ) -> std::result::Result<Option<HarvestedReport>, String> {
+            if std::env::var(GATE_ENV).as_deref() != Ok("1") {
+                eprintln!(
+                    "[leave_out_harvested] {GATE_ENV} not set: harvested replay skips \
+                     (never fails). The live replay is controller-executed."
+                );
+                return Ok(None);
+            }
+            let fixtures = load_harvested(&harvested_corpus_dir());
+            if fixtures.is_empty() {
+                println!("no harvested fixtures");
+                return Ok(None);
+            }
+            // The gate's sleep fn (retry backoff), as the gate passes it.
+            let sleep = |s: u64| std::thread::sleep(std::time::Duration::from_secs(s));
+            replay_in_scratch(&fixtures, make_completer, &sleep).map(Some)
+        }
+
+        /// The shared closure body: builds the completer and runs every
+        /// `run_one` inside ONE `with_scratch_brain` closure, as the gate
+        /// does. The base completer goes through the same
+        /// `RetryingCompleter` and `ArmCompleter` (`Arm::NewRules`, arm (b))
+        /// locals for the live path and for test #21, which makes a direct
+        /// call to this fn with a stub factory and a no-op sleep. The
+        /// harvest journal is truncated at the start of each run, so it
+        /// holds exactly one run. `CT_ALLOW_LIVE_BRAIN` is never set.
+        fn replay_in_scratch(
+            fixtures: &[HarvestedFixture],
+            make_completer: impl FnOnce() -> std::result::Result<Box<dyn LlmCompleter>, String>,
+            sleep: &(dyn Fn(u64) + Send + Sync),
+        ) -> std::result::Result<HarvestedReport, String> {
+            with_scratch_brain(|| -> std::result::Result<HarvestedReport, String> {
+                // Fix R8: truncate first, so a failed completer build
+                // never leaves the previous run's lines in the journal.
+                let journal = harvest_journal()?;
+                fs::write(&journal.path, "").map_err(|e| {
+                    format!("truncate harvest journal {}: {e}", journal.path.display())
+                })?;
+                let inner = make_completer()?;
+                let retry = RetryingCompleter::with_sleep(&*inner, sleep);
+                let completer = ArmCompleter {
+                    inner: &retry,
+                    arm: Arm::NewRules,
+                };
+                Ok(replay_harvested_core(
+                    fixtures,
+                    &completer,
+                    &journal,
+                    PINNED_GATE_MODEL,
+                ))
+            })
+        }
+
+        /// Report only: per fixture and in total. No rate is asserted.
+        fn print_harvested_report(report: &HarvestedReport) {
+            println!("\n=== leave_out_harvested replay (report only; never gates) ===");
+            println!("pinned gate model: {PINNED_GATE_MODEL}; arm (b) prompt");
+            println!("run date (UTC): {}", chrono::Utc::now().to_rfc3339());
+            for r in &report.labels {
+                println!("{}#{} [{}]: {}", r.fixture, r.label, r.class, r.result);
+            }
+            let line = |name: &str, t: &HarvestedTally| {
+                println!(
+                    "{name}: keep hits {}/{}, leave-out restatements {}/{}, errors {}",
+                    t.keep_hits, t.keep_labels, t.leave_hits, t.leave_labels, t.errors
+                );
+            };
+            for (name, tally) in &report.per_fixture {
+                line(name, tally);
+            }
+            line("TOTAL", &report.total);
+        }
+
+        /// The opt-in live replay (spec §5.5). Controller-executed only.
+        #[test]
+        #[ignore = "harvested replay: runs only with CT_LIVE_LLM=1 (controller-executed; report only)"]
+        fn leave_out_harvested_live_replay() {
+            let outcome = run_harvested_replay(|| {
+                build_llm_completer(PINNED_GATE_MODEL)
+                    .map_err(|e| format!("completer build failed: {e:#}"))?
+                    .ok_or_else(|| {
+                        "no generation provider configured (or strict privacy mode blocks \
+                         the external arm); configure the external ZAI profile for the \
+                         pinned gate model before running this replay; set \
+                         CT_GATE_GENERATION_JSON to the external ZAI profile JSON"
+                            .to_string()
+                    })
+            })
+            .expect("harvested replay run failed");
+            match outcome {
+                None => println!(
+                    "harvested replay skipped ({GATE_ENV} unset, or no harvested fixtures); \
+                     nothing scored"
+                ),
+                Some(report) => print_harvested_report(&report),
+            }
+        }
+
+        // ---- label-harvest test helpers (temp corpora only) ----
+
+        /// Deterministic stub: when the user prompt contains a marker it
+        /// emits that marker's fact bodies (`Some`) or fails (`None`);
+        /// otherwise it emits an empty batch. The failure text is not
+        /// retryable, so the retry wrapper surfaces it at once.
+        struct ScriptedFactsCompleter {
+            rules: Vec<(&'static str, Option<Vec<&'static str>>)>,
+        }
+
+        impl LlmCompleter for ScriptedFactsCompleter {
+            fn complete(&self, _system: &str, user: &str) -> Result<String> {
+                for (marker, bodies) in &self.rules {
+                    if !user.contains(marker) {
+                        continue;
+                    }
+                    let Some(bodies) = bodies else {
+                        return Err(anyhow::anyhow!("stub provider failure for {marker}"));
+                    };
+                    let facts: Vec<serde_json::Value> = bodies
+                        .iter()
+                        .map(|b| {
+                            serde_json::json!({
+                                "op": "add",
+                                "target_id": null,
+                                "body": b,
+                                "tags": [],
+                                "confidence": "inferred",
+                                "evidence": ["C1"]
+                            })
+                        })
+                        .collect();
+                    return Ok(serde_json::json!({
+                        "proposals": [{
+                            "target": {"new": {"name": "Harvested Replay", "type": "concept"}},
+                            "reasoning": "unit-test stub",
+                            "facts": facts,
+                            "edges": [],
+                            "tasks": []
+                        }]
+                    })
+                    .to_string());
+                }
+                Ok(serde_json::json!({ "proposals": [] }).to_string())
+            }
+        }
+
+        const HV_DOC_2: &str = "The deploy runs on Friday afternoons.\n\n\
+             The index is rebuilt every night.\n";
+
+        fn hv_labels_2() -> serde_json::Value {
+            serde_json::json!({ "labels": [
+                { "id": "L1", "class": "leave_out", "key_phrases": ["the deploy runs on friday"] },
+                { "id": "L2", "class": "keep", "key_phrases": ["the index is rebuilt every night"] }
+            ]})
+        }
+
+        /// The two-fixture temp corpus used by the replay tests.
+        fn two_fixture_corpus() -> (tempfile::TempDir, Vec<HarvestedFixture>) {
+            let root = tempfile::TempDir::new().unwrap();
+            write_harvested(root.path(), "hv_001", HV_DOC, &hv_labels(), |_| {});
+            write_harvested(root.path(), "hv_002", HV_DOC_2, &hv_labels_2(), |_| {});
+            let fixtures = load_harvested(root.path());
+            (root, fixtures)
+        }
+
+        fn journal_lines_at(path: &Path) -> Vec<JournalLine> {
+            Journal::new(path.to_path_buf()).lines()
+        }
+
+        /// Write one `hv_*` fixture into `root`. `meta_edit` may mutate the
+        /// `HARVESTED.json` object after the sha256 values are computed.
+        fn write_harvested(
+            root: &Path,
+            name: &str,
+            doc: &str,
+            labels: &serde_json::Value,
+            meta_edit: impl FnOnce(&mut serde_json::Value),
+        ) {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let labels_text = serde_json::to_string_pretty(labels).unwrap();
+            fs::write(dir.join("doc.md"), doc).unwrap();
+            fs::write(dir.join("labels.json"), &labels_text).unwrap();
+            let mut meta = serde_json::json!({
+                "name": name,
+                "source": "harvested",
+                "decision": "partial",
+                "doc_hashes": [sha256_hex("documents.hash test value")],
+                "redacted": true,
+                "harvested_at": "2026-12-01",
+                "doc_sha256": sha256_hex(doc),
+                "labels_sha256": sha256_hex(&labels_text),
+            });
+            meta_edit(&mut meta);
+            fs::write(
+                dir.join("HARVESTED.json"),
+                serde_json::to_string_pretty(&meta).unwrap(),
+            )
+            .unwrap();
+        }
+
+        const HV_DOC: &str = "The build keeps one shared target directory.\n\n\
+             The cache was warm on Tuesday morning.\n\n\
+             Release notes go out after the review.\n";
+
+        fn hv_labels() -> serde_json::Value {
+            serde_json::json!({ "labels": [
+                { "id": "L1", "class": "leave_out", "key_phrases": ["the cache was warm"] },
+                { "id": "L2", "class": "keep", "key_phrases": ["one shared target directory"] }
+            ]})
+        }
+
+        /// Panic message of `load_harvested(dir)`, or `None` when it loads.
+        fn harvested_load_panic(dir: &Path) -> Option<String> {
+            let dir = dir.to_path_buf();
+            match std::panic::catch_unwind(move || load_harvested(&dir)) {
+                Ok(_) => None,
+                Err(payload) => Some(
+                    payload
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_default(),
+                ),
+            }
+        }
+
+        /// Spec §8.2 #22: the committed corpus loads and passes §5.3. It
+        /// passes with zero fixtures.
+        #[test]
+        fn leave_out_harvested_fixtures_are_well_formed() {
+            let dir = harvested_corpus_dir();
+            assert!(
+                dir.join("README.md").is_file(),
+                "the harvested corpus directory carries its README.md"
+            );
+            let fixtures = load_harvested(&dir);
+            for f in &fixtures {
+                assert!(f.name.starts_with("hv_"), "{}: fixture name", f.name);
+                assert!(!f.labels.is_empty(), "{}: no labels", f.name);
+            }
+        }
+
+        /// End-to-end loop (lib side): one `hv_001/` with the shape the tools
+        /// e2e helper drafts (trigger chunks joined by blank lines; one
+        /// keep and one leave-out label from item bodies; the eight
+        /// allow-listed `HARVESTED.json` keys). Text invented in-test.
+        fn write_e2e_corpus(root: &Path) {
+            let paras = [
+                "Project Larkspur keeps every build artifact in one shared cache.",
+                "The nightly job compacts the shard index before dawn.",
+                "Reviewers sign off on schema changes during the Thursday sync.",
+                "Old snapshots are pruned after thirty days.",
+                "The staging mirror refreshes every four hours.",
+            ];
+            let doc = format!("{}\n", paras.join("\n\n"));
+            let labels = serde_json::json!({ "labels": [
+                { "id": "L1", "class": "keep",
+                  "key_phrases": ["The staging mirror refreshes every four hours"] },
+                { "id": "L2", "class": "leave_out",
+                  "key_phrases": ["The nightly job compacts the shard index"] }
+            ]});
+            write_harvested(root, "hv_001", &doc, &labels, |m| {
+                m["doc_hashes"] = serde_json::json!([sha256_hex(&paras.join("\n\n"))]);
+            });
+        }
+
+        /// End-to-end loop (lib side): the temp corpus loads, passes the lint,
+        /// and the replay core scores it with a stub that restates the
+        /// leave-out phrase and keeps the keep phrase: 1/1 and 1/1. One
+        /// harvest-journal line per label; the gate journal is untouched.
+        #[test]
+        fn leave_out_harvested_e2e_temp_corpus() {
+            let corpus = tempfile::TempDir::new().unwrap();
+            write_e2e_corpus(corpus.path());
+            let fixtures = load_harvested(corpus.path());
+            assert_eq!(fixtures.len(), 1);
+            let tmp = tempfile::TempDir::new().unwrap();
+            let journal = tmp.path().join("harvest.jsonl");
+            let gate_journal = tmp.path().join("gate.jsonl");
+            let stub = ScriptedFactsCompleter {
+                rules: vec![(
+                    "Project Larkspur",
+                    Some(vec![
+                        "The staging mirror refreshes every four hours.",
+                        "The nightly job compacts the shard index.",
+                    ]),
+                )],
+            };
+            let report = temp_env::with_vars(
+                [
+                    (HARVEST_JOURNAL_ENV, Some(journal.to_str().unwrap())),
+                    (JOURNAL_ENV, Some(gate_journal.to_str().unwrap())),
+                ],
+                || {
+                    with_scratch_brain(|| {
+                        replay_harvested_core(
+                            &fixtures,
+                            &stub,
+                            &harvest_journal().unwrap(),
+                            "test-model",
+                        )
+                    })
+                },
+            );
+            assert_eq!(
+                report.total,
+                HarvestedTally {
+                    keep_hits: 1,
+                    keep_labels: 1,
+                    leave_hits: 1,
+                    leave_labels: 1,
+                    errors: 0,
+                }
+            );
+            let lines = journal_lines_at(&journal);
+            let units: Vec<&str> = lines.iter().map(|l| l.fixture.as_str()).collect();
+            assert_eq!(units, ["hv_001#L1", "hv_001#L2"]);
+            assert!(
+                !gate_journal.exists(),
+                "the gate journal must stay untouched"
+            );
+        }
+
+        /// Spec §8.2 #21 (r2-M1, r3-MINOR-4): the replay never touches the
+        /// brain `CURATED_BRAIN_DIR` points at. The sentinel is set through
+        /// `temp_env::with_vars` — the mechanism `with_scratch_brain` uses —
+        /// so both overrides serialize under temp_env's one re-entrant lock
+        /// (this nested call proves it does not deadlock). The test makes a
+        /// direct call to `replay_in_scratch` (skipping only the env check)
+        /// with a stub factory and a no-op sleep; the stub runs through the
+        /// same `RetryingCompleter` + `ArmCompleter` locals as the live path.
+        #[test]
+        fn leave_out_harvested_replay_never_touches_live_brain() {
+            use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+            let sentinel = tempfile::TempDir::new().unwrap();
+            let sentinel_cfg = sentinel.path().join("config.json");
+            let sentinel_db = sentinel.path().join("brain.db");
+            fs::write(&sentinel_cfg, r#"{"vault_path":"/sentinel-vault"}"#).unwrap();
+            fs::write(&sentinel_db, b"SENTINEL brain.db bytes").unwrap();
+            let cfg_before = fs::read(&sentinel_cfg).unwrap();
+            let db_before = fs::read(&sentinel_db).unwrap();
+            let tmp = tempfile::TempDir::new().unwrap();
+            let journal = tmp.path().join("harvest.jsonl");
+            let gate_journal = tmp.path().join("gate.jsonl");
+            let corpus = tempfile::TempDir::new().unwrap();
+            write_harvested(corpus.path(), "hv_001", HV_DOC, &hv_labels(), |_| {});
+            let fixtures = load_harvested(corpus.path());
+            let factory_ran = AtomicBool::new(false);
+            let report = temp_env::with_vars(
+                [
+                    ("CURATED_BRAIN_DIR", Some(sentinel.path().to_str().unwrap())),
+                    ("CURATED_BRAIN_CONFIG", None),
+                    ("CURATED_BRAIN_DB", None),
+                    ("CT_ALLOW_LIVE_BRAIN", None),
+                    (HARVEST_JOURNAL_ENV, Some(journal.to_str().unwrap())),
+                    (JOURNAL_ENV, Some(gate_journal.to_str().unwrap())),
+                ],
+                || {
+                    // Outside the shared closure, resolution lands on the
+                    // sentinel: the stand-in for the live brain.
+                    assert_eq!(
+                        crate::retrieval::resolve_brain_paths().config_path,
+                        sentinel_cfg
+                    );
+                    let report = replay_in_scratch(
+                        &fixtures,
+                        || {
+                            // Inside the shared closure: the scratch brain.
+                            let paths = crate::retrieval::resolve_brain_paths();
+                            let scratch =
+                                PathBuf::from(std::env::var("CURATED_BRAIN_DIR").unwrap());
+                            assert_ne!(paths.config_path, sentinel_cfg);
+                            assert_ne!(scratch.as_path(), sentinel.path());
+                            assert!(
+                                paths.config_path.starts_with(&scratch),
+                                "{} must lie under the scratch dir {}",
+                                paths.config_path.display(),
+                                scratch.display()
+                            );
+                            factory_ran.store(true, SeqCst);
+                            Ok(Box::new(ScriptedFactsCompleter {
+                                rules: vec![(
+                                    "shared target directory",
+                                    Some(vec!["The build keeps one shared target directory."]),
+                                )],
+                            }) as Box<dyn LlmCompleter>)
+                        },
+                        &|_| {},
+                    )
+                    .expect("stub replay must succeed");
+                    assert!(
+                        std::env::var("CT_ALLOW_LIVE_BRAIN").is_err(),
+                        "the replay must never set CT_ALLOW_LIVE_BRAIN"
+                    );
+                    report
+                },
+            );
+            assert!(
+                factory_ran.load(SeqCst),
+                "the factory ran inside the closure"
+            );
+            let results: Vec<&str> = report.labels.iter().map(|r| r.result).collect();
+            assert_eq!(
+                results,
+                ["miss", "hit"],
+                "the stub ran through the wrappers"
+            );
+            assert_eq!(fs::read(&sentinel_cfg).unwrap(), cfg_before);
+            assert_eq!(fs::read(&sentinel_db).unwrap(), db_before);
+            assert_eq!(journal_lines_at(&journal).len(), 2);
+            assert!(
+                !gate_journal.exists(),
+                "the gate journal must stay untouched"
+            );
+        }
+
+        /// Spec §8.2 #21, truncation half (spec §5.5): each run of
+        /// the shared closure truncates the harvest journal first, so the
+        /// file holds exactly one run.
+        #[test]
+        fn leave_out_harvested_replay_truncates_journal_per_run() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let journal = tmp.path().join("harvest.jsonl");
+            fs::write(&journal, "{\"stale\":\"line from an earlier run\"}\n").unwrap();
+            let (_corpus, fixtures) = two_fixture_corpus();
+            let run = || {
+                replay_in_scratch(
+                    &fixtures,
+                    || Ok(Box::new(EmptyProposalCompleter) as Box<dyn LlmCompleter>),
+                    &|_| {},
+                )
+                .expect("stub replay must succeed")
+            };
+            temp_env::with_vars(
+                [(HARVEST_JOURNAL_ENV, Some(journal.to_str().unwrap()))],
+                || {
+                    run();
+                    run();
+                },
+            );
+            let text = fs::read_to_string(&journal).unwrap();
+            assert!(!text.contains("stale"), "the stale run must be truncated");
+            assert_eq!(text.lines().count(), 4, "exactly one run: 4 labels");
+        }
+
+        /// Fix R20 (owner OQ-3): the privacy lint refuses the banned
+        /// committed-file keys `proposal_id`, `doc_path`, `reject_reason` in
+        /// `labels.json` and `HARVESTED.json`; `harvested_at` parses as
+        /// `YYYY-MM-DD`; each `doc_hashes` entry has the `documents.hash`
+        /// shape (64 lowercase sha256 hex chars).
+        #[test]
+        fn leave_out_harvested_loader_validates_banned_keys_and_formats() {
+            type Edit = Box<dyn Fn(&mut serde_json::Value, &mut serde_json::Value)>;
+            let cases: Vec<(&str, Edit, &[&str])> = vec![
+                (
+                    "proposal_id in labels.json",
+                    Box::new(|l, _| l["labels"][0]["proposal_id"] = serde_json::json!("prop_1")),
+                    &["hv_001", "labels.json", "banned key", "proposal_id"],
+                ),
+                (
+                    "reject_reason in labels.json",
+                    Box::new(|l, _| l["reject_reason"] = serde_json::json!("dup")),
+                    &["hv_001", "labels.json", "banned key", "reject_reason"],
+                ),
+                (
+                    "proposal_id in HARVESTED.json",
+                    Box::new(|_, m| m["proposal_id"] = serde_json::json!("prop_1")),
+                    &["hv_001", "HARVESTED.json", "banned key", "proposal_id"],
+                ),
+                (
+                    "doc_path in HARVESTED.json",
+                    Box::new(|_, m| m["doc_path"] = serde_json::json!("notes/x.md")),
+                    &["hv_001", "HARVESTED.json", "banned key", "doc_path"],
+                ),
+                (
+                    "harvested_at not a date",
+                    Box::new(|_, m| m["harvested_at"] = serde_json::json!("2026/12/01")),
+                    &["hv_001", "harvested_at"],
+                ),
+                (
+                    "doc_hashes path-shaped",
+                    Box::new(|_, m| m["doc_hashes"] = serde_json::json!(["dochash:notes/x.md"])),
+                    &["hv_001", "doc_hashes"],
+                ),
+                (
+                    "doc_hashes uppercase hex",
+                    Box::new(|_, m| {
+                        m["doc_hashes"] = serde_json::json!([sha256_hex("x").to_uppercase()])
+                    }),
+                    &["hv_001", "doc_hashes"],
+                ),
+            ];
+            for (case, edit, needles) in cases {
+                let root = tempfile::TempDir::new().unwrap();
+                let mut labels = hv_labels();
+                let mut meta_patch = serde_json::json!({});
+                edit(&mut labels, &mut meta_patch);
+                write_harvested(root.path(), "hv_001", HV_DOC, &labels, |m| {
+                    for (k, v) in meta_patch.as_object().unwrap() {
+                        m[k] = v.clone();
+                    }
+                });
+                let msg = harvested_load_panic(root.path())
+                    .unwrap_or_else(|| panic!("case {case:?}: the loader must panic"));
+                for needle in needles {
+                    assert!(
+                        msg.contains(needle),
+                        "case {case:?}: {msg:?} must name {needle:?}"
+                    );
+                }
+            }
+        }
+
+        /// Fix R13: `HARVESTED.json` `name` must equal the fixture
+        /// directory, and `decision` must be a harvested proposal status
+        /// (`rejected` or `partial`, spec §3.1 / §4.1).
+        #[test]
+        fn leave_out_harvested_loader_validates_name_and_decision() {
+            let name_case = tempfile::TempDir::new().unwrap();
+            write_harvested(name_case.path(), "hv_001", HV_DOC, &hv_labels(), |m| {
+                m["name"] = serde_json::json!("hv_002");
+            });
+            let msg = harvested_load_panic(name_case.path()).expect("a mismatched name must fail");
+            for needle in ["hv_001", "name", "hv_002"] {
+                assert!(msg.contains(needle), "{msg:?} must name {needle:?}");
+            }
+
+            for bad in ["approved", "pending", ""] {
+                let case = tempfile::TempDir::new().unwrap();
+                write_harvested(case.path(), "hv_001", HV_DOC, &hv_labels(), |m| {
+                    m["decision"] = serde_json::json!(bad);
+                });
+                let msg = harvested_load_panic(case.path())
+                    .unwrap_or_else(|| panic!("decision {bad:?} must fail"));
+                assert!(
+                    msg.contains("hv_001") && msg.contains("decision"),
+                    "{msg:?}"
+                );
+            }
+            for good in ["rejected", "partial"] {
+                let case = tempfile::TempDir::new().unwrap();
+                write_harvested(case.path(), "hv_001", HV_DOC, &hv_labels(), |m| {
+                    m["decision"] = serde_json::json!(good);
+                });
+                assert_eq!(harvested_load_panic(case.path()), None, "{good}");
+            }
+        }
+
+        /// Fix R12: only `hv_*` directories and the `README.md` file may
+        /// sit in the corpus; a mis-named directory or a stray file panics
+        /// and names the entry, instead of being silently skipped.
+        #[test]
+        fn leave_out_harvested_loader_rejects_unexpected_entries() {
+            let dir_case = tempfile::TempDir::new().unwrap();
+            write_harvested(dir_case.path(), "hv_001", HV_DOC, &hv_labels(), |_| {});
+            fs::write(dir_case.path().join("README.md"), "readme").unwrap();
+            // "HV_002", not a case-variant of the existing fixture: macOS CI
+            // runs on a case-insensitive filesystem, where creating `HV_001`
+            // beside `hv_001` fails with EEXIST before the loader is reached.
+            // The loader's prefix check is case-sensitive, so `HV_002` is
+            // still a mis-named directory and must be refused.
+            fs::create_dir(dir_case.path().join("HV_002")).unwrap();
+            let msg = harvested_load_panic(dir_case.path()).expect("HV_002 must be refused");
+            assert!(msg.contains("HV_002"), "{msg:?}");
+
+            let file_case = tempfile::TempDir::new().unwrap();
+            write_harvested(file_case.path(), "hv_001", HV_DOC, &hv_labels(), |_| {});
+            fs::write(file_case.path().join("README.md"), "readme").unwrap();
+            fs::write(file_case.path().join("p_123.json"), "{}").unwrap();
+            let msg = harvested_load_panic(file_case.path()).expect("a stray file must be refused");
+            assert!(msg.contains("p_123.json"), "{msg:?}");
+
+            // README.md alone (the committed shape) still loads, empty.
+            let readme_only = tempfile::TempDir::new().unwrap();
+            fs::write(readme_only.path().join("README.md"), "readme").unwrap();
+            assert!(load_harvested(readme_only.path()).is_empty());
+        }
+
+        /// Fix: T3 nits: the `/home/` and `/Users/` checks are case-folded.
+        #[test]
+        fn leave_out_harvested_lint_home_paths_are_case_folded() {
+            for text in ["see /HOME/someone/x.md", "see /users/someone/x.md"] {
+                let doc = format!("{HV_DOC}\n{text}\n");
+                let err = lint_harvested("hv_009", &doc, "{}").expect_err(text);
+                assert!(err.contains("home path"), "{err}");
+            }
+        }
+
+        /// Run 7 CR3: a RELATIVE `CT_GATE_JOURNAL` whose file does not exist
+        /// yet still collides with an absolute `CT_HARVEST_JOURNAL` naming the
+        /// same file under the process cwd; the guard must refuse. Calls
+        /// `harvest_journal()` directly, so nothing is written.
+        #[test]
+        fn leave_out_harvested_journal_relative_gate_collision_is_refused() {
+            let rel = "ct-gate-r7-not-created.jsonl";
+            assert!(!Path::new(rel).exists());
+            let abs = std::env::current_dir().unwrap().join(rel);
+            let out = temp_env::with_vars(
+                [
+                    (HARVEST_JOURNAL_ENV, Some(abs.to_str().unwrap())),
+                    (JOURNAL_ENV, Some(rel)),
+                ],
+                harvest_journal,
+            );
+            let err = out
+                .err()
+                .expect("a relative gate path naming the same file must refuse");
+            assert!(err.contains(JOURNAL_ENV), "{err}");
+            assert!(!Path::new(rel).exists(), "nothing written");
+        }
+
+        /// CR gauntlet: a DANGLING symlink in either journal position is
+        /// refused before the fallback resolution — `fs::write` follows
+        /// symlinks, so a dangling gate symlink could hijack or create the
+        /// gate journal file. Calls `harvest_journal()` directly, so nothing
+        /// is written.
+        #[test]
+        #[cfg(unix)]
+        fn leave_out_harvested_journal_dangling_symlink_gate_is_refused() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let gate_link = tmp.path().join("gate-link.jsonl");
+            let journal = tmp.path().join("harvest.jsonl");
+            std::os::unix::fs::symlink(tmp.path().join("no-such-target"), &gate_link).unwrap();
+            assert!(!gate_link.exists(), "precondition: the link dangles");
+            let out = temp_env::with_vars(
+                [
+                    (HARVEST_JOURNAL_ENV, Some(journal.to_str().unwrap())),
+                    (JOURNAL_ENV, Some(gate_link.to_str().unwrap())),
+                ],
+                harvest_journal,
+            );
+            let err = out
+                .err()
+                .expect("a dangling gate symlink must refuse");
+            assert!(err.contains(JOURNAL_ENV), "{err}");
+            assert!(err.contains("dangling symlink"), "{err}");
+            assert!(!journal.exists(), "nothing written");
+        }
+
+        /// Fix R25(a) (T4 nit): a `CT_HARVEST_JOURNAL` that resolves to the
+        /// gate journal is refused before any truncation (it would wipe the
+        /// gate's resume data).
+        #[test]
+        fn leave_out_harvested_journal_colliding_with_gate_is_refused() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let shared = tmp.path().join("journal.jsonl");
+            fs::write(&shared, "gate resume data\n").unwrap();
+            let (_corpus, fixtures) = two_fixture_corpus();
+            let out = temp_env::with_vars(
+                [
+                    (HARVEST_JOURNAL_ENV, Some(shared.to_str().unwrap())),
+                    (JOURNAL_ENV, Some(shared.to_str().unwrap())),
+                ],
+                || {
+                    replay_in_scratch(
+                        &fixtures,
+                        || Ok(Box::new(EmptyProposalCompleter) as Box<dyn LlmCompleter>),
+                        &|_| {},
+                    )
+                },
+            );
+            let err = out.expect_err("a harvest journal equal to the gate journal must fail");
+            assert!(err.contains(JOURNAL_ENV), "{err}");
+            assert_eq!(fs::read_to_string(&shared).unwrap(), "gate resume data\n");
+        }
+
+        /// Fix R21: a RELATIVE `CT_HARVEST_JOURNAL` is refused with a clear
+        /// message before anything is written (a relative path would land
+        /// the raw-completer journal inside the git working tree).
+        #[test]
+        fn leave_out_harvested_relative_journal_is_refused() {
+            let rel = "ct-harvest-relative-journal-r21.jsonl";
+            let (_corpus, fixtures) = two_fixture_corpus();
+            let out = temp_env::with_vars([(HARVEST_JOURNAL_ENV, Some(rel))], || {
+                replay_in_scratch(
+                    &fixtures,
+                    || Ok(Box::new(EmptyProposalCompleter) as Box<dyn LlmCompleter>),
+                    &|_| {},
+                )
+            });
+            // Never leave a stray file in the working tree, even on RED.
+            let created = Path::new(rel).exists();
+            let _ = fs::remove_file(rel);
+            assert!(!created, "a relative journal path must not be written");
+            let err = out.expect_err("a relative CT_HARVEST_JOURNAL must be refused");
+            assert!(
+                err.contains(HARVEST_JOURNAL_ENV) && err.contains("absolute"),
+                "{err}"
+            );
+        }
+
+        /// Fix R8: the journal is truncated BEFORE the completer is built,
+        /// so a run whose completer fails to build still leaves the file
+        /// holding exactly one run (here: none), never the previous run.
+        #[test]
+        fn leave_out_harvested_replay_failed_start_leaves_journal_empty() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let journal = tmp.path().join("harvest.jsonl");
+            fs::write(&journal, "{\"stale\":\"line from an earlier run\"}\n").unwrap();
+            let (_corpus, fixtures) = two_fixture_corpus();
+            let out = temp_env::with_vars(
+                [(HARVEST_JOURNAL_ENV, Some(journal.to_str().unwrap()))],
+                || {
+                    replay_in_scratch(
+                        &fixtures,
+                        || Err("completer build failed: stub".to_string()),
+                        &|_| {},
+                    )
+                },
+            );
+            assert!(out.is_err(), "a failed completer build is an error");
+            assert_eq!(
+                fs::read_to_string(&journal).unwrap(),
+                "",
+                "journal must be empty"
+            );
+        }
+
+        /// Spec §8.2 #26, through the entry seam (as
+        /// `leave_out_extraction_harness_skips_without_gate_env` does):
+        /// without `CT_LIVE_LLM=1` the entry returns `Ok(None)` and never
+        /// calls the factory.
+        #[test]
+        fn leave_out_harvested_live_replay_skips_without_gate_env() {
+            if std::env::var(GATE_ENV).is_ok() {
+                eprintln!("gate env present; skip-proof assertion not applicable in this run");
+                return;
+            }
+            let out =
+                run_harvested_replay(|| -> std::result::Result<Box<dyn LlmCompleter>, String> {
+                    panic!("the completer factory must not run without {GATE_ENV}=1")
+                });
+            assert!(
+                matches!(out, Ok(None)),
+                "the replay must skip without {GATE_ENV}=1"
+            );
+        }
+
+        /// Spec §8.2 #25: the replay core with a deterministic stub scores
+        /// each label, tallies per fixture and in total, journals one line
+        /// per label into `CT_HARVEST_JOURNAL`, never touches the gate
+        /// journal, and turns a provider failure into `error` without a
+        /// panic. Runs inside `with_scratch_brain` (`run_one` auto-approves,
+        /// which resolves brain paths).
+        #[test]
+        fn leave_out_harvested_replay_core_scores_with_stub() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let gate_journal = tmp.path().join("gate-journal.jsonl");
+            let j1 = tmp.path().join("harvest-1.jsonl");
+            let j2 = tmp.path().join("harvest-2.jsonl");
+            let (_corpus, fixtures) = two_fixture_corpus();
+            let scoring = ScriptedFactsCompleter {
+                rules: vec![
+                    (
+                        "shared target directory",
+                        Some(vec!["The build keeps one shared target directory."]),
+                    ),
+                    (
+                        "deploy runs",
+                        Some(vec!["The deploy runs on Friday afternoons."]),
+                    ),
+                ],
+            };
+            let report = temp_env::with_vars(
+                [
+                    (HARVEST_JOURNAL_ENV, Some(j1.to_str().unwrap())),
+                    (JOURNAL_ENV, Some(gate_journal.to_str().unwrap())),
+                ],
+                || {
+                    with_scratch_brain(|| {
+                        replay_harvested_core(
+                            &fixtures,
+                            &scoring,
+                            &harvest_journal().unwrap(),
+                            "test-model",
+                        )
+                    })
+                },
+            );
+            let got: Vec<(String, String, &str)> = report
+                .labels
+                .iter()
+                .map(|r| (r.fixture.clone(), r.label.clone(), r.result))
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    ("hv_001".to_string(), "L1".to_string(), "miss"),
+                    ("hv_001".to_string(), "L2".to_string(), "hit"),
+                    ("hv_002".to_string(), "L1".to_string(), "hit"),
+                    ("hv_002".to_string(), "L2".to_string(), "miss"),
+                ]
+            );
+            let one = |keep_hits, leave_hits| HarvestedTally {
+                keep_hits,
+                keep_labels: 1,
+                leave_hits,
+                leave_labels: 1,
+                errors: 0,
+            };
+            assert_eq!(
+                report.per_fixture,
+                [
+                    ("hv_001".to_string(), one(1, 0)),
+                    ("hv_002".to_string(), one(0, 1))
+                ]
+            );
+            assert_eq!(
+                report.total,
+                HarvestedTally {
+                    keep_hits: 1,
+                    keep_labels: 2,
+                    leave_hits: 1,
+                    leave_labels: 2,
+                    errors: 0,
+                }
+            );
+            let lines = journal_lines_at(&j1);
+            let units: Vec<(&str, &str, &str, &str, usize)> = lines
+                .iter()
+                .map(|l| {
+                    (
+                        l.fixture.as_str(),
+                        l.key.as_str(),
+                        l.result.as_str(),
+                        l.arm.as_str(),
+                        l.run,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                units,
+                [
+                    ("hv_001#L1", "hv_001#L1", "miss", "b", 1),
+                    ("hv_001#L2", "hv_001#L2", "hit", "b", 1),
+                    ("hv_002#L1", "hv_002#L1", "hit", "b", 1),
+                    ("hv_002#L2", "hv_002#L2", "miss", "b", 1),
+                ]
+            );
+            assert!(
+                lines.iter().all(|l| l.raw.contains("\"proposals\"")),
+                "raw carries the captured completer output"
+            );
+            assert!(
+                !gate_journal.exists(),
+                "the gate journal must stay untouched"
+            );
+
+            // A failing stub: that fixture's labels are `error`, the run
+            // continues to the next fixture, nothing panics.
+            let failing = ScriptedFactsCompleter {
+                rules: vec![
+                    ("shared target directory", None),
+                    (
+                        "deploy runs",
+                        Some(vec!["The deploy runs on Friday afternoons."]),
+                    ),
+                ],
+            };
+            let report = temp_env::with_vars(
+                [
+                    (HARVEST_JOURNAL_ENV, Some(j2.to_str().unwrap())),
+                    (JOURNAL_ENV, Some(gate_journal.to_str().unwrap())),
+                ],
+                || {
+                    with_scratch_brain(|| {
+                        replay_harvested_core(
+                            &fixtures,
+                            &failing,
+                            &harvest_journal().unwrap(),
+                            "test-model",
+                        )
+                    })
+                },
+            );
+            let results: Vec<&str> = report.labels.iter().map(|r| r.result).collect();
+            assert_eq!(results, ["error", "error", "hit", "miss"]);
+            assert_eq!(report.total.errors, 2);
+            assert_eq!(report.per_fixture[0].1.errors, 2);
+            assert_eq!(report.per_fixture[1].1.errors, 0);
+            let lines = journal_lines_at(&j2);
+            assert_eq!(lines.len(), 4, "one journal line per label");
+            assert_eq!(lines[0].result, "error");
+            assert_eq!(lines[0].raw, "", "nothing captured on an error");
+            assert!(
+                !gate_journal.exists(),
+                "the gate journal must stay untouched"
+            );
+        }
+
+        /// Spec §8.2 #24: home paths and an email address, each in `doc.md`
+        /// and in `labels.json`, are refused; a clean body passes; the
+        /// loader runs the lint on every fixture.
+        #[test]
+        fn leave_out_harvested_lint_rejects_home_paths_and_emails() {
+            let clean_labels = serde_json::to_string_pretty(&hv_labels()).unwrap();
+            assert_eq!(lint_harvested("hv_001", HV_DOC, &clean_labels), Ok(()));
+            let bad = [
+                ("home path /home/", "see /home/someone/notes.md for details"),
+                (
+                    "home path /Users/",
+                    "see /Users/someone/notes.md for details",
+                ),
+                (
+                    "home path C:\\Users\\",
+                    "see C:\\Users\\someone\\notes.md for details",
+                ),
+                ("email", "write to someone.else@example.org about it"),
+            ];
+            for (rule, text) in bad {
+                let doc = format!("{HV_DOC}\n{text}\n");
+                let err = lint_harvested("hv_007", &doc, &clean_labels)
+                    .expect_err(&format!("doc.md with {rule} must be refused"));
+                assert!(
+                    err.contains("hv_007") && err.contains("doc.md"),
+                    "{rule}: {err:?} must name the fixture and doc.md"
+                );
+                // In labels.json the text is JSON-encoded, as an author's
+                // file holds it (backslashes escaped).
+                let labels = serde_json::to_string_pretty(&serde_json::json!({ "labels": [
+                    { "id": "L1", "class": "leave_out", "key_phrases": [text] }
+                ]}))
+                .unwrap();
+                let err = lint_harvested("hv_007", HV_DOC, &labels)
+                    .expect_err(&format!("labels.json with {rule} must be refused"));
+                assert!(
+                    err.contains("hv_007") && err.contains("labels.json"),
+                    "{rule}: {err:?} must name the fixture and labels.json"
+                );
+                assert!(
+                    !err.contains("someone"),
+                    "{rule}: the message must not echo the matched text: {err:?}"
+                );
+            }
+            // The loader enforces the lint (so #22 covers the committed corpus).
+            let root = tempfile::TempDir::new().unwrap();
+            let doc = format!("{HV_DOC}\nmail someone.else@example.org\n");
+            write_harvested(root.path(), "hv_001", &doc, &hv_labels(), |_| {});
+            let msg = harvested_load_panic(root.path()).expect("the loader must run the lint");
+            assert!(msg.contains("hv_001") && msg.contains("email"), "{msg:?}");
+        }
+
+        /// Fix R2 (review S2): an empty or whitespace-only key phrase
+        /// normalizes to "", which is a substring of every body and makes
+        /// `phrases_hit` always hit; the loader refuses it, naming the
+        /// fixture and the label.
+        #[test]
+        fn leave_out_harvested_loader_rejects_empty_phrase() {
+            let root = tempfile::TempDir::new().unwrap();
+            let labels = serde_json::json!({ "labels": [
+                { "id": "L1", "class": "leave_out", "key_phrases": ["the cache was warm"] },
+                { "id": "L2", "class": "leave_out", "key_phrases": [" \n\t "] }
+            ]});
+            write_harvested(root.path(), "hv_001", HV_DOC, &labels, |_| {});
+            let msg = harvested_load_panic(root.path()).expect("an empty phrase must be refused");
+            for needle in ["hv_001", "L2", "empty"] {
+                assert!(msg.contains(needle), "{msg:?} must name {needle:?}");
+            }
+        }
+
+        /// Fix R4 (review N2): duplicate label ids inside one fixture
+        /// would collapse under the journal's last-line-per-key rule
+        /// (`<name>#<id>`); the loader refuses them, naming the fixture and
+        /// the duplicated id.
+        #[test]
+        fn leave_out_harvested_loader_rejects_duplicate_label_ids() {
+            let root = tempfile::TempDir::new().unwrap();
+            let labels = serde_json::json!({ "labels": [
+                { "id": "L7", "class": "leave_out", "key_phrases": ["the cache was warm"] },
+                { "id": "L7", "class": "keep", "key_phrases": ["one shared target directory"] }
+            ]});
+            write_harvested(root.path(), "hv_001", HV_DOC, &labels, |_| {});
+            let msg =
+                harvested_load_panic(root.path()).expect("duplicate label ids must be refused");
+            for needle in ["hv_001", "L7", "duplicate label id"] {
+                assert!(msg.contains(needle), "{msg:?} must name {needle:?}");
+            }
+        }
+
+        /// Spec §8.2 #23: one temp corpus per case; each panic names the
+        /// fixture, and the label where one applies. Style: `catch_unwind`
+        /// in one test (kept for every case).
+        #[test]
+        fn leave_out_harvested_loader_rejects_bad_corpora() {
+            // The well-formed control loads.
+            let ok = tempfile::TempDir::new().unwrap();
+            write_harvested(ok.path(), "hv_001", HV_DOC, &hv_labels(), |_| {});
+            fs::write(ok.path().join("README.md"), "readme").unwrap();
+            assert_eq!(harvested_load_panic(ok.path()), None, "control must load");
+            let loaded = load_harvested(ok.path());
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].name, "hv_001");
+            assert_eq!(loaded[0].body, HV_DOC);
+            assert_eq!(loaded[0].labels.len(), 2);
+
+            type Case = (&'static str, Box<dyn Fn(&Path)>, &'static [&'static str]);
+            let labels_with = |l1: serde_json::Value| -> serde_json::Value {
+                serde_json::json!({ "labels": [
+                    l1,
+                    { "id": "L2", "class": "keep", "key_phrases": ["one shared target directory"] }
+                ]})
+            };
+            let cases: Vec<Case> = vec![
+                (
+                    "sha256 mismatch",
+                    Box::new(|root: &Path| {
+                        write_harvested(root, "hv_001", HV_DOC, &hv_labels(), |m| {
+                            m["doc_sha256"] = serde_json::json!("00ff");
+                        })
+                    }),
+                    &["hv_001", "sha256"],
+                ),
+                (
+                    "unknown key doc_path",
+                    Box::new(|root: &Path| {
+                        write_harvested(root, "hv_001", HV_DOC, &hv_labels(), |m| {
+                            m["doc_path"] = serde_json::json!("notes/x.md");
+                        })
+                    }),
+                    &["hv_001", "doc_path"],
+                ),
+                (
+                    "source harvested:prop_1",
+                    Box::new(|root: &Path| {
+                        write_harvested(root, "hv_001", HV_DOC, &hv_labels(), |m| {
+                            m["source"] = serde_json::json!("harvested:prop_1");
+                        })
+                    }),
+                    &["hv_001", "source"],
+                ),
+                (
+                    "redacted false",
+                    Box::new(|root: &Path| {
+                        write_harvested(root, "hv_001", HV_DOC, &hv_labels(), |m| {
+                            m["redacted"] = serde_json::json!(false);
+                        })
+                    }),
+                    &["hv_001", "redacted"],
+                ),
+                (
+                    "empty doc_hashes",
+                    Box::new(|root: &Path| {
+                        write_harvested(root, "hv_001", HV_DOC, &hv_labels(), |m| {
+                            m["doc_hashes"] = serde_json::json!([]);
+                        })
+                    }),
+                    &["hv_001", "doc_hashes"],
+                ),
+                (
+                    "phrase not in body",
+                    Box::new(move |root: &Path| {
+                        let l = labels_with(serde_json::json!(
+                            { "id": "L1", "class": "leave_out", "key_phrases": ["absent from the body"] }
+                        ));
+                        write_harvested(root, "hv_001", HV_DOC, &l, |_| {})
+                    }),
+                    &["hv_001", "L1", "not a substring"],
+                ),
+                (
+                    "five phrases",
+                    Box::new(move |root: &Path| {
+                        let l = labels_with(serde_json::json!(
+                            { "id": "L1", "class": "leave_out", "key_phrases":
+                              ["the cache", "was warm", "on tuesday", "tuesday morning", "the build"] }
+                        ));
+                        write_harvested(root, "hv_001", HV_DOC, &l, |_| {})
+                    }),
+                    &["hv_001", "L1", "1 to 4"],
+                ),
+                (
+                    "duplicate phrases after normalization",
+                    Box::new(move |root: &Path| {
+                        let l = labels_with(serde_json::json!(
+                            { "id": "L1", "class": "leave_out", "key_phrases":
+                              ["the cache was warm", "The  Cache WAS\nwarm"] }
+                        ));
+                        write_harvested(root, "hv_001", HV_DOC, &l, |_| {})
+                    }),
+                    &["hv_001", "L1", "duplicate"],
+                ),
+                (
+                    "keep phrase contains a leave-out phrase",
+                    Box::new(|root: &Path| {
+                        let l = serde_json::json!({ "labels": [
+                            { "id": "L1", "class": "leave_out", "key_phrases": ["target directory"] },
+                            { "id": "L2", "class": "keep", "key_phrases": ["one shared target directory"] }
+                        ]});
+                        write_harvested(root, "hv_001", HV_DOC, &l, |_| {})
+                    }),
+                    &["hv_001", "L1", "L2", "contain"],
+                ),
+                (
+                    "leave-out phrase contains a keep phrase",
+                    Box::new(|root: &Path| {
+                        let l = serde_json::json!({ "labels": [
+                            { "id": "L1", "class": "leave_out", "key_phrases": ["one shared target directory"] },
+                            { "id": "L2", "class": "keep", "key_phrases": ["shared target"] }
+                        ]});
+                        write_harvested(root, "hv_001", HV_DOC, &l, |_| {})
+                    }),
+                    &["hv_001", "L1", "L2", "contain"],
+                ),
+                (
+                    "zero leave-out labels",
+                    Box::new(|root: &Path| {
+                        let l = serde_json::json!({ "labels": [
+                            { "id": "L2", "class": "keep", "key_phrases": ["one shared target directory"] }
+                        ]});
+                        write_harvested(root, "hv_001", HV_DOC, &l, |_| {})
+                    }),
+                    &["hv_001", "leave_out"],
+                ),
+                (
+                    "bad class",
+                    Box::new(move |root: &Path| {
+                        let l = labels_with(serde_json::json!(
+                            { "id": "L1", "class": "restate", "key_phrases": ["the cache was warm"] }
+                        ));
+                        write_harvested(root, "hv_001", HV_DOC, &l, |_| {})
+                    }),
+                    &["hv_001", "L1", "class"],
+                ),
+            ];
+            for (case, build, needles) in cases {
+                let root = tempfile::TempDir::new().unwrap();
+                build(root.path());
+                let msg = harvested_load_panic(root.path())
+                    .unwrap_or_else(|| panic!("case {case:?}: the loader must panic"));
+                for needle in needles {
+                    assert!(
+                        msg.contains(needle),
+                        "case {case:?}: panic message {msg:?} must name {needle:?}"
+                    );
+                }
+            }
+        }
     }
 }
 

@@ -1,7 +1,8 @@
 # Spec: expo-llm-wiki 9.20.1 adoption + rustfmt CI gate
 
-Status: Implemented (code complete on this PR, awaiting owner ready-flip
-and merge). Review trail: Tier-3 Opus plan review CONVERGED (2 cycles);
+Status: Implemented — merged 2026-11-28 Eastern, PR #411. (This status
+line was corrected 2026-12-01 in PR #426, owner D7 class — the same-PR
+cleanup was missed.) Review trail: Tier-3 Opus plan review CONVERGED (2 cycles);
 owner spec review folded (Kurt, Discord msg 1576425446537699482; note
 review dates in this spec are UTC); CodeRabbit diff review Minor fixed
 (2003921); final Opus full-diff review APPROVE WITH NITS (0 MAJOR,

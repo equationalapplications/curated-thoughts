@@ -17,6 +17,10 @@ rusqlite.workspace = true
 schemars.workspace = true
 walkdir.workspace = true
 clap = { version = "4", features = ["derive"] }
+# Direct dep for the `wisdom areas set` inline render (T4 fold, review m1):
+# serde_yaml serializes the candidate instead of string interpolation. The
+# src-tauri crate already uses 0.9; pinned here so the version is in lockstep.
+serde_yaml = "0.9"
 # notify + sha2: direct deps so `cmds.rs` can use them without relying on
 # transitive resolution through `tauri_app_lib`. Versions are enforced by
 # [workspace.dependencies].

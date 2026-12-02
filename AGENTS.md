@@ -19,6 +19,11 @@
   in the delivery records after merge.
 - **Where decisions live:** the spec folder while in flight; the recorded
   decision history after merge.
+- **The roadmap is the plan's status carrier** (`docs/ROADMAP.md`): when
+  a roadmap step completes, its dated done mark is written in the
+  completing PR's cleanup commit, per that file's "How status works"
+  rules; when a PR absorbs a spec-folder cleanup, the corrected status
+  line lands in the same PR.
 
 ## Disk storage & build locations (read before running cargo)
 
