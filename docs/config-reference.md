@@ -119,15 +119,44 @@ until the wiki engine seeds `tier_fact`.
 
 ## Wisdom gate floors and `activate_instr1`
 
-External embedder models with a calibrated wisdom-gate floor (e.g.
-`external:qwen/qwen3-embedding-8b`) change what the operator sees on a
-never-activated brain: the doctor/status warning goes quiet (the read-scheme key
-now has a floor row) while **recall still returns nothing** for
-instr1-stamped deposits until the brain's instr1 scheme is activated
-(`activate_instr1`, spec Errata E7 operator contract, RESOLVED 2026-11-30).
-The brain is not broken — it stays silent until activation. For brain vaults
-that hold only raw-scheme vectors, the calibrated raw floor applies as soon as
-the row exists.
+External embedder models with a calibrated wisdom-gate floor (the two external
+Qwen3 models, e.g. `external:qwen/qwen3-embedding-8b`) get the `instr1` read
+scheme activated for them automatically (issue #414). Operator contract:
+
+1. **Auto-activation.** A brain on a calibrated profile with zero unstamped
+   rows activates `instr1` automatically at the first read-write open by the
+   app, the sidecar, `ct watch`, `ct ingest`, `ct librarian run`,
+   `ct proposals review`, or a `ct wisdom` deposit, status, supersession or
+   pending command. One stderr line records the activation.
+2. **Unstamped rows.** A brain with unstamped rows keeps the E7 operator
+   contract: run `ct wisdom scheme sweep`, then
+   `ct wisdom scheme activate instr1`.
+3. **Uncalibrated profiles.** A brain on an uncalibrated profile (the default
+   included) keeps the E7 operator contract: nothing activates automatically
+   and the gate still abstains. Manual activation makes MCP `wiki_search`
+   return rows.
+4. **Rollback.** Follow #265 mechanism 4 with the amended order: install the
+   rollback build (without the open-time hooks), sweep under `raw`, then set
+   the read scheme to `raw`. Hand SQL that only rewrites stamps is forbidden.
+5. **Facts missing after an upgrade.** Run `ct wisdom scheme status`, then
+   `ct wisdom scheme sweep`.
+6. **Re-evaluation timing.** Activation is evaluated only when a host opens
+   the brain. After a profile change or a completed sweep, restart the host
+   or run a hooked command (a `ct wisdom` deposit or supersession, or
+   `ct wisdom pending`).
+7. **Activity gate.** The flip makes the message gate deliver. The activity
+   gate (`--path`, `--command`, `--pattern`) still abstains with
+   `gate_uncalibrated` until `:activity:instr1` floors exist.
+
+The older E7 statement, "recall still returns nothing for instr1-stamped
+deposits until the brain's instr1 scheme is activated" (`activate_instr1`,
+spec Errata E7, RESOLVED 2026-11-30), stays true for uncalibrated profiles,
+for brains with unstamped rows, for brains no fixed build has opened
+read-write yet, and for the activity gate on every profile. A pre-fix
+populated brain on a calibrated profile is fixed at its first hooked open
+after the upgrade; the operator does nothing. For brain vaults that hold only
+raw-scheme vectors, the calibrated raw floor applies as soon as the row
+exists.
 
 ## Further keys
 
