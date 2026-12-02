@@ -57,6 +57,9 @@ other key:
 
 ## Label rules (the loader enforces each one)
 
+The rule numbers below are local to this file. They do not follow the
+numbering of spec §5.3.
+
 1. Each label has a `class` of `keep` or `leave_out`.
 2. Each label has 1 to 4 key phrases. The phrases are distinct after
    normalization (case and whitespace).
@@ -181,7 +184,7 @@ The pack never moves into the repository. Only the three scrubbed files do.
   nearest existing ancestor to the filesystem root, symlinks resolved;
 - a `DIR` inside the configured vault root;
 - a `DIR` inside the `CURATED_VAULT_ROOT` vault root, which `ct watch` reads.
-  An empty or unset variable adds no root.
+  An empty or unset variable adds no root. A relative value is refused.
 
 The guard also refuses, fail closed:
 

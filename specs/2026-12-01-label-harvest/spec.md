@@ -51,7 +51,7 @@
     - **T4-2:** a vault root configured only through the `CURATED_VAULT_ROOT` environment variable is invisible to guard step 5, which reads `config.json` only. Resolved in Rev 7.
     - **T4-3:** should `deny_unknown_fields` extend to the label structs (`labels.json`)? The run-2 ruling kept it on `HARVESTED.json` only; the banned-key lint now covers the privacy keys. Resolved in Rev 7.
 - **Rev 7 (2026-12-02, owner ruling on T4-2 and T4-3, Discord msg 1577453749121712200, issue #420).** The status stays Implemented. The owner ruled both open questions as fixes:
-  - **T4-2 — guard step 5 (§6.2).** Step 5 also reads the `CURATED_VAULT_ROOT` environment variable, because `ct watch` takes its vault root from it. The guard refuses `DIR` inside the config vault root or the environment vault root. An environment vault root that does not canonicalize refuses. An empty or unset variable adds no root.
+  - **T4-2 — guard step 5 (§6.2).** Step 5 also reads the `CURATED_VAULT_ROOT` environment variable, because `ct watch` takes its vault root from it. The guard refuses `DIR` inside the config vault root or the environment vault root. An environment vault root that is relative or does not canonicalize refuses. An empty or unset variable adds no root.
   - **T4-3 — strict label parsing (§5.2, §5.3).** The loader parses `labels.json` with `deny_unknown_fields` on the file object and on each label. New rule 14: every committed JSON file rejects unknown keys at load.
 
 ## 1. Problem
@@ -490,7 +490,7 @@ The guard runs before the database opens:
 4. Walk from that ancestor to the filesystem root. Refuse when any directory on the walk holds an entry named `.git`. The entry may be a directory or a file; a worktree uses a file.
 5. Collect the vault roots from two sources (Rev 7):
    - The configured vault path (`VaultConfig::get_vault_path`, `src-tauri/src/vault/config.rs:78`).
-   - The `CURATED_VAULT_ROOT` environment variable. `ct watch` takes its vault root from this variable (`tools/src/cmds.rs:1896`).
+   - The `CURATED_VAULT_ROOT` environment variable. `ct watch` takes its vault root from this variable (`tools/src/cmds.rs:1896`). The value must be an absolute path. A relative value refuses with rule `canonical-ancestor`, because the guard cannot resolve it against the current directory of `ct watch`.
 
    Refuse with rule `outside-vault` when `DIR` is inside the canonical form of either root. `ct watch` would ingest a pack inside a watched vault as a new document. When both sources give a root, the guard checks both. When no vault path is configured (no config file, or none set in it), the config adds no root. An empty or unset `CURATED_VAULT_ROOT` adds no root. When neither source gives a root, this step has nothing to refuse, and steps 1-4 still run. When the config read fails with any error other than a missing file, the guard refuses. The guard then cannot verify that `DIR` is outside the vault. When either root does not canonicalize, the guard refuses with rule `canonical-ancestor` (Rev 6, Rev 7). We rejected a config-only check (Rev 6 behavior). A headless setup that sets only `CURATED_VAULT_ROOT` would get no refusal.
 
@@ -563,7 +563,7 @@ Each test seeds a scratch database through `migrate_brain_db` on a temp file. No
 6. `--id` with an unknown id exits 2. `--id` with an `approved` proposal exits 1.
 7. `--since` keeps proposals resolved at or after 00:00 UTC of the date and drops earlier ones.
 8. Clap refuses `--list --out`, neither flag, and `--id` with `--since`.
-9. The path guard refuses: a `.git` directory ancestor, a `.git` file ancestor, a symlink into such a tree, a path inside the vault root, and a `..` tail. It accepts a plain temp directory. With `CURATED_VAULT_ROOT` set, it refuses a path inside that root, with or without a config vault. It refuses an environment vault root that does not canonicalize (Rev 7).
+9. The path guard refuses: a `.git` directory ancestor, a `.git` file ancestor, a symlink into such a tree, a path inside the vault root, and a `..` tail. It accepts a plain temp directory. With `CURATED_VAULT_ROOT` set, it refuses a path inside that root, with or without a config vault. It refuses an environment vault root that is relative or does not canonicalize (Rev 7).
 10. Read-only proof: the database file bytes and `PRAGMA user_version` are identical before and after `--list` and `--out`. The harvest connection reports `PRAGMA busy_timeout` = 5000.
 11. Schema gate: a database without `curated_proposals.reviewed_by` exits 1 and names the column. A database without `curated_proposal_deleted_sources` exits 1 and names the table. Both checks use `sqlite_master` and `pragma_table_info`. A `user_version` stamp that disagrees with the objects does not change the outcome. The file bytes stay identical in each case.
 12. An existing pack file exits 1 and writes no pack.

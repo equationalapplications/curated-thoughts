@@ -1176,10 +1176,20 @@ fn guard_vault_root(config_path: &Path) -> Result<Option<PathBuf>, GuardRefusal>
 /// Rev 7). `ct watch` takes its vault root from this variable, so a pack
 /// inside it would be ingested. Empty or unset: no env root. The guard
 /// canonicalizes the value; a value that does not canonicalize refuses.
-fn guard_env_vault_root() -> Option<PathBuf> {
-    std::env::var_os("CURATED_VAULT_ROOT")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+/// A relative value refuses (T3 MINOR-1): it would resolve against this
+/// process's cwd, not the cwd `ct watch` resolved it against.
+fn guard_env_vault_root() -> Result<Option<PathBuf>, GuardRefusal> {
+    let Some(raw) = std::env::var_os("CURATED_VAULT_ROOT").filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let root = PathBuf::from(raw);
+    if !root.is_absolute() {
+        return Err(GuardRefusal {
+            rule: GuardRule::Uncanonical,
+            ancestor: root,
+        });
+    }
+    Ok(Some(root))
 }
 
 /// `--list` or `--out DIR` (spec §4.1).
@@ -1402,7 +1412,13 @@ pub fn run(
                     return Ok(1);
                 }
             };
-            let env_vault = guard_env_vault_root();
+            let env_vault = match guard_env_vault_root() {
+                Ok(env_vault) => env_vault,
+                Err(refusal) => {
+                    eprintln!("{refusal}");
+                    return Ok(1);
+                }
+            };
             let roots: Vec<&Path> = vault
                 .iter()
                 .chain(&env_vault)
@@ -4167,6 +4183,22 @@ mod tests {
             assert!(msg.contains(&vault.display().to_string()), "{msg}");
         }
         assert!(check_out_dir_roots(&root.join("packs"), cfg.path(), &roots).is_ok());
+
+        // A relative env root fails closed (T3 MINOR-1), even one that
+        // resolves here: "." names this process's cwd, not `ct watch`'s.
+        let packs = root.join("packs");
+        temp_env::with_var("CURATED_VAULT_ROOT", Some("."), || {
+            let r = guard_env_vault_root().expect_err("a relative env root must refuse");
+            assert_eq!(r.rule, GuardRule::Uncanonical);
+            assert_eq!(r.ancestor, PathBuf::from("."));
+            assert!(r.to_string().contains("canonical-ancestor"), "{r}");
+            let mut buf = Vec::new();
+            assert_eq!(
+                run(&out(&packs), &db, &absent, cfg.path(), &mut buf).unwrap(),
+                1
+            );
+        });
+        assert!(!packs.exists(), "nothing written");
 
         // An env root that does not canonicalize fails closed.
         let missing = root.join("no-such-vault").display().to_string();

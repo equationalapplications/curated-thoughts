@@ -1895,7 +1895,7 @@ fn run(opts: WatchOpts) -> Result<(), WatchError> {
     let brain = crate::paths::resolve_brain_paths();
     let vault_root = std::env::var("CURATED_VAULT_ROOT").map_err(|e| {
         WatchError::Other(
-            anyhow::Error::new(e).context("CURATED_VAULT_ROOT must be set (or pass --vault)"),
+            anyhow::Error::new(e).context("CURATED_VAULT_ROOT must be set to the vault root"),
         )
     })?;
 
