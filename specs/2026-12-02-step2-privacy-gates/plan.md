@@ -9,12 +9,14 @@
 mode at every call-time entry point, and make the #397 kick-ledger config
 read single-load.
 
-**Architecture:** Four sequential tasks, each independently testable. T1
-refactors the #397 double config read into one readiness-typed call. T3 adds
-the privacy gate where providers are BUILT. T2 makes `set_privacy_mode`
-transition `InferenceState` in exactly two pinned cases. T4 adds the per-call
-gate on `generate_text`, keyed on the installed provider variant so the
-loopback Sidecar route is never blocked.
+**Architecture:** Four sequential code tasks plus a verification task, each
+independently testable. Task 1 refactors the #397 double config read into one
+readiness-typed call (spec T1). Task 2 adds the privacy gate where providers
+are BUILT (spec T3). Task 3 makes `set_privacy_mode` transition
+`InferenceState` in exactly two pinned cases (spec T2). Task 4 adds the
+per-call gate on `generate_text`, keyed on the installed provider variant so
+the loopback Sidecar route is never blocked (spec T4). Spec labels are shown
+in every heading; the spec's T-numbers are authoritative.
 
 **Tech Stack:** Rust / Tauri v2 (src-tauri crate, NOT a cargo workspace),
 rusqlite, reqwest. Integration tests in `src-tauri/tests/`.
@@ -45,6 +47,17 @@ rusqlite, reqwest. Integration tests in `src-tauri/tests/`.
   and NO `provider-ready` on the Strict-eviction path.
 - Fail closed: a config-load error or unresolvable privacy state refuses
   the External arm (build and per-call). It never falls open.
+- Known race, closed by design: a concurrent `update_provider` that passed
+  its save-time check just before the privacy flip can install External
+  just after the eviction. Task 4's per-call gate is the closure for that
+  window — no additional locking is added in this lane.
+- NEVER touch the developer's real `~/.brain`: any test whose code path
+  reads `CURATED_BRAIN_DIR` / falls back to the default brain dir MUST pin
+  the env (or pass an explicit brain path) into a `TempDir`, following the
+  `temp_env::with_var` + env-serialization-mutex pattern used by the
+  existing synthesis tests. Functions that accept an explicit brain path
+  (`update_provider_with_brain_path`, the headless/inner seams below) are
+  preferred for tests for exactly this reason.
 - Repo is not a cargo workspace: always `--manifest-path
   src-tauri/Cargo.toml`, never `-p`.
 - Conventional commits; each task = at least one commit; tests before the
@@ -52,37 +65,55 @@ rusqlite, reqwest. Integration tests in `src-tauri/tests/`.
 
 ---
 
-### Task 1: #397 — single-load readiness (`LlmGenerationReadiness`)
+### Task 1 (spec T1) — #397: single-load readiness (`LlmGenerationReadiness`)
 
 **Files:**
-- Modify: `src-tauri/src/librarian/synthesis.rs` (`llm_generation_configured`
-  ~line 1487, `llm_generation_privacy_blocked` ~line 1548 — removed)
+- Modify: `src-tauri/src/librarian/synthesis.rs` (`build_llm_completer`
+  ~line 285, `llm_generation_configured` ~line 1487,
+  `llm_generation_privacy_blocked` ~line 1548 — removed)
 - Modify: `src-tauri/src/librarian/mod.rs:15` (re-export removed)
 - Modify: `src-tauri/src/wisdom_deposit.rs` (callers at ~`:723`, `:865` doc,
   `:1154-1167`, `:1468-1481`)
-- Test: in-module `#[cfg(test)]` in `synthesis.rs`
+- Test: in-module `#[cfg(test)]` in `synthesis.rs` AND
+  `wisdom_deposit.rs`'s test module
 
 **Interfaces:**
 - Produces: `pub(crate) enum LlmGenerationReadiness { Usable, Unconfigured,
   PrivacyBlocked }` (derive `Debug, Clone, Copy, PartialEq, Eq`);
+  `pub(crate) enum CompleterOutcome { Built(Box<dyn LlmCompleter>),
+  Unconfigured, PrivacyBlocked }` (crate-internal);
   `pub(crate) fn llm_generation_configured() -> LlmGenerationReadiness`;
   `fn kick_error_marker(readiness: LlmGenerationReadiness) -> Option<&'static str>`
   in `wisdom_deposit.rs`.
 - Consumed by: Task 1's own seed-lane rewiring only. No later task touches
   these symbols.
 
-Key design fact (verified from code): `build_llm_completer`'s External arm
-returns `Ok(None)` under Strict — the SAME shape as Unconfigured. The
-readiness attribution therefore happens INSIDE `llm_generation_configured`'s
-`Ok(None)` arm with one raw-config re-read (the diagnostic re-load site that
-already exists there). From the callers' perspective this is ONE call = ONE
-decision instant, which is the #397 fix; the old race was two separate fn
-calls at two instants.
+**Design (single-load, spec-mandated):** the readiness variant is decided
+from the SAME load `build_llm_completer` already made. Split the loader:
 
-- [ ] **Step 1: Write the failing tests** (in `synthesis.rs` `#[cfg(test)]`,
-      following the file's existing `temp_env` brain-isolation pattern; every
-      test pins `CURATED_BRAIN_DIR` into a `TempDir` via `temp_env::with_var`
-      and the existing env-serialization mutex):
+- `fn build_llm_completer_with_cause(model: &str) ->
+  Result<CompleterOutcome>` — the current body, but the External arm's
+  strict-refusal early-return (`synthesis.rs:~327`) returns
+  `Ok(CompleterOutcome::PrivacyBlocked)` instead of `Ok(None)`, and the
+  `Unconfigured` provider arm returns
+  `Ok(CompleterOutcome::Unconfigured)`. The raw-config mode read that
+  makes that decision is already inside this function on the SAME
+  `report` — no new load.
+- `fn build_llm_completer(model: &str) -> Result<Option<Box<dyn
+  LlmCompleter>>>` — thin wrapper: `Ok(Some(c))` for `Built`, `Ok(None)`
+  otherwise; every existing caller unchanged.
+
+`llm_generation_configured` matches on the outcome. The existing
+`Ok(None)`-arm diagnostic re-load (the eprintln forensics block) STAYS but
+only PRINTS — it never decides the variant. A `PrivacyBlocked` attribution
+can no longer flake on a second read (that second-read misattribution was
+review finding B1).
+
+- [ ] **Step 1: Write the failing tests.**
+
+In `synthesis.rs` `#[cfg(test)]` (follow the file's existing `temp_env`
+brain-isolation pattern; every test pins `CURATED_BRAIN_DIR` into a
+`TempDir` under the existing env-serialization mutex):
 
 ```rust
 #[test]
@@ -106,66 +137,54 @@ fn readiness_privacy_blocked_when_external_under_strict() {
 }
 
 #[test]
-fn readiness_unusable_marker_none_for_unconfigured() {
-    // wisdom_deposit::kick_error_marker must NOT blame privacy for
-    // Unconfigured — this is the #397 race fix pinned at the marker level.
+fn readiness_usable_when_external_under_connected() {
+    // spec §6.5: the Connected arm of the same config
     assert_eq!(
-        crate::wisdom_deposit::kick_error_marker(LlmGenerationReadiness::Unconfigured),
-        None
+        llm_generation_configured(),
+        LlmGenerationReadiness::Usable
     );
 }
 ```
 
-(If the in-module placement cannot see `wisdom_deposit::kick_error_marker`,
-put that assertion in `wisdom_deposit.rs`'s test module instead — same
-assertion, same pin.)
+In `wisdom_deposit.rs`'s test module (`kick_error_marker` is private to
+this file — the assertion lives HERE, not in synthesis.rs):
+
+```rust
+#[test]
+fn kick_error_marker_outputs() {
+    use crate::librarian::LlmGenerationReadiness;
+    // spec §6.5: PrivacyBlocked → the marker; Unconfigured/Usable → None.
+    assert_eq!(
+        kick_error_marker(LlmGenerationReadiness::PrivacyBlocked),
+        Some("blocked_by_privacy_mode")
+    );
+    assert_eq!(kick_error_marker(LlmGenerationReadiness::Unconfigured), None);
+    assert_eq!(kick_error_marker(LlmGenerationReadiness::Usable), None);
+}
+```
 
 - [ ] **Step 2: Run to verify failure.**
       `heavy-build ... cargo test --manifest-path src-tauri/Cargo.toml --lib
-      --features test-utils -j 2 -- --test-threads=1 readiness_`
+      --features test-utils -j 2 -- --test-threads=1 readiness_
+      kick_error_marker`
       Expected: FAIL (enum/fn do not exist — compile error is the expected
       red).
 
-- [ ] **Step 3: Implement.** In `synthesis.rs`:
+- [ ] **Step 3: Implement** the `CompleterOutcome` split, the readiness
+      enum, and `llm_generation_configured`:
 
 ```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LlmGenerationReadiness {
-    Usable,
-    Unconfigured,
-    PrivacyBlocked,
-}
-
 pub(crate) fn llm_generation_configured() -> LlmGenerationReadiness {
-    match build_llm_completer(&active_generation_model("llama3.2:3b")) {
-        Ok(Some(_)) => LlmGenerationReadiness::Usable,
-        Ok(None) => {
-            // ONE re-read attributes the cause (this is the diagnostic
-            // re-load site that already existed; it now decides the
-            // variant instead of only printing). No caller needs a second
-            // call, so the #397 two-instant race is closed.
-            let brain_dir_str = crate::get_brain_dir_inner();
-            let brain_path = std::path::Path::new(&brain_dir_str);
-            let paths = crate::retrieval::BrainPaths {
-                brain_dir: brain_path.to_path_buf(),
-                config_path: crate::inference::config::config_path(brain_path),
-                db_path: brain_path.join("brain.db"),
-            };
-            let privacy_blocked = match crate::config::BrainConfig::load_lenient(&paths) {
-                Ok(report) => matches!(&report.config.generation.provider,
-                    GenerationProviderKind::External)
-                    && !crate::privacy::allows_external_generation(
-                        crate::privacy::effective_mode(&report.config.privacy)),
-                // A config that fails to load blocks generation for a
-                // NON-privacy reason — never blame privacy mode.
-                Err(_) => false,
-            };
-            // …keep the existing eprintln diagnostics verbatim…
-            if privacy_blocked {
-                LlmGenerationReadiness::PrivacyBlocked
-            } else {
-                LlmGenerationReadiness::Unconfigured
-            }
+    match build_llm_completer_with_cause(&active_generation_model("llama3.2:3b")) {
+        Ok(CompleterOutcome::Built(_)) => LlmGenerationReadiness::Usable,
+        Ok(CompleterOutcome::PrivacyBlocked) => LlmGenerationReadiness::PrivacyBlocked,
+        Ok(CompleterOutcome::Unconfigured) => {
+            // Diagnostic re-load: PRINT ONLY. The variant is already
+            // decided by the same load that built (or refused to build)
+            // the completer; this re-read exists for the CI forensics
+            // eprintln and must never change the outcome.
+            // …existing eprintln diagnostics verbatim…
+            LlmGenerationReadiness::Unconfigured
         }
         Err(e) => {
             eprintln!("[llm_generation_configured] completer build failed: {e:#}");
@@ -177,7 +196,9 @@ pub(crate) fn llm_generation_configured() -> LlmGenerationReadiness {
 
 Delete `llm_generation_privacy_blocked` (the whole fn + its doc comment).
 Delete `pub(crate) use synthesis::llm_generation_privacy_blocked;` from
-`librarian/mod.rs:15`.
+`librarian/mod.rs:15`. Re-export what `wisdom_deposit.rs` needs via
+`crate::librarian::` (add `pub(crate) use synthesis::LlmGenerationReadiness;`
+if not already present).
 
 In `wisdom_deposit.rs`:
 
@@ -231,9 +252,6 @@ if completer.is_none()
 
 Update the `:865` doc comment to cite `kick_error_marker` /
 `LlmGenerationReadiness::PrivacyBlocked` instead of the removed helper.
-`LlmGenerationReadiness` must be re-exported from `librarian/mod.rs`
-(`pub(crate) use synthesis::LlmGenerationReadiness;`) since
-`wisdom_deposit.rs` reaches it via `crate::librarian::`.
 
 - [ ] **Step 4: Run to verify pass.** Same command as Step 2 plus the full
       lib suite; expected: all new tests PASS, suite ≥ baseline counts, no
@@ -241,34 +259,47 @@ Update the `:865` doc comment to cite `kick_error_marker` /
       assertions are unchanged — states and marker strings did not change).
 
 - [ ] **Step 5: Commit.**
-      `git add -A && git commit -m "refactor(#397): single-load LlmGenerationReadiness; kick_error_marker takes readiness"`
+      `git add -A && git commit -m "refactor(#397): single-load LlmGenerationReadiness via CompleterOutcome; kick_error_marker takes readiness"`
 
 ---
 
-### Task 2: #363 items 1+2 — build gate in `initialize_provider_inner`
+### Task 2 (spec T3) — #363 items 1+2: build gate in `initialize_provider_inner`
 
 **Files:**
 - Modify: `src-tauri/src/inference/mod.rs` (`initialize_provider_inner`,
-  ~line 142; External arm)
-- Test: `src-tauri/tests/provider_privacy_gates.rs` (new; follow
-  `provider_rollback.rs`'s real-brain-dir + `InferenceState(Mutex::new(...))`
-  pattern; mark privacy `chosen=true` so headless CI skips keyring)
+  ~line 142, External arm; new `pub fn initialize_provider_headless`)
+- Test: `src-tauri/tests/provider_privacy_gates.rs` (new; headless seams
+  only — NO `make_test_app`, NO AppHandle, so the tests compile without
+  the `test-utils` feature and without a MockRuntime/Wry type clash)
 
 **Interfaces:**
 - Consumes: `privacy::resolve_privacy_state`,
   `privacy::allows_external_generation`, `PrivacyMode` (all existing).
-- Produces: the failure contract Task 3/4 rely on — `initialize_provider`
-  returns `Err` whose message is byte-exact
-  `privacy-mode-strict: external generation is disabled` for an External
-  config under Strict, and for any privacy-state resolution failure.
+- Produces:
+  - `pub fn initialize_provider_headless(brain_dir: &Path, config:
+    &GenerationConfig) -> Result<GenerationProvider>` — calls
+    `initialize_provider_inner(brain_dir, config, None)`. Needed because
+    `update_provider_with_brain_path` resolves privacy FIRST and returns
+    the load error (`config.json failed to load: …`,
+    `inference/mod.rs:~222`) before any inner gate runs, so a corrupt-config
+    test asserting the byte-exact refusal must go through the headless
+    seam. Sidecar through this seam keeps the existing app-handle error —
+    unchanged behavior.
+  - The failure contract Task 4 relies on: any External build under
+    Strict, or with an unresolvable privacy state, fails with
+    `privacy-mode-strict: external generation is disabled`.
 
 - [ ] **Step 1: Write the failing tests** (new file
-      `src-tauri/tests/provider_privacy_gates.rs`):
+      `src-tauri/tests/provider_privacy_gates.rs`; explicit brain paths
+      throughout — no env, no live brain):
 
 ```rust
 use std::sync::Mutex;
 use tauri_app_lib::inference::config::{GenerationConfig, GenerationProviderKind};
-use tauri_app_lib::inference::{initialize_provider, GenerationProvider, InferenceState};
+use tauri_app_lib::inference::{
+    initialize_provider_headless, update_provider_with_brain_path,
+    GenerationProvider, InferenceState,
+};
 use tauri_app_lib::privacy::{self, PrivacyMode};
 use tempfile::TempDir;
 
@@ -292,10 +323,7 @@ fn external_config() -> GenerationConfig {
 #[test]
 fn initialize_provider_refuses_external_under_strict() {
     let tmp = strict_brain();
-    // make_test_app (tauri_app_lib::make_test_app) supplies the AppHandle;
-    // see its use in existing tests for the exact call shape.
-    let app = tauri_app_lib::make_test_app(tmp.path());
-    let err = initialize_provider(tmp.path(), &external_config(), app.handle())
+    let err = initialize_provider_headless(tmp.path(), &external_config())
         .unwrap_err();
     assert_eq!(err.to_string(), "privacy-mode-strict: external generation is disabled");
 }
@@ -304,8 +332,7 @@ fn initialize_provider_refuses_external_under_strict() {
 fn initialize_provider_builds_external_under_connected() {
     let tmp = TempDir::new().expect("tempdir");
     privacy::write_privacy_mode(tmp.path(), PrivacyMode::Connected, true).expect("privacy mode");
-    let app = tauri_app_lib::make_test_app(tmp.path());
-    let provider = initialize_provider(tmp.path(), &external_config(), app.handle())
+    let provider = initialize_provider_headless(tmp.path(), &external_config())
         .expect("external builds under Connected");
     assert!(matches!(provider, GenerationProvider::External { .. }));
 }
@@ -314,30 +341,36 @@ fn initialize_provider_builds_external_under_connected() {
 fn initialize_provider_fails_closed_on_corrupt_config() {
     let tmp = TempDir::new().expect("tempdir");
     std::fs::write(tmp.path().join("config.json"), "{not json").expect("corrupt config");
-    // NOTE: with a corrupt config the privacy resolution itself fails —
-    // the External arm must refuse, not fall open.
-    let app = tauri_app_lib::make_test_app(tmp.path());
-    let result = initialize_provider(tmp.path(), &external_config(), app.handle());
+    // Privacy state is unresolvable → treat as Strict, refuse External.
+    // Byte-exact message via the headless seam (update_provider_with_
+    // brain_path would surface the load error first).
+    let result = initialize_provider_headless(tmp.path(), &external_config());
     assert!(result.is_err());
     assert_eq!(
         result.unwrap_err().to_string(),
         "privacy-mode-strict: external generation is disabled"
     );
 }
+
+#[test]
+fn update_provider_rejects_external_under_strict_round_trip() {
+    // spec §6.2: the existing save-time gate still holds after Task 2.
+    let tmp = strict_brain();
+    let state = InferenceState(Mutex::new(GenerationProvider::Unconfigured));
+    let err = update_provider_with_brain_path(
+        tmp.path(), external_config(), &state, None).unwrap_err();
+    assert!(err.contains("privacy-mode-strict"));
+}
 ```
 
-(Adapt the `make_test_app` call shape to its actual signature at
-`src-tauri/src/lib.rs:4472`; if it does not fit, follow whatever AppHandle
-seam `provider_rollback.rs`'s neighbors use — the assertions above are the
-contract.)
-
 - [ ] **Step 2: Run to verify failure.** Expected: the first and third tests
-      FAIL (no gate today — External builds under Strict), the second PASSES
-      already.
+      FAIL (no gate today — External builds under Strict); the second and
+      fourth PASS already (`initialize_provider_headless` missing =
+      compile error is also an acceptable red).
 
 - [ ] **Step 3: Implement.** In `initialize_provider_inner`'s
       `GenerationProviderKind::External` arm, BEFORE the URL validation
-      (spec §4 T3.3 — gate ordering keeps the refusal message stable):
+      (gate ordering keeps the refusal message stable):
 
 ```rust
 GenerationProviderKind::External => {
@@ -361,7 +394,20 @@ GenerationProviderKind::External => {
 }
 ```
 
-Note: `update_provider_with_brain_path`'s existing save-time refusal STAYS
+Add the headless wrapper near `initialize_provider`:
+
+```rust
+/// Headless provider build for tests and non-GUI callers: no AppHandle,
+/// so no Sidecar support (Sidecar returns the existing app-handle error).
+pub fn initialize_provider_headless(
+    brain_dir: &Path,
+    config: &GenerationConfig,
+) -> Result<GenerationProvider> {
+    initialize_provider_inner(brain_dir, config, None)
+}
+```
+
+`update_provider_with_brain_path`'s existing save-time refusal STAYS
 (spec §4 T3.2 — defense in depth). Its duplicate resolution is accepted;
 do not refactor it in this lane.
 
@@ -370,55 +416,93 @@ do not refactor it in this lane.
       (provider_rollback.rs) must still pass unchanged.
 
 - [ ] **Step 5: Commit.**
-      `git commit -am "feat(#363): refuse External provider build under strict privacy (fail-closed)"`
+      `git commit -am "feat(#363): refuse External provider build under strict privacy (fail-closed, headless seam)"`
 
 ---
 
-### Task 3: #363 item 4 — `set_privacy_mode` transitions `InferenceState`
+### Task 3 (spec T2) — #363 item 4: `set_privacy_mode` transitions `InferenceState`
 
 **Files:**
-- Modify: `src-tauri/src/lib.rs` (`set_privacy_mode` ~line 5359; new
-  helper beside it)
-- Modify: `src-tauri/src/inference/mod.rs` (expose a `pub(crate)` transition
-  helper OR keep the logic in `lib.rs` using
-  `initialize_provider_inner` made `pub(crate)`)
-- Test: `src-tauri/tests/provider_privacy_gates.rs` (append)
+- Modify: `src-tauri/src/inference/mod.rs` (new `pub fn
+  apply_privacy_transition` + `pub enum RebuiltProvider` beside
+  `InferenceState`)
+- Modify: `src-tauri/src/lib.rs` (`set_privacy_mode` ~line 5359 wiring)
+- Test: `src-tauri/tests/provider_privacy_gates.rs` (append). NOTE: the
+  helper and enum are `pub` — integration tests are an external crate and
+  cannot see `pub(crate)` items.
 
 **Interfaces:**
-- Produces (testable seam — REQUIRED for the integration tests; do not
-  bury the logic in the async command):
 
 ```rust
-// inference/mod.rs
-pub(crate) fn apply_privacy_transition(
+pub enum RebuiltProvider {
+    /// A refusing mode evicted an External provider to Unconfigured.
+    /// Caller emits NOTHING.
+    EvictedToUnconfigured,
+    /// Leaving a refusing mode rebuilt the External provider from disk.
+    /// Caller emits `provider-ready`.
+    Rebuilt,
+    /// The rebuild was attempted and failed (unreadable config or
+    /// provider error): state left Unconfigured. Caller emits NOTHING —
+    /// a failed rebuild under an allowed mode surfaces on the next
+    /// explicit user action, not as a startup error event.
+    RebuildFailed,
+    /// Nothing matched the two pinned cases. Caller emits NOTHING.
+    Untouched,
+}
+
+pub fn apply_privacy_transition(
     state: &InferenceState,
     new_mode: PrivacyMode,
     brain_dir: &Path,
 ) -> RebuiltProvider
-// where RebuiltProvider is an enum the caller uses for events:
-//   EvictedToUnconfigured | Rebuilt | Untouched
 ```
 
-Behavior (spec §4 T2, byte-exact contract):
-- `new_mode == Strict` AND installed provider is `External` → replace with
-  `Unconfigured`, return `EvictedToUnconfigured`.
-- `new_mode != Strict` AND installed provider is `Unconfigured` AND on-disk
-  `generation.provider == External` → rebuild through
-  `initialize_provider_inner` (External rebuild needs no AppHandle);
-  success → `Rebuilt`, failure → leave `Unconfigured`, return
-  `EvictedToUnconfigured` (it stays unconfigured — reuse the same variant
-  or add `RebuildFailed`; pick one, document it here).
+Contract (byte-exact):
+- PRECONDITION: the caller invokes this only AFTER the new mode is
+  persisted to disk (production: `set_privacy_mode_config` writes before
+  returning, `privacy/mod.rs:109-113`). The helper reads disk to decide
+  rebuilds — a test that leaves Strict on disk while passing Connected
+  would contradict Task 2's build gate (review finding B3).
+- Gate key: `!privacy::allows_external_generation(new_mode)` — NOT a
+  `== Strict` comparison, so the transition follows `enforce.rs` if the
+  helper ever changes.
+- Case 1: new mode refuses external AND installed provider is
+  `GenerationProvider::External` → replace with `Unconfigured`, return
+  `EvictedToUnconfigured`. Do not rebuild through
+  `initialize_provider_inner`; do not attempt a substitute provider.
+- Case 2: new mode ALLOWS external AND installed provider is
+  `Unconfigured` AND on-disk `generation.provider == External` → rebuild
+  through `initialize_provider_inner(brain_dir, cfg, None)`; success →
+  `Rebuilt`; failure → leave `Unconfigured`, return `RebuildFailed`.
 - EVERYTHING ELSE → `Untouched`. A `Sidecar` provider is NEVER torn down
   or respawned. An `External` provider under a mode that allows it is
-  never touched. `Unconfigured` under Strict is never touched.
+  never touched. `Unconfigured` under a refusing mode is never touched.
+- A corrupt config on the leave path leaves the state `Unconfigured`
+  (fail closed; no rebuild attempt from an unreadable config) →
+  `RebuildFailed`.
 
 - [ ] **Step 1: Write the failing tests** (append to
       `provider_privacy_gates.rs`; construct `InferenceState` directly like
-      `provider_rollback.rs` does):
+      `provider_rollback.rs` does; the Sidecar test builds a real
+      `SidecarProcess` — `pub struct SidecarProcess { pub port: u16, pub
+      child: std::process::Child }`, `src-tauri/src/inference/sidecar.rs:5`
+      — from a trivial spawned child, no llama-server):
 
 ```rust
+use tauri_app_lib::inference::sidecar::SidecarProcess; // confirm re-export path
+use tauri_app_lib::inference::RebuiltProvider;
+use std::process::Command;
+
+fn trivial_sidecar() -> GenerationProvider {
+    let child = Command::new("sleep").arg("60").spawn().expect("spawn sleep");
+    GenerationProvider::Sidecar {
+        process: SidecarProcess { port: 45999, child },
+        model: "local.gguf".to_string(),
+    }
+}
+
 #[test]
-fn privacy_transition_evicts_external_on_strict() {
+fn privacy_transition_evicts_external_on_refusing_mode() {
     let tmp = strict_brain();
     let provider = GenerationProvider::External {
         base_url: "https://api.example.com/v1".into(),
@@ -432,29 +516,40 @@ fn privacy_transition_evicts_external_on_strict() {
         *state.0.lock().unwrap(),
         GenerationProvider::Unconfigured
     ));
-    assert!(matches!(outcome, /* EvictedToUnconfigured */));
+    assert!(matches!(outcome, RebuiltProvider::EvictedToUnconfigured));
 }
 
 #[test]
-fn privacy_transition_leaves_sidecar_untouched() {
-    // If constructing a live Sidecar provider in a test is impractical
-    // (it owns a spawned process), pin the UNTouched contract at the
-    // variant level instead: a Sidecar-typed state under Strict must hit
-    // the Untouched arm. Use whatever construction the codebase's
-    // existing sidecar tests use; if none exists, assert via a
-    // unit-testable classification (state-variant match) and note it.
-    // The NEVER-respawn rule is the pin: no initialize_provider call on
-    // this path.
+fn privacy_transition_leaves_sidecar_untouched_under_strict() {
+    // spec §6.4 core regression guard: the active Sidecar is never torn
+    // down or respawned. Same port after the transition = same process,
+    // no respawn.
+    let tmp = strict_brain();
+    let state = InferenceState(Mutex::new(trivial_sidecar()));
+    let outcome = tauri_app_lib::inference::apply_privacy_transition(
+        &state, PrivacyMode::Strict, tmp.path());
+    let guard = state.0.lock().unwrap();
+    match &*guard {
+        GenerationProvider::Sidecar { process, .. } => {
+            assert_eq!(process.port, 45999, "same port = same process, no respawn");
+        }
+        other => panic!("sidecar must survive the transition, got {other:?}"),
+    }
+    drop(guard);
+    assert!(matches!(outcome, RebuiltProvider::Untouched));
 }
 
 #[test]
-fn privacy_transition_rebuilds_external_when_leaving_strict() {
+fn privacy_transition_rebuilds_external_when_leaving_refusing_mode() {
     let tmp = TempDir::new().expect("tempdir");
-    // On-disk config: provider = External, valid URL; privacy currently
-    // Strict (so the state was legitimately evicted), then transition to
-    // Connected:
-    // write config with External generation block
-    // privacy::write_privacy_mode(tmp.path(), PrivacyMode::Strict, true)
+    // On-disk generation = External with a valid URL, and the mode on
+    // disk must ALREADY be the NEW mode (Connected) — the precondition
+    // mirrors production, where set_privacy_mode_config persists before
+    // the helper runs.
+    privacy::write_privacy_mode(tmp.path(), PrivacyMode::Connected, true)
+        .expect("privacy mode");
+    // …write the External generation block via BrainConfig::write as
+    // provider_rollback.rs does…
     let state = InferenceState(Mutex::new(GenerationProvider::Unconfigured));
     let outcome = tauri_app_lib::inference::apply_privacy_transition(
         &state, PrivacyMode::Connected, tmp.path());
@@ -462,84 +557,108 @@ fn privacy_transition_rebuilds_external_when_leaving_strict() {
         *state.0.lock().unwrap(),
         GenerationProvider::External { .. }
     ));
-    assert!(matches!(outcome, /* Rebuilt */));
+    assert!(matches!(outcome, RebuiltProvider::Rebuilt));
 }
 
 #[test]
-fn privacy_transition_leaves_unconfigured_alone_under_strict_without_disk_external() {
+fn privacy_transition_leaves_unconfigured_alone_under_strict() {
     let tmp = strict_brain();
     // on-disk generation = Unconfigured
     let state = InferenceState(Mutex::new(GenerationProvider::Unconfigured));
-    let _ = tauri_app_lib::inference::apply_privacy_transition(
+    let outcome = tauri_app_lib::inference::apply_privacy_transition(
         &state, PrivacyMode::Strict, tmp.path());
     assert!(matches!(
         *state.0.lock().unwrap(),
         GenerationProvider::Unconfigured
     ));
+    assert!(matches!(outcome, RebuiltProvider::Untouched));
+}
+
+#[test]
+fn privacy_transition_rebuild_failure_is_rebuild_failed() {
+    // On-disk External config with an EMPTY external_url →
+    // initialize_provider_inner fails → state stays Unconfigured, outcome
+    // is RebuildFailed (distinct from Untouched).
 }
 ```
 
-- [ ] **Step 2: Run to verify failure.** Expected: compile error / FAIL —
+Event contract note (spec §6.4's "emits no provider-error/provider-ready"
+pin): emission lives in the `lib.rs` CALLER and is decided purely by the
+outcome variant — the caller is one line per variant:
+`EvictedToUnconfigured | RebuildFailed | Untouched` → emit nothing;
+`Rebuilt` → `app.emit("provider-ready", ())`. The variant-level assertions
+above ARE the pin; the caller wiring stays a single trivial `matches!`
+line by design, so no AppHandle-bearing test is needed.
+
+- [ ] **Step 2: Run to verify failure.** Expected: compile error —
       `apply_privacy_transition` does not exist.
 
 - [ ] **Step 3: Implement.** `apply_privacy_transition` per the contract
       above. On-disk read inside the helper:
       `BrainConfig::load_lenient(&brain_paths_for(brain_dir))` →
-      `report.config.generation.provider`. A corrupt config on the
-      leave-Strict path leaves the state `Unconfigured` (fail closed; no
-      rebuild attempt from an unreadable config).
+      `report.config.generation.provider`; load `Err` → `RebuildFailed`
+      (fail closed).
 
       Rewire `set_privacy_mode` (`lib.rs:5359`): add
       `inference: tauri::State<'_, InferenceState>` to the signature. After
-      `set_privacy_mode_config` succeeds:
+      `set_privacy_mode_config` succeeds (mode already persisted):
 
 ```rust
-let outcome = tauri_app_lib::inference::apply_privacy_transition(
+let outcome = crate::inference::apply_privacy_transition(
     &inference, privacy_state.mode, &brain_dir);
-// Event rule (spec §4 T2): EvictedToUnconfigured emits NOTHING extra —
-// the mode UI refreshes via the existing privacy-mode-changed emit
-// below. Rebuilt emits provider-ready so the UI re-reads config:
-if matches!(outcome, Rebuilt) {
+// crate:: path — this code lives INSIDE the crate.
+if matches!(outcome, crate::inference::RebuiltProvider::Rebuilt) {
     let _ = app.emit("provider-ready", ());
 }
+// EvictedToUnconfigured / RebuildFailed / Untouched: emit NOTHING —
+// the mode UI refreshes via the existing privacy-mode-changed emit below.
 ```
 
 Keep the existing bridge stop/start and `privacy-mode-changed` emit
 EXACTLY as they are.
 
 - [ ] **Step 4: Run to verify pass.** New tests PASS; full lib suite ≥
-      baseline.
+      baseline. No leaked `sleep` children — `SidecarProcess`'s `Drop`
+      kills the child (`sidecar.rs:10-13`).
 
 - [ ] **Step 5: Commit.**
       `git commit -am "feat(#363): set_privacy_mode transitions InferenceState (sidecar-safe, silent eviction)"`
 
 ---
 
-### Task 4: #363 item 3 — `generate_text` per-call gate
+### Task 4 (spec T4) — #363 item 3: `generate_text` per-call gate
 
 **Files:**
-- Modify: `src-tauri/src/inference/mod.rs` (`generate_text` ~line 89)
-- Test: `src-tauri/tests/provider_privacy_gates.rs` (append) + a pure
-  unit test for the gate decision
+- Modify: `src-tauri/src/inference/mod.rs` (`generate_text` ~line 89; new
+  `generate_text_inner`; pure `call_refused`)
+- Test: `src-tauri/tests/provider_privacy_gates.rs` (append) + in-module
+  unit test for `call_refused`
 
 **Interfaces:**
-- Consumes: Task 2's failure contract (same refusal message).
-- Produces: nothing new — `generate_text`'s existing signature and
+- Produces: `pub async fn generate_text_inner(system_prompt: String,
+  user_prompt: String, state: &InferenceState, brain_dir: &Path) ->
+  Result<String, String>` — explicit brain dir: testable, no env reads, no
+  live-brain risk. The `#[tauri::command] generate_text` delegates:
+  `generate_text_inner(system_prompt, user_prompt, &state,
+  &brain_dir_it_resolves_today)`. The command's existing signature and
   `provider-not-ready` semantics unchanged.
+- Consumes: Task 2's failure contract (same refusal message).
 
-Design note (verified): `RouteInfo::Http` is shared by External and
-Sidecar. Extract the decision into a pure function so both halves are
-unit-testable without a live Sidecar process:
-
-```rust
-/// True when THIS call must be refused under the given mode. Only an
-/// External (non-loopback by contract) route is ever privacy-gated; a
-/// Sidecar route is loopback and proceeds under any mode.
-fn call_refused(provider: &GenerationProvider, mode: PrivacyMode) -> bool {
-    matches!(provider, GenerationProvider::External { .. })
-        && !crate::privacy::allows_external_generation(mode)
-}
-```
+**Design (verified + review-folded):**
+- Gate keys on the INSTALLED PROVIDER VARIANT via the pure
+  `call_refused(provider, mode)`: true only for
+  `GenerationProvider::External` under a refusing mode. A `Sidecar` route
+  is loopback and proceeds under any mode.
+- Mode resolution inside the inner fn uses the RAW-CONFIG read
+  (`BrainConfig::load_lenient` + `privacy::effective_mode`), NOT
+  `resolve_privacy_state`: the latter hits the keyring and can WRITE
+  config.json on an unchosen mode (`privacy/mod.rs:121-137`) —
+  unacceptable per-call side effects (review m4). Raw read is the same
+  posture as the synthesis gate's documented NOTE: unchosen/unreadable
+  reads as Strict (fail-closed direction), and a hard load `Err` refuses
+  the External route.
+- The per-call gate closes the `update_provider` race window (a provider
+  installed between the eviction and the flip is refused at call time).
 
 - [ ] **Step 1: Write the failing tests.**
 
@@ -557,46 +676,59 @@ fn call_refused_keys_on_provider_variant_not_route_shape() {
     assert!(!call_refused(&external, PrivacyMode::Connected));
     assert!(!call_refused(&external, PrivacyMode::Ephemeral));
     // A Sidecar route under Strict must NOT be refused (loopback).
-    // Construct or classify per the codebase's existing sidecar test
-    // seam; if a live process is impractical, construct the variant the
-    // same way production does and drop the process via a test-only
-    // constructor — the pin is: matches!(.., Sidecar) => false under
-    // Strict.
-    // assert!(!call_refused(&sidecar, PrivacyMode::Strict));
+    // Construct the Sidecar variant with a trivial SidecarProcess child
+    // (same shape as the integration test's trivial_sidecar helper) —
+    // the pin: call_refused(&sidecar, Strict) == false.
 }
 ```
 
-Integration (append to `provider_privacy_gates.rs`):
+Integration (append to `provider_privacy_gates.rs`; async tests via the
+async test macro the neighboring integration tests use, else
+`tauri::async_runtime::block_on`):
 
 ```rust
-#[test]
-fn generate_text_refuses_external_under_strict_without_network_call() {
+#[tokio::test]
+async fn generate_text_refuses_external_under_strict_without_network_call() {
     let tmp = strict_brain();
     let state = InferenceState(Mutex::new(GenerationProvider::External {
         base_url: "http://127.0.0.1:1/v1".into(), // unroutable port proves no call needed
         api_key: None,
         model_name: "m".into(),
     }));
-    // Call the command through its plain-fn seam (tauri commands are
-    // plain async fns; see how existing tests invoke commands directly).
-    let err = tauri::async_runtime::block_on(
-        tauri_app_lib::inference::generate_text("sys".into(), "usr".into(), state_into(&state)),
-    )
-    .unwrap_err();
+    let err = tauri_app_lib::inference::generate_text_inner(
+        "sys".into(), "usr".into(), &state, tmp.path()).await
+        .unwrap_err();
     assert_eq!(err, "privacy-mode-strict: external generation is disabled");
 }
-```
 
-(If the `State<'_, InferenceState>` extract needs the tauri test harness,
-use `make_test_app` + `app.state::<InferenceState>()` after installing the
-provider into the managed state — mirror whatever the existing command-level
-tests do. The assertion contract above is the deliverable.)
+#[tokio::test]
+async fn generate_text_proceeds_external_under_connected() {
+    // spec §6.3: TcpListener stub bound on 127.0.0.1, base_url pointed
+    // at it; the pin is the REQUEST is made under a mode that allows
+    // external (listener accepts one connection; the returned error for
+    // a stub body is fine).
+}
+
+#[tokio::test]
+async fn generate_text_refuses_on_corrupt_config_fail_closed() {
+    // TempDir with "{not json" config.json; installed External provider;
+    // generate_text_inner → byte-exact refusal.
+}
+
+#[tokio::test]
+async fn generate_text_sidecar_route_proceeds_under_strict() {
+    // spec §6.6: Sidecar provider installed, Strict on disk. Use an
+    // UNBOUND loopback port so the route attempt fails with connection
+    // refused — the pin is the error is NOT the privacy refusal message.
+}
+```
 
 - [ ] **Step 2: Run to verify failure.** The strict-refusal test FAILS
       (today the call POSTs).
 
-- [ ] **Step 3: Implement.** In `generate_text`, resolve the mode BEFORE
-      building the request, only when the installed provider is External:
+- [ ] **Step 3: Implement.** In `generate_text_inner`, resolve the mode
+      BEFORE building the request, only when the installed provider is
+      External:
 
 ```rust
 let external_route = {
@@ -609,43 +741,47 @@ let external_route = {
         }
     }
 };
-if external_route.is_some() {
-    let paths = crate::retrieval::resolve_brain_paths();
-    let mode = match crate::privacy::resolve_privacy_state(
-        &paths.brain_dir,
-        &crate::cloud_bridge::pairing::KeyringPairingTokenStore,
-    ) {
-        Ok(s) => s.mode,
-        Err(_) => crate::privacy::PrivacyMode::Strict, // fail closed
+if let Some((base_url, api_key, model)) = external_route {
+    let paths = crate::retrieval::brain_paths_for(brain_dir);
+    // RAW-config read (fail-closed posture, no per-call side effects —
+    // same NOTE as the synthesis gate). NOT resolve_privacy_state.
+    let mode = match crate::config::BrainConfig::load_lenient(&paths) {
+        Ok(report) => crate::privacy::effective_mode(&report.config.privacy),
+        Err(_) => crate::privacy::PrivacyMode::Strict,
     };
     if !crate::privacy::allows_external_generation(mode) {
         return Err("privacy-mode-strict: external generation is disabled".to_string());
     }
+    // …existing request build, using base_url/api_key/model…
 }
-// …existing route/request build continues; use the cloned External triple
-// or re-take route_info() as today…
 ```
 
 Keep the lock scope exactly as today (clone under lock, network outside
-the lock).
+the lock). `generate_text` (the command) delegates to the inner fn with
+the brain dir it resolves today.
 
 - [ ] **Step 4: Run to verify pass.** New tests PASS; full lib suite ≥
       baseline.
 
 - [ ] **Step 5: Commit.**
-      `git commit -am "feat(#363): per-call privacy gate on generate_text (external-only, fail-closed)"`
+      `git commit -am "feat(#363): per-call privacy gate on generate_text (external-only, raw-config fail-closed)"`
 
 ---
 
 ### Task 5: Lane verification (no new code)
 
-- [ ] Full src-tauri lib gate through heavy-build, serial:
-      `cargo test --manifest-path src-tauri/Cargo.toml --lib --features
-      test-utils -j 2 -- --test-threads=1` — record real counts vs the
-      2126/0/2 baseline in the ledger.
-- [ ] `cargo test --manifest-path src-tauri/Cargo.toml --test
-      provider_privacy_gates --test provider_rollback --test panel_api_key
-      --test areas_carrier` — all pass.
+All commands through the heavy-build wrapper (serial-cargo flock):
+
+- [ ] Full src-tauri lib gate, serial, WITH the feature flag:
+      `~/.hermes/bin/heavy-build --need-mb 3500 --mem-high 4500
+      --mem-max 6000 -- cargo test --manifest-path src-tauri/Cargo.toml
+      --lib --features test-utils -j 2 -- --test-threads=1` — record real
+      counts vs the 2126/0/2 baseline in the ledger.
+- [ ] Integration tests, same wrapper:
+      `heavy-build ... -- cargo test --manifest-path
+      src-tauri/Cargo.toml --features test-utils --test
+      provider_privacy_gates --test provider_rollback --test
+      panel_api_key --test areas_carrier` — all pass.
 - [ ] `git status --short` clean (no uncommitted remnants).
 - [ ] Sweep: `grep -rn "llm_generation_privacy_blocked" src-tauri/` → zero
       hits; `grep -rn "privacy-mode-strict: external generation is
