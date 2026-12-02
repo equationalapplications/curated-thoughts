@@ -34,17 +34,26 @@
   shape the owner approved on 2026-11-28.
 - **Gates, not dates.** Each step names what must be true before it
   starts. No step carries a forecast date.
-- **Done mark**: when a step completes, one dated line goes under its
+- **Done mark**: when a step completes, dated line(s) go under its
   heading — `Done — merged YYYY-MM-DD, PR #N, spec <link>` — written only
-  in the pull request that completes the step, in its cleanup commit.
-  Never a status-only pull request.
+  in a pull request that completes the step, in its cleanup commit.
+  Dates are Eastern. A step that ships as several pull requests lists
+  several; when one pull request absorbs part of a step, its cleanup
+  commit may carry a dated per-issue line under that step. Never a
+  status-only pull request.
 - **Past tense only.** This file records facts that are already true,
   never forecasts. A step's body freezes when the step is done; the
   shipping story lives in the spec and the recorded decision history,
   not here.
+- **Order.** The step numbers are priority, not a strict sequence: a
+  lane may start any step whose gate is met, and when several are
+  gate-ready the lowest-numbered one goes first. Changing the order is
+  an amendment: say so in the pull request, don't drift.
 - **Precedence** when surfaces disagree: `main` (the code) → the step's
   spec → this file → the vault record. INTENT.md sits above all of them
-  on *intent*.
+  on *intent*. This ordering governs status facts; for owner rulings,
+  the decision log's verbatim text wins over this file's summary (the
+  amended D5 was settled exactly that way).
 
 Curated Thoughts (CT) is a private, local-first second brain. Files go
 into the **vault** (the folder CT reads). The **Active Librarian** turns
@@ -64,13 +73,15 @@ into an ordered plan for the open issues.
 - **Spec-folder tidiness.** No `plan.md` or `LEDGER.md` stays on `main`
   after a merge, and every merged spec's status line tells the truth
   (AGENTS.md lifecycle). *Why:* a stale "Draft" or a leftover ledger
-  misleads the next reader about what shipped. *Current state:* both
-  known violations are corrected in this pull request (owner ruling D7
-  of 2026-12-01, extended to the engine9x folder by the owner in the
-  same session): `specs/2026-11-13-working-memory-age/` — honest status
-  line, plan and ledger deleted — and `specs/engine9x-followups/` —
-  ledger deleted, status line now records PR #379 merged 2026-11-26
-  (`02f05b8e`).
+  misleads the next reader about what shipped. *Current state:* the known
+  violations are corrected in this pull request (owner ruling D7 of
+  2026-12-01, extended by the owner in the same session and by the Fable
+  round): `specs/2026-11-13-working-memory-age/` — honest status line,
+  plan and ledger deleted; `specs/engine9x-followups/` — ledger deleted,
+  status line records PR #379 merged 2026-11-25 Eastern (`02f05b8e`);
+  and `specs/2026-11-28-expo-llm-wiki-9.20-bump-fmt-ci/` — status line
+  corrected to PR #411's 2026-11-28 Eastern merge, found by the Fable
+  round with the same stale line the other two had.
 
 ## The plan
 
@@ -89,8 +100,8 @@ instr1), #415 (calibrate the local `nomic-embed-code` recall cutoffs).
 **Promise:** **BINDING**.
 
 #414 note (dated fact, 2026-12-01): tasks 1–2 of its implementation were
-accepted that day on branch `lane-414-fresh-brain-scheme`; no pull
-request existed then.
+accepted that day on branch `lane-414-fresh-brain-scheme`, which lives in
+the lane worktree (not on origin); no pull request existed then.
 
 ### Step 2 — Strict privacy and agent trust boundaries hold
 
@@ -106,11 +117,19 @@ wording flip from PR #394 is keyed to the last cut (D5, amended
 Strict-mode networking path — #393's embedding cut together with #363
 items 1–4 — whether those ship in one pull request or sequentially
 across small ones; the flip is atomic with the final networking cut and
-never before it. #396 is ruled a bug: the deposit ledger advances on
-successful synthesis (D11). #327's item 2
-is ruled: block PTY-driven automation of `ct proposals review` — the
-spec must preserve legitimate human sessions over `tmux`, `ssh`, and
-standard terminal emulators, which are PTYs too (D12).
+never before it. The flip pull request must carry a no-egress check — a
+test or audit showing nothing networks under Strict — keyed to INTENT
+rule 11's "cuts all networking", with #393 plus #363 items 1–4 as the
+known set. #396 is ruled a bug: the deposit ledger advances on
+successful synthesis (D11); the ledger change touches ingest records, so
+it runs INTENT's two-machine benchmark too. #327's item 2
+is ruled (D12): the goal is blocking PTY-driven automation of
+`ct proposals review`, and the must-not-break set is legitimate human
+sessions over `tmux`, `ssh`, and standard terminal emulators — they are
+PTYs too. The existing `is_terminal()` check already ships and its own
+comment says a PTY-allocating agent defeats it, so the gate is: the spec
+must name a concrete signal that separates agent PTYs from human PTYs,
+and return to the owner if none is robust.
 **Absorbs:** #363 (items 1–4; item 5 moves to #393), #393, #397, #396,
 #327.
 **Promise:** **BINDING**.
@@ -120,8 +139,9 @@ standard terminal emulators, which are PTYs too (D12).
 *Why here:* small fixes that are already ruled; doing them early stops
 review leftovers from piling up.
 
-**Gate:** none for #420, #390, #367 and #324 (#324 needs a short spec
-first). #420's parent, PR #418, has merged, so it is unblocked. #354's
+**Gate:** #297, #296's UX half and #420 start now — #420's parent, PR
+#418, has merged, and D8 settles #296's summaries half. #390, #367 and
+#351's condition start now too; #324 needs a short spec first. #354's
 doc corrections fold into this roadmap pull request (D7); its residual
 ask — opt-in to search older records — stays here. #351 joins only if
 one green CI log shows the test still fails; otherwise it closes.
@@ -138,13 +158,21 @@ formerly called "heal"). Today its sweep can retire many facts at once even thou
 the text they quote still exists in their source file. That is the
 largest live risk to the brain's data.
 
-**Gate:** the heal → reconcile rename lands as the first commit of this
-step's pull request (D6) — covering the Librarian job's names everywhere
-they appear: docs, user-facing messages, spec text, and the app UI
-(including the "Heal Database" button and the database heal pass, which
-INTENT names explicitly). `ct heal` keeps its name: INTENT keeps it for
-the separate ontology-repair command, which the rename does not touch.
-#410 waits on its Step-0 dry run — a count,
+**Gate:** every ingest or reconcile change in this step runs INTENT's
+two-machine benchmark (only the ingesting machine retires a fact). The
+heal → reconcile rename lands as the first commit of this step's pull
+request (D6) — covering the Librarian job's names everywhere they
+appear: docs, user-facing messages, spec text, and the app UI (including
+the "Heal Database" button and the database heal pass, which INTENT
+names explicitly). One owner ruling is open on the rename's CLI edge
+(Fable round 1, M1): in the code, `ct heal` is the CLI entry to the
+Librarian's database heal sweep itself — it runs the source-heal first
+and the ontology section after it — so "keeps its name" cannot be
+assumed the way INTENT's gloss suggests. The ruling decides between
+splitting the sweep out of `ct heal` (with a deprecation alias, and
+persisted identifiers like the `healed` event kind in scope) and naming
+`ct heal` a standing exception. Until it lands, the rename does not
+assume `ct heal`'s fate. #410 waits on its Step-0 dry run — a count,
 taken before any code changes, of how many facts the new rule would
 treat differently. #341 needs the owner to pick option (a), (b) or (c).
 #331's retry policy is ruled (D9): stamp a "dropped" marker, auto-retry
@@ -163,10 +191,12 @@ need a schema change on the side that records decisions, so they come
 after the safety steps.
 
 **Gate:** the owner picks how decisions are recorded for #423 and the
-truncation contract for #422 (cut the check to the 4,000-byte window the
-model sees, or document it as a whole-document check). #424 waits on
-#423's recording shape. The owner ruled on 2026-12-01 that #423 and #424
-are deferred out of #418.
+truncation contract for #422 (cut the check to the 4,000-character
+window the model sees — the constant is named BYTE_LIMIT but cuts
+characters — or document it as a whole-document check). #424 waits on
+#423's recording shape. The owner deferred #423 and #424 out
+of #418 on 2026-12-01; the ruling is recorded on the issues themselves
+(#423 and #424 both carry "Owner ruling (2026-12-01) … DEFERRED").
 **Absorbs:** #422, #423, #424.
 **Promise:** **PLANNED**.
 
@@ -190,7 +220,7 @@ Librarian's job (rule 4). The owner ruled the #346 conflicts on
 2026-12-01: rule 4 stands — agent notes can never auto-retire
 human-attested/confirmed facts, so contradictions against human-tier
 facts route to the proposal queue, and #346's automatic supersession is
-scoped strictly to agent-vs-agent (D2). Strict mode, if built, labels
+scoped strictly to agent-vs-agent (D2). #346's contradiction-strict mode, if built, labels
 and surfaces but never withholds delivery; rule 10 stands unchanged
 (D3). No INTENT amendment is needed.
 
@@ -225,15 +255,14 @@ may start now; no production switch until about 100,000 facts.
 
 ### Outside the steps
 
-- **Close when this roadmap lands** (already fixed by merged work, so no
+- **Landing with PR #426's merge** (already fixed by merged work, so no
   step): #382 and #385 (PR #389), #326 (PR #407), #376 (PRs #379, #395,
   #402; its one leftover moves to #390), #356 (PRs #408 and #417; the
   rest is #414 and #415).
 - **Closed by owner ruling (2026-12-01, D13):** #125 — accepted risk per the
   2026-09-03 remediation spec (the owner confirmed after the full
   explanation; the race is real but unreachable, and the honest fix
-  costs Medium effort for no exposure). Closes when this pull request
-  merges.
+  costs Medium effort for no exposure). Closes on PR #426's merge.
 
 ## Owner rulings (2026-12-01)
 
