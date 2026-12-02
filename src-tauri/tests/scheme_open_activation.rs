@@ -189,6 +189,10 @@ fn i1_fresh_external_brain_recalls_after_first_write() {
         assert_eq!(pre.projected_cell, 2);
         assert_eq!(pre.embed_plan, TwoStageEmbedPlan::None);
         // No `:activity:instr1` floor -> the gate abstains, delivers nothing.
+        // (Key format is production-built in wisdom_match.rs `gate_key` —
+        // `QueryKind::Activity` appends `:activity` (~line 77) and the scheme
+        // suffix composes after it; hard-coding the string here is the point:
+        // a format change must fail loudly here.)
         let floor = tauri_app_lib::wisdom_match::gate_floor(&format!("{key}:activity:instr1"));
         assert!(floor.is_none(), "no activity floor exists for instr1");
         let m = wisdom_match_with_floor(
@@ -336,5 +340,14 @@ fn i1_writer_mirror_source_inventory_commit_rs() {
         window.contains("crate::embed_scheme::WRITE_SCHEME"),
         "fact writer must bind crate::embed_scheme::WRITE_SCHEME for embed_scheme, \
          not a literal scheme"
+    );
+    // Param ORDER is part of the mirror contract (rung-3 fold): the scheme
+    // binding must sit immediately after the blob argument in the params!
+    // block — a swapped embedding_blob/embed_scheme pair would otherwise
+    // pass the presence checks above while `write_fact` diverges.
+    assert!(
+        window
+            .contains("embedding_blob,\n            crate::embed_scheme::WRITE_SCHEME,"),
+        "fact writer param order drifted: WRITE_SCHEME must follow embedding_blob"
     );
 }
