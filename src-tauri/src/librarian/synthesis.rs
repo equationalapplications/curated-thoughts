@@ -6237,23 +6237,28 @@ mod tests {
                     ("CURATED_BRAIN_DB", None::<&str>),
                 ],
                 || {
-                    // Controller delta (micro-fold 5 review): route through
-                    // write_scratch_config so CT_GATE_GENERATION_JSON (the
-                    // controller-injected gate profile) is merged into the
-                    // scratch config. The helper is what the live path must
-                    // actually use.
+                    // Route through write_scratch_config so the scratch
+                    // config carries the controller-injected gate profile
+                    // (CT_GATE_GENERATION_JSON); the helper is what the
+                    // live path must actually use.
                     //
-                    // Issue #425: the call must run INSIDE the lock —
+                    // The call must run INSIDE the lock —
                     // write_scratch_config READS CT_GATE_GENERATION_JSON, and
                     // reading it before `temp_env::with_vars` acquired the
                     // lock raced a parallel test that sets that same variable
                     // to invalid JSON under the lock (observed once as a
                     // flaky parallel-libtest failure, PR #418 run 7;
                     // reproducibly re-triggered on demand by
-                    // `scratch_brain_env_read_is_lock_scoped`). The value is
-                    // process-global, so leaving it unset in the `with_vars`
-                    // list preserves controller injection: an unlisted var
-                    // passes through to the closure unchanged.
+                    // `scratch_brain_env_read_is_lock_scoped`, issue #425).
+                    // The value is process-global, so leaving it unset in
+                    // the `with_vars` list preserves controller injection:
+                    // an unlisted var passes through to the closure
+                    // unchanged.
+                    // Lock note: temp_env serializes on the temp-env
+                    // crate's parking_lot ReentrantMutex, which is
+                    // poison-free — a panicking test releases the lock
+                    // cleanly, so sibling with_vars callers are never
+                    // wedged by a panic here (T1.5 r3).
                     write_scratch_config(brain.path());
                     // Routing proof: inside `f`, resolution must land on the
                     // scratch config — never the live one.
