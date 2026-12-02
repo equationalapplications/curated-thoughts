@@ -98,8 +98,14 @@ break that. Rules 1 and 9 (agents never write facts directly; agents
 only add files to their deposit folder) are safety rules too.
 
 **Gate:** #363 items 1–4 and #397 can start now. #393 needs a spec first
-(a search-only fallback when embeddings are blocked) and lands together
-with the Strict-card wording flip from PR #394 (D5). #396 is ruled a bug:
+(a search-only fallback when embeddings are blocked). The Strict-card
+wording flip from PR #394 happens only when every networking path this
+step covers is closed: #393 cuts the embedding path (item 5 of #363),
+but items 1–4 leave other Strict-mode paths open, so rule 11's "cuts all
+networking" claim stays false until they land too — D5's flip-in-the-
+same-PR ruling holds only if the step's whole networking set closes in
+one pull request (CodeRabbit round 1, major — folded). #396 is ruled a
+bug:
 the deposit ledger advances on successful synthesis (D11). #327's item 2
 is ruled: block the pseudo-terminal route — the spec must preserve
 legitimate human sessions over `tmux`, `ssh`, and standard terminal
@@ -132,7 +138,11 @@ the text they quote still exists in their source file. That is the
 largest live risk to the brain's data.
 
 **Gate:** the heal → reconcile rename lands as the first commit of this
-step's pull request (D6). #410 waits on its Step-0 dry run — a count,
+step's pull request (D6) — scoped to the Librarian job's naming (docs,
+messages, and spec text). `ct heal` keeps its name: INTENT keeps it for
+the separate ontology-repair command, which the rename does not touch
+(CodeRabbit round 1, minor — folded). #410 waits on its Step-0 dry run —
+a count,
 taken before any code changes, of how many facts the new rule would
 treat differently. #341 needs the owner to pick option (a), (b) or (c).
 #331's retry policy is ruled (D9): stamp a "dropped" marker, auto-retry
