@@ -142,7 +142,7 @@ scheme activated for them automatically (issue #414). Operator contract:
    `ct wisdom scheme sweep`.
 6. **Re-evaluation timing.** Activation is evaluated only when a host opens
    the brain. After a profile change or a completed sweep, restart the host
-   or run a hooked command (a `ct wisdom` deposit or supersession, or
+   or run a hooked command (a `ct wisdom` deposit, status or supersession, or
    `ct wisdom pending`).
 7. **Activity gate.** The flip makes the message gate deliver. The activity
    gate (`--path`, `--command`, `--pattern`) still abstains with
@@ -152,11 +152,11 @@ The older E7 statement, "recall still returns nothing for instr1-stamped
 deposits until the brain's instr1 scheme is activated" (`activate_instr1`,
 spec Errata E7, RESOLVED 2026-11-30), stays true for uncalibrated profiles,
 for brains with unstamped rows, for brains no fixed build has opened
-read-write yet, and for the activity gate on every profile. A pre-fix
-populated brain on a calibrated profile is fixed at its first hooked open
-after the upgrade; the operator does nothing. For brain vaults that hold only
-raw-scheme vectors, the calibrated raw floor applies as soon as the row
-exists.
+read-write yet, and for the activity gate on every profile. For brain vaults
+that hold only raw-scheme vectors, the calibrated raw floor applies as soon as
+the row exists. A pre-fix populated brain on a calibrated profile with zero
+unstamped rows is fixed at its first hooked open after the upgrade; a brain
+with unstamped rows follows item 2.
 
 ## Further keys
 
