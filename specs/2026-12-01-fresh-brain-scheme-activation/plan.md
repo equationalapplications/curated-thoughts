@@ -34,10 +34,10 @@
 
 **Interfaces:** Produces: `pub fn has_unstamped_entries(conn: &Connection) -> Result<bool>` — consumed by Task 2 step 5. The WHERE predicate must be byte-identical in intent to `count_unstamped_entries` (`deleted_at IS NULL AND embedding_blob IS NOT NULL AND embed_scheme != WRITE_SCHEME`).
 
-- [ ] **Step 1: Write the failing test U15** — for each fixture (empty; `instr1` only; NULL-blob `raw`; soft-deleted `raw`; live `raw`; live `some_future_scheme`): assert `has_unstamped_entries(conn)? == (count_unstamped_entries(conn)? > 0)`. `seed_with_blob` is private to the `embed_scheme.rs` test module (`:912-924`), so write a local copy of that helper in the `embed_sweep.rs` test module; use `open_in_memory`.
-- [ ] **Step 2: Run** `cargo test --manifest-path src-tauri/Cargo.toml --lib --features test-utils unstamped 2>&1 | tee .hermes/plan1/u15.log` — FAIL (function not defined).
-- [ ] **Step 3: Implement** — the single `SELECT EXISTS(SELECT 1 FROM llm_wiki_entries WHERE deleted_at IS NULL AND embedding_blob IS NOT NULL AND embed_scheme != ?1)` statement with `?1 = WRITE_SCHEME`, exactly as spec §1.1 shows. The statement names `embed_scheme`, so the reader inventory test (`embed_scheme.rs:663`) stays green.
-- [ ] **Step 4: Run** — PASS. **Step 5: Commit** `git add src-tauri/src/embed_sweep.rs && git status --short && git commit -m "fix(scheme): unstamped-row EXISTS probe beside count_unstamped_entries (issue #414)"`.
+- [x] **Step 1: Write the failing test U15** — for each fixture (empty; `instr1` only; NULL-blob `raw`; soft-deleted `raw`; live `raw`; live `some_future_scheme`): assert `has_unstamped_entries(conn)? == (count_unstamped_entries(conn)? > 0)`. `seed_with_blob` is private to the `embed_scheme.rs` test module (`:912-924`), so write a local copy of that helper in the `embed_sweep.rs` test module; use `open_in_memory`.
+- [x] **Step 2: Run** `cargo test --manifest-path src-tauri/Cargo.toml --lib --features test-utils unstamped 2>&1 | tee .hermes/plan1/u15.log` — FAIL (function not defined).
+- [x] **Step 3: Implement** — the single `SELECT EXISTS(SELECT 1 FROM llm_wiki_entries WHERE deleted_at IS NULL AND embedding_blob IS NOT NULL AND embed_scheme != ?1)` statement with `?1 = WRITE_SCHEME`, exactly as spec §1.1 shows. The statement names `embed_scheme`, so the reader inventory test (`embed_scheme.rs:663`) stays green.
+- [x] **Step 4: Run** — PASS. **Step 5: Commit** `git add src-tauri/src/embed_sweep.rs && git status --short && git commit -m "fix(scheme): unstamped-row EXISTS probe beside count_unstamped_entries (issue #414)"`.
 
 ### Task 2: `OpenActivation` + `activate_instr1_on_open` (spec §1, tests U1–U14, U16)
 

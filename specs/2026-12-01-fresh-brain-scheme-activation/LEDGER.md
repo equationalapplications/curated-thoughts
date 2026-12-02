@@ -2,7 +2,7 @@
 
 One checkbox per plan task. Evidence link per tick. "What's in flight": Tasks 1–9 of `plan.md`, serial (cargo discipline). Lane: `lane-414-fresh-brain-scheme`, worktree `/mnt/kv-work/ct-414-scheme`. Spec: Reviewed r6 (T4 gate CLOSED). Plan phase: authored 2026-12-01, pending owner approval (phase boundary).
 
-- [ ] Task 1 — `has_unstamped_entries` EXISTS probe + U15 — evidence: (log `.hermes/plan1/u15.log`, commit SHA)
+- [x] Task 1 — `has_unstamped_entries` EXISTS probe + U15 — **b7d322dd** (only `src-tauri/src/embed_sweep.rs`; controller gates: filtered 6 passed FILTERED_EXIT=0, full lib FULL_EXIT=0 → `.superpowers/sdd/plan/logs/t1-gate-*.log`; T1.5 ladder rung1 AWN $0.004 → rung2 APPROVE $0.14 → rung3 AWN $0.005, no fix commits; findings adjudicated FP-by-plan-order/declined-with-reason — `.superpowers/sdd/plan/t15-rung*.log`)
 - [ ] Task 2 — `OpenActivation` + `activate_instr1_on_open` + U1–U14, U16 — evidence: (log `.hermes/plan1/u-core.log` / `u-full.log`, commit SHA)
 - [ ] Task 3 — hook helpers + H1 split + non-host reroutes + I10 — evidence: (log `.hermes/plan1/i10.log`, commit SHA)
 - [ ] Task 4 — H2 `migrate_and_activate_brain_db` (sidecar + `wisdom_ctx`) + I8 — evidence: (log `.hermes/plan1/h2-check.log`, commit SHA)
