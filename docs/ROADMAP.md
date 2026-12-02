@@ -100,12 +100,12 @@ only add files to their deposit folder) are safety rules too.
 
 **Gate:** #363 items 1–4 and #397 can start now. #393 needs a spec first
 (a search-only fallback when embeddings are blocked). The Strict-card
-wording flip from PR #394 happens only when every networking path this
-step covers is closed: #393 cuts the embedding path (item 5 of #363),
-but items 1–4 leave other Strict-mode paths open, so rule 11's "cuts all
-networking" claim stays false until they land too — D5's flip-in-the-
-same-PR ruling holds only if the step's whole networking set closes in
-one pull request. #396 is ruled a
+wording flip from PR #394 is keyed to the last cut (D5, amended
+2026-12-01): it flips in the pull request that closes the LAST remaining
+Strict-mode networking path — #393's embedding cut together with #363
+items 1–4 — whether those ship in one pull request or sequentially
+across small ones; the flip is atomic with the final networking cut and
+never before it. #396 is ruled a
 bug:
 the deposit ledger advances on successful synthesis (D11). #327's item 2
 is ruled: block PTY-driven automation of `ct proposals review` — the
@@ -251,8 +251,10 @@ log `records/decision-logs/2026-12-01-ct-roadmap-pr426-owner-rulings.md`
    hold.
 3. **#412 vs the scale target (D4).** Step 9 stays exploratory: a spike
    is allowed now, no production switch until about 100,000 facts.
-4. **#393 / Strict card copy (D5).** The embedding gate and the wording
-   flip land in one pull request.
+4. **#393 / Strict card copy (D5, amended 2026-12-01).** The card copy
+   flips atomically with the pull request that closes the LAST remaining
+   Strict-mode networking path (#393 plus #363 items 1–4) — one pull
+   request or several small ones; it never flips before the last cut.
 5. **heal → reconcile rename (D6).** First commit of step 4's own pull
    request.
 6. **#354 cleanup (D7).** Folded into this pull request; the residual
