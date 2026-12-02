@@ -456,7 +456,7 @@ fn with_vault_brain<F: FnOnce(&std::path::Path)>(enabled: Option<bool>, f: F) {
         move || {
             // Real DDL via the production migration path (common.rs pattern).
             let paths = tauri_app_lib::retrieval::resolve_brain_paths();
-            let _db = tauri_app_lib::retrieval::AppDb::open_with_config(
+            let _db = tauri_app_lib::retrieval::AppDb::open_with_config_without_activation(
                 &paths.db_path,
                 &paths.config_path,
             )

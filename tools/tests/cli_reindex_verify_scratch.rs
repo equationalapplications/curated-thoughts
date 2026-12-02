@@ -57,7 +57,7 @@ fn expected_key() -> String {
 fn seed_verify_brain(brain_path: &std::path::Path) -> (i64, String, Vec<String>) {
     std::fs::write(brain_path.join("config.json"), b"{}\n").unwrap();
     let paths = retrieval::resolve_brain_paths();
-    let db = AppDb::open_with_config(&paths.db_path, &paths.config_path)
+    let db = AppDb::open_with_config_without_activation(&paths.db_path, &paths.config_path)
         .expect("writable brain db open");
     let profile = retrieval::load_embed_profile(&paths.config_path).unwrap();
 
@@ -368,7 +368,7 @@ fn verify_scratch_preserves_reference_chunks_for_ast_symbol_docs() {
         || {
             std::fs::write(brain_path.join("config.json"), b"{}\n").unwrap();
             let paths = retrieval::resolve_brain_paths();
-            let db = AppDb::open_with_config(&paths.db_path, &paths.config_path)
+            let db = AppDb::open_with_config_without_activation(&paths.db_path, &paths.config_path)
                 .expect("writable brain db open");
             let profile = retrieval::load_embed_profile(&paths.config_path).unwrap();
 
