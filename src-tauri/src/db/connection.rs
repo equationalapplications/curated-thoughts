@@ -3204,6 +3204,41 @@ pub fn migrate_brain_db(db_path: &std::path::Path) {
     }
 }
 
+/// H2 (#414): [`migrate_brain_db`] plus open-time scheme activation on the
+/// same read-write connection when migration succeeds.
+pub fn migrate_and_activate_brain_db(db_path: &std::path::Path, config_path: &std::path::Path) {
+    if !db_path.exists() {
+        // Openers report the missing file with the actionable env-var hint;
+        // don't pre-empt it with a second, vaguer message.
+        return;
+    }
+    let opened =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE);
+    let conn = match opened {
+        Ok(conn) => conn,
+        Err(e) => {
+            eprintln!(
+                "curated-thoughts: schema check skipped, {} not writable ({e}); \
+                 reads work, writes may fail on a missing column",
+                db_path.display()
+            );
+            return;
+        }
+    };
+    // Tolerate the desktop app or librarian holding the write lock.
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    match migrate_open_db(&conn, db_path.parent()) {
+        // Same read-write connection; failures are reported inside the helper.
+        Ok(_) => {
+            let _ = activate_scheme_on_open(&conn, config_path);
+        }
+        Err(e) => eprintln!(
+            "curated-thoughts: schema migration failed ({e}); \
+             reads work, writes may fail on a missing column"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

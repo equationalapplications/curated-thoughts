@@ -347,8 +347,8 @@ pub fn run() -> anyhow::Result<()> {
 /// Run the migration ladder over the brain database, without ever creating it.
 ///
 /// Failures are reported and swallowed: see the call site.
-pub(crate) fn migrate_brain_for_mcp(db_path: &std::path::Path) {
-    crate::db::connection::migrate_brain_db(db_path);
+pub(crate) fn migrate_brain_for_mcp(db_path: &std::path::Path, config_path: &std::path::Path) {
+    crate::db::connection::migrate_and_activate_brain_db(db_path, config_path);
 }
 
 async fn async_run() -> anyhow::Result<()> {
@@ -374,7 +374,7 @@ async fn async_run() -> anyhow::Result<()> {
     // migrating right now) must still serve reads, which is most of what this
     // server does. The warning names the cause so a later write failure is not
     // a mystery.
-    migrate_brain_for_mcp(&p.db_path);
+    migrate_brain_for_mcp(&p.db_path, &p.config_path);
 
     let conn = retrieval::open_brain_readonly(&p.db_path).map_err(|e| {
         eprintln!("curated-thoughts [--mcp]: {e}");
