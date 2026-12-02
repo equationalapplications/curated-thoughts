@@ -442,20 +442,36 @@ do not refactor it in this lane.
 ```rust
 // lib.rs — runtime-generic extraction (review r3: the command takes the
 // concrete AppHandle<Wry> and is private, so a MockRuntime test can call
-// neither; the inner fn fixes both).
+// neither; the inner fn fixes both). Review r4 BLOCKER: the pairing
+// token store is GLOBAL (keyring service "curated-thoughts-cloud-bridge"
+// / account "clanker-pairing-token", pairing.rs:13-14) — it is NOT
+// brain-dir-scoped, so a tmp brain does NOT isolate it and the old
+// hard-wired KeyringPairingTokenStore would let a Strict transition
+// DELETE the developer's real pairing token. The store is therefore an
+// injected parameter:
 pub async fn set_privacy_mode_inner<R: tauri::Runtime>(
     mode: String,
-    brain_dir: &Path, // caller-resolved; command passes get_brain_dir_inner()
+    brain_dir: &Path,            // caller-resolved (command: get_brain_dir_inner)
     inference: &InferenceState,
     bridge_state: &CloudBridgeState,
     lifecycle: &CloudBridgeLifecycle,
+    token_store: &dyn crate::cloud_bridge::pairing::PairingTokenStore,
     app: &tauri::AppHandle<R>,
 ) -> Result<SetPrivacyModeResult, String>
 // ALL logic lives here: parse, set_privacy_mode_config, the
 // apply_privacy_transition call, bridge stop/start, the
 // provider-ready-on-Rebuilt emit, and the privacy-mode-changed emit.
-// The #[tauri::command] set_privacy_mode is a THIN wrapper: resolve
-// brain dir via get_brain_dir_inner(), fetch managed states, delegate.
+// The bridge-start helper (start_cloud_bridge_if_configured_unlocked)
+// gets the SAME token_store threaded through (mechanical signature
+// change, single caller chain) so an injected fake isolates the whole
+// path. The #[tauri::command] set_privacy_mode is a THIN wrapper:
+// resolve brain dir via get_brain_dir_inner(), pass
+// &KeyringPairingTokenStore, fetch managed states, delegate.
+
+// lib.rs — visibility (review r4 finding 4): SetPrivacyModeResult and
+// PrivacyStatePayload become `pub` with `pub` fields (they are returned
+// from a pub fn already; private fields would be unreadable by the
+// external test crate).
 
 // inference/mod.rs — unchanged from rev 2:
 pub enum RebuiltProvider { EvictedToUnconfigured, Rebuilt, RebuildFailed, Untouched }
@@ -601,46 +617,68 @@ cannot see). Gated `#[cfg(feature = "test-utils")]` (uses
 
 ```rust
 #[cfg(feature = "test-utils")]
-#[tokio::test]
-async fn set_privacy_mode_seam_transitions_state_and_pins_events() {
+#[test]
+fn set_privacy_mode_seam_transitions_state_and_pins_events() {
     use tauri::Listener; // app.listen_any
     use tauri_app_lib::set_privacy_mode_inner;
 
-    // Isolation (review r3: the command path reads get_brain_dir_inner,
-    // which falls back to ~/.brain — pin the env FIRST, under the
-    // existing env-serialization mutex, to the tmp path make_test_app
-    // gets). NEVER let this test touch the real brain.
-    temp_env::with_var("CURATED_BRAIN_DIR", Some(tmp.path()), || async {
-        let app = tauri_app_lib::make_test_app(tmp.path());
-        // Install an External provider into the managed InferenceState.
+    // Start state: Connected on disk with an External generation config,
+    // and an External provider installed in the local InferenceState —
+    // otherwise the Strict leg has nothing to evict (r4 nit).
+    let tmp = TempDir::new().expect("tempdir");
+    privacy::write_privacy_mode(tmp.path(), PrivacyMode::Connected, true).expect("privacy mode");
+    // …write the External generation block via BrainConfig::write…
+    let inference = InferenceState(Mutex::new(GenerationProvider::External {
+        base_url: "https://api.example.com/v1".into(),
+        api_key: Some("sk-test".into()),
+        model_name: "gpt-test".into(),
+    }));
+    // Bridge/lifecycle states built as LOCALS (r4 finding 3:
+    // make_test_app manages only DbState/VaultConfigState/
+    // EmbedProfileState/PipelineHolder — app.state::<InferenceState>()
+    // et al. would PANIC). The inner fn takes plain references, so the
+    // app is needed only for its handle (emit + listen_any). Construct
+    // the two bridge locals per their definitions in lib.rs.
+    let bridge_state = /* CloudBridgeState::default-equivalent per lib.rs */;
+    let lifecycle = /* CloudBridgeLifecycle per lib.rs */;
+
+    // r4 BLOCKER: the keyring pairing store is GLOBAL, not brain-scoped —
+    // a tmp brain does NOT isolate it, and a Strict transition calls
+    // token_store.delete(). NEVER pass KeyringPairingTokenStore here.
+    // Define a minimal in-memory fake implementing PairingTokenStore
+    // (the trait is pub in cloud_bridge/pairing.rs; in-repo fakes to
+    // copy: InMemoryPairingTokenStore / NoTokenStore). The fake starts
+    // with NO token.
+    let tokens = FakeTokenStore::empty();
+
+    // Isolation for the brain-dir side (get_brain_dir_inner falls back
+    // to ~/.brain — pin it). temp-env 0.3 has NO async feature, so the
+    // guard is SYNC and the async body runs via block_on (r4 finding 2:
+    // `|| async {}` would return an unawaited future — a test that never
+    // runs its assertions).
+    temp_env::with_var("CURATED_BRAIN_DIR", Some(tmp.path()), || {
+        let app = tauri_app_lib::make_test_app(tmp.path()); // handle only
         // Event counters: two Arc<AtomicUsize>, registered via
         // app.listen_any("provider-ready"/"provider-error") BEFORE the
         // calls.
-        //
-        // Bridge inertness: the tmp brain has NO pairing token and no
-        // cloud-bridge config, so set_privacy_mode_config reports
-        // disconnected_bridge=false and
-        // start_cloud_bridge_if_configured_unlocked finds nothing to
-        // start — the Connected leg stays inert by construction. Assert
-        // nothing bridge-related; the tmp isolation is the guard.
-        //
-        // Leg 1 — Strict via the INNER seam:
-        let res = set_privacy_mode_inner(
-            "strict".to_string(), tmp.path(),
-            app.state::<InferenceState>().inner(),
-            app.state::<CloudBridgeState>().inner(),
-            app.state::<CloudBridgeLifecycle>().inner(),
-            app.handle(),
-        ).await.expect("strict set");
-        assert!(!res.state.chosen == false); // mode applied
-        assert!(matches!(*app.state::<InferenceState>().0.lock().unwrap(),
-                         GenerationProvider::Unconfigured));
-        assert_eq!(ready_count.load(Relaxed), 0, "eviction emits NOTHING");
-        assert_eq!(error_count.load(Relaxed), 0, "eviction is NOT an error");
-        //
-        // Leg 2 — Connected via the same seam (rebuild path):
-        // assert InferenceState serves External again AND
-        // ready_count incremented by EXACTLY 1.
+        tauri::async_runtime::block_on(async {
+            // Leg 1 — Strict via the INNER seam (fake store):
+            let res = set_privacy_mode_inner(
+                "strict".to_string(), tmp.path(),
+                &inference, &bridge_state, &lifecycle,
+                &tokens, app.handle(),
+            ).await.expect("strict set");
+            assert!(res.state.chosen);           // NOT the double negative
+            // (stronger: assert res.state.mode == Strict)
+            assert!(matches!(*inference.0.lock().unwrap(),
+                             GenerationProvider::Unconfigured));
+            assert_eq!(ready_count.load(Relaxed), 0, "eviction emits NOTHING");
+            assert_eq!(error_count.load(Relaxed), 0, "eviction is NOT an error");
+            //
+            // Leg 2 — Connected via the same seam (rebuild path):
+            // assert inference serves External again AND
+            // ready_count incremented by EXACTLY 1.
+        });
     });
 }
 ```
@@ -665,10 +703,14 @@ both ways) is the deliverable and must not be weakened.
       `set_privacy_mode_inner<R: tauri::Runtime>` carrying ALL current
       logic (parse, `set_privacy_mode_config`, transition, bridge
       stop/start, `privacy-mode-changed` emit) plus the new
-      `InferenceState` access; the `#[tauri::command]` becomes a thin
-      wrapper that resolves the brain dir via `get_brain_dir_inner()` and
-      delegates. Inside the inner fn, after
-      `set_privacy_mode_config` succeeds (mode already persisted):
+      `InferenceState` access and the INJECTED `token_store: &dyn
+      PairingTokenStore` param (threaded through to the bridge-start
+      helper — review r4 blocker: the keyring store is global and must be
+      fake-isolatable in tests); the `#[tauri::command]` becomes a thin
+      wrapper that resolves the brain dir via `get_brain_dir_inner()`,
+      passes `&KeyringPairingTokenStore`, and delegates. Inside the inner
+      fn, after `set_privacy_mode_config` succeeds (mode already
+      persisted):
 
 ```rust
 let outcome = apply_privacy_transition(

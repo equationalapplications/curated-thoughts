@@ -12,7 +12,9 @@
 | Plan rev 3 (r2 findings 1-4 folded; §6.4 seam test restored) | done | (this commit) | Dispositions: `plan-review-r2-dispositions.md` |
 | Opus delta round 3 | done | — | REQUEST CHANGES ($0.58): seam-test compile/isolation, 1 leftover |
 | Plan rev 4 (r3 findings folded: runtime-generic seam, env isolation) | done | (this commit) | Dispositions: `plan-review-r3-dispositions.md` |
-| Opus delta round 4 | pending | — | cap $1.50 |
+| Opus delta round 4 | done | — | REQUEST CHANGES ($0.61): BLOCKER real-keyring-token deletion + test-mechanics majors |
+| Plan rev 5 (r4 findings folded: injected token store, sync-guarded test, local states, pub result) | done | (this commit) | Dispositions: `plan-review-r4-dispositions.md` |
+| Opus delta round 5 (FINAL — cap extended 3→5, $8 ceiling unchanged) | pending | — | cap $1.50; if not APPROVE, handoff carries exact open state |
 | T1 #397 readiness refactor | pending | — | |
 | T2 #363 build gate | pending | — | plan Task 2 |
 | T3 #363 set_privacy_mode transitions | pending | — | plan Task 3 |
