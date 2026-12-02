@@ -1306,6 +1306,12 @@ mod tests {
         drop(ro);
         // Case 2: 0444 file, READ_WRITE only (production path).
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        // Root (CAP_DAC_OVERRIDE) can write a 0444 file; the read-only-open
+        // premise only holds for unprivileged users (same skip rule as I9).
+        if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            eprintln!("skipping U10 case 2: running as root, 0444 not enforceable");
+            return;
+        }
         let rw = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
         assert!(rw.is_readonly(rusqlite::DatabaseName::Main).unwrap());
         assert_eq!(
