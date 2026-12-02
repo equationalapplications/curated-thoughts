@@ -55,6 +55,7 @@
   - **T4-3 — strict label parsing (§5.2, §5.3).** The loader parses `labels.json` with `deny_unknown_fields` on the file object and on each label. New rule 14: every committed JSON file rejects unknown keys at load.
   - **Scope note.** The fold also corrected the stale `ct watch` error text at `cmds.rs:1898` ("or pass --vault"): the command has no `--vault` flag. Both review rungs flagged it; §6.2 cites the env read at `cmds.rs:1896`.
   - **Decision record (§6.2).** A relative vault path in `config.json` still resolves against the harvest process's working directory. Only the environment root refuses relative values. Rev 7 records this asymmetry; it does not fix it.
+  - **Decision record (§6.2, T4 cycle 2).** The env-root check reads the harvest process's own environment, so a `ct watch` started elsewhere (another shell, a systemd unit) with `CURATED_VAULT_ROOT` set is invisible to it. Rev 7 records this limit; cross-process environment discovery is out of scope.
 
 ## 1. Problem
 

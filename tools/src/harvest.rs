@@ -230,9 +230,10 @@ impl fmt::Display for GuardRefusal {
 
 impl std::error::Error for GuardRefusal {}
 
-/// The `--out` path guard (spec §6.2). Pure: reads the filesystem, writes
-/// nothing, and runs before the database opens. Returns the absolute target
-/// directory (canonical existing ancestor + the not-yet-existing tail).
+/// Single-root test wrapper around [`check_out_dir_roots`]: one configured
+/// vault root with the default canonicalize (tests exercise refusal shapes
+/// against a single root). The guard contract doc lives on
+/// `check_out_dir_roots`.
 ///
 /// `vault_root` is the configured vault path; the guard canonicalizes it.
 /// `None` (no vault configured) leaves step 5 nothing to refuse (spec §6.2 step 5).
@@ -245,9 +246,14 @@ pub fn check_out_dir(
     check_out_dir_with(dir, cwd, vault_root, |p| p.canonicalize())
 }
 
-/// `check_out_dir` against every step-5 vault root (spec §6.2 step 5, Rev 7):
-/// the config root and the `CURATED_VAULT_ROOT` root. Containment in any
-/// root refuses; an empty slice leaves step 5 nothing to refuse.
+/// The `--out` path guard (spec §6.2). Pure: reads the filesystem, writes
+/// nothing, and runs before the database opens. Returns the absolute target
+/// directory (canonical existing ancestor + the not-yet-existing tail),
+/// refusing containment in any configured vault root.
+///
+/// Checks every step-5 vault root (spec §6.2 step 5, Rev 7): the config
+/// root and the `CURATED_VAULT_ROOT` root. Containment in any root refuses;
+/// an empty slice leaves step 5 nothing to refuse.
 pub fn check_out_dir_roots(
     dir: &Path,
     cwd: &Path,
@@ -4287,6 +4293,10 @@ mod tests {
                 run(&out(&ok_target), &db, &with_cfg, cfg.path(), &mut buf).unwrap(),
                 0,
                 "the same setup outside both roots must harvest cleanly"
+            );
+            assert!(
+                ok_target.join("p_env.json").exists(),
+                "the positive control must actually write the pack"
             );
         });
     }
