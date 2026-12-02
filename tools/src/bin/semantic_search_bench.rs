@@ -6,7 +6,9 @@
 //!
 //! Two subcommands:
 //! - `--build <db-path> [--stub] [--docs N] [--chunks-per-doc N]` — build the
-//!   scratch brain through the REAL migration path (`AppDb::open_with_config`),
+//!   scratch brain through the REAL migration path but WITHOUT open-time
+//!   scheme activation (`AppDb::open_with_config_without_activation`, #414 —
+//!   maintenance bins are not host brains),
 //!   default corpus 2,000 docs (500 deposit-lane) / 10 chunks per doc, all
 //!   indexed with embeddings. Embeddings cycle a sample pool (<=256 distinct
 //!   texts) of REAL-dimension vectors through the configured embed profile

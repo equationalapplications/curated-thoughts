@@ -969,14 +969,15 @@ fn release_global_db_lock(db_state: &DbState) -> Result<PathBuf, String> {
     remove_sqlite_sidecars(&stub_path);
     let _ = std::fs::remove_file(&stub_path);
     // The stub lives in temp_dir() with no real config — pass the default
-    // config path so open_with_config reads a (likely absent) config.json
-    // and falls through to a vault_root = None migration, which is safe
-    // for an empty stub DB.
+    // config path so open_with_config_without_activation reads a (likely
+    // absent) config.json and falls through to a vault_root = None
+    // migration, which is safe for an empty stub DB. This open must NOT
+    // activate (#414): the stub is not a host brain.
     let stub = AppDb::open_with_config_without_activation(
         &stub_path,
         VaultConfig::default_config_path(),
     )
-        .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())?;
     let mut guard = db_state.0.lock().unwrap();
     let prev = std::mem::replace(&mut *guard, stub);
     drop(guard);
