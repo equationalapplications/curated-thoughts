@@ -29,13 +29,18 @@ fn eligible_brain(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
 
 #[test]
 fn i8_sidecar_migrate_and_activate_flips_but_plain_migrate_does_not() {
-    let dir = tempfile::tempdir().unwrap();
-    let (db_a, cfg_a) = eligible_brain(dir.path(), "a");
-    let (db_b, _cfg_b) = eligible_brain(dir.path(), "b");
+    // Isolate the stub env: an arbitrary CURATED_EMBED_STUB in the runner
+    // would re-key the gate to an uncalibrated `stub:<v>:instr1` and flip the
+    // expected outcome (the calibrated fixture relies on the profile alone).
+    temp_env::with_vars([("CURATED_EMBED_STUB", None::<&str>)], || {
+        let dir = tempfile::tempdir().unwrap();
+        let (db_a, cfg_a) = eligible_brain(dir.path(), "a");
+        let (db_b, _cfg_b) = eligible_brain(dir.path(), "b");
 
-    migrate_brain_db(&db_b);
-    assert_eq!(stored_scheme(&db_b).as_deref(), Some("raw"));
+        migrate_brain_db(&db_b);
+        assert_eq!(stored_scheme(&db_b).as_deref(), Some("raw"));
 
-    migrate_and_activate_brain_db(&db_a, &cfg_a);
-    assert_eq!(stored_scheme(&db_a).as_deref(), Some("instr1"));
+        migrate_and_activate_brain_db(&db_a, &cfg_a);
+        assert_eq!(stored_scheme(&db_a).as_deref(), Some("instr1"));
+    });
 }
