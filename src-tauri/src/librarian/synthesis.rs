@@ -8655,7 +8655,7 @@ mod tests {
             fixture_dirs.iter().map(|d| load_one_harvested(d)).collect()
         }
 
-        /// Load one `hv_*` directory and enforce spec §5.3 rules 1-7.
+        /// Load one `hv_*` directory and enforce spec §5.3 rules 1-14.
         fn load_one_harvested(dir: &Path) -> HarvestedFixture {
             let name = dir.file_name().unwrap().to_string_lossy().into_owned();
             let read = |file: &str| -> Vec<u8> {

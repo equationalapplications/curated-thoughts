@@ -236,6 +236,7 @@ impl std::error::Error for GuardRefusal {}
 ///
 /// `vault_root` is the configured vault path; the guard canonicalizes it.
 /// `None` (no vault configured) leaves step 5 nothing to refuse (spec §6.2 step 5).
+#[cfg(test)]
 pub fn check_out_dir(
     dir: &Path,
     cwd: &Path,
@@ -256,7 +257,9 @@ pub fn check_out_dir_roots(
 }
 
 /// `check_out_dir` with an injectable canonicalize (tests simulate an
-/// ancestor that vanishes mid-guard, fix R19).
+/// ancestor that vanishes mid-guard, fix R19). Test-only: production goes
+/// through `check_out_dir_roots`.
+#[cfg(test)]
 fn check_out_dir_with(
     dir: &Path,
     cwd: &Path,
@@ -1189,8 +1192,8 @@ impl fmt::Display for EnvVaultRefusal {
             f,
             "--out refused (rule {rule}): CURATED_VAULT_ROOT={value} is not an absolute path \
              that resolves to a canonical directory, so the guard cannot verify the pack is \
-             outside the watched vault. Set CURATED_VAULT_ROOT to an absolute, resolvable path, \
-             or unset it."
+             outside the watched vault. Set CURATED_VAULT_ROOT to an absolute, resolvable \
+             path; unset it only when no `ct watch` process is using this value."
         )
     }
 }
@@ -4272,6 +4275,20 @@ mod tests {
             assert!(dir.join("p_env.json").exists(), "{value:?}");
             std::fs::remove_dir_all(&dir).unwrap();
         }
+
+        // Positive control (T4 MINOR-3): the both-roots refusals above must
+        // be containment, not a config-load failure (`run` also returns 1
+        // when the config read fails). The same setup -- with_cfg loaded,
+        // env root set -- must harvest cleanly just outside both roots.
+        temp_env::with_var("CURATED_VAULT_ROOT", Some(&env_str), || {
+            let ok_target = root.join("packs");
+            let mut buf = Vec::new();
+            assert_eq!(
+                run(&out(&ok_target), &db, &with_cfg, cfg.path(), &mut buf).unwrap(),
+                0,
+                "the same setup outside both roots must harvest cleanly"
+            );
+        });
     }
 
     // ---- Fix R7: UTF-8-safe count parsing ----
