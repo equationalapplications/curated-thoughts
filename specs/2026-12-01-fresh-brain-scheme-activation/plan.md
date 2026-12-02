@@ -88,9 +88,9 @@
 
 **Interfaces:** Consumes: Task 3's `activate_scheme_on_open`. The probe connection comes from `write::open_rw` (`tools/src/write.rs:69-71`, 5-second busy timeout already set before the helper runs) and is bound to the local variable `probe` (`cmds.rs:1960`). Config path: `brain.config_path` (the `BrainPaths` field; `tools/src/paths.rs` `resolve_brain_paths()`).
 
-- [ ] **Step 1: Implement** — call `activate_scheme_on_open(&probe, &brain.config_path)` after the probe migration succeeds; ignore the returned value. One-line change.
-- [ ] **Step 2: Run** `cargo check --manifest-path tools/Cargo.toml 2>&1 | tee .hermes/plan1/h3-check.log` — PASS.
-- [ ] **Step 3: Commit** `git add tools/src/cmds.rs && git status --short && git commit -m "fix(scheme): H3 — ct watch startup activates on open (issue #414)"`.
+- [x] **Step 1: Implement** — call `activate_scheme_on_open(&probe, &brain.config_path)` after the probe migration succeeds; ignore the returned value. One-line change.
+- [x] **Step 2: Run** `cargo check --manifest-path tools/Cargo.toml 2>&1 | tee .hermes/plan1/h3-check.log` — PASS.
+- [x] **Step 3: Commit** `git add tools/src/cmds.rs && git status --short && git commit -m "fix(scheme): H3 — ct watch startup activates on open (issue #414)"`.
 
 ### Task 6: Integration tests — brain/config-file coverage of H1, H2, and the constraint surfaces (spec §Integration tests)
 
