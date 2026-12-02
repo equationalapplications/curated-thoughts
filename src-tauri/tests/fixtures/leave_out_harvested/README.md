@@ -104,6 +104,10 @@ is strictly human-labeled.
    could have changed since the listing, check the pack's own `promotable`
    and `not_promotable_reason` (for example `no_live_trigger`), or re-run
    `--out`, before drafting.
+   Re-running the same command into the same `DIR` is **refused** when the
+   pack file already exists (the guard never clobbers manual scrubbing).
+   Choose a different output directory, or delete the existing pack file
+   yourself, before rerunning.
 3. Read the pack. Build `doc.md` from the chunks of the first live trigger
    source, in `position` order.
 4. Scrub `doc.md`. Remove names, emails, paths, account names and any
@@ -231,8 +235,9 @@ the generation profile: it runs in a scratch brain and never reads your
 normal brain config. For example:
 
 ```bash
-# keep the key out of shell history: put the JSON in a 0600 file and load it
-CT_GATE_GENERATION_JSON="$(cat ~/.config/ct/gate-generation.json)"
+# keep the key out of shell history: put the JSON in a 0600 file and load it.
+# EXPORT it — an unexported assignment never reaches the cargo child process.
+export CT_GATE_GENERATION_JSON="$(cat ~/.config/ct/gate-generation.json)"
 ```
 
 The JSON file holds `{"provider":"external","model_name":"<model>",

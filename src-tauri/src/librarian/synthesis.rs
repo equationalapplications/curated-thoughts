@@ -8903,6 +8903,17 @@ mod tests {
             // Run 7 CR3: a relative value is anchored at the process cwd
             // first (the cwd the gate itself would write under), so a
             // not-yet-existing relative gate file still compares correctly.
+            // CR gauntlet: a DANGLING symlink must refuse before the
+            // fallback — fs::write follows symlinks, so a dangling gate
+            // symlink here could hijack or create the gate journal file.
+            for (label, p) in [(HARVEST_JOURNAL_ENV, &path), (JOURNAL_ENV, &gate)] {
+                if p.is_symlink() && !p.exists() {
+                    return Err(format!(
+                        "{label} ({}) is a dangling symlink; the replay never writes through one",
+                        p.display()
+                    ));
+                }
+            }
             let cwd = std::env::current_dir().unwrap_or_default();
             let resolve = |p: &Path| -> PathBuf {
                 let p = &cwd.join(p);
@@ -9664,6 +9675,34 @@ mod tests {
                 .expect("a relative gate path naming the same file must refuse");
             assert!(err.contains(JOURNAL_ENV), "{err}");
             assert!(!Path::new(rel).exists(), "nothing written");
+        }
+
+        /// CR gauntlet: a DANGLING symlink in either journal position is
+        /// refused before the fallback resolution — `fs::write` follows
+        /// symlinks, so a dangling gate symlink could hijack or create the
+        /// gate journal file. Calls `harvest_journal()` directly, so nothing
+        /// is written.
+        #[test]
+        #[cfg(unix)]
+        fn leave_out_harvested_journal_dangling_symlink_gate_is_refused() {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let gate_link = tmp.path().join("gate-link.jsonl");
+            let journal = tmp.path().join("harvest.jsonl");
+            std::os::unix::fs::symlink(tmp.path().join("no-such-target"), &gate_link).unwrap();
+            assert!(!gate_link.exists(), "precondition: the link dangles");
+            let out = temp_env::with_vars(
+                [
+                    (HARVEST_JOURNAL_ENV, Some(journal.to_str().unwrap())),
+                    (JOURNAL_ENV, Some(gate_link.to_str().unwrap())),
+                ],
+                harvest_journal,
+            );
+            let err = out
+                .err()
+                .expect("a dangling gate symlink must refuse");
+            assert!(err.contains(JOURNAL_ENV), "{err}");
+            assert!(err.contains("dangling symlink"), "{err}");
+            assert!(!journal.exists(), "nothing written");
         }
 
         /// Fix R25(a) (T4 nit): a `CT_HARVEST_JOURNAL` that resolves to the
