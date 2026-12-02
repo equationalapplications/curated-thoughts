@@ -16,7 +16,8 @@
 | Plan rev 5 (r4 findings folded: injected token store, sync-guarded test, local states, pub result) | done | (this commit) | Dispositions: `plan-review-r4-dispositions.md` |
 | Opus delta round 5 (FINAL) | done | — | REQUEST CHANGES ($0.53): 3 mechanical (bridge-state visibility, token-store threading ×2 uses, mode assert type) |
 | Plan rev 6 (r5 findings folded — all 5 rounds' findings closed) | done | (this commit) | Dispositions: `plan-review-r5-dispositions.md`. Cycle: 5 rounds, $3.28/$8 |
-| Confirmation delta round 6 (NEXT SESSION, gate before impl) | pending | — | cap $1.50; APPROVE → dispatch T1→T5 |
+| Confirmation delta round 6 | done | — | **APPROVE WITH NITS** ($0.45, opus medium, turns=10): 1 minor (caller-list wording regression in changed text), 1 optional nit (declined), 5.3 reminder fold. Dispositions: `plan-review-r6-dispositions.md`. Cycle closed: 6 rounds, $3.73/$8 |
+| Plan rev 7 (r6 folds: :512/:5562 pass keyring, :5380 forwards injected store) | done | (this commit) | Plan APPROVED — dispatch T1→T5 next |
 | T1 #397 readiness refactor | pending | — | |
 | T2 #363 build gate | pending | — | plan Task 2 |
 | T3 #363 set_privacy_mode transitions | pending | — | plan Task 3 |

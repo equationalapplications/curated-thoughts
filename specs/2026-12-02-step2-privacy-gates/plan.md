@@ -464,8 +464,11 @@ pub async fn set_privacy_mode_inner<R: tauri::Runtime>(
 // The bridge-start helper (start_cloud_bridge_if_configured_unlocked)
 // gets the SAME token_store threaded through — CAREFUL (r5 finding 2):
 // the helper has THREE callers (lib.rs:512 start_cloud_bridge_if_
-// configured, :5380 set_privacy_mode, :5562 the other command — the
-// latter two pass &KeyringPairingTokenStore), and the keyring is used
+// configured, :5380 set_privacy_mode, :5562 the other command — :512
+// and :5562 pass &KeyringPairingTokenStore; :5380 sits INSIDE
+// set_privacy_mode_inner and forwards the INJECTED token_store —
+// CAREFUL (r6 minor: hard-coding the keyring at :5380 would point the
+// seam test's Connected leg at Kurt's real keyring)), and the keyring is used
 // TWICE inside it (resolve_privacy_state(.., &KeyringPairingTokenStore)
 // at :471 AND KeyringPairingTokenStore.get() at :489). BOTH uses take
 // the injected store; if only :471 is swapped, the seam test's Connected
@@ -679,9 +682,9 @@ fn set_privacy_mode_seam_transitions_state_and_pins_events() {
                 &tokens, app.handle(),
             ).await.expect("strict set");
             assert!(res.state.chosen);
-            // mode is &'static str on PrivacyStatePayload (lib.rs:5309) —
-            // r5 finding 3: confirm the exact string privacy_state_payload
-            // produces for Strict, then:
+            // mode is &'static str on PrivacyStatePayload (lib.rs:5309);
+            // r6 confirmed privacy_state_payload produces "strict" for
+            // Strict (privacy_mode_label, lib.rs:5317):
             assert_eq!(res.state.mode, "strict");
             assert!(matches!(*inference.0.lock().unwrap(),
                              GenerationProvider::Unconfigured));
