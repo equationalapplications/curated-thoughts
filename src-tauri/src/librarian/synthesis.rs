@@ -8900,7 +8900,12 @@ mod tests {
             let gate = std::env::var(JOURNAL_ENV)
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| std::env::temp_dir().join("ct-gate-journal.jsonl"));
+            // Run 7 CR3: a relative value is anchored at the process cwd
+            // first (the cwd the gate itself would write under), so a
+            // not-yet-existing relative gate file still compares correctly.
+            let cwd = std::env::current_dir().unwrap_or_default();
             let resolve = |p: &Path| -> PathBuf {
+                let p = &cwd.join(p);
                 if let Ok(full) = p.canonicalize() {
                     return full;
                 }
@@ -8912,7 +8917,7 @@ mod tests {
                     _ => p.to_path_buf(),
                 }
             };
-            if resolve(&path) == resolve(&gate) {
+            if path == gate || resolve(&path) == resolve(&gate) {
                 return Err(format!(
                     "{HARVEST_JOURNAL_ENV} resolves to the gate journal ({JOURNAL_ENV}, {}); \
                      choose a different file, the replay never writes the gate journal",
@@ -9636,6 +9641,29 @@ mod tests {
                 let err = lint_harvested("hv_009", &doc, "{}").expect_err(text);
                 assert!(err.contains("home path"), "{err}");
             }
+        }
+
+        /// Run 7 CR3: a RELATIVE `CT_GATE_JOURNAL` whose file does not exist
+        /// yet still collides with an absolute `CT_HARVEST_JOURNAL` naming the
+        /// same file under the process cwd; the guard must refuse. Calls
+        /// `harvest_journal()` directly, so nothing is written.
+        #[test]
+        fn leave_out_harvested_journal_relative_gate_collision_is_refused() {
+            let rel = "ct-gate-r7-not-created.jsonl";
+            assert!(!Path::new(rel).exists());
+            let abs = std::env::current_dir().unwrap().join(rel);
+            let out = temp_env::with_vars(
+                [
+                    (HARVEST_JOURNAL_ENV, Some(abs.to_str().unwrap())),
+                    (JOURNAL_ENV, Some(rel)),
+                ],
+                harvest_journal,
+            );
+            let err = out
+                .err()
+                .expect("a relative gate path naming the same file must refuse");
+            assert!(err.contains(JOURNAL_ENV), "{err}");
+            assert!(!Path::new(rel).exists(), "nothing written");
         }
 
         /// Fix R25(a) (T4 nit): a `CT_HARVEST_JOURNAL` that resolves to the
