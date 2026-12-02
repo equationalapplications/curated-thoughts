@@ -1,9 +1,3 @@
-## [3.25.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.24.1...v3.25.0) (2026-12-01)
-
-### Features
-
-* **tools:** ct wisdom areas set/check — areas-file authoring + drift check CLI, engine + contract tests (lane 4, PR #409) ([a93ac073](https://github.com/equationalapplications/curated-thoughts/commit/a93ac07311e010b937ea0e233658e64a6795f038))
-
 ## [3.24.1](https://github.com/equationalapplications/curated-thoughts/compare/v3.24.0...v3.24.1) (2026-12-01)
 
 ### Bug Fixes
