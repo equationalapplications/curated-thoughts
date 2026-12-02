@@ -162,8 +162,11 @@ pub enum GuardRule {
     /// Step 5 cannot run: the config file exists but its vault root cannot
     /// be read, so the guard cannot verify the path is outside the vault.
     VaultUnreadable,
-    /// Step 3 cannot run: the nearest existing ancestor does not
-    /// canonicalize (it vanished mid-guard, or a symlink loops).
+    /// A path the guard must resolve does not canonicalize (it vanished
+    /// mid-guard, or a symlink loops). Step 3: the nearest existing
+    /// ancestor. Step 5: the config vault root (Rev 6), or the
+    /// `CURATED_VAULT_ROOT` value, which also refuses when it is not
+    /// absolute (Rev 7; see `EnvVaultRefusal`).
     Uncanonical,
 }
 
@@ -1172,24 +1175,51 @@ fn guard_vault_root(config_path: &Path) -> Result<Option<PathBuf>, GuardRefusal>
     }
 }
 
+/// A refused `CURATED_VAULT_ROOT` value (spec §6.2 step 5, Rev 7). The
+/// inner refusal keeps rule `Uncanonical` (`canonical-ancestor`) and the raw
+/// value as the ancestor; the message names the variable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EnvVaultRefusal(GuardRefusal);
+
+impl fmt::Display for EnvVaultRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let rule = self.0.rule.name();
+        let value = self.0.ancestor.display();
+        write!(
+            f,
+            "--out refused (rule {rule}): CURATED_VAULT_ROOT={value} is not an absolute path \
+             that resolves to a canonical directory, so the guard cannot verify the pack is \
+             outside the watched vault. Set CURATED_VAULT_ROOT to an absolute, resolvable path, \
+             or unset it."
+        )
+    }
+}
+
 /// The `CURATED_VAULT_ROOT` vault root for guard step 5 (spec §6.2 step 5,
 /// Rev 7). `ct watch` takes its vault root from this variable, so a pack
-/// inside it would be ingested. Empty or unset: no env root. The guard
-/// canonicalizes the value; a value that does not canonicalize refuses.
-/// A relative value refuses (T3 MINOR-1): it would resolve against this
-/// process's cwd, not the cwd `ct watch` resolved it against.
-fn guard_env_vault_root() -> Result<Option<PathBuf>, GuardRefusal> {
+/// inside it would be ingested. Empty or unset: no env root. It is read up
+/// front with the config, before steps 1-5. A relative value refuses (T3
+/// MINOR-1): it would resolve against this process's cwd, not the cwd
+/// `ct watch` resolved it against. A value that does not canonicalize
+/// refuses. Returns the canonical root.
+fn guard_env_vault_root() -> Result<Option<PathBuf>, EnvVaultRefusal> {
     let Some(raw) = std::env::var_os("CURATED_VAULT_ROOT").filter(|v| !v.is_empty()) else {
         return Ok(None);
     };
     let root = PathBuf::from(raw);
-    if !root.is_absolute() {
-        return Err(GuardRefusal {
+    let refuse = |root: PathBuf| {
+        EnvVaultRefusal(GuardRefusal {
             rule: GuardRule::Uncanonical,
             ancestor: root,
-        });
+        })
+    };
+    if !root.is_absolute() {
+        return Err(refuse(root));
     }
-    Ok(Some(root))
+    match root.canonicalize() {
+        Ok(canon) => Ok(Some(canon)),
+        Err(_) => Err(refuse(root)),
+    }
 }
 
 /// `--list` or `--out DIR` (spec §4.1).
@@ -4189,14 +4219,18 @@ mod tests {
         let packs = root.join("packs");
         temp_env::with_var("CURATED_VAULT_ROOT", Some("."), || {
             let r = guard_env_vault_root().expect_err("a relative env root must refuse");
-            assert_eq!(r.rule, GuardRule::Uncanonical);
-            assert_eq!(r.ancestor, PathBuf::from("."));
-            assert!(r.to_string().contains("canonical-ancestor"), "{r}");
+            assert_eq!(r.0.rule, GuardRule::Uncanonical);
+            assert_eq!(r.0.ancestor, PathBuf::from("."));
+            let msg = r.to_string();
+            for needle in ["canonical-ancestor", "CURATED_VAULT_ROOT=.", "absolute"] {
+                assert!(msg.contains(needle), "{msg:?} must name {needle:?}");
+            }
             let mut buf = Vec::new();
             assert_eq!(
                 run(&out(&packs), &db, &absent, cfg.path(), &mut buf).unwrap(),
                 1
             );
+            assert!(buf.is_empty());
         });
         assert!(!packs.exists(), "nothing written");
 
@@ -4204,11 +4238,20 @@ mod tests {
         let missing = root.join("no-such-vault").display().to_string();
         let elsewhere = root.join("packs");
         temp_env::with_var("CURATED_VAULT_ROOT", Some(&missing), || {
+            let r = guard_env_vault_root().expect_err("an unresolvable env root must refuse");
+            assert_eq!(r.0.rule, GuardRule::Uncanonical);
+            assert_eq!(r.0.ancestor, PathBuf::from(&missing));
+            let msg = r.to_string();
+            assert!(
+                msg.contains(&format!("CURATED_VAULT_ROOT={missing}")),
+                "{msg}"
+            );
             let mut buf = Vec::new();
             assert_eq!(
                 run(&out(&elsewhere), &db, &absent, cfg.path(), &mut buf).unwrap(),
                 1
             );
+            assert!(buf.is_empty());
         });
         assert!(!elsewhere.exists(), "nothing written");
 
