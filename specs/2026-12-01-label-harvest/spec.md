@@ -316,7 +316,7 @@ Field rules:
 
 - **Source order.** Live trigger sources come first, then live evidence sources, each by `doc_id` ascending. Deleted sources come last, by `deleted_at` ascending.
 - **Live sources** come from `curated_proposal_sources` joined to `documents`. Chunks come from `chunks` by `position` ascending.
-- **Deleted sources** come from `curated_proposal_deleted_sources`. They carry no chunks.
+- **Deleted sources** come from `curated_proposal_deleted_sources`. They carry no chunks. That row exists only for a source deleted while the proposal was pending (`queries.rs:135-144`). A source deleted after the resolution leaves no row, so the pack omits both the source and its tombstone. This is accepted behavior: the pack lists fewer sources, and a deleted trigger shows as `no_live_trigger`.
 - **Hash matching.** An empty `content_hash` never counts as a match, on either side. `chunks.content_hash` defaults to `''`, and the unique index excludes `''` (`schema.rs:160`, `:165-166`). Many chunks can carry `''`, so an empty match would pair unrelated text.
 - **`evidence_resolution`** records where each evidence entry points. The harvest compares the entry's non-empty `content_hash` with the chunks of the proposal's live sources, in source order. The first match sets `source_index`, `role` and `chunk_position`. An entry with an empty hash, or no match, stays unresolved. The harvest never resolves by `chunk_id`: a rowid can be reused after a re-chunk (`commit.rs:683-688`).
 - **`system_flag`** marks a commit-side rejection (§1.2). It applies only to a `rejected` `fact_add` item. The checks run in the commit's order: duplicate first, then the anchor (Rev 6):
