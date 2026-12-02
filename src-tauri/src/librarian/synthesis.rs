@@ -6389,13 +6389,38 @@ mod tests {
                     );
                 }
             });
+            // T1.5 r2 fold: stop/join used to live on the success path
+            // only. If `with_scratch_brain` panics below (i.e. the bug
+            // this stress test guards against regresses), the writer
+            // would keep looping and re-setting the poisoned value
+            // under the lock for the rest of the libtest process,
+            // failing sibling tests with confusing symptoms. The guard
+            // makes stop+join panic-safe on every exit path.
+            struct WriterStopGuard {
+                stop: Arc<AtomicBool>,
+                writer: Option<std::thread::JoinHandle<()>>,
+            }
+            impl Drop for WriterStopGuard {
+                fn drop(&mut self) {
+                    self.stop.store(true, Ordering::Relaxed);
+                    // The writer closure cannot panic (yield, env set,
+                    // sleep only), so join always completes once stop is
+                    // set; its result carries nothing we can act on.
+                    if let Some(handle) = self.writer.take() {
+                        let _ = handle.join();
+                    }
+                }
+            }
+            let _guard = WriterStopGuard {
+                stop,
+                writer: Some(writer),
+            };
             for _ in 0..200 {
                 // Pre-fix: panics "CT_GATE_GENERATION_JSON is not valid JSON"
                 // whenever the read collides with the writer's lock hold.
                 with_scratch_brain(|| {});
             }
-            stop.store(true, Ordering::Relaxed);
-            writer.join().unwrap();
+            // Success path: dropping the guard stops and joins the writer.
         }
 
         #[derive(serde::Deserialize)]
