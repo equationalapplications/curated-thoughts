@@ -6230,11 +6230,6 @@ mod tests {
         fn with_scratch_brain<T>(f: impl FnOnce() -> T) -> T {
             let brain = tempfile::TempDir::new().unwrap();
             let brain_str = brain.path().to_string_lossy().into_owned();
-            // Controller delta (micro-fold 5 review): route through
-            // write_scratch_config so CT_GATE_GENERATION_JSON (the
-            // controller-injected gate profile) is merged into the scratch
-            // config. The helper is what the live path must actually use.
-            write_scratch_config(brain.path());
             temp_env::with_vars(
                 [
                     ("CURATED_BRAIN_DIR", Some(brain_str.as_str())),
@@ -6242,6 +6237,32 @@ mod tests {
                     ("CURATED_BRAIN_DB", None::<&str>),
                 ],
                 || {
+                    // Route through write_scratch_config so the scratch
+                    // config carries the controller-injected gate profile
+                    // (CT_GATE_GENERATION_JSON); the helper is what the
+                    // live path must actually use.
+                    //
+                    // The call must run INSIDE the lock —
+                    // write_scratch_config READS CT_GATE_GENERATION_JSON, and
+                    // reading it before `temp_env::with_vars` acquired the
+                    // lock raced a parallel test that sets that same variable
+                    // to invalid JSON under the lock (observed once as a
+                    // flaky parallel-libtest failure, PR #418 run 7;
+                    // reproducibly re-triggered on demand by
+                    // `scratch_brain_env_read_is_lock_scoped`, issue #425;
+                    // evidence: reverting only the fix hunk fails this
+                    // test in 0.24s with the predicted panic (receipt
+                    // t15-prefix-evidence.out, 2026-12-02).
+                    // The value is process-global, so leaving it out of
+                    // the `with_vars` list preserves controller injection:
+                    // an unlisted var passes through to the closure
+                    // unchanged.
+                    // Lock note: temp_env serializes on the temp-env
+                    // crate's parking_lot ReentrantMutex, which is
+                    // poison-free — a panicking test releases the lock
+                    // cleanly, so sibling with_vars callers are never
+                    // wedged by a panic here.
+                    write_scratch_config(brain.path());
                     // Routing proof: inside `f`, resolution must land on the
                     // scratch config — never the live one.
                     let paths = crate::retrieval::resolve_brain_paths();
@@ -6338,6 +6359,82 @@ mod tests {
                     write_scratch_config(brain.path());
                 },
             );
+        }
+
+        /// #425 regression stress: the scratch-brain harness must read
+        /// `CT_GATE_GENERATION_JSON` UNDER the `temp_env` lock. Pre-fix,
+        /// `with_scratch_brain` called `write_scratch_config` before taking
+        /// the lock, so a parallel test holding invalid JSON under the lock
+        /// (`invalid_env_json_panics_naming_env_var`) could be observed by the
+        /// outside-lock read — observed once as a flaky
+        /// `factadd_item_type_scores_through_the_real_write_path` failure
+        /// under parallel libtest (issue #425, PR #418 run 7 battery).
+        /// Post-fix the read is lock-scoped: a concurrent setter can never
+        /// be observed, so this test passes reliably. The writer's 200µs
+        /// hold widens the pre-fix race window; post-fix the hold is
+        /// irrelevant because the reader's read happens under the same
+        /// lock the writer holds.
+        ///
+        /// Deliberate pressure, accepted: for its few seconds of runtime
+        /// the writer grabs the process-wide `temp_env` lock every ~200µs
+        /// and streams continuous `setenv` traffic, adding contention for
+        /// parallel `with_vars` users (harmless per T3 aggregate review;
+        /// revisit only if the suite becomes timing-sensitive).
+        #[test]
+        fn scratch_brain_env_read_is_lock_scoped() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::Arc;
+            use std::time::Duration;
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_writer = Arc::clone(&stop);
+            let writer = std::thread::spawn(move || {
+                while !stop_writer.load(Ordering::Relaxed) {
+                    // Yield OUTSIDE the lock so the writer cannot barge
+                    // straight back in and starve the reader (unfair-mutex
+                    // liveness fix).
+                    std::thread::yield_now();
+                    temp_env::with_vars(
+                        [("CT_GATE_GENERATION_JSON", Some("{not json"))],
+                        || {
+                            // Hold the poisoned value under the lock briefly
+                            // so an outside-lock read collides with it.
+                            std::thread::sleep(Duration::from_micros(200));
+                        },
+                    );
+                }
+            });
+            // Fold: stop/join used to live on the success path
+            // only. If `with_scratch_brain` panics below (i.e. the bug
+            // this stress test guards against regresses), the writer
+            // would keep looping and re-setting the poisoned value
+            // under the lock for the rest of the libtest process,
+            // failing sibling tests with confusing symptoms. The guard
+            // makes stop+join panic-safe on every exit path.
+            struct WriterStopGuard {
+                stop: Arc<AtomicBool>,
+                writer: Option<std::thread::JoinHandle<()>>,
+            }
+            impl Drop for WriterStopGuard {
+                fn drop(&mut self) {
+                    self.stop.store(true, Ordering::Relaxed);
+                    // The writer closure cannot panic (yield, env set,
+                    // sleep only), so join always completes once stop is
+                    // set; its result carries nothing we can act on.
+                    if let Some(handle) = self.writer.take() {
+                        let _ = handle.join();
+                    }
+                }
+            }
+            let _guard = WriterStopGuard {
+                stop,
+                writer: Some(writer),
+            };
+            for _ in 0..200 {
+                // Pre-fix: panics "CT_GATE_GENERATION_JSON is not valid JSON"
+                // whenever the read collides with the writer's lock hold.
+                with_scratch_brain(|| {});
+            }
+            // Success path: dropping the guard stops and joins the writer.
         }
 
         #[derive(serde::Deserialize)]
