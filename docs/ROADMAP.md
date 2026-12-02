@@ -1,12 +1,19 @@
 # ROADMAP — what gets built, in what order
 
-> **ROADMAP.md** · v1.0 · 2026-12-01 ·
+> **ROADMAP.md** · v1.1 · 2026-12-01 ·
 > Authority: derived from [INTENT.md](../INTENT.md) and the live list of
 > open issues in this repository on the date above. The nine-step
 > sequence was proposed by an independent Opus consult (IOC) and
-> adjudicated by Equational Applications' engineering AI (Tessera). It is
-> **pending Kurt VanDusen's approval**; until he approves it, the order
-> below is a proposal, not a ruling.
+> adjudicated by Equational Applications' engineering AI (Tessera), and
+> **approved by Kurt VanDusen on 2026-12-01** (on the record in the
+> company vault, decision log
+> `records/decision-logs/2026-12-01-ct-roadmap-pr426-owner-rulings.md`).
+>
+> v1.1 amendment (2026-12-01): the owner approved the sequence and ruled
+> all eleven open questions in the same sitting (same decision log,
+> entries D1–D12). The open-questions section became the owner-rulings
+> record, the affected gates name their ruling, and the working-memory
+> spec-folder cleanup folded in here (D7). No order change.
 >
 > This file is the plan's status carrier (Kurt, 2026-11-05; ratified and
 > recorded in the company vault, session record
@@ -21,9 +28,9 @@
   **BINDING** (ruled — it will be built, in this order),
   **PLANNED** (decided — awaiting its slot),
   **EXPLORATORY** (a spike or an open question).
-  In v1.0 the classes are the ones the IOC proposed. They take effect
-  when the owner approves the sequence. The one exception is #410 in
-  step 4, whose fix shape the owner already approved (2026-11-28).
+  The owner approved the sequence on 2026-12-01, so the classes are in
+  effect as proposed. The earliest ruling was #410 in step 4, whose fix
+  shape the owner approved on 2026-11-28.
 - **Gates, not dates.** Each step names what must be true before it
   starts. No step carries a forecast date.
 - **Done mark**: when a step completes, one dated line goes under its
@@ -56,12 +63,12 @@ into an ordered plan for the open issues.
 - **Spec-folder tidiness.** No `plan.md` or `LEDGER.md` stays on `main`
   after a merge, and every merged spec's status line tells the truth
   (AGENTS.md lifecycle). *Why:* a stale "Draft" or a leftover ledger
-  misleads the next reader about what shipped. *Current state:* two live
-  violations. `specs/2026-11-13-working-memory-age/` still says
-  "Status: Draft" and keeps its `plan.md` and `LEDGER.md` (#354).
-  `specs/engine9x-followups/LEDGER.md` is still on `main`, and its spec
-  still says "awaiting owner merge" although PR #379 merged. This is a
-  watch item; fixing either needs the owner's ruling (open question 6).
+  misleads the next reader about what shipped. *Current state:* one live
+  violation remains: `specs/engine9x-followups/LEDGER.md` is still on
+  `main`, and its spec still says "awaiting owner merge" although PR
+  #379 merged — it needs its own owner-sanctioned corrective pull
+  request. (The other known violation, the working-memory spec folder,
+  is corrected in this pull request, owner ruling D7 of 2026-12-01.)
 
 ## The plan
 
@@ -90,10 +97,12 @@ break that. Rules 1 and 9 (agents never write facts directly; agents
 only add files to their deposit folder) are safety rules too.
 
 **Gate:** #363 items 1–4 and #397 can start now. #393 needs a spec first
-(a search-only fallback when embeddings are blocked). #396 and #327's
-item 2 each need an owner ruling (open questions 10 and 11). When #393
-lands, the Strict card wording changed in PR #394 flips back in the same
-pull request (open question 4).
+(a search-only fallback when embeddings are blocked) and lands together
+with the Strict-card wording flip from PR #394 (D5). #396 is ruled a bug:
+the deposit ledger advances on successful synthesis (D11). #327's item 2
+is ruled: block the pseudo-terminal route — the spec must preserve
+legitimate human sessions over `tmux`, `ssh`, and standard terminal
+emulators, which are PTYs too (D12).
 **Absorbs:** #363 (items 1–4; item 5 moves to #393), #393, #397, #396,
 #327.
 **Promise:** **BINDING**.
@@ -104,8 +113,9 @@ pull request (open question 4).
 review leftovers from piling up.
 
 **Gate:** none for #420, #390, #367 and #324 (#324 needs a short spec
-first). #420's parent, PR #418, has merged, so it is unblocked. #354
-needs the owner's cleanup ruling (open question 6). #351 joins only if
+first). #420's parent, PR #418, has merged, so it is unblocked. #354's
+doc corrections fold into this roadmap pull request (D7); its residual
+ask — opt-in to search older records — stays here. #351 joins only if
 one green CI log shows the test still fails; otherwise it closes.
 **Absorbs:** #420, #390 (plus the one leftover from #376: engine
 columns lost on wipe-and-reinsert; #390's item 4 is "keep as-is" and
@@ -120,11 +130,14 @@ is "heal"). Today its sweep can retire many facts at once even though
 the text they quote still exists in their source file. That is the
 largest live risk to the brain's data.
 
-**Gate:** #410 waits on its Step-0 dry run — a count, taken before any
-code changes, of how many facts the new rule would treat differently.
-#341 needs the owner to pick option (a), (b) or (c). #413 and #331 each
-need their own spec decision (open question 8 for #331). #410 goes
-before #341 because they change the same code.
+**Gate:** the heal → reconcile rename lands as the first commit of this
+step's pull request (D6). #410 waits on its Step-0 dry run — a count,
+taken before any code changes, of how many facts the new rule would
+treat differently. #341 needs the owner to pick option (a), (b) or (c).
+#331's retry policy is ruled (D9): stamp a "dropped" marker, auto-retry
+once, park the document for human review after a second failure — its
+spec encodes that. #413 still needs its own spec. #410 goes before #341
+because they change the same code.
 **Absorbs:** #410, #341, #413, #331.
 **Promise:** **BINDING** for #410 (fix shape owner-approved
 2026-11-28); **PLANNED** for #341, #413 and #331 inside the step.
@@ -151,8 +164,8 @@ neither is urgent.
 
 **Gate:** #380 needs a choice among its design options (a), (b) and
 (c); PR #389 fixed only the restore path, not the live-writer window.
-#365 needs a ruling on whether the commit step may read config (open
-question 9).
+#365 is ruled (D10): sweep pending proposal payloads at rename time;
+the commit step stays config-free.
 **Absorbs:** #380, #365.
 **Promise:** **PLANNED**.
 
@@ -160,11 +173,15 @@ question 9).
 
 *Why here:* **supersession** — marking an old fact as replaced instead
 of deleting it — and contradiction handling are the core of the
-Librarian's job (rule 4). But the proposal in #346 conflicts with INTENT
-as written, so INTENT must be amended first.
+Librarian's job (rule 4). The owner ruled the #346 conflicts on
+2026-12-01: rule 4 stands — agent notes can never auto-retire
+human-attested/confirmed facts, so contradictions against human-tier
+facts route to the proposal queue, and #346's automatic supersession is
+scoped strictly to agent-vs-agent (D2). Strict mode, if built, labels
+and surfaces but never withholds delivery; rule 10 stands unchanged
+(D3). No INTENT amendment is needed.
 
-**Gate:** an INTENT amendment pull request that settles open questions 1
-and 2; then a spec.
+**Gate:** a spec for #328 and #346 inside those rulings.
 **Absorbs:** #328, #346.
 **Promise:** **PLANNED**.
 
@@ -188,8 +205,8 @@ facts" line is out of date — PRs #404 and #407 fixed it).
 is about 10,000 live facts, and approximate nearest-neighbor search
 "can wait until about 100,000."
 
-**Gate:** an owner ruling on open question 3; then a feasibility spike
-for `sqlite-vec`.
+**Gate:** ruled (D4): exploratory — a feasibility spike for `sqlite-vec`
+may start now; no production switch until about 100,000 facts.
 **Absorbs:** #412.
 **Promise:** **EXPLORATORY**.
 
@@ -202,59 +219,41 @@ for `sqlite-vec`.
 - **Close after the owner's nod:** #125, as an accepted risk per the
   2026-09-03 remediation spec. No step until the owner confirms.
 
-## Open questions for the owner
+## Owner rulings (2026-12-01)
 
-These gate parts of the plan. The steps named below cannot fully start
-until each is ruled.
+All eleven questions were ruled by Kurt VanDusen on 2026-12-01, together
+with his approval of the sequence. Full record: company vault decision
+log `records/decision-logs/2026-12-01-ct-roadmap-pr426-owner-rulings.md`
+(entries D1–D12).
 
-1. **#346 vs INTENT rule 4.** #346 lets a newer note replace an older
-   fact automatically, protecting only direct corrections; rule 4 says
-   replacing a human-tier fact (including facts from attested files)
-   needs a person's acceptance. Amend INTENT or narrow #346. Unblocks
-   step 7.
-2. **#346's strict mode vs INTENT rule 10.** #346 wants some kinds of
-   statement to need a person's signature before delivery; rule 10 says
-   human approval "does not gate delivery." Needs an INTENT amendment,
-   perhaps an opt-in per brain. Unblocks step 7.
-3. **#412 vs INTENT's scale target.** INTENT defers fast approximate
-   search until about 100,000 *facts*; #412 measured 20,000 *chunks*
-   against a 250 ms p95 limit. Rule whether the threshold counts facts
-   or chunks, and whether the 250 ms limit outranks the deferral.
-   Unblocks step 9.
-4. **#393 and #363 vs the shipped PR #394.** PR #394 made the Strict
-   card say honestly that embeddings still leave the machine. Confirm
-   that #393 must flip that wording back in the same pull request, so
-   the app does not under-promise. Affects step 2.
-5. **#341 and #410 vs #330's naming item.** INTENT retires the name
-   "heal" in favor of "reconcile," but both step-4 issues and their
-   specs still say "heal." Rule whether the rename comes before step 4
-   or stays a separate cleanup. Affects step 4.
-6. **#354 vs the AGENTS.md lifecycle.** AGENTS.md says the cleanup
-   commit is never written after a merge, yet fixing the working-memory
-   spec folder (and `specs/engine9x-followups/LEDGER.md`) is exactly
-   that. Rule the form of the fix, and whether #354's opt-in to search
-   older records is built or dropped. Unblocks #354 in step 3 and the
-   tidiness standing item.
-7. **#296's follow-up note vs rule 10.** The note says agent-written
-   summaries should resolve at agent tier without reaching the person;
-   rule 10 defines the confirmation queue as every fact the person has
-   not confirmed. Excluding some kinds needs a ruling. Affects #296 in
-   step 3.
-8. **#331 vs the shipped PR #368.** PR #368 chose fail-and-retry only
-   when every item in one area is dropped; doing that for every
-   all-dropped output risks repeated model calls. Pick one retry rule
-   for all drop kinds. Unblocks #331 in step 4.
-9. **#365 vs the settled "Task-6" design.** Re-checking areas when a
-   proposal is accepted means the commit step reads config, reversing a
-   settled decision; the alternative, sweeping pending proposals on
-   rename, needs locking the proposal path lacks. Pick one. Unblocks
-   #365 in step 6.
-10. **#396 vs #323's meaning.** If the deposit ledger is meant to record
-    only failures, staying at `queued_watcher` is by design and only the
-    docs change. Say which. Unblocks #396 in step 2.
-11. **#327 item 2.** The pseudo-terminal route around the human-only
-    `ct proposals review` still waits on the maintainer ruling the issue
-    asks for. Unblocks #327 in step 2.
+1. **#346 vs rule 4 (D2).** Rule 4 intact: agent notes never auto-retire
+   human-attested/confirmed facts; contradictions against human-tier
+   facts route to the proposal queue; #346's automatic supersession is
+   scoped strictly to agent-vs-agent.
+2. **#346 strict mode vs rule 10 (D3).** No delivery gating, ever:
+   recall always flows; strict mode, if built, is visible flags, not a
+   hold.
+3. **#412 vs the scale target (D4).** Step 9 stays exploratory: a spike
+   is allowed now, no production switch until about 100,000 facts.
+4. **#393 / Strict card copy (D5).** The embedding gate and the wording
+   flip land in one pull request.
+5. **heal → reconcile rename (D6).** First commit of step 4's own pull
+   request.
+6. **#354 cleanup (D7).** Folded into this pull request; the residual
+   ask (opt-in to search older records) stays tracked by #354 in step 3.
+7. **#296 summaries (D8).** Agent-written session summaries stay agent
+   tier and never surface in the human confirm queue.
+8. **#331 retry policy (D9).** Stamp a "dropped" marker, auto-retry
+   once, park the document for human review after a second failure.
+9. **#365 (D10).** Sweep pending proposal payloads at rename time; the
+   commit step stays config-free.
+10. **#396 (D11).** A bug: the deposit ledger advances on successful
+    synthesis.
+11. **#327 item 2 (D12).** Block the pseudo-terminal route; require an
+    interactive terminal and log refused attempts. The spec must
+    preserve legitimate human sessions over `tmux`, `ssh`, and standard
+    terminal emulators — they are PTYs too; do not treat only `/dev/tty*`
+    hardware consoles as human.
 
 ## Where progress goes
 
