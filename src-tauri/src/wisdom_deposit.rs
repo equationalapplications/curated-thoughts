@@ -720,7 +720,12 @@ pub(crate) fn run_kick_with(
         // spawn site so the ledger decision always matches the config this
         // kick actually runs under. An injected completer (test seam) skips
         // the config gate — the caller IS the host.
-        if completer.is_none() && !crate::librarian::llm_generation_configured() {
+        if completer.is_none()
+            && !matches!(
+                crate::librarian::llm_generation_configured(),
+                crate::librarian::LlmGenerationReadiness::Usable
+            )
+        {
             // The ledger already reads `chunked` from the ingest leg above —
             // this check only decides whether the librarian leg runs.
             return Ok("chunked".to_string());
@@ -852,17 +857,32 @@ async fn audit_and_seed_kick(
     .map_err(|e| anyhow!("kick-state write failed: {e:#}"))
 }
 
+/// Kick-ledger error marker for the initial row. `Some` ONLY for
+/// `PrivacyBlocked` — `Unconfigured` leaves `error` NULL (other causes
+/// stay `no_ingest_host`-state rows with a NULL error; see
+/// `initial_kick_state`). The readiness variant already carries the cause
+/// from its single config load — no second config read here.
+fn kick_error_marker(readiness: crate::librarian::LlmGenerationReadiness) -> Option<&'static str> {
+    match readiness {
+        crate::librarian::LlmGenerationReadiness::PrivacyBlocked => {
+            Some("blocked_by_privacy_mode")
+        }
+        _ => None,
+    }
+}
+
 /// The initial ledger state recorded before the kick spawns (D3): a crash
 /// between the ledger commit and the spawn leaves an honest trace.
 ///
 /// `no_ingest_host` means "no USABLE generation host under the current
 /// config AND privacy mode" — a Strict-mode External provider lands here
-/// too (see `llm_generation_configured`), not only a truly unconfigured
+/// too (see `LlmGenerationReadiness`), not only a truly unconfigured
 /// one. There is no automatic re-drive when privacy mode changes; the
 /// deposit re-kicks on the next deposit/supersession of that path. When
 /// privacy mode is the blocking cause, the seeded row records the marker
 /// `blocked_by_privacy_mode` in the ledger's existing `error` column
-/// (`llm_generation_privacy_blocked`); other causes leave `error` NULL.
+/// (`kick_error_marker` / `LlmGenerationReadiness::PrivacyBlocked`);
+/// other causes leave `error` NULL.
 fn initial_kick_state(generation_configured: bool) -> &'static str {
     if generation_configured {
         "pending"
@@ -1151,19 +1171,16 @@ async fn deposit_inner(
     // forever. Seeding the ledger in the same transaction closes the inverse
     // hole: an audit row can no longer outlive a deposit whose kick-ledger
     // write failed right after the audit commit.
-    let generation_configured = crate::librarian::llm_generation_configured();
-    let kick_error = if !generation_configured
-        && crate::librarian::llm_generation_privacy_blocked()
-    {
-        Some("blocked_by_privacy_mode")
-    } else {
-        None
-    };
+    let readiness = crate::librarian::llm_generation_configured();
+    let kick_error = kick_error_marker(readiness);
     if let Err(e) = audit_and_seed_kick(
         ctx,
         "wisdom_deposit",
         rel.clone(),
-        initial_kick_state(generation_configured),
+        initial_kick_state(matches!(
+            readiness,
+            crate::librarian::LlmGenerationReadiness::Usable
+        )),
         kick_error,
         p.attribution.clone(),
         &vault,
@@ -1177,8 +1194,19 @@ async fn deposit_inner(
     // Kick (D3): full pipeline, lock-serialized. The ledger row is committed
     // above, before the spawn, so a crash in between leaves an honest trace.
     // Reply label per spec D3: `started` when a kick spawned.
-    let handle = spawn_kick_if(generation_configured, ctx, &vault, &rel);
-    let kick_label: &str = if generation_configured {
+    let handle = spawn_kick_if(
+        matches!(
+            readiness,
+            crate::librarian::LlmGenerationReadiness::Usable
+        ),
+        ctx,
+        &vault,
+        &rel,
+    );
+    let kick_label: &str = if matches!(
+        readiness,
+        crate::librarian::LlmGenerationReadiness::Usable
+    ) {
         "started"
     } else {
         "no_ingest_host"
@@ -1465,19 +1493,16 @@ async fn supersession_inner(
     // Audit + initial kick-ledger row in one transaction, with the same
     // compensating file removal as the deposit lane: a failure must leave
     // the caller able to retry rather than wedged on a path it never chose.
-    let generation_configured = crate::librarian::llm_generation_configured();
-    let kick_error = if !generation_configured
-        && crate::librarian::llm_generation_privacy_blocked()
-    {
-        Some("blocked_by_privacy_mode")
-    } else {
-        None
-    };
+    let readiness = crate::librarian::llm_generation_configured();
+    let kick_error = kick_error_marker(readiness);
     if let Err(e) = audit_and_seed_kick(
         ctx,
         "wisdom_propose_supersession",
         rel.clone(),
-        initial_kick_state(generation_configured),
+        initial_kick_state(matches!(
+            readiness,
+            crate::librarian::LlmGenerationReadiness::Usable
+        )),
         kick_error,
         None,
         &vault,
@@ -1493,8 +1518,19 @@ async fn supersession_inner(
     // the follow-up reconcile spec (rule 4 mechanics); until then status
     // stays pending. Same kick contract as the deposit lane, so the reply
     // label and the ledger always agree.
-    let handle = spawn_kick_if(generation_configured, ctx, &vault, &rel);
-    let kick_label: &str = if generation_configured {
+    let handle = spawn_kick_if(
+        matches!(
+            readiness,
+            crate::librarian::LlmGenerationReadiness::Usable
+        ),
+        ctx,
+        &vault,
+        &rel,
+    );
+    let kick_label: &str = if matches!(
+        readiness,
+        crate::librarian::LlmGenerationReadiness::Usable
+    ) {
         "started"
     } else {
         "no_ingest_host"
@@ -4216,5 +4252,17 @@ mod tests {
             deposit_status_path("immutable-source-files/agents/dep.md").is_ok(),
             "a normal deposit path passes"
         );
+    }
+
+    #[test]
+    fn kick_error_marker_outputs() {
+        use crate::librarian::LlmGenerationReadiness;
+        // spec §6.5: PrivacyBlocked → the marker; Unconfigured/Usable → None.
+        assert_eq!(
+            kick_error_marker(LlmGenerationReadiness::PrivacyBlocked),
+            Some("blocked_by_privacy_mode")
+        );
+        assert_eq!(kick_error_marker(LlmGenerationReadiness::Unconfigured), None);
+        assert_eq!(kick_error_marker(LlmGenerationReadiness::Usable), None);
     }
 }

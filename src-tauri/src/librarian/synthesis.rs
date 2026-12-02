@@ -282,7 +282,28 @@ pub fn active_generation_model_from(llm_config: &LlmConfig, fallback_model: &str
     }
 }
 
-fn build_llm_completer(model: &str) -> Result<Option<Box<dyn LlmCompleter>>> {
+/// Whether a usable LLM generation host can exist under the current config
+/// AND privacy mode, decided from ONE config load (spec §6.5, review finding
+/// B1: a second read could transiently misattribute `PrivacyBlocked`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LlmGenerationReadiness {
+    Usable,
+    Unconfigured,
+    PrivacyBlocked,
+}
+
+/// Crate-internal result of the completer build: the variant carries the
+/// CAUSE of a non-build so `llm_generation_configured` never re-loads config.
+pub(crate) enum CompleterOutcome {
+    Built(Box<dyn LlmCompleter>),
+    Unconfigured,
+    PrivacyBlocked,
+}
+
+/// Single-load completer build: the External arm's strict-refusal
+/// early-return returns [`CompleterOutcome::PrivacyBlocked`] (not `Ok(None)`)
+/// so the privacy cause rides the SAME load that made the decision.
+fn build_llm_completer_with_cause(model: &str) -> Result<CompleterOutcome> {
     let brain_dir_str = crate::get_brain_dir_inner();
     let brain_path = Path::new(&brain_dir_str);
     let report = crate::config::BrainConfig::load_lenient(&crate::retrieval::BrainPaths {
@@ -299,7 +320,7 @@ fn build_llm_completer(model: &str) -> Result<Option<Box<dyn LlmCompleter>>> {
         .timeout_secs
         .unwrap_or(DEFAULT_LLM_TIMEOUT_SECS);
     let completer: Box<dyn LlmCompleter> = match &llm_config.generation.provider {
-        GenerationProviderKind::Unconfigured => return Ok(None),
+        GenerationProviderKind::Unconfigured => return Ok(CompleterOutcome::Unconfigured),
         GenerationProviderKind::Sidecar => {
             let base = std::env::var("OLLAMA_BASE_URL")
                 .unwrap_or_else(|_| "http://localhost:11434".to_string());
@@ -325,7 +346,7 @@ fn build_llm_completer(model: &str) -> Result<Option<Box<dyn LlmCompleter>>> {
             // resolve the same raw-config way; keep them aligned.
             let mode = crate::privacy::effective_mode(&report.config.privacy);
             if !crate::privacy::allows_external_generation(mode) {
-                return Ok(None);
+                return Ok(CompleterOutcome::PrivacyBlocked);
             }
             let base = llm_config
                 .generation
@@ -344,7 +365,14 @@ fn build_llm_completer(model: &str) -> Result<Option<Box<dyn LlmCompleter>>> {
             })
         }
     };
-    Ok(Some(completer))
+    Ok(CompleterOutcome::Built(completer))
+}
+
+fn build_llm_completer(model: &str) -> Result<Option<Box<dyn LlmCompleter>>> {
+    Ok(match build_llm_completer_with_cause(model)? {
+        CompleterOutcome::Built(c) => Some(c),
+        CompleterOutcome::Unconfigured | CompleterOutcome::PrivacyBlocked => None,
+    })
 }
 
 pub(crate) fn strip_json_fences(raw: &str) -> String {
@@ -1483,27 +1511,26 @@ fn write_synth_watermark(conn: &Connection, doc_id: i64, model: &str) -> Result<
     Ok(())
 }
 
-pub(crate) fn llm_generation_configured() -> bool {
-// "Usable NOW" semantics: true only when a completer can actually be
+pub(crate) fn llm_generation_configured() -> LlmGenerationReadiness {
+    // "Usable NOW" semantics: Usable only when a completer can actually be
     // built under the current config AND privacy mode. A Strict-mode
-    // External provider reports false — callers (kick ledger, audit rows)
-    // want what can run now, not what is merely configured.
-        // The Err arm here is otherwise SILENT: active_generation_model prints
-    // its own load diagnostics, but a completer-build failure on the SECOND
-    // load would flip generation_configured to false with no trace at all
-    // (observed on CI 2026-11-20: deposits landed "no_ingest_host" while an
-    // identical load seconds later succeeded). Surface it.
-    match build_llm_completer(&active_generation_model("llama3.2:3b")) {
-        Ok(Some(_)) => true,
-        Ok(None) => {
-            // CI 2026-11-20/24: Ok(None) fired while the SAME path loaded a
-            // valid External config seconds later, and the Err arm's eprintln
-            // never printed — so the silent-default path inside load_lenient
-            // fired (file NotFound at that instant, or a per-field drop).
-            // load_lenient records WHY it fell back; surface it. The re-load
-            // here is diagnostic only: it reads the same path the completer
-            // build just read and prints whatever state the file is in NOW
-            // (a miss-then-hit pair is itself the evidence).
+    // External provider reports PrivacyBlocked — callers (kick ledger,
+    // audit rows) want what can run now, not what is merely configured.
+    // Single load (spec §6.5, review finding B1): the variant is decided by
+    // the SAME load that built (or refused to build) the completer; the
+    // Unconfigured arm's diagnostic re-load below PRINTS ONLY and must
+    // never change the outcome.
+    match build_llm_completer_with_cause(&active_generation_model("llama3.2:3b")) {
+        Ok(CompleterOutcome::Built(_)) => LlmGenerationReadiness::Usable,
+        Ok(CompleterOutcome::PrivacyBlocked) => LlmGenerationReadiness::PrivacyBlocked,
+        Ok(CompleterOutcome::Unconfigured) => {
+            // CI 2026-11-20/24: the completer build fired the
+            // silent-default path while the SAME path loaded a valid
+            // External config seconds later. load_lenient records WHY it
+            // fell back; surface it. The re-load here is diagnostic only:
+            // it reads the same path the completer build just read and
+            // prints whatever state the file is in NOW (a miss-then-hit
+            // pair is itself the evidence). It never decides the variant.
             let brain_dir_str = crate::get_brain_dir_inner();
             let brain_path = std::path::Path::new(&brain_dir_str);
             let diag_paths = crate::retrieval::BrainPaths {
@@ -1529,41 +1556,11 @@ pub(crate) fn llm_generation_configured() -> bool {
                  cfg={} exists={cfg_exists} re-load={diag}",
                 diag_paths.config_path.display()
             );
-            false
+            LlmGenerationReadiness::Unconfigured
         }
         Err(e) => {
             eprintln!("[llm_generation_configured] completer build failed: {e:#}");
-            false
-        }
-    }
-}
-
-/// Whether generation is unusable SPECIFICALLY because strict privacy mode
-/// blocks a configured External provider (INTENT rule 11) — the observability
-/// twin of [`llm_generation_configured`], which folds this cause together
-/// with a truly unconfigured provider. False for `Unconfigured`/`Sidecar`
-/// (not privacy-caused) and on any config-load error. Uses the SAME lenient
-/// config path as [`build_llm_completer`] and the same fail-closed raw-mode
-/// read as its `GenerationProviderKind::External` arm.
-pub(crate) fn llm_generation_privacy_blocked() -> bool {
-    let brain_dir_str = crate::get_brain_dir_inner();
-    let brain_path = Path::new(&brain_dir_str);
-    let paths = crate::retrieval::BrainPaths {
-        brain_dir: brain_path.to_path_buf(),
-        config_path: crate::inference::config::config_path(brain_path),
-        db_path: brain_path.join("brain.db"),
-    };
-    let report = match crate::config::BrainConfig::load_lenient(&paths) {
-        Ok(report) => report,
-        // A config that fails to load blocks generation for a NON-privacy
-        // reason; the kick ledger must not blame privacy mode.
-        Err(_) => return false,
-    };
-    match &report.config.generation.provider {
-        GenerationProviderKind::Unconfigured | GenerationProviderKind::Sidecar => false,
-        GenerationProviderKind::External => {
-            let mode = crate::privacy::effective_mode(&report.config.privacy);
-            !crate::privacy::allows_external_generation(mode)
+            LlmGenerationReadiness::Unconfigured
         }
     }
 }
@@ -10319,6 +10316,70 @@ mod completer_privacy_tests {
                 let result = build_llm_completer("llama3.2:3b");
                 let built = matches!(result, Ok(Some(_)));
                 assert!(built, "Sidecar must still build in Strict mode");
+            },
+        );
+    }
+}
+
+/// #397 single-load readiness (spec §6.5): `llm_generation_configured` decides
+/// its variant from the SAME config load that builds (or refuses to build) the
+/// completer — never from a second read that can flake.
+#[cfg(test)]
+mod readiness_tests {
+    use super::{llm_generation_configured, LlmGenerationReadiness};
+
+    /// Point the brain dir at a temp config, then run `f` under temp_env's
+    /// shared serialization (issue-#178 guard: never touch the live
+    /// `~/.brain` from tests).
+    fn with_brain_config(config: &str, f: impl FnOnce()) {
+        let brain = tempfile::TempDir::new().unwrap();
+        let brain_str = brain.path().to_string_lossy().into_owned();
+        std::fs::write(brain.path().join("config.json"), config).unwrap();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain_str.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+            ],
+            f,
+        );
+    }
+
+    #[test]
+    fn readiness_unconfigured_when_no_provider() {
+        with_brain_config(
+            r#"{"vault_path":"/v","privacy":{"mode":"connected","chosen":true}}"#,
+            || {
+                assert_eq!(
+                    llm_generation_configured(),
+                    LlmGenerationReadiness::Unconfigured
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn readiness_privacy_blocked_when_external_under_strict() {
+        with_brain_config(
+            r#"{"vault_path":"/v","generation":{"provider":"external","external_url":"https://unit.test/v1","api_key":"k","model_name":"m"},"privacy":{"mode":"strict","chosen":true}}"#,
+            || {
+                assert_eq!(
+                    llm_generation_configured(),
+                    LlmGenerationReadiness::PrivacyBlocked
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn readiness_usable_when_external_under_connected() {
+        with_brain_config(
+            r#"{"vault_path":"/v","generation":{"provider":"external","external_url":"https://unit.test/v1","api_key":"k","model_name":"m"},"privacy":{"mode":"connected","chosen":true}}"#,
+            || {
+                assert_eq!(
+                    llm_generation_configured(),
+                    LlmGenerationReadiness::Usable
+                );
             },
         );
     }
