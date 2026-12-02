@@ -344,7 +344,9 @@ pub fn run() -> anyhow::Result<()> {
     rt.block_on(async_run())
 }
 
-/// Run the migration ladder over the brain database, without ever creating it.
+/// Run the migration ladder over the brain database, without ever creating
+/// it, and — when migration succeeds — flip the read scheme to `instr1` on a
+/// fresh/eligible brain (#414 H2).
 ///
 /// Failures are reported and swallowed: see the call site.
 pub(crate) fn migrate_brain_for_mcp(db_path: &std::path::Path, config_path: &std::path::Path) {

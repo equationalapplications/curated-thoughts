@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use rusqlite::OptionalExtension;
 use tauri_app_lib::db::connection::{migrate_and_activate_brain_db, migrate_brain_db, AppDb};
 
 const CALIBRATED_CONFIG: &str = r#"{"vault_path":"~/vault","generation":{"model":"gpt4"},"embedding":{},"privacy":{},"embed_profile":{"type":"external","model":"qwen/qwen3-embedding-4b","base_url":"http://127.0.0.1:9","api_key":"sk-test"}}"#;
@@ -11,9 +12,10 @@ fn stored_scheme(db: &Path) -> Option<String> {
     conn.query_row(
         "SELECT value FROM llm_wiki_meta WHERE key = 'wisdom_active_scheme'",
         [],
-        |r| r.get(0),
+        |r| r.get::<_, String>(0),
     )
-    .ok()
+    .optional()
+    .expect("stored_scheme query should succeed on the fixture schema")
 }
 
 /// Flip-eligible brain: V27+ schema, zero live unstamped rows, plus a
