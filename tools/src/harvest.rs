@@ -1256,7 +1256,7 @@ fn write_pack_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let name = path
         .file_name()
         .ok_or_else(|| std::io::Error::other("pack path has no file name"))?;
-    let tmp = path.with_file_name(format!(".{}.partial", name.to_string_lossy()));
+    let tmp = path.with_file_name(temp_name(&name.to_string_lossy()));
     match std::fs::remove_file(&tmp) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1280,6 +1280,13 @@ fn write_pack_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     })();
     let _ = std::fs::remove_file(&tmp);
     written
+}
+
+/// The per-run temp name for a pack (run 7 CR6): the process id keeps two
+/// concurrent `--out` runs into one directory from sharing (and removing)
+/// each other's in-flight temp file. Publish stays hard link + refusal.
+fn temp_name(pack_file: &str) -> String {
+    format!(".{pack_file}.{}.partial", std::process::id())
 }
 
 /// Name the cause of a failed hard-link publish (fix R23). `AlreadyExists`
@@ -4170,7 +4177,7 @@ mod tests {
         let (_root_guard, root) = clean_root();
         let dir = root.join("packs");
         std::fs::create_dir(&dir).unwrap();
-        let stale = dir.join(".p_tmp.json.partial");
+        let stale = dir.join(temp_name("p_tmp.json"));
         std::fs::write(&stale, "truncated half-pack from a crashed run").unwrap();
         std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
         let (code, _) = run_mode(&db, Mode::Out(dir.clone()), Filter::default());
@@ -4320,7 +4327,10 @@ mod tests {
             std::fs::read_to_string(&target).unwrap(),
             "manual scrub in progress"
         );
-        assert!(!root.join(".p_race.json.partial").exists(), "temp removed");
+        assert!(
+            !root.join(temp_name("p_race.json")).exists(),
+            "temp removed"
+        );
         let names: Vec<String> = std::fs::read_dir(&root)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -4337,7 +4347,7 @@ mod tests {
     #[test]
     fn failed_publish_removes_this_runs_packs() {
         let (_root_guard, root) = clean_root();
-        let blocker = root.join(".p_c.json.partial");
+        let blocker = root.join(temp_name("p_c.json"));
         std::fs::create_dir(&blocker).unwrap();
         let jobs: Vec<(String, PathBuf, Vec<u8>)> = ["p_a", "p_b", "p_c"]
             .iter()
@@ -4373,7 +4383,7 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
-        assert_eq!(names, [".p_c.json.partial"]);
+        assert_eq!(names, [temp_name("p_c.json")]);
     }
 
     // ---- Fix R24: the vault side of step 5 fails closed too ----
@@ -4431,5 +4441,27 @@ mod tests {
         assert_eq!(refusal.ancestor, cfg);
         // A missing config file still has nothing to refuse (spec §6.2).
         assert_eq!(guard_vault_root(&dir.path().join("absent.json")), Ok(None));
+    }
+
+    // ---- Run 7 CR6: per-run temp names ----
+
+    /// CR6: the temp name embeds this process id (so a concurrent run's
+    /// temp, which carries another pid, is never removed), and a publish
+    /// leaves no temp behind.
+    #[test]
+    fn pack_temp_name_is_per_process_and_cleaned_up() {
+        let pid = std::process::id().to_string();
+        let tmp = temp_name("p_x.json");
+        assert!(
+            tmp.starts_with(".p_x.json.") && tmp.ends_with(".partial"),
+            "{tmp}"
+        );
+        assert!(tmp.contains(&pid), "{tmp}");
+        let (_root_guard, root) = clean_root();
+        let other = root.join(".p_x.json.999999999.partial");
+        std::fs::write(&other, "another run's in-flight temp").unwrap();
+        write_pack_file(&root.join("p_x.json"), b"{}").unwrap();
+        assert!(!root.join(&tmp).exists(), "own temp cleaned up");
+        assert!(other.exists(), "another run's temp is never touched");
     }
 }
