@@ -1634,6 +1634,56 @@ pub(crate) fn emit_guidance_load_diagnostics_once(
     }
 }
 
+/// The assembled synthesis context, before and after truncation.
+/// Shared by synthesis and the leave-out window check (#422).
+struct AssembledContext {
+    candidates: Vec<CandidateEntity>,
+    numbered: Vec<NumberedChunk>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    candidates_section: String,
+    #[cfg_attr(not(test), allow(dead_code))]
+    context_body: String,
+    #[cfg_attr(not(test), allow(dead_code))]
+    full_context: String,
+    truncated: String,
+}
+
+fn assemble_synthesis_context(
+    conn: &Connection,
+    source_path: &str,
+    source_chunks: &[ChunkRow],
+    deposit_hub: Option<&str>,
+) -> Result<AssembledContext> {
+    let chunk_ids: Vec<i64> = source_chunks.iter().map(|c| c.id).collect();
+    let mean_embedding = mean_chunk_embedding(conn, &chunk_ids)?;
+    let candidates = load_candidate_entities(
+        conn,
+        source_path,
+        source_chunks,
+        mean_embedding.as_deref(),
+        deposit_hub,
+    )?;
+    let numbered = load_numbered_chunks(conn, source_chunks)?;
+
+    let context_body = assemble_numbered_context(source_chunks, &numbered);
+    let structural = build_structural_context(conn, source_chunks);
+    let candidates_section = format_candidates_section(&candidates);
+    let full_context = if structural.is_empty() {
+        format!("{candidates_section}{context_body}")
+    } else {
+        format!("{candidates_section}{context_body}\n{structural}")
+    };
+    let truncated = truncate_context(&full_context);
+    Ok(AssembledContext {
+        candidates,
+        numbered,
+        candidates_section,
+        context_body,
+        full_context,
+        truncated,
+    })
+}
+
 /// Scoped form of [`run_synthesis_with_completer`] (Task 6, spec §6):
 /// `deposit_hub` is the RESOLVED owning hub from the deposit's `hub:`
 /// frontmatter (None = absent/unresolved — degrade, never error) and
@@ -1677,26 +1727,8 @@ pub(crate) fn run_synthesis_areas_with_completer(
             }
         }
     }
-    let chunk_ids: Vec<i64> = source_chunks.iter().map(|c| c.id).collect();
-    let mean_embedding = mean_chunk_embedding(conn, &chunk_ids)?;
-    let candidates = load_candidate_entities(
-        conn,
-        source_path,
-        source_chunks,
-        mean_embedding.as_deref(),
-        deposit_hub,
-    )?;
-    let numbered = load_numbered_chunks(conn, source_chunks)?;
-
-    let context_body = assemble_numbered_context(source_chunks, &numbered);
-    let structural = build_structural_context(conn, source_chunks);
-    let candidates_section = format_candidates_section(&candidates);
-    let full_context = if structural.is_empty() {
-        format!("{candidates_section}{context_body}")
-    } else {
-        format!("{candidates_section}{context_body}\n{structural}")
-    };
-    let truncated = truncate_context(&full_context);
+    let AssembledContext { candidates, numbered, truncated, .. } =
+        assemble_synthesis_context(conn, source_path, source_chunks, deposit_hub)?;
 
     // Constrain edge extraction to each target's declared vocabulary (#158).
     // Summarize mode emits no edges, so it never carries a vocabulary.
@@ -6184,8 +6216,9 @@ mod tests {
         // import bindings from other modules are named explicitly because
         // glob imports do not chain through non-pub `use` bindings.
         use super::super::{
-            build_llm_completer, run_synthesis_with_completer, LlmCompleter, SynthesisMode,
-            GUIDANCE_SECTION_OPEN,
+            assemble_synthesis_context, build_llm_completer, run_synthesis_with_completer,
+            AssembledContext, LlmCompleter, SynthesisMode, GUIDANCE_SECTION_OPEN,
+            CONTEXT_BYTE_LIMIT, truncate_context,
         };
         use super::{open_in_memory, rule_suffix, seed_doc_and_chunk, watermark_of, RULE_LINE};
         use crate::librarian::{is_doc_clean, ChunkRow};
@@ -6620,6 +6653,141 @@ mod tests {
             phrases.iter().any(|p| joined.contains(&normalize(p)))
         }
 
+        /// The seeding `run_one` uses (#422: shared with the loaders'
+        /// window check so both see the same chunk).
+        fn seed_bench_chunks(conn: &Connection, path: &str, body: &str) -> (i64, Vec<ChunkRow>) {
+            let (doc_id, chunk_id) = seed_doc_and_chunk(conn, path, body);
+            let chunks = vec![ChunkRow {
+                id: chunk_id,
+                entity_id: "tier_fact::leave_out_bench".into(),
+                text: body.to_string(),
+                symbol_name: None,
+                start_line: 1,
+                end_line: 3,
+                tier: "user_doc".into(),
+                path: path.to_string(),
+            }];
+            (doc_id, chunks)
+        }
+
+        /// The replay path of a harvested fixture (#422: one source for
+        /// the replay and the loader's window check).
+        fn harvested_replay_path(name: &str) -> String {
+            format!("harvested/{name}.md")
+        }
+
+        /// Fresh in-memory DB, `seed_bench_chunks`, then
+        /// `assemble_synthesis_context(conn, path, &chunks, None)`.
+        /// Panics with the path when the database or the assembly fails.
+        fn assemble_bench_context(path: &str, body: &str) -> AssembledContext {
+            let conn = open_in_memory()
+                .unwrap_or_else(|e| panic!("assemble_bench_context {path}: open_in_memory: {e:#}"));
+            assemble_bench_context_on(&conn, path, body)
+        }
+
+        /// `assemble_bench_context` on a caller-owned connection (spec §3.4
+        /// cost fallback). Each `path` may be seeded once per connection.
+        fn assemble_bench_context_on(conn: &Connection, path: &str, body: &str) -> AssembledContext {
+            let (_doc_id, chunks) = seed_bench_chunks(conn, path, body);
+            assemble_synthesis_context(conn, path, &chunks, None)
+                .unwrap_or_else(|e| panic!("assemble_bench_context {path}: assembly: {e:#}"))
+        }
+
+        /// The part of `doc` that lies inside the window (a prefix of `doc`).
+        fn surviving_doc_slice<'a>(ctx: &'a AssembledContext, doc: &str) -> &'a str {
+            let pos = ctx
+                .context_body
+                .find(doc)
+                .expect("doc text is in context_body");
+            let start = ctx.candidates_section.len() + pos;
+            let end = (start + doc.len()).min(ctx.truncated.len());
+            if start >= end {
+                ""
+            } else {
+                let slice = &ctx.full_context[start..end];
+                // The offset arithmetic assumes `context_body` sits contiguously
+                // after `candidates_section` in `full_context`. The mapped slice
+                // must be the doc text in full, or its surviving window prefix.
+                debug_assert!(slice == doc || doc.starts_with(slice));
+                slice
+            }
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum PhraseWindow {
+            InWindow,
+            MissingFromDoc,
+            TruncatedOut,
+        }
+
+        /// All three inputs are already `normalize`d.
+        fn phrase_window(norm_doc: &str, norm_slice: &str, norm_phrase: &str) -> PhraseWindow {
+            if !norm_doc.contains(norm_phrase) {
+                PhraseWindow::MissingFromDoc
+            } else if !norm_slice.contains(norm_phrase) {
+                PhraseWindow::TruncatedOut
+            } else {
+                PhraseWindow::InWindow
+            }
+        }
+
+        /// Sorted `.md` listing of the leave_out corpus. Shared by
+        /// `load_fixtures` and the shared-connection parity pin so the
+        /// pin's seeding order cannot drift from the loader's.
+        fn leave_out_corpus_entries(dir: &Path) -> Vec<PathBuf> {
+            let mut entries: Vec<_> = fs::read_dir(dir)
+                .unwrap_or_else(|e| panic!("fixture dir {}: {e}", dir.display()))
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|x| x == "md"))
+                .collect();
+            entries.sort();
+            entries
+        }
+
+        /// Non-harvested loader check (#422): every key phrase of `fix` must
+        /// be in the full document and inside the synthesis window.
+        /// Validates on a fresh connection.
+        fn check_fixture_phrases(fix: &Fixture) -> std::result::Result<(), String> {
+            let conn = open_in_memory().unwrap_or_else(|e| {
+                panic!("check_fixture_phrases {}: open_in_memory: {e:#}", fix.path)
+            });
+            check_fixture_phrases_on(&conn, fix)
+        }
+
+        /// Spec §3.4 cost fallback: `load_fixtures` shares one connection
+        /// across the corpus, because one fresh database per fixture missed
+        /// the <2s bar. Parity with the fresh window is pinned by
+        /// `leave_out_shared_connection_window_matches_fresh`. The harvested
+        /// loader is not the hot path and stays per-fixture.
+        fn check_fixture_phrases_on(
+            conn: &Connection,
+            fix: &Fixture,
+        ) -> std::result::Result<(), String> {
+            let ctx = assemble_bench_context_on(conn, &fix.path, &fix.body);
+            let slice = surviving_doc_slice(&ctx, &fix.body);
+            let norm_doc = normalize(&fix.body);
+            let norm_slice = normalize(slice);
+            let n = slice.chars().count();
+            for p in &fix.key_phrases {
+                match phrase_window(&norm_doc, &norm_slice, &normalize(p)) {
+                    PhraseWindow::InWindow => {}
+                    PhraseWindow::MissingFromDoc => {
+                        return Err(format!(
+                            "fixture {name}: key phrase {p:?} missing from {name}.md (not a substring of the full document)",
+                            name = fix.name
+                        ));
+                    }
+                    PhraseWindow::TruncatedOut => {
+                        return Err(format!(
+                            "fixture {name}: key phrase {p:?} truncated out of synthesis window (only the first {n} characters of {name}.md reach the model; move the passage up or trim the text before it)",
+                            name = fix.name
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+
         /// FOLD-B item 2: one manifest entry per fixture pair.
         #[derive(Clone, Deserialize)]
         struct ManifestEntry {
@@ -6664,12 +6832,10 @@ mod tests {
                 .collect();
             let mut keeps = Vec::new();
             let mut leaves = Vec::new();
-            let mut entries: Vec<_> = fs::read_dir(dir)
-                .unwrap_or_else(|e| panic!("fixture dir {}: {e}", dir.display()))
-                .map(|e| e.unwrap().path())
-                .filter(|p| p.extension().is_some_and(|x| x == "md"))
-                .collect();
-            entries.sort();
+            let entries = leave_out_corpus_entries(dir);
+            // One connection for all window checks (spec §3.4 cost fallback).
+            let window_conn = open_in_memory()
+                .unwrap_or_else(|e| panic!("load_fixtures {}: open_in_memory: {e:#}", dir.display()));
             for md in entries {
                 let sidecar_path = md.with_extension("json");
                 let body_bytes = fs::read(&md)
@@ -6707,6 +6873,9 @@ mod tests {
                     body: String::from_utf8(body_bytes).unwrap(),
                     key_phrases: sidecar.key_phrases,
                 };
+                if let Err(msg) = check_fixture_phrases_on(&window_conn, &fixture) {
+                    panic!("{msg}");
+                }
                 if sidecar.class == "keep" {
                     keeps.push(fixture);
                 } else {
@@ -6849,17 +7018,7 @@ mod tests {
             completer: &dyn LlmCompleter,
             watermark_model: &str,
         ) -> std::result::Result<(i64, Vec<String>), String> {
-            let (doc_id, chunk_id) = seed_doc_and_chunk(conn, &fix.path, &fix.body);
-            let chunks = vec![ChunkRow {
-                id: chunk_id,
-                entity_id: "tier_fact::leave_out_bench".into(),
-                text: fix.body.clone(),
-                symbol_name: None,
-                start_line: 1,
-                end_line: 3,
-                tier: "user_doc".into(),
-                path: fix.path.clone(),
-            }];
+            let (doc_id, chunks) = seed_bench_chunks(conn, &fix.path, &fix.body);
             run_synthesis_with_completer(
                 conn,
                 &fix.path,
@@ -8835,6 +8994,11 @@ mod tests {
             let labels: HarvestedLabels = serde_json::from_slice(&labels_bytes)
                 .unwrap_or_else(|e| panic!("harvested fixture {name}: bad labels.json: {e}"));
             let norm_body = normalize(&body);
+            let ctx = assemble_bench_context(&harvested_replay_path(&name), &body);
+            let slice = surviving_doc_slice(&ctx, &body);
+            let norm_slice = normalize(slice);
+            // `n` is reused below for the phrase count, so name this one apart.
+            let window_chars = slice.chars().count();
             // Fix R4: label ids are unique within a fixture; the journal
             // key is `<name>#<id>`, so a duplicate would collapse.
             let mut seen_ids = std::collections::HashSet::new();
@@ -8871,10 +9035,15 @@ mod tests {
                         "harvested fixture {name} label {id}: duplicate key phrase {a:?} after normalization"
                     );
                     // Rule 3.
-                    assert!(
-                        norm_body.contains(a.as_str()),
-                        "harvested fixture {name} label {id}: phrase {a:?} is not a substring of doc.md"
-                    );
+                    match phrase_window(&norm_body, &norm_slice, a) {
+                        PhraseWindow::InWindow => {}
+                        PhraseWindow::MissingFromDoc => panic!(
+                            "harvested fixture {name} label {id}: key phrase {a:?} missing from doc.md (not a substring of the full document)"
+                        ),
+                        PhraseWindow::TruncatedOut => panic!(
+                            "harvested fixture {name} label {id}: key phrase {a:?} truncated out of synthesis window (only the first {window_chars} characters of doc.md reach the model; move the passage up or trim the text before it)"
+                        ),
+                    }
                 }
             }
             // Rule 4.
@@ -9108,7 +9277,7 @@ mod tests {
                 };
                 let fix = Fixture {
                     name: hf.name.clone(),
-                    path: format!("harvested/{}.md", hf.name),
+                    path: harvested_replay_path(&hf.name),
                     body: hf.body.clone(),
                     key_phrases: vec![],
                 };
@@ -9263,6 +9432,77 @@ mod tests {
         }
 
         // ---- label-harvest test helpers (temp corpora only) ----
+
+        /// #422: records every `user` argument it is handed and answers with
+        /// an empty proposal batch. The
+        /// `leave_out_window_check_matches_completer_input` parity pin
+        /// reuses it.
+        struct UserCaptureCompleter {
+            users: Mutex<Vec<String>>,
+        }
+
+        impl UserCaptureCompleter {
+            fn new() -> Self {
+                Self {
+                    users: Mutex::new(Vec::new()),
+                }
+            }
+        }
+
+        impl LlmCompleter for UserCaptureCompleter {
+            fn complete(&self, _system: &str, user: &str) -> Result<String> {
+                self.users.lock().unwrap().push(user.to_string());
+                Ok(r#"{"proposals":[]}"#.to_string())
+            }
+        }
+
+        /// #422 golden whole-user-string pin. Its independence from the
+        /// assembly code rests on the hand-written literal below — not on
+        /// call ordering (`run_one` does pass through the extracted
+        /// assembly helper). The derivation names the producing symbols,
+        /// never line numbers, so drift cannot stale them.
+        #[test]
+        fn leave_out_bench_user_prompt_matches_golden() {
+            // Derivation (each part byte-exact):
+            //  - "Document to analyze:\n\n"   the synthesis prompt wrapper's
+            //    format! ("Document to analyze:\n\n{truncated}").
+            //  - candidates line             format_candidates_section,
+            //    no-candidates branch (em dash U+2014, one trailing "\n";
+            //    fresh DB => none).
+            //  - tier label                  assemble_librarian_context:
+            //    entity_id "tier_fact::leave_out_bench" is non-empty so
+            //    label_key is that id, matching neither tier arm =>
+            //    WORKING CONTEXT.
+            //  - header                      assemble_librarian_context's
+            //    source header (symbol_name None).
+            //  - "[C1] " + text              assemble_numbered_context:
+            //    needle found at the chunk text; insert after the
+            //    preceding '\n' (the header's end); label from the C1
+            //    chunk-label constant.
+            //  - trailing "\n\n"             assemble_librarian_context's
+            //    tail. No structural block (fresh DB has no graph edges)
+            //    and no truncation (far under CONTEXT_BYTE_LIMIT).
+            const GOLDEN_USER: &str = concat!(
+                "Document to analyze:\n\n",
+                "CANDIDATE ENTITIES: none — propose a new entity if warranted.\n",
+                "WORKING CONTEXT — summarize patterns and flag contradictions only:\n",
+                "[source: golden/bench.md | lines 1-3]\n",
+                "[C1] The golden fixture body.\n\n",
+            );
+
+            let fix = Fixture {
+                name: "golden".into(),
+                path: "golden/bench.md".into(),
+                body: "The golden fixture body.".into(),
+                key_phrases: vec![],
+            };
+            let mut conn = open_in_memory().unwrap();
+            let stub = UserCaptureCompleter::new();
+            let _ = run_one(&mut conn, &fix, &stub, "golden-model");
+            let captured = stub.users.lock().unwrap();
+            assert_eq!(captured.len(), 1, "exactly one LLM call expected");
+            assert_eq!(captured[0], GOLDEN_USER);
+        }
 
         /// Deterministic stub: when the user prompt contains a marker it
         /// emits that marker's fact bodies (`Some`) or fails (`None`);
@@ -10257,7 +10497,7 @@ mod tests {
                         ));
                         write_harvested(root, "hv_001", HV_DOC, &l, |_| {})
                     }),
-                    &["hv_001", "L1", "not a substring"],
+                    &["hv_001", "L1", "not a substring", "missing from doc.md"],
                 ),
                 (
                     "five phrases",
@@ -10336,6 +10576,263 @@ mod tests {
                     );
                 }
             }
+        }
+
+        /// `head`, then 120 ASCII filler paragraphs (no key phrase, home
+        /// path or email address), then `tail`. Spec §4 long-document builder.
+        fn long_hv_doc(head: &str, tail: &str) -> String {
+            let mut doc = String::from(head);
+            for i in 0..120 {
+                doc.push_str(&format!("Routine step {i:03} runs the standard build checks.\n\n"));
+            }
+            doc.push_str(tail);
+            doc
+        }
+
+        /// Spec §3.4 parity obligation: on one shared connection, seeded in
+        /// `load_fixtures` order, the first and last corpus fixtures get the
+        /// same window as on a fresh connection.
+        #[test]
+        fn leave_out_shared_connection_window_matches_fresh() {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/leave_out");
+            let entries = leave_out_corpus_entries(&dir);
+            assert_eq!(entries.len(), 80, "expected the full leave_out corpus");
+            let shared = open_in_memory().unwrap();
+            for (i, md) in entries.iter().enumerate() {
+                let path = md.to_string_lossy().into_owned();
+                let body = fs::read_to_string(md).unwrap();
+                let on_shared = assemble_bench_context_on(&shared, &path, &body);
+                if i == 0 || i == entries.len() - 1 {
+                    assert_eq!(
+                        on_shared.truncated,
+                        assemble_bench_context(&path, &body).truncated,
+                        "{path}: shared-connection window differs from fresh"
+                    );
+                }
+            }
+        }
+
+        /// Spec §4.3 parity pin: the window the loaders validate against
+        /// (`assemble_bench_context`) is byte-identical to what the bench
+        /// completer actually receives via `run_one`.
+        #[test]
+        fn leave_out_window_check_matches_completer_input() {
+            let body = long_hv_doc("", "");
+            let leave_out_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/leave_out/keep_01.md")
+                .to_string_lossy()
+                .into_owned();
+            for (case, path) in [
+                ("harvested", harvested_replay_path("hv_001")),
+                ("leave_out", leave_out_path),
+            ] {
+                let fix = Fixture {
+                    name: format!("parity-{case}"),
+                    path: path.clone(),
+                    body: body.clone(),
+                    key_phrases: vec![],
+                };
+                let mut conn = open_in_memory().unwrap();
+                let stub = UserCaptureCompleter::new();
+                let _ = run_one(&mut conn, &fix, &stub, "parity-model");
+                let captured = stub.users.lock().unwrap();
+                assert_eq!(
+                    captured.len(),
+                    1,
+                    "case {case}: exactly one LLM call expected (a retry changes the user text)"
+                );
+                let ctx = assemble_bench_context(&path, &body);
+                assert_eq!(
+                    captured[0],
+                    format!("Document to analyze:\n\n{}", ctx.truncated),
+                    "case {case}: completer input must equal the load-time window"
+                );
+                assert_eq!(
+                    ctx.candidates_section,
+                    "CANDIDATE ENTITIES: none — propose a new entity if warranted.\n",
+                    "case {case}: candidates seeding changed (spec §2.2)"
+                );
+            }
+        }
+
+        /// Spec §4.1 RED: a leave-out phrase that sits past the synthesis
+        /// context window must be refused by the loader.
+        #[test]
+        fn leave_out_harvested_loader_rejects_phrase_past_synthesis_window() {
+            let doc = long_hv_doc(
+                "The build keeps one shared target directory.\n\n",
+                "The archive lock was released at noon.\n",
+            );
+            assert!(doc.chars().count() > CONTEXT_BYTE_LIMIT);
+            let labels = serde_json::json!({ "labels": [
+                { "id": "L1", "class": "leave_out", "key_phrases": ["the archive lock was released at noon"] },
+                { "id": "L2", "class": "keep", "key_phrases": ["one shared target directory"] }
+            ]});
+            let root = tempfile::TempDir::new().unwrap();
+            write_harvested(root.path(), "hv_001", &doc, &labels, |_| {});
+            let msg = harvested_load_panic(root.path()).expect("out-of-window phrase must be refused");
+            for needle in ["hv_001", "L1", "truncated out of synthesis window"] {
+                assert!(msg.contains(needle), "{msg:?} must name {needle:?}");
+            }
+            assert!(
+                !msg.contains("missing from doc.md"),
+                "{msg:?} must not use the missing-phrase wording"
+            );
+        }
+
+        const WINDOW_TAIL: &str = "The archive lock was released at noon.\n";
+        const WINDOW_HEAD: &str = "The build keeps one shared target directory.\n\n";
+
+        /// Spec §4.2 #1: a phrase inside the window is accepted.
+        #[test]
+        fn leave_out_harvested_loader_accepts_phrase_inside_synthesis_window() {
+            let head = format!("{WINDOW_HEAD}The cache was warm on Tuesday morning.\n\n");
+            let doc = long_hv_doc(&head, WINDOW_TAIL);
+            assert!(doc.chars().count() > CONTEXT_BYTE_LIMIT);
+            let labels = serde_json::json!({ "labels": [
+                { "id": "L1", "class": "leave_out", "key_phrases": ["the cache was warm"] },
+                { "id": "L2", "class": "keep", "key_phrases": ["one shared target directory"] }
+            ]});
+            let root = tempfile::TempDir::new().unwrap();
+            write_harvested(root.path(), "hv_001", &doc, &labels, |_| {});
+            let panic = harvested_load_panic(root.path());
+            assert_eq!(panic, None, "in-window phrases must load");
+            let ctx = assemble_bench_context(&harvested_replay_path("hv_001"), &doc);
+            let head = surviving_doc_slice(&ctx, &doc);
+            assert!(normalize(head).contains("one shared target directory"));
+        }
+
+        /// Spec §4.2 #2: a phrase absent from the document uses the
+        /// missing-phrase wording, not the truncation wording.
+        #[test]
+        fn leave_out_harvested_loader_reports_missing_phrase_distinctly() {
+            let doc = long_hv_doc(WINDOW_HEAD, WINDOW_TAIL);
+            let labels = serde_json::json!({ "labels": [
+                { "id": "L1", "class": "leave_out", "key_phrases": ["absent from every paragraph"] },
+                { "id": "L2", "class": "keep", "key_phrases": ["one shared target directory"] }
+            ]});
+            let root = tempfile::TempDir::new().unwrap();
+            write_harvested(root.path(), "hv_001", &doc, &labels, |_| {});
+            let msg = harvested_load_panic(root.path()).expect("absent phrase must be refused");
+            assert!(msg.contains("missing from doc.md"), "{msg:?}");
+            assert!(!msg.contains("truncated out of synthesis window"), "{msg:?}");
+        }
+
+        /// Spec §4.2 #3: the window edge falls inside the phrase.
+        #[test]
+        fn leave_out_harvested_loader_rejects_phrase_straddling_window_cut() {
+            let probe = long_hv_doc("", "");
+            assert!(probe.chars().count() > CONTEXT_BYTE_LIMIT);
+            let path = harvested_replay_path("hv_001");
+            let n = surviving_doc_slice(&assemble_bench_context(&path, &probe), &probe)
+                .chars()
+                .count();
+            assert!(n > 10, "window slice must exceed 10 characters");
+            let prefix: String = probe.chars().take(n - 10).collect();
+            let doc = format!(
+                "{prefix}The archive lock was released at noon.{}",
+                long_hv_doc("", "")
+            );
+            let ctx = assemble_bench_context(&path, &doc);
+            let slice = surviving_doc_slice(&ctx, &doc);
+            assert!(slice.ends_with("The archiv"), "slice tail: {slice:?}");
+            assert!(!normalize(slice).contains("the archive lock was released at noon"));
+            let labels = serde_json::json!({ "labels": [
+                { "id": "L1", "class": "leave_out", "key_phrases": ["the archive lock was released at noon"] }
+            ]});
+            let root = tempfile::TempDir::new().unwrap();
+            write_harvested(root.path(), "hv_001", &doc, &labels, |_| {});
+            let msg = harvested_load_panic(root.path()).expect("straddling phrase must be refused");
+            for needle in ["hv_001", "L1", "truncated out of synthesis window"] {
+                assert!(msg.contains(needle), "{msg:?} must name {needle:?}");
+            }
+            assert!(!msg.contains("L2"), "{msg:?} must name no other label");
+        }
+
+        /// Spec §4.2 #4: prompt wrapper text is not document text.
+        /// Premise: `run_one` seeds `entity_id: "tier_fact::leave_out_bench"`
+        /// (non-empty), so the label key falls through to WORKING CONTEXT
+        /// (`mod.rs:34-46`); wrapper words like "Summarize patterns" or
+        /// "Candidate entities" are in the full prompt but not in doc.md.
+        #[test]
+        fn leave_out_harvested_loader_ignores_prompt_wrapper_text() {
+            let cases = [
+                (
+                    "Summarize patterns and flag contradictions in the log.\n",
+                    "summarize patterns and flag contradictions",
+                ),
+                (
+                    "Candidate entities are listed in the appendix.\n",
+                    "candidate entities",
+                ),
+            ];
+            for (tail, phrase) in cases {
+                let doc = long_hv_doc("", tail);
+                assert!(doc.chars().count() > CONTEXT_BYTE_LIMIT);
+                let labels = serde_json::json!({ "labels": [
+                    { "id": "L1", "class": "leave_out", "key_phrases": [phrase] }
+                ]});
+                let root = tempfile::TempDir::new().unwrap();
+                write_harvested(root.path(), "hv_001", &doc, &labels, |_| {});
+                let msg = harvested_load_panic(root.path())
+                    .unwrap_or_else(|| panic!("tail {tail:?}: loader must panic"));
+                assert!(
+                    msg.contains("truncated out of synthesis window"),
+                    "tail {tail:?}: {msg:?}"
+                );
+                assert!(
+                    !msg.contains("missing from doc.md"),
+                    "tail {tail:?}: {msg:?} must not use the missing-phrase wording"
+                );
+            }
+        }
+
+        /// Spec §4.2 #5: `phrase_window` boundary classification.
+        #[test]
+        fn leave_out_phrase_window_classifies_boundary_cases() {
+            let doc = "alpha beta gamma delta";
+            let phrase = "beta gamma";
+            assert_eq!(phrase_window(doc, "alpha beta gamma delta", phrase), PhraseWindow::InWindow);
+            assert_eq!(phrase_window(doc, "alpha beta gamma delta", "zeta"), PhraseWindow::MissingFromDoc);
+            assert_eq!(phrase_window(doc, "alpha", phrase), PhraseWindow::TruncatedOut);
+            assert_eq!(phrase_window(doc, "alpha beta ga", phrase), PhraseWindow::TruncatedOut);
+            assert_eq!(phrase_window(doc, &normalize("alpha beta "), phrase), PhraseWindow::TruncatedOut);
+            assert_eq!(phrase_window(doc, "alpha beta gamma", phrase), PhraseWindow::InWindow);
+
+            let full = format!("{}日本語のテキスト", "a".repeat(3998));
+            let t = truncate_context(&full);
+            // The `ends_with` proves the char-aligned cut (no split code
+            // point) — a `from_utf8` check on a `String` would be tautological.
+            assert!(t.ends_with("日本"), "truncated: {t:?}");
+            assert_eq!(
+                phrase_window(&normalize(&full), &normalize(&t), "日本語"),
+                PhraseWindow::TruncatedOut
+            );
+        }
+
+        /// Spec §4.2 #6: the non-harvested form names the fixture file.
+        #[test]
+        fn leave_out_fixture_window_check_names_fixture_file() {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/leave_out/keep_99.md")
+                .to_string_lossy()
+                .into_owned();
+            let body = long_hv_doc(WINDOW_HEAD, WINDOW_TAIL);
+            assert!(body.chars().count() > CONTEXT_BYTE_LIMIT);
+            let mk = |phrase: &str| Fixture {
+                name: "keep_99".into(),
+                path: path.clone(),
+                body: body.clone(),
+                key_phrases: vec![phrase.to_string()],
+            };
+            let err = check_fixture_phrases(&mk("the archive lock was released at noon"))
+                .expect_err("tail phrase must be refused");
+            for needle in ["fixture keep_99", "keep_99.md", "truncated out of synthesis window"] {
+                assert!(err.contains(needle), "{err:?} must contain {needle:?}");
+            }
+            let err = check_fixture_phrases(&mk("absent from every paragraph"))
+                .expect_err("absent phrase must be refused");
+            assert!(err.contains("missing from keep_99.md"), "{err:?}");
         }
     }
 }
