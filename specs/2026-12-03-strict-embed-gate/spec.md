@@ -1,10 +1,13 @@
 # Spec: Strict privacy gate governs outbound embedding calls — #393
 
 **Date:** 2026-12-03
-**Status:** Draft rev 5 (2026-12-03) — T3 cycle-4 delta APPROVE WITH
-NITS; both nits folded (non-Strict liveness rule preserved; env-source
-wording). T3 phase complete (3 review cycles). Owner rulings R4/R5 in
-§5.1. No open owner questions.
+**Status:** Draft rev 6 (2026-12-03) — T4 Fable gate cycle 1 folded:
+B1′ (MCP-binary outbox spawn path → per-poll worker-loop gate), M1
+(DD1 host-aware propagated), M2 (refusal-cause split + heal-tick
+auto-recovery), M3 (FastEmbed rewrite: placement/migration/file-set/
+wizard/status), M4 (MCP-binary surfaces), m1–m9, nits. T3: APPROVE
+WITH NITS (4 review cycles incl. authoring). Owner rulings R4/R5 in
+§5.1. RESEARCH items + owner residuals flagged (§5.2, W7, W8.5).
 **Issues:** #393 (closes). Carries the deferred #434 companion items
 (W10).
 **Lane:** kanban `t_511abc4d`, branch `lane/393-strict-embed`, base
@@ -149,7 +152,7 @@ and `tools/src/` (production code only):
 | 11 | `tool_dispatch.rs:1229` (`embed_query`) | query | propagates `Err` |
 | 12 | `tools/src/queries.rs:375` (`recall_chunks`) | query | propagates `Err` |
 | 13 | `tools/src/queries.rs:1280, 1284, 1374, 1396, 1400, 1404` (`ct wisdom match`) | query | propagates `Err` |
-| 14 | `tools/src/bin/curated_thoughts_mcp.rs:204, 331` | query | propagates `Err` |
+| 14 | `tools/src/bin/curated_thoughts_mcp.rs:204, 331` | query | propagates `Err` — MIXED treatment for `:204` per T4 M4 (see §2.5/W5) |
 | 15 | `tools/src/bin/calibrate_two_stage.rs:1081`, `calibrate_wisdom_gate.rs:98`, `semantic_search_bench.rs:153, 324`, `semantic_search_profile.rs:44` | developer tool | propagates `Err` |
 
 `db/proposals_review.rs:385` (`embed_review_inputs`) is not a separate
@@ -305,12 +308,13 @@ site. It calls site 3.
   abstention also exits 0 with an audit line. An exit 1 on every prompt
   would turn each prompt into a hook error. Veto alternative: exit 1,
   like the other pure-semantic CLI surfaces.
-- **DD5 — No automatic document re-embed on mode change (W4).** Wiki
-  entries recover automatically: the null-embedding sweep runs at
-  startup and on every heal (`lib.rs:3134-3141`). Documents recover
-  when the user runs the existing re-embed action or `ct reindex
-  repair-embed-key --stale`. The warnings (W6) name both actions. Veto
-  alternative: queue `run_wiki_reembed` when the mode leaves Strict.
+- **DD5 — Document re-embed timing, AMENDED (T4 M2).** The heal tick
+  re-queues gated docs (`status='indexed' AND embed_key IS NULL`)
+  automatically whenever the gate is open — recovery is automatic, not
+  user-gated. What is still NOT done: an immediate re-embed triggered
+  at the moment `set_privacy_mode` leaves Strict (the next heal tick
+  handles it). Wiki entries recover automatically as before (sweep at
+  startup and every heal).
 
 ### 5.3 Resolved owner questions (2026-12-03)
 
@@ -366,7 +370,14 @@ developer tools.
    2. The `CURATED_EMBED_STUB` short-circuit (unchanged; the stub is not
       networking, so it stays available under every mode).
    3. The profile match:
-      - Local arm: unchanged, never gated (DD1).
+      - Local arm: HOST-AWARE gate (DD1 amended, T4 M1). Under Strict,
+        a loopback-resolved host is exempt; a non-loopback resolved
+        host gets the embedding refusal. Loopback = the parsed URL
+        host is `localhost`, within `127.0.0.0/8`, or `::1` (string
+        rules, no DNS lookups; undecidable → gate, fail-closed).
+        Applied to `OllamaEmbedder`'s base (`ollama.rs:31-44`) AND to
+        the watchdog's Embedding/Summarizing probes for this arm
+        (`watchdog/mod.rs:505,510,529-531`).
       - Cloud arm: unchanged error, no privacy read (DD2).
       - External arm: run the embedding gate FIRST. On refusal, return
         the embedding refusal (W3). Otherwise call the private External
@@ -385,11 +396,26 @@ developer tools.
    synthesis NOTE requires the raw-config read
    (`synthesis.rs:341-346`). Copy that NOTE as a comment on the helper,
    and add `embedder/mod.rs` to the NOTE's list of aligned gates.
-3. **Fail-closed.** A `load_lenient` error returns false. A config with
-   no `privacy` block returns false (Strict by `effective_mode`). The
-   helper reads the config on every External-arm call. It never caches.
-   The read costs one small file read per batch of up to 64 texts,
-   which is small next to the HTTP round-trip it guards.
+   **Brain-dir plumbing (T4 m6):** the helper takes `&BrainPaths` as a
+   parameter where the caller already holds a brain dir
+   (`set_privacy_mode_inner`, `apply_privacy_transition`,
+   `generate_text_inner` — `lib.rs:5387-5407`,
+   `inference/mod.rs:211`); `resolve_brain_paths()` is called only at
+   true process-level entries (`embed_batch`, the doctor, the startup
+   sweep). Seam tests that pass a temp dir then never trip the
+   live-brain guard (`retrieval/mod.rs:71-72`). W6.1's shared status
+   read uses the same `&BrainPaths` core.
+3. **Fail-closed, with the cause SPLIT (T4 M2).** The helper returns a
+   tri-state, not a bare bool: `GateOpen` / `Gated` (explicit Strict
+   mode, or a config with NO `privacy` block — Strict by
+   `effective_mode`) / `ReadFailed` (a `load_lenient` error). A
+   `ReadFailed` is NOT a refusal: callers route it down the existing
+   FAILURE path (retry/error semantics — a fallback-Strict read can be
+   SPURIOUS, the CI 2026-11-20/24 shape documented at
+   `inference/mod.rs:217-223`). Only `Gated` takes the gated branch.
+   The helper reads the config on every External-arm call. It never
+   caches. The read costs one small file read per batch of up to 64
+   texts, which is small next to the HTTP round-trip it guards.
 4. **Close the bypass.** Change `ExternalEmbedProfile::embed`
    (`embedder/mod.rs:82`) from `pub` to private (`fn embed`). After the
    change, the only path to the External HTTP client is the External
@@ -431,14 +457,23 @@ first refusal returns through `?`, so the second embed never runs.
 - AC2.1: Strict + External + stub unset → `embed_batch` returns the
   embedding refusal, and a loopback listener at `base_url` accepts zero
   connections.
-- AC2.2: Connected + External → the request reaches the loopback
+- AC2.2: Connected + External (profile carrying an `api_key`, so
+  `resolved_api_key` at `embedder/mod.rs:83` runs before any socket —
+  T4 m9) → the request reaches the loopback
   listener (the gate does not block allowed modes).
-- AC2.3: Ephemeral + External → the request reaches the listener (R3).
-- AC2.4: Strict + Local → unchanged behavior.
+- AC2.3: Ephemeral + External (same `api_key` setup) → the request
+  reaches the listener (R3).
+- AC2.4: Strict + Local with a loopback `OLLAMA_HOST` → unchanged
+  behavior (request reaches the loopback listener). Strict + Local
+  with a NON-loopback `OLLAMA_HOST` → the embedding refusal, zero
+  connections, and the watchdog probes for this arm idle under Strict
+  (DD1 amended; T4 M1).
 - AC2.5: Strict + External + `CURATED_EMBED_STUB=constant8` → stub
   vectors, zero connections.
-- AC2.6: Corrupt `config.json` + External → embedding refusal (fail
-  closed). Missing `privacy` block + External → embedding refusal.
+- AC2.6: Corrupt `config.json` + External → the FAILURE path (the
+  embed error propagates and existing retry/error semantics apply —
+  NOT the gated branch; T4 M2). Missing `privacy` block + External →
+  embedding refusal (`Gated`).
 - AC2.7: Strict + External → `count_embed_call` still writes one line
   per call (the count semantics do not change).
 - AC2.8: `ExternalEmbedProfile::embed` is not reachable from outside
@@ -492,7 +527,8 @@ string constant and one predicate.
    the refusal text it adds the hint: "Strict privacy mode blocks the
    external embedder. Switch to a local embed profile, or choose
    Ephemeral or Connected mode." The hint must come before the generic
-   `error sending request` arm.
+   `error sending request` arm (ordering is belt-and-braces: the
+   refusal text matches no existing arm — T4 nit).
 6. The generation constant `PRIVACY_REFUSAL_MSG` and its startup
    suppression (`lib.rs:5000-5001`) do not change (§11).
 7. **MCP surface text shape (M3, T3 cycle 2).** Every MCP dispatch
@@ -518,7 +554,8 @@ string constant and one predicate.
 
 ### W4 — Gated-ingest semantics (write paths)
 
-**The rule.** A gated embed is deterministic. It is not a failure and
+**The rule.** A gated embed for an EXPLICIT Strict mode (or a genuinely
+missing `privacy` block) is deterministic. It is not a failure and
 it is not transient. Every write path must complete its non-embedding
 writes, leave the embedding absent, write no marker that hides the row
 from a recovery path, and never retry inside the same run.
@@ -644,10 +681,23 @@ in place of "provider failed". Proposal review
 | Row kind | Marker left by a gated write | Recovery path |
 |----------|------------------------------|---------------|
 | Wiki entry | `embedding_blob IS NULL` | the null sweep at startup and on every heal (`lib.rs:3134-3141`) — automatic |
-| Document chunk | no `embeddings` row; `documents.embed_key` NULL | (a) the next ingest of the doc (NULL key forces a full re-embed) — CAVEAT (T3 cycle 2 n5): the key-currency repair arm runs only for `status == 'pending'` (`pipeline/mod.rs:1035`), so a doc the gate left `indexed` is NOT repaired until its bytes change or a user action re-queues it — the W6 warnings say so; (b) the re-embed action `run_wiki_reembed` (`lib.rs:3378`); (c) `ct reindex repair-embed-key --stale` |
+| Document chunk | no `embeddings` row; `documents.embed_key` NULL | (a) AUTOMATIC (T4 M2): the heal tick re-queues docs with `status='indexed' AND embed_key IS NULL` whenever the gate is open — see below; (b) the re-embed action `run_wiki_reembed` (`lib.rs:3378`); (c) `ct reindex repair-embed-key --stale` |
 
-Paths (b) and (c) are user actions. W6's warnings name them. DD5
-records the choice not to start them automatically.
+**Automatic document recovery (T4 M2).** The heal tick gains one
+statement: when the embedding gate is OPEN (non-Strict, or the profile
+is local/loopback), re-queue every doc with `status='indexed' AND
+embed_key IS NULL` for a normal ingest pass. This makes a gated write
+self-healing — including the SPURIOUS-gating case (a transient
+`ReadFailed` that took the gated branch before the cause split) — and
+it retires the cycle-2 n5 caveat: a doc the gate left `indexed` no
+longer waits for an edit or a user action. Costs one indexed SELECT
+per heal tick.
+
+Paths (b) and (c) remain available as faster manual actions. The
+automatic recovery is the heal-tick re-queue above (T4 M2); DD5's
+"no automatic document re-embed" is AMENDED accordingly — the heal
+tick re-queues gated docs when the gate opens, but the lane does not
+trigger an immediate re-embed at the moment of the mode flip itself.
 
 No new column, status value, or watermark is written. `documents.status`
 has a CHECK constraint (`db/schema.rs:323`), so a new status
@@ -720,7 +770,8 @@ error.
 | MCP `wiki_context` | `tool_dispatch.rs:1401` | pure | tool error, text = the constant |
 | MCP `curated_search_code` | `tool_dispatch.rs:898` | pure | tool error, text = the constant |
 | MCP `curated_recall_context` | `tool_dispatch.rs:694` | mixed | `wiki_entries` leg runs; `code_chunks: []`; `"privacy_blocked": true` |
-| `curated_thoughts_mcp` binary | `tools/src/bin/curated_thoughts_mcp.rs:204, 331` | pure | tool error through `mcp_error_hint` (W3 item 5) |
+| `curated_thoughts_mcp` binary — `curated_recall_context` | `tools/src/bin/curated_thoughts_mcp.rs:204` | MIXED (T4 M4 — mis-described as pure before) | wiki leg runs; `code_chunks: []`; `privacy_blocked: true` — same shape as its `tool_dispatch` twin |
+| `curated_thoughts_mcp` binary — `curated_search_code` | `tools/src/bin/curated_thoughts_mcp.rs:331` | pure (T4 M4) | tool error routed through `mcp_error_hint` (W3 item 7 — today it is a raw `format!("failed to embed query: {e}")`) |
 | `ct reindex verify-scratch` sample | `tools/src/reindex.rs:660` | audit | error string names the refusal; the verify pass fails closed (it cannot verify) |
 | Developer tools (§2.4 row 15) | — | dev | unchanged; the refusal propagates |
 
@@ -828,6 +879,12 @@ In `recall_cmd` (`tools/src/queries.rs:513-547`):
   sets `privacyBlocked`, renders the notice, and caches nothing. A
   mocked `[]` result renders no notice. A mocked other error renders no
   notice.
+- AC5.10 (T4 M4): the standalone MCP binary — Strict + External:
+  `curated_recall_context` (`:204`) returns the MIXED shape (wiki leg
+  runs, `code_chunks: []`, `privacy_blocked: true` — same as its
+  `tool_dispatch` twin); `curated_search_code` (`:331`) returns a tool
+  error whose text starts with the constant (routed through
+  `mcp_error_hint`, not the raw `format!("failed to embed query: …")`).
 - AC5.9: Under `instr1` with `--two-stage` on a cell-4 brain, a
   blocked `ct wisdom match` records exactly one count-file line (the
   second embed never runs). If the fixture cannot reach cell 4, the
@@ -839,7 +896,7 @@ integration test, matching where `search_vault` is reachable). AC5.2–
 AC5.3 are new cases in the `tool_dispatch.rs` test module. AC5.4–AC5.7
 and AC5.9 are new cases in `tools/tests/` (`cli_wisdom_two_stage.rs`
 for AC5.6, AC5.7, AC5.9; a new file `tools/tests/cli_strict_embed.rs`
-for AC5.4 and AC5.5). AC5.8 extends `src/__tests__/useMemoryRead.test.ts`
+for AC5.4, AC5.5, AC5.10). AC5.8 extends `src/__tests__/useMemoryRead.test.ts`
 and `src/__tests__/LibraryMode.test.tsx`.
 
 ### W6 — Settings warning and `--doctor` warning
@@ -897,9 +954,10 @@ temporary set, so the count stays linear.
    external embedding service in your configuration. {chunks}
    document chunks and {entries} facts have no embedding. To restore
    semantic search, choose a local embedding model or change the
-   privacy mode. Then run Maintenance → Re-embed. Docs already
-   indexed stay searchable through chunk adjacency; their embeddings
-   backfill only when the doc is edited, re-embedded, or re-queued."
+   privacy mode. Then run Maintenance → Re-embed — or simply keep
+   using the app: once the block is removed, the next heal tick
+   re-queues every affected document and the sweeps backfill every
+   fact automatically."
 4. When `gated` is false, render nothing new.
 
 #### W6.3 The doctor report
@@ -950,18 +1008,22 @@ are answered — R4/R5, 2026-12-03; §5.3.)
    endpoint is set, vault text can be sent to it."
 2. The new summary (R4/R5 state: every remote path gated, loopback
    exempt):
-   "Nothing leaves this device. Chat, agent generation, and embeddings
-   stay on-device; Cloud Bridge, sync, and model downloads are blocked
-   while Strict is on."
-3. The copy must not claim more than the W8 survey proves. With R4/R5
-   gated, every remote row in W8.1 has a Strict gate; loopback sites
-   (rows 9–12) remain open and are annotated "loopback by default
-   (configurable host)". KNOWN RESIDUAL for the owner spec gate (M6):
-   the generation Sidecar arm's `OLLAMA_BASE_URL` (`synthesis.rs:325`)
-   is configurable to a remote host and ships as-is from PR #434 — the
-   owner rules at the gate whether that residual blocks the copy's
-   "Nothing leaves this device" absoluteness or is accepted as a
-   non-default configuration.
+   "Nothing leaves this device. Chat, agent generation, and
+   embeddings stay on-device; Cloud Bridge, sync, and direct model
+   downloads are blocked while Strict is on."
+3. The copy must not claim more than the W8 survey proves. With
+   R4/R5 gated, every remote row in W8.1 has a Strict gate; loopback
+   sites (rows 9–12) remain open and are annotated "loopback by
+   default (configurable host)". KNOWN RESIDUALS for the owner spec
+   gate (M6 + T4 m1): (i) the generation Sidecar arm's
+   `OLLAMA_BASE_URL` (`synthesis.rs:325`) is configurable to a
+   remote host and ships as-is from PR #434; (ii) Ollama model PULLS
+   (`ModelPanel.tsx:56` → `setup/ollama.rs:146`) are loopback IPC to
+   the user's daemon, which itself fetches remotely — R5 exempts
+   them, so the copy says "DIRECT model downloads" rather than
+   claiming the daemon never fetches. The owner rules at the gate
+   whether either residual blocks the copy's absoluteness or is
+   accepted as non-default/disclosed configuration.
 4. No test pins the current copy. Repo-wide grep of `src/` for "not
    covered yet", "on-device", "Strict (default)", and "vault text can
    be sent" finds only the component itself. So no existing test
@@ -995,13 +1057,14 @@ Repo-wide grep of `src-tauri/src/` and `tools/src/` for `reqwest::`,
 | 6 | `HttpLlmCompleter`, `librarian/synthesis.rs:173` | remote or loopback | completer gate, `synthesis.rs:347-349` | prior work (#362) |
 | 7 | classifier `classify_with`, `inference/classifier.rs:410-420` | remote | `is_available`, `classifier.rs:256-257` | prior work |
 | 8 | cloud bridge `connect_async`, `cloud_bridge/mod.rs:365` | remote | `cloud_bridge_permitted`, `privacy/mod.rs:82-91` | prior work |
-| 9 | `OllamaEmbedder::embed`, `embedder/ollama.rs:219-253` | loopback (`OLLAMA_HOST`) | exempt (DD1) | — |
-| 10 | watchdog Local probe, `pipeline/watchdog/mod.rs:529-531` | loopback | exempt (DD1) | — |
+| 9 | `OllamaEmbedder::embed`, `embedder/ollama.rs:219-253` | `OLLAMA_HOST` — loopback BY DEFAULT, configurable to a remote host | host-aware gate (DD1 amended, T4 M1): loopback exempt, non-loopback gated under Strict | #393 |
+| 10 | watchdog Local probe, `pipeline/watchdog/mod.rs:529-531` | same host as row 9 | host-aware gate (DD1 amended) | #393 |
 | 11 | sidecar health, `inference/sidecar.rs:42-45` | `127.0.0.1` | exempt (loopback) | — |
 | 12 | Ollama setup, `setup/ollama.rs:102, 124, 146` | `localhost:11434` | exempt (loopback) | — |
-| 13 | outbox Postgres worker — THREE spawn paths: startup `lib.rs:4858-4867`, `switch_vault` → `spawn_outbox_worker_if_configured` `lib.rs:2532,2554`, `start_outbox_worker` command `lib.rs:5239-5302` → `outbox/postgres.rs:15-16` | `DATABASE_URL` host | W8.4 outbox gate at `spawn_postgres_worker` (R4) | #393 |
+| 13 | outbox Postgres worker — FOUR spawn paths: startup `lib.rs:4858-4867`, `switch_vault` → `spawn_outbox_worker_if_configured` `lib.rs:2532,2554`, `start_outbox_worker` command `lib.rs:5239-5302`, standalone MCP binary `curated_thoughts_mcp.rs:623-629` (discarded handle) → `outbox/postgres.rs:15-16` | `DATABASE_URL` host | W8.4: spawn gate + per-poll raw-mode check in the worker loop (R4; T4 B1′) | #393 |
 | 14 | `stream_download`, `inference/mod.rs:597` (callers 660, 690) | remote | W8.5 download gate (R5) | #393 |
 | 15 | FastEmbed model fetch, `embedder/mod.rs:12-21` | remote (model hub) | W8.5 FastEmbed cache gate (R5) | #393 |
+| 16 | `StepOllama.tsx:62,88,118` shell-open of external URLs (`plugin-shell open`) | user-action URL open, no vault text | disclosed user action; annotated per T4 m7 — owner may revisit | — |
 
 #### W8.2 The no-egress battery
 
@@ -1034,20 +1097,31 @@ Required tests (one per gated row):
 5. Row 7: `classify_with` under Strict → the `NOT_AVAILABLE` error;
    zero connections.
 6. Row 8: `cloud_bridge_permitted` under Strict → `false`.
-7. Row 13: W8.4's gate → no connection attempt. Two cases: the
-   STARTUP spawn path (`lib.rs:4858-4867`) with a Strict brain →
-   nothing spawns (B1); a live flip to Strict stops the running worker
-   and leaves pending rows intact (AC8.5).
+7. Row 13: W8.4's gate → no connection attempt. Cases: the STARTUP
+   spawn path (`lib.rs:4858-4867`) with a Strict brain → nothing
+   spawns (B1); the PER-POLL check (B1′) → a worker that spawned
+   before a flip (including in the standalone MCP binary) idles
+   without touching rows; a live flip to Strict stops the desktop
+   worker and leaves pending rows intact (AC8.5).
 8. Row 14: `download_sidecar_engine` under Strict → the typed download
    refusal (W8.5); zero connections; the refusal fires even when the
    release URL is unconfigured (the gate precedes
-   `llama_server_release_url`). `download_model_weights` → same.
+   `llama_server_release_url`). `download_model_weights` → same. The
+   commands take a concrete `AppHandle` (T4 m8), so the battery tests
+   the extracted `AppHandle`-free helper (`_inner`) directly; the
+   "called FIRST in each command" property is proven by construction —
+   the command body's first statement is the helper call, asserted by
+   a source-level check in the test.
 9. Row 15: FastEmbed with a WARM cache under Strict → init and embed
    succeed fully offline; zero connections. FastEmbed with a COLD
    cache → the typed refusal fires BEFORE `TextEmbedding::try_new` is
    called (that call-order is the proof — the model hub host is not
    pointed at any listener, so a listener-based assertion proves
    nothing here); zero connections.
+10. Row 13's MCP-binary path: the `curated_thoughts_mcp` binary
+    started with a Strict brain + `DATABASE_URL` → serves its tools
+    with the W5 refusals AND the outbox worker loop idles (no
+    `wiki_outbox_events` pushed for the test window).
 
 Row 2 is pinned by the W2 unit test (AC2.9), because
 `probe_endpoint_for` is private. Row 6 is pinned by the existing
@@ -1059,10 +1133,12 @@ and lists the known set: #393 plus #363 items 1–4.
 Add a test `networked_sites_are_audited` in the same file. It walks
 `src-tauri/src/` and `tools/src/` from `CARGO_MANIFEST_DIR`, and lists
 every `.rs` file that contains `reqwest::`, `connect_async`,
-`PgPoolOptions`, `sqlx::`, `fastembed::`, or `TextEmbedding::` (T3
-cycle 2 n3: without the last two, a refactor that swaps the network
-client for the fastembed SDK or a sqlx client would silently drop
-rows 13/15 from the audit). It asserts the list equals a pinned list of the files
+`PgPoolOptions`, `sqlx::`, `fastembed::`, `TextEmbedding::`,
+`spawn_postgres_worker`, `Embedder::new`, `tokio_tungstenite`, or
+`TcpStream` (T4 m7: symbol patterns catch indirect callers such as the
+MCP binary's outbox spawn and the tools bins' embedder init that a
+reqwest-only list misses; T3 cycle 2 n3 covered the fastembed/sqlx
+swaps). It asserts the list equals a pinned list of the files
 in the W8.1 table. A new networked file fails CI until a pull request
 adds it to the table and to the pinned list. The pinned list today:
 
@@ -1090,31 +1166,48 @@ in the list with a note.
 #### W8.4 The outbox gate (R4 — unconditional)
 
 1. **The gate lives in `spawn_postgres_worker` itself** — the single
-   chokepoint all three spawn paths share (B1, T3 cycle 2):
+   chokepoint ALL FOUR spawn paths share (B1, T3 cycle 2; B1′, T4
+   gate):
    - the app-startup block (`lib.rs:4858-4867`), which spawns the
      worker DIRECTLY and never calls `spawn_outbox_worker_if_configured`;
    - `switch_vault` → `spawn_outbox_worker_if_configured`
      (`lib.rs:2532`, `:2554`);
    - the `start_outbox_worker` Tauri command (`lib.rs:5239-5302`),
      which also calls `spawn_postgres_worker` directly and is covered
-     by the same gate.
-   The gate reads the raw mode (W2 helper shape) on entry.
-   **Signature change (T3 cycle 3, finding 2):** `spawn_postgres_worker`
+     by the same gate;
+   - **the standalone MCP binary** `tools/src/bin/curated_thoughts_mcp.rs:623-629`,
+     which spawns with a DISCARDED handle (`let _ =`) — a separate
+     long-lived process the desktop's `set_privacy_mode` stop can
+     never reach.
+   **Primary gate — per-poll raw-mode check INSIDE the worker loop
+   (B1′ fix):** both the connect-retry loop (`outbox/postgres.rs:157-195`)
+   and `OutboxWorker::run` check the raw mode each poll; under Strict
+   the worker IDLES (sleeps) without touching rows or opening a
+   connection. This is live in EVERY process that spawned a worker,
+   including the MCP binary, and it closes the `start_outbox_worker`
+   spawn/flip race (`lib.rs:5291-5295`: a spawn that read Connected
+   before a flip now stops on its next poll).
+   **Fast path — spawn gate (signature change):** `spawn_postgres_worker`
    returns a plain `OutboxWorkerHandle` today (`outbox/postgres.rs:130-133`)
    — it changes to return `Option<OutboxWorkerHandle>`. Under Strict it
    returns `None` WITHOUT spawning a task and WITHOUT emitting
-   `outbox-worker-stopped` (the gate precedes task spawn, so the task's
-   own error path — which emits at `outbox/postgres.rs:235` — never
-   runs). Caller updates: the startup block stores `None` in
+   `outbox-worker-started` or `outbox-worker-stopped` (the gate
+   precedes task spawn, so the task's own error path — which emits at
+   `outbox/postgres.rs:235` — never runs; the started-event emitters
+   `lib.rs:587` and `lib.rs:5299` are named so a gated spawn emits
+   nothing). Caller updates: the startup block stores `None` in
    `OutboxWorkerState`; the `switch_vault` paths skip the store; the
    `start_outbox_worker` command returns a DEFINED gated result to the
    UI (a typed "outbox gated by privacy mode" response — not silent
-   success). Survey row 13 names all three sites.
+   success). Survey row 13 names all FOUR sites.
 2. Live stop-on-flip (R4, verbatim: "live when `set_privacy_mode` flips
    to Strict"): the mode-flip handler (`set_privacy_mode`) stops a
-   running worker as part of the transition to Strict. Pending outbox
-   rows are left INTACT locally — never dropped, never marked failed;
-   they are processed when the app next runs in a non-Strict mode.
+   running worker as part of the transition to Strict — this is a FAST
+   PATH only; the per-poll check (item 1) is what makes the stop live
+   in every process, including the MCP binary whose handle the desktop
+   cannot reach. Pending outbox rows are left INTACT locally — never
+   dropped, never marked failed; they are processed when the worker
+   next runs in a non-Strict mode.
 3. **A privacy stop must NOT emit `outbox-worker-stopped`, and the
    "configured" signal must stop keying on the worker handle (M1, T3
    cycle 2; T3 cycle 3, finding 1).** The frontend treats
@@ -1128,28 +1221,32 @@ in the list with a note.
      forbids.
    - The existing stop paths emit `outbox-worker-stopped`
      unconditionally (`lib.rs:2564`, `:5315`).
-   The spec therefore REQUIRES this semantic change: `outbox_is_configured`
-   keys on the process env having a `DATABASE_URL` (read via
-   `configured_database_url()`, `lib.rs:425-429` — environment, NOT
-   vault config) and the privacy mode — NOT on handle liveness. Under
-   Strict with a configured URL it returns TRUE: writes keep queuing as
-   pending rows; only the network worker is stopped. **Non-Strict
-   modes keep today's handle-liveness rule unchanged** (T3 cycle 4
-   nit 1): in Ephemeral or Connected, a finished/crashed handle still
-   returns false — the config-keyed rule exists only in the gated
-   state, so a dead worker outside Strict never reports "configured".
-   This is the state R4 means by "keeping pending outbox rows intact".
+   The spec therefore REQUIRES this semantic change (formula refined by
+   T4 m5): `outbox_is_configured` returns **env_configured AND (mode ==
+   Strict OR a live handle)** — where env_configured means the process
+   env has a `DATABASE_URL` (read via `configured_database_url()`,
+   `lib.rs:425-429` — environment, NOT vault config). Effects: under
+   Strict with a configured URL it returns TRUE (writes keep queuing as
+   pending rows; only the network worker is stopped — R4's "pending
+   rows intact"); after a flip AWAY from Strict (no worker until next
+   start) it STAYS true, so a webview reload cannot silently stop
+   queuing; in Ephemeral/Connected a crashed/finished handle still
+   returns false (the T3 cycle-4 concern — a dead worker never reports
+   "configured"). This is the state R4 means by "keeping pending outbox
+   rows intact".
 4. **The live stop-on-flip does not reuse an emitting stop path (T3
    cycle 3, nit).** The flip's stop cancels the handle directly (take
    the guard, `handle.stop()`) WITHOUT the `outbox-worker-stopped`
    emit — it must not route through the `lib.rs:2564`/`:5315` paths.
 5. CI sets `DATABASE_URL` for the test job (`.github/workflows/ci.yml:112`).
-   The existing outbox tests call `spawn_postgres_worker` directly; the
-   implementer must confirm that no test reaches the startup spawn path
-   with a Strict or unchosen brain.
+   NO existing test calls `spawn_postgres_worker` (repo grep, T4 m2);
+   the gate tests (AC8.5/AC8.7) are new, and the implementer confirms
+   no test reaches the startup spawn path with a Strict or unchosen
+   brain.
 6. A mode change to Ephemeral or Connected does not start the worker in
    this lane. The worker starts when the app next starts. (Live start
-   on flip-away is out of scope; R4 rules only the live stop.)
+   on flip-away is out of scope; R4 rules only the live stop. T4 m5
+   resolves the staleness question in item 3's formula.)
 7. `set_privacy_mode_inner` (`lib.rs:5387`) has no `OutboxWorkerState`
    parameter today; the live stop adds one, and the seam-test calls at
    `provider_privacy_gates.rs:450,472` update with it (W10.2 scope —
@@ -1162,7 +1259,7 @@ in the list with a note.
    implementation time). Wording: `privacy-mode-strict: downloads are
    disabled` — switch out of Strict to download local runtime/model
    artifacts. The predicate is prefix-based (`starts_with`), same
-   reason as W3 item 5: surfaces that append hints keep working.
+   reason as W3 item 7: surfaces that append hints keep working.
 2. **Gate placement (M5).** `download_sidecar_engine`
    (`inference/mod.rs:660`) and `download_model_weights`
    (`inference/mod.rs:690`) take a concrete `AppHandle`, and the
@@ -1174,24 +1271,58 @@ in the list with a note.
    refusal before any request and before any config-missing error.
    Already-installed local binaries and weights keep running under
    Strict — the gate touches the FETCH path only, never the run path.
-3. **FastEmbed (M4, T3 cycle 2).** There is no "configured FastEmbed
-   model": `Embedder::new` hard-codes `AllMiniLML6V2` with default
-   `InitOptions` (`embedder/mod.rs:260-263`), and the default cache
-   directory follows the current working directory (three separate
-   `.fastembed_cache/` folders in `.gitignore:15-18`). The gate
-   therefore pins the cache FIRST: init uses an explicit absolute
-   `with_cache_dir` under the brain dir, and the privacy probe checks
-   THAT path — probe and loader share one constant so a "warm" verdict
-   can never come from a different directory than the loader reads.
+3. **FastEmbed (M4, T3 cycle 2; rewritten T4 M3).** There is no
+   "configured FastEmbed model": `Embedder::new` hard-codes
+   `AllMiniLML6V2` with default `InitOptions`
+   (`embedder/mod.rs:260-263`), and the default cache directory follows
+   the current working directory. Five sub-items:
+   - **(e) Placement.** The gate lives in `Embedder::new` — that covers
+     `get_or_init_local_embedder` (`lib.rs:4885`) AND the two tools
+     bins that call it directly (`embed_bench_fixture.rs:91`,
+     `embed_scifact.rs:210` — offline fixture generators; under Strict
+     they refuse like everything else).
+   - **(a) Legacy-cache migration.** Pinning the cache under the brain
+     dir would make every existing user's cache cold on upgrade — and
+     unchosen reads as Strict, so init would refuse on next launch. On
+     init (ANY mode), before the warm/cold verdict: if the pinned cache
+     lacks the model and a LEGACY cache directory (the old
+     working-directory-relative `.fastembed_cache`) contains it, MOVE
+     the legacy files into the pinned location (local filesystem
+     operation, zero network), then re-evaluate.
+   - **(d) Warm verdict = exact file set.** `try_new` needs several
+     files (model + tokenizer + config). Probe and loader SHARE one
+     required-file list constant; "warm" means every file in the list
+     exists in the pinned cache — a partial cache is COLD. The
+     implementer pins the exact list from the fastembed 4 source at
+     implementation time (RESEARCH item, see §7). Alternative if the
+     file set is awkward: load from local bytes through fastembed's
+     user-defined-model path so no fetch path exists at all.
+   - **(b) First-run wizard.** Step order is Privacy → Fastembed →
+     Model (`SetupWizard.tsx:26-28`). Under Strict with a cold cache:
+     StepFastembed shows the typed refusal with the switch-out-of-Strict
+     instruction; StepModel's `downloadSidecarEngine`/`downloadModelWeights`
+     buttons show the download refusal. The wizard stays NAVIGABLE —
+     refusals are shown inline, they do not dead-end the wizard, and
+     the user can complete setup and flip the mode later.
+     `SetupWizard.tsx`, `StepFastembed.tsx`, `StepModel.tsx` join §8.
+   - **(c) Status + fact-write behavior.** `EmbeddingGateStatus`
+     (W6.1) gains a `fastembed_gated` field — "Local profile, Strict,
+     cache cold" — because the existing `gated` field only means
+     "External profile refused", and a Local user with a cold cache
+     would otherwise see NO warning. When `llmProvider.embed` rejects,
+     FACT WRITES STILL COMPLETE: the entry lands with
+     `embedding_blob` NULL (evidence rows 3–4) and the null sweep
+     backfills it on recovery; wisdom match loses its embedding leg
+     and follows the existing two-stage floors. The W6 warnings name
+     this state.
    Under Strict: model present in the pinned cache → init proceeds
-   fully offline (zero egress); cache missing → the typed refusal fires
-   BEFORE `TextEmbedding::try_new` is called (that call order is the
-   proof — AC8.4) — no implicit first-use CDN fetch under Strict.
-   Init runs on every desktop launch (`lib.rs:4883-4895`) and backs
-   `embed_text` (`wiki.ts:377`); a cold-cache refusal surfaces through
-   the existing `embed-init-error` emit and the W5/G2 degraded
-   surfaces — retrieval degrades to chunk adjacency while Strict
-   blocks the fetch, and the W6 warnings name it.
+   fully offline (zero egress); cache missing (after migration) → the
+   typed refusal fires BEFORE `TextEmbedding::try_new` is called (that
+   call order is the proof — AC8.4) — no implicit first-use CDN fetch
+   under Strict. Init runs on every desktop launch (`lib.rs:4883-4895`)
+   and backs `embed_text` (`wiki.ts:377`); a cold-cache refusal
+   surfaces through the existing `embed-init-error` emit and the W5/G2
+   degraded surfaces, and the W6 warnings name it.
 4. Ollama model pulls (`setup/ollama.rs:146-150`) stay out of scope —
    loopback IPC to the user's external local daemon (R5, verbatim).
 
@@ -1214,10 +1345,10 @@ in the list with a note.
   the flip unchanged.
 - AC8.6: A fact written while Strict is active (worker gated) still
   becomes a pending outbox row — `outbox_is_configured` returns true
-  under Strict with a process-env `DATABASE_URL`, because it keys on
-  the env + privacy mode, not handle liveness (W8.4 item 3). In
-  Ephemeral/Connected the liveness rule is unchanged: a finished
-  handle returns false (W8.4 item 3, non-Strict clause).
+  under Strict with a process-env `DATABASE_URL` (W8.4 item 3
+  formula). After a flip away from Strict it remains true until the
+  worker starts again (T4 m5). In Ephemeral/Connected a finished
+  handle returns false.
 - AC8.7: `spawn_postgres_worker` under Strict returns `None` without
   spawning and without emitting `outbox-worker-stopped`; under
   non-Strict it returns `Some(handle)` exactly as today; the
@@ -1313,7 +1444,11 @@ with the pattern at `lib.rs:69-76`. Apply the same rule in
 `inference/mod.rs` to `apply_privacy_transition`,
 `PrivacyTransitionOutcome`, and `generate_text_inner`: `pub(crate)`
 items with a `test-utils` re-export. The CI `Clippy (tools)` step
-lints the library without `test-utils`
+lints the library without `test-utils`. The T4 m3 scope addition:
+`OutboxWorkerState` (`lib.rs:330`, private) and a test-only dummy
+outbox handle (today `#[cfg(test)]` at `outbox/postgres.rs:69`) get
+`test-utils` re-exports so AC8.5/AC8.7 are buildable from the
+integration tests.
 (`.github/workflows/ci.yml:105-109`), so every item must keep a
 production use or it fails as dead code. All five items have a
 production caller today.
@@ -1409,6 +1544,10 @@ way for External generation.
 - `src-tauri/src/inference/mod.rs` — W8.5, W10.1, W10.2, W10.4.
 - `tools/src/queries.rs` — W5.1, W5.3, W5.4.
 - `tools/src/reindex.rs` — W4.4.
+- `tools/src/bin/curated_thoughts_mcp.rs` — W5 (T4 M4: `:204` mixed
+  treatment + `:331` hint routing), W8.4 (outbox spawn site).
+- `src/components/setup/SetupWizard.tsx`, `setup/StepFastembed.tsx`,
+  `setup/StepModel.tsx` — W8.5 item 3(b) wizard refusals (T4 M3b).
 - `src/lib/tauri.ts`, `src/hooks/useMemoryRead.ts`,
   `src/components/modes/LibraryMode.tsx`,
   `src/components/settings/EmbeddingPanel.tsx`,
@@ -1486,7 +1625,9 @@ The implementation lane runs these. The spec does not run them.
 - No FTS and no keyword index (R1). The fallback is the existing
   non-embedding paths only (E1).
 - No Ephemeral gating (R3).
-- No behavior change for the Local arm under any mode (DD1).
+- No KIND-ONLY exemption for the Local arm: the host-aware gate (DD1
+  amended) applies; a loopback host is exempt, a non-loopback host is
+  gated under Strict (T4 M1).
 - No behavior change for the Cloud arm (DD2).
 - No change to the startup generation-refusal semantics
   (`PRIVACY_REFUSAL_MSG`, `is_privacy_refusal`, the startup suppression
