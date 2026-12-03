@@ -534,7 +534,12 @@ guidance.
   largest `leave_out` fixture; 261 bytes is `keep_15.md`, and the largest
   `leave_out_*.md` is 253 bytes. Neither correction changes the design.
 
-## 7. Open questions
+## Revision history
+
+- **Rev 1 (2026-12-02).** Initial draft (Opus/high author run, session
+  `d56d0562-b33b-4a82-9749-74986ecc83a5`, $2.92 of the $6 cap).
+
+## 7. Open questions — RESOLVED (owner, 2026-12-02, msg 1577844523193602131)
 
 1. **Non-harvested scope (non-blocking; owner confirms at review).** The
    ruling names "the fixture loader". This spec applies the window check
