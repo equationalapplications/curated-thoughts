@@ -88,6 +88,15 @@ pub fn apply_privacy_transition(
     if report.config.generation.provider != GenerationProviderKind::External {
         return RebuiltProvider::Untouched;
     }
+    // NOTE (impl review r3 minor 2): the rebuild path here goes through
+    // `initialize_provider_inner`, which uses the GLOBAL keyring token
+    // store — the `token_store` injected into `set_privacy_mode_inner`
+    // for tests is NOT threaded through this rebuild leg. That is safe
+    // today because this arm only runs when the mode is CHOSEN (chosen
+    // mode ⇒ no keyring read, no config write), but a future test that
+    // reaches this arm with an UNCHOSEN mode would touch the real
+    // keyring. If that seam is ever needed, thread the store through
+    // `initialize_provider_inner` first.
     match initialize_provider_inner(brain_dir, &report.config.generation, None) {
         Ok(provider) => {
             *guard = provider;

@@ -329,6 +329,30 @@ async fn generate_text_refuses_on_corrupt_config_fail_closed() {
 }
 
 #[tokio::test]
+async fn generate_text_refuses_when_privacy_block_missing_fail_closed() {
+    // (impl review r3 minor 6) The parseable-but-privacy-less config is the
+    // exact case the fallback trace was added for: load_lenient SUCCEEDS
+    // with `privacy_missing=true`, the unchosen mode reads as Strict
+    // (fail-closed), and an installed External provider must be refused
+    // without any network call (unroutable port proves none is made).
+    let tmp = TempDir::new().expect("tempdir");
+    std::fs::write(
+        tmp.path().join("config.json"),
+        r#"{"generation": {"provider": "external", "external_url": "https://api.example.com/v1", "model_name": "m"}}"#,
+    )
+    .expect("write config");
+    let state = InferenceState(Mutex::new(GenerationProvider::External {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        api_key: None,
+        model_name: "m".into(),
+    }));
+    let err = generate_text_inner("sys".into(), "usr".into(), &state, tmp.path())
+        .await
+        .unwrap_err();
+    assert_eq!(err, "privacy-mode-strict: external generation is disabled");
+}
+
+#[tokio::test]
 async fn generate_text_sidecar_route_proceeds_under_strict() {
     // spec §6.6: Sidecar provider installed, Strict on disk. The sidecar
     // port is UNBOUND so the route attempt fails with connection refused —
