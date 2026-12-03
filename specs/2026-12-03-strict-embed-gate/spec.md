@@ -1,13 +1,11 @@
 # Spec: Strict privacy gate governs outbound embedding calls — #393
 
 **Date:** 2026-12-03
-**Status:** Draft rev 6 (2026-12-03) — T4 Fable gate cycle 1 folded:
-B1′ (MCP-binary outbox spawn path → per-poll worker-loop gate), M1
-(DD1 host-aware propagated), M2 (refusal-cause split + heal-tick
-auto-recovery), M3 (FastEmbed rewrite: placement/migration/file-set/
-wizard/status), M4 (MCP-binary surfaces), m1–m9, nits. T3: APPROVE
-WITH NITS (4 review cycles incl. authoring). Owner rulings R4/R5 in
-§5.1. RESEARCH items + owner residuals flagged (§5.2, W7, W8.5).
+**Status:** Draft rev 7 (2026-12-03) — T4 fix-verify delta folded:
+heal-tick re-queue bounded (64/tick, id-ordered; loop property + AC
+added), W8.4 item 6 crash clause. T3 APPROVE WITH NITS; T4 gate
+cycle 1 REQUEST CHANGES → rev 6; fix-verify delta found the re-queue
+bound (major), folded. Owner rulings R4/R5 in §5.1.
 **Issues:** #393 (closes). Carries the deferred #434 companion items
 (W10).
 **Lane:** kanban `t_511abc4d`, branch `lane/393-strict-embed`, base
@@ -683,15 +681,29 @@ in place of "provider failed". Proposal review
 | Wiki entry | `embedding_blob IS NULL` | the null sweep at startup and on every heal (`lib.rs:3134-3141`) — automatic |
 | Document chunk | no `embeddings` row; `documents.embed_key` NULL | (a) AUTOMATIC (T4 M2): the heal tick re-queues docs with `status='indexed' AND embed_key IS NULL` whenever the gate is open — see below; (b) the re-embed action `run_wiki_reembed` (`lib.rs:3378`); (c) `ct reindex repair-embed-key --stale` |
 
-**Automatic document recovery (T4 M2).** The heal tick gains one
-statement: when the embedding gate is OPEN (non-Strict, or the profile
-is local/loopback), re-queue every doc with `status='indexed' AND
-embed_key IS NULL` for a normal ingest pass. This makes a gated write
-self-healing — including the SPURIOUS-gating case (a transient
-`ReadFailed` that took the gated branch before the cause split) — and
-it retires the cycle-2 n5 caveat: a doc the gate left `indexed` no
-longer waits for an edit or a user action. Costs one indexed SELECT
-per heal tick.
+**Automatic document recovery (T4 M2; bounded per the fix-verify
+delta).** The heal tick gains one statement: when the embedding gate is
+OPEN (non-Strict, or the profile is local/loopback), re-queue docs with
+`status='indexed' AND embed_key IS NULL` for a normal ingest pass —
+**at most `SWEEP_BATCH_SIZE` (64) docs per heal tick, ordered by id**
+(the same bounded-batch discipline as the null sweep,
+`embed_sweep.rs:9-14`). Rationale and loop property: NULL keys on
+indexed docs can come from ANY embed failure (`pipeline/mod.rs:2664` —
+"embed_key never written on failure"), not only from gating, so an
+unbounded re-queue would retry a persistently failing document every
+tick forever. With the cap, a failing doc gets at most one attempt per
+heal tick — identical to how the null sweep retries failed wiki
+entries — and a legacy brain carrying pre-`embed_key`-column NULLs
+re-embeds progressively across ticks instead of all at once (the
+implementer greps for legacy NULL keys and records the finding in the
+PR). This makes a gated write self-healing — including the
+SPURIOUS-gating case (a transient `ReadFailed` that took the gated
+branch before the cause split) — and it retires the cycle-2 n5 caveat.
+Cost: one indexed SELECT plus at most 64 re-embed candidates per heal
+tick. **AC (T4 fix-verify):** a persistently failing document is
+re-queued at most once per heal tick — asserted via the
+`CURATED_EMBED_COUNT_FILE` count (exactly one attempt per tick per
+doc) across three consecutive ticks.
 
 Paths (b) and (c) remain available as faster manual actions. The
 automatic recovery is the heal-tick re-queue above (T4 M2); DD5's
@@ -1246,7 +1258,9 @@ in the list with a note.
 6. A mode change to Ephemeral or Connected does not start the worker in
    this lane. The worker starts when the app next starts. (Live start
    on flip-away is out of scope; R4 rules only the live stop. T4 m5
-   resolves the staleness question in item 3's formula.)
+   resolves the staleness question in item 3's formula; under that
+   formula a Connected-mode worker CRASH still returns false — only the
+   Strict-gated state reports configured without a live handle.)
 7. `set_privacy_mode_inner` (`lib.rs:5387`) has no `OutboxWorkerState`
    parameter today; the live stop adds one, and the seam-test calls at
    `provider_privacy_gates.rs:450,472` update with it (W10.2 scope —
