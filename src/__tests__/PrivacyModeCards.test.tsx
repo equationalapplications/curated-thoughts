@@ -21,6 +21,7 @@ describe("PrivacyModeCards Strict-card flip (W7/AC7.1)", () => {
 
   it("the old not-covered-yet sentence is absent", () => {
     for (const m of PRIVACY_MODES) {
+      expect(m.summary).not.toContain(OLD_SENTENCE);
       expect(m.summary).not.toContain("not covered yet");
       expect(m.summary).not.toContain("vault text can be sent");
     }
