@@ -254,6 +254,90 @@ fn privacy_transition_corrupt_config_on_leave_fails_closed() {
     assert!(matches!(outcome, RebuiltProvider::RebuildFailed));
 }
 
+// ---------------------------------------------------------------------------
+// Task 4 — `generate_text` per-call gate: `generate_text_inner` (plan Task 4)
+// ---------------------------------------------------------------------------
+
+use tauri_app_lib::inference::generate_text_inner;
+
+#[tokio::test]
+async fn generate_text_refuses_external_under_strict_without_network_call() {
+    let tmp = strict_brain();
+    let state = InferenceState(Mutex::new(GenerationProvider::External {
+        base_url: "http://127.0.0.1:1/v1".into(), // unroutable port proves no call needed
+        api_key: None,
+        model_name: "m".into(),
+    }));
+    let err = generate_text_inner("sys".into(), "usr".into(), &state, tmp.path())
+        .await
+        .unwrap_err();
+    assert_eq!(err, "privacy-mode-strict: external generation is disabled");
+}
+
+#[tokio::test]
+async fn generate_text_proceeds_external_under_connected() {
+    // spec §6.3: TcpListener stub bound on 127.0.0.1, base_url pointed at
+    // it; the pin is the REQUEST is made under a mode that allows external
+    // (listener accepts one connection; the returned error for a stub body
+    // is fine).
+    let tmp = TempDir::new().expect("tempdir");
+    privacy::write_privacy_mode(tmp.path(), PrivacyMode::Connected, true).expect("privacy mode");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub");
+    let port = listener.local_addr().expect("addr").port();
+    let accepted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let accepted_clone = accepted.clone();
+    let handle = std::thread::spawn(move || {
+        if listener.accept().is_ok() {
+            accepted_clone.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    let state = InferenceState(Mutex::new(GenerationProvider::External {
+        base_url: format!("http://127.0.0.1:{port}/v1"),
+        api_key: None,
+        model_name: "m".into(),
+    }));
+    // The stub never answers with a valid body, so the call errors — that
+    // is fine; the pin is that the connection was attempted and accepted.
+    let _ = generate_text_inner("sys".into(), "usr".into(), &state, tmp.path()).await;
+    handle.join().expect("stub thread");
+    assert!(
+        accepted.load(std::sync::atomic::Ordering::Relaxed),
+        "request must reach the stub under Connected (gate must not refuse)"
+    );
+}
+
+#[tokio::test]
+async fn generate_text_refuses_on_corrupt_config_fail_closed() {
+    let tmp = TempDir::new().expect("tempdir");
+    std::fs::write(tmp.path().join("config.json"), "{not json").expect("corrupt config");
+    let state = InferenceState(Mutex::new(GenerationProvider::External {
+        base_url: "https://api.example.com/v1".into(),
+        api_key: None,
+        model_name: "m".into(),
+    }));
+    let err = generate_text_inner("sys".into(), "usr".into(), &state, tmp.path())
+        .await
+        .unwrap_err();
+    assert_eq!(err, "privacy-mode-strict: external generation is disabled");
+}
+
+#[tokio::test]
+async fn generate_text_sidecar_route_proceeds_under_strict() {
+    // spec §6.6: Sidecar provider installed, Strict on disk. The sidecar
+    // port is UNBOUND so the route attempt fails with connection refused —
+    // the pin is the error is NOT the privacy refusal message (Sidecar is
+    // loopback and proceeds under any mode).
+    let tmp = strict_brain();
+    let state = InferenceState(Mutex::new(trivial_sidecar()));
+    let err = generate_text_inner("sys".into(), "usr".into(), &state, tmp.path())
+        .await
+        .unwrap_err();
+    assert_ne!(
+        err, "privacy-mode-strict: external generation is disabled",
+        "Sidecar must NOT be privacy-refused under Strict"
+    );
+}
+
 #[cfg(feature = "test-utils")]
 #[test]
 fn set_privacy_mode_seam_transitions_state_and_pins_events() {

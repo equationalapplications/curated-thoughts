@@ -148,17 +148,54 @@ struct ChatRequest<'a> {
     messages: Vec<ChatMessage<'a>>,
 }
 
-#[tauri::command]
-pub async fn generate_text(
+/// Pure gate predicate (plan Task 4): true only for an installed
+/// `External` provider under a refusing mode. A `Sidecar` route is
+/// loopback and proceeds under any mode.
+fn call_refused(provider: &GenerationProvider, mode: crate::privacy::PrivacyMode) -> bool {
+    matches!(provider, GenerationProvider::External { .. })
+        && !allows_external_generation(mode)
+}
+
+/// Per-call-gated core of the `generate_text` command (plan Task 4).
+///
+/// The EXISTING `route_info()` pipeline is untouched — it normalizes the
+/// External URL, applies the `"default"` model fallback, and builds the
+/// Sidecar loopback URL. This fn ADDS a mode check before the existing
+/// `match route`; it does NOT re-derive the route. Mode resolution uses the
+/// RAW-CONFIG read (`BrainConfig::load_lenient` + `privacy::effective_mode`),
+/// NOT `resolve_privacy_state` (the latter hits the keyring and can WRITE
+/// config.json on an unchosen mode — unacceptable per-call side effects).
+/// Unchosen/unreadable reads as Strict (fail-closed), mirroring the
+/// synthesis gate's documented NOTE.
+pub async fn generate_text_inner(
     system_prompt: String,
     user_prompt: String,
-    state: State<'_, InferenceState>,
+    state: &InferenceState,
+    brain_dir: &Path,
 ) -> Result<String, String> {
-    let route = {
+    let (is_external, route) = {
         let guard = state.0.lock().unwrap();
-        guard.route_info()
+        (
+            matches!(*guard, GenerationProvider::External { .. }),
+            guard.route_info(), // EXISTING pipeline: URL normalization,
+                                // "default" model fallback, Sidecar loopback URL
+        )
     };
-
+    if is_external {
+        let paths = crate::retrieval::brain_paths_for(brain_dir);
+        // RAW-config read (fail-closed posture, no per-call side effects —
+        // same NOTE as the synthesis gate). NOT resolve_privacy_state.
+        let mode = match crate::config::BrainConfig::load_lenient(&paths) {
+            Ok(report) => crate::privacy::effective_mode(&report.config.privacy),
+            Err(_) => crate::privacy::PrivacyMode::Strict,
+        };
+        if !allows_external_generation(mode) {
+            return Err("privacy-mode-strict: external generation is disabled".to_string());
+        }
+    }
+    // EXISTING match route continues UNCHANGED (Unconfigured →
+    // provider-not-ready; Http → the request build). Sidecar keeps its
+    // request path under any mode.
     match route {
         RouteInfo::Unconfigured => Err("provider-not-ready".to_string()),
         RouteInfo::Http {
@@ -192,6 +229,21 @@ pub async fn generate_text(
                 .ok_or_else(|| "missing content in /v1/chat/completions response".to_string())
         }
     }
+}
+
+#[tauri::command]
+pub async fn generate_text(
+    system_prompt: String,
+    user_prompt: String,
+    state: State<'_, InferenceState>,
+) -> Result<String, String> {
+    generate_text_inner(
+        system_prompt,
+        user_prompt,
+        &state,
+        &crate::retrieval::resolve_brain_paths().brain_dir,
+    )
+    .await
 }
 
 fn sidecar_binary_name() -> &'static str {
@@ -591,6 +643,7 @@ pub fn download_model_weights(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::privacy::PrivacyMode;
     use tempfile::TempDir;
 
     #[test]
@@ -687,6 +740,37 @@ mod tests {
             panic!()
         };
         assert_eq!(model, "default");
+    }
+
+    /// Pure gate predicate pin (plan Task 4): `call_refused` keys on the
+    /// INSTALLED PROVIDER VARIANT, not the route shape — true only for
+    /// `External` under a refusing mode; a `Sidecar` route under Strict
+    /// must NOT be refused (loopback).
+    #[test]
+    fn call_refused_keys_on_provider_variant_not_route_shape() {
+        let external = GenerationProvider::External {
+            base_url: "https://api.example.com/v1".into(),
+            api_key: None,
+            model_name: "m".into(),
+        };
+        assert!(call_refused(&external, PrivacyMode::Strict));
+        assert!(!call_refused(&external, PrivacyMode::Connected));
+        assert!(!call_refused(&external, PrivacyMode::Ephemeral));
+        // A Sidecar route under Strict must NOT be refused (loopback).
+        // Trivial SidecarProcess child, same shape as the integration
+        // test's trivial_sidecar helper.
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep");
+        let sidecar = GenerationProvider::Sidecar {
+            process: crate::inference::sidecar::SidecarProcess {
+                port: 45999,
+                child,
+            },
+            model: "local.gguf".to_string(),
+        };
+        assert!(!call_refused(&sidecar, PrivacyMode::Strict));
     }
 
     #[test]
