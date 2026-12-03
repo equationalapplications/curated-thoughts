@@ -1,8 +1,8 @@
 # Spec: Strict privacy gate governs outbound embedding calls — #393
 
 **Date:** 2026-12-03
-**Status:** Approved (2026-12-03, owner spec gate). Rev 9 folds the
-gate rulings R6: GO on implementation W1–W10; `OLLAMA_BASE_URL` must
+**Status:** Implemented (2026-12-03 — W1–W11 landed on this branch; rev 9
+folds the gate rulings R6: GO on implementation W1–W10; `OLLAMA_BASE_URL` must
 resolve loopback under Strict (W11 — the generation residual is
 CLOSED, no card asterisk); daemon-mediated Ollama pulls accepted as
 disclosed; `DATABASE_URL` not set on deployed `curated_thoughts_mcp`
