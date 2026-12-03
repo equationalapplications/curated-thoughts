@@ -1,11 +1,12 @@
 # Spec: Strict privacy gate governs outbound embedding calls — #393
 
 **Date:** 2026-12-03
-**Status:** Draft rev 7 (2026-12-03) — T4 fix-verify delta folded:
-heal-tick re-queue bounded (64/tick, id-ordered; loop property + AC
-added), W8.4 item 6 crash clause. T3 APPROVE WITH NITS; T4 gate
-cycle 1 REQUEST CHANGES → rev 6; fix-verify delta found the re-queue
-bound (major), folded. Owner rulings R4/R5 in §5.1.
+**Status:** Draft rev 8 (2026-12-03) — CONVERGED. T4 fix-verify delta
+#2: APPROVE WITH NITS; final nit folded (re-queue starvation disclosed).
+Review ladder: T3 (authoring + 3 review cycles, APPROVE WITH NITS) →
+T4 Fable gate cycle 1 REQUEST CHANGES (rev 6) → fix-verify delta
+REQUEST CHANGES (rev 7, re-queue bound) → fix-verify delta #2 APPROVE
+WITH NITS (rev 8). Owner rulings R4/R5 in §5.1.
 **Issues:** #393 (closes). Carries the deferred #434 companion items
 (W10).
 **Lane:** kanban `t_511abc4d`, branch `lane/393-strict-embed`, base
@@ -700,8 +701,13 @@ PR). This makes a gated write self-healing — including the
 SPURIOUS-gating case (a transient `ReadFailed` that took the gated
 branch before the cause split) — and it retires the cycle-2 n5 caveat.
 Cost: one indexed SELECT plus at most 64 re-embed candidates per heal
-tick. **AC (T4 fix-verify):** a persistently failing document is
-re-queued at most once per heal tick — asserted via the
+tick. **KNOWN LIMIT (T4 fix-verify nit):** id-ordering can STARVE — 64+
+permanently failing low-id docs fill every tick's slots, blocking
+higher-id docs' automatic recovery (the null sweep shares this
+property). The manual actions (b) and (c) remain the escape hatch;
+documented here deliberately rather than solved with attempt-ordering
+in this lane. **AC (T4 fix-verify):** a persistently failing document
+is re-queued at most once per heal tick — asserted via the
 `CURATED_EMBED_COUNT_FILE` count (exactly one attempt per tick per
 doc) across three consecutive ticks.
 
