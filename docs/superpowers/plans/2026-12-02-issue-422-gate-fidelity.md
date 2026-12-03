@@ -19,6 +19,31 @@
 - No production behavior change (spec §6). The golden pin (Task 1) is the byte-level proof.
 - Fixture directories in tests: `hv_001` in its own `TempDir`. A test that writes two fixtures into one root uses `hv_001` and `hv_002`. Never a case variant such as `HV_001` (spec §4.5).
 - Files that the plan touches: `src-tauri/src/librarian/synthesis.rs`, `src-tauri/tests/fixtures/leave_out_harvested/README.md`, `docs/ROADMAP.md`, `specs/2026-12-02-issue-422-gate-fidelity/LEDGER.md`. Nothing else.
+- **Build location (controller ruling on plan-review r1 MAJOR-1).**
+  `CARGO_TARGET_DIR` is the AGENTS.md-canonical ABSOLUTE path inside this
+  worktree: `/mnt/kv-work/build/worktrees/curated-thoughts/ct-422-gate-fidelity/.cargo-shared-target`
+  (gitignored, `.gitignore:47`; the worktree root sits on `/mnt/kv-work`,
+  so the cache lands on the same mount either way). This satisfies
+  AGENTS.md's one-canonical-location rule literally. The repo-vs-vault
+  `CARGO_TARGET_DIR` unification question is OWNER-PARKED (resource card
+  `t_49005a62`, open item since 2026-12-02 15:25) — this lane takes the
+  AGENTS.md side and does NOT amend AGENTS.md. Budget a cold rebuild at
+  Task 8 (the shared vault cache is cold post-prune; documented budget
+  ≈22 min). The `~/.hermes/bin/heavy-build` wrapper stays: it is the
+  vault-level coordination layer (flock + floors + cgroups) that sits on
+  top of, not against, AGENTS.md's location rule.
+- **Bisect-window warnings, accepted.** Between the Task 2 and Task 4
+  commits, the three `cfg_attr`-carried fields warn as dead code under
+  `--features test-utils`, and Task 3's `CONTEXT_BYTE_LIMIT` import is
+  unused for one commit (RED test reads the const directly; the helper
+  import lands with Task 5). CI clippy runs at HEAD only (Task 0 Step 5),
+  so no CI surface is affected. Accepted for bisect granularity; noted
+  here so an implementer does not "fix" it by reordering tasks.
+- **Cite bases.** The three documents name consecutive lane commits as
+  their cite bases (investigation `d0886cdc`, spec `8537b11a`, plan
+  `3d1dd853`). All line cites re-anchor at THIS plan's base `3d1dd853`
+  by grep (Task 0 Step 1) before any edit; a later drift dispute resolves
+  against the Task 0 receipts, not the older bases.
 - Full gate output goes to a file. Compare counts with awk. Never pipe a gate command through `| tail`. Every gate shell sets `set -o pipefail`.
 
 ---
@@ -42,7 +67,7 @@ Receipt: `20` const, `942` `truncate_context`, `1683`–`1702` the assembly bloc
 sed -n 6189,6194p src-tauri/src/librarian/synthesis.rs
 ```
 
-Receipt: synthesis-module items come from `use super::super::{build_llm_completer, run_synthesis_with_completer, LlmCompleter, SynthesisMode, GUIDANCE_SECTION_OPEN};` (`:6189-6192`). `use super::{open_in_memory, rule_suffix, seed_doc_and_chunk, watermark_of, RULE_LINE};` (`:6193`). `ChunkRow` and `rusqlite::Connection` are already imported (`:6194`, `:6196`). The new names go into the `super::super` list: `CONTEXT_BYTE_LIMIT` (Task 3), `truncate_context`, `assemble_synthesis_context`, `AssembledContext` (Task 4). Do not re-add `open_in_memory` or `seed_doc_and_chunk`, because that is E0252.
+Receipt: synthesis-module items come from `use super::super::{build_llm_completer, run_synthesis_with_completer, LlmCompleter, SynthesisMode, GUIDANCE_SECTION_OPEN};` (`:6189-6192`). `use super::{open_in_memory, rule_suffix, seed_doc_and_chunk, watermark_of, RULE_LINE};` (`:6193`). `ChunkRow` and `rusqlite::Connection` are already imported (`:6194`, `:6196`). The new names go into the `super::super` list: `CONTEXT_BYTE_LIMIT` (Task 3), `assemble_synthesis_context` + `AssembledContext` (Task 4), `truncate_context` (Task 5, with its first use). Do not re-add `open_in_memory` or `seed_doc_and_chunk`, because that is E0252.
 
 - [x] **Step 3: Check fixture sizes and the harvested corpus.**
 
@@ -84,7 +109,7 @@ that the floor decision uses. At plan time the precise read was
 so the Task 8 hold stays closed until the controller re-reads it at gate
 time. The controller decides the hold release.
 
-- [ ] **Step 7: Controller confirms the build-cache path and the wrapper** (both are outside the agent sandbox): `/mnt/kv-work/build/cargo/curated-thoughts` is the shared absolute `CARGO_TARGET_DIR`, and `~/.hermes/bin/heavy-build` exists. If the controller names another absolute cache path, Task 8 uses that path.
+- [ ] **Step 7: Controller confirms the build path and the wrapper** (both are outside the agent sandbox): `CARGO_TARGET_DIR` is the AGENTS.md-canonical absolute worktree-local path `/mnt/kv-work/build/worktrees/curated-thoughts/ct-422-gate-fidelity/.cargo-shared-target` (gitignored at `.gitignore:47`; controller-verified). The repo-vs-vault unification of target locations is owner-parked (resource card `t_49005a62`) and OUT OF SCOPE here. `~/.hermes/bin/heavy-build` exists (controller-verified) and wraps every cargo command in Task 8.
 
 ---
 
@@ -187,7 +212,7 @@ Expected at Task 8 Step 3: the commit compiles, and the test fails on the `expec
 **Files:** `src-tauri/src/librarian/synthesis.rs` (`mod leave_out_extraction` only).
 **Verified by:** Task 8 Step 4 (the Task 3 test passes; every existing loader test stays green).
 
-- [ ] **Step 1: Add the imports** `truncate_context`, `assemble_synthesis_context` and `AssembledContext` to the `super::super` list. Task 5 #5 uses `truncate_context`. Adding it here keeps Task 5 free of import edits.
+- [ ] **Step 1: Add the imports** `assemble_synthesis_context` and `AssembledContext` to the `super::super` list. `truncate_context` waits for Task 5 (its first use is Task 5 #5); adding it here would warn as unused for the whole Task 4 commit (plan-review r1 MINOR-4).
 
 - [ ] **Step 2: Add the spec §3.2 helpers:** `seed_bench_chunks`, `harvested_replay_path`, `assemble_bench_context` and `surviving_doc_slice`. `assemble_bench_context` panics with the path in its message when the database or the assembly fails.
 
@@ -275,38 +300,32 @@ git add src-tauri/src/librarian/synthesis.rs
 git commit -m "test(synthesis): #422 parity pin — load-time window equals the completer input (harvested + leave_out paths)"
 ```
 
-### Task 7: Docs sync — fixture README and the ROADMAP #422 line
+### Task 7: Docs sync — fixture README (the ROADMAP line lands in the cleanup commit)
 
-**Files:** `src-tauri/tests/fixtures/leave_out_harvested/README.md`, `docs/ROADMAP.md`.
+**Files:** `src-tauri/tests/fixtures/leave_out_harvested/README.md`.
 **Verified by:** the grep checks in this task. No cargo applies.
 
 - [ ] **Step 1: README rule 3** (`README.md:66`). Replace the line with the spec §5 item 1 text, character for character.
 
 - [ ] **Step 2: README warning paragraph** (`README.md:142-152`). Replace the whole paragraph with the spec §5 item 2 text, character for character.
 
-- [ ] **Step 3: ROADMAP gate sentence** (`ROADMAP.md:202-206`). Owner directive (2026-12-02, msg 1577850908765716693), verbatim: "update `#422`'s status line only — do not mark Roadmap Step 5 complete overall while `#420` and `#423` + `#424` remain open." Change only the #422 clause of the Step 5 **Gate:** sentence. The sentence keeps the #423 decision as the open gate and points at this spec folder for the #422 ruling:
-
-> **Gate:** the owner picks how decisions are recorded for #423. The #422 truncation contract is decided (owner ruling 2026-12-02, option 1: the loaders check key phrases against the 4,000-character window the model sees; `specs/2026-12-02-issue-422-gate-fidelity/`). #424 waits on #423's recording shape.
-
-  The remaining sentences of that paragraph (the 2026-12-01 deferral) stay as they are. **Absorbs:** and **Promise:** stay unchanged. Step 5's Promise stays **PLANNED**. No done mark is written.
-
-- [ ] **Step 4: Check the scope.**
+- [ ] **Step 3: Check the scope.**
 
 ```bash
 grep -c "Keep target passages" src-tauri/tests/fixtures/leave_out_harvested/README.md
 grep -c "(enforced)" src-tauri/tests/fixtures/leave_out_harvested/README.md
-git diff -U0 docs/ROADMAP.md | grep '^[-+]' | grep -v '^+++\|^---'
-sed -n '/### Step 5/,/### Step 6/p' docs/ROADMAP.md | grep -n "Promise"
 ```
 
-Expected: `0`, then `1`. The ROADMAP diff touches only the **Gate:** lines of Step 5. The Promise line still reads `**PLANNED**`.
+Expected: `0`, then `1`.
 
-- [ ] **Step 5: Commit.**
+- [ ] **Step 4: Commit.**
 
 ```bash
-git add src-tauri/tests/fixtures/leave_out_harvested/README.md docs/ROADMAP.md
-git commit -m "docs: #422 fixture README states the window rule as enforced; ROADMAP Step 5 #422 gate line only (Step 5 stays PLANNED)"
+git add src-tauri/tests/fixtures/leave_out_harvested/README.md
+git commit -m "docs: #422 fixture README states the window rule as enforced"
 ```
+
+**ROADMAP note.** The `docs/ROADMAP.md` #422 gate-sentence amendment does NOT land here. Spec §5 Roadmap and AGENTS.md both place it in the completing PR's cleanup commit — see Task 8 Step 9, which carries the exact replacement text and the owner-directive scope (#422 clause only; Step 5 stays **PLANNED**).
 
 ### Task 8: Gates (HELD until disk floor clears)
 
@@ -324,7 +343,7 @@ git status --short   # must print nothing
 MIB=$(df -Bm --output=avail /mnt/kv-work | tail -1 | tr -dc 0-9)
 mountpoint -q /mnt/kv-work && [ "$MIB" -ge 30720 ] \
   || { echo "kv-work not mounted or <30720 MiB free (got $MIB MiB)"; exit 3; }
-export CARGO_TARGET_DIR=/mnt/kv-work/build/cargo/curated-thoughts   # absolute (AGENTS.md); Task 0 Step 7
+export CARGO_TARGET_DIR=/mnt/kv-work/build/worktrees/curated-thoughts/ct-422-gate-fidelity/.cargo-shared-target   # AGENTS.md canonical, absolute, worktree-local (gitignored .gitignore:47); unification is owner-parked t_49005a62
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
 LOG=/mnt/kv-work/scratch/tmp/ct422-gates; mkdir -p "$LOG"
 sha() { git log --format=%H --grep="$1" -n 1; }
@@ -419,4 +438,12 @@ git status --short
 
 Expected: no stray `target/` directory and a clean tree except `LEDGER.md`. Record `df` in `LEDGER.md`. Commit `LEDGER.md` with message `docs(specs): #422 gate receipts + cost note`.
 
-- [ ] **Step 9: Wrap.** Push. Run the review ladder on the PR. CI must be green. The owner approves the merge. The same-PR cleanup commit sets the spec status to `Implemented` and deletes this plan file and `LEDGER.md` per `AGENTS.md`. That commit does not touch ROADMAP Step 5 beyond Task 7.
+- [ ] **Step 9: Wrap.** Push. Run the review ladder on the PR. CI must be green. The owner approves the merge. The same-PR cleanup commit then:
+  - (a) sets the spec `**Status:**` to `Implemented`;
+  - (b) amends the ROADMAP Step 5 **Gate:** sentence (`ROADMAP.md:202-206`). Owner directive (2026-12-02, msg 1577850908765716693), verbatim: "update `#422`'s status line only — do not mark Roadmap Step 5 complete overall while `#420` and `#423` + `#424` remain open." Change only the #422 clause; the sentence keeps the #423 decision as the open gate and points at this spec folder for the #422 ruling:
+
+> **Gate:** the owner picks how decisions are recorded for #423. The #422 truncation contract is decided (owner ruling 2026-12-02, option 1: the loaders check key phrases against the 4,000-character window the model sees; `specs/2026-12-02-issue-422-gate-fidelity/`). #424 waits on #423's recording shape.
+
+    The remaining sentences of that paragraph (the 2026-12-01 deferral) stay as they are. **Absorbs:** and **Promise:** stay unchanged. Step 5's Promise stays **PLANNED**. No done mark is written. Scope check after the edit: the ROADMAP diff touches only the **Gate:** lines of Step 5.
+  - (c) deletes this plan file and `LEDGER.md` per `AGENTS.md`. **`investigation.md` STAYS** (plan-review r1 MINOR-5): it is the lane's converged decision record and tracked precedent exists in `specs/` (`git ls-files` shows one).
+  - That commit does not touch ROADMAP beyond the #422 clause of (b).

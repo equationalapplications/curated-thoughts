@@ -1,7 +1,7 @@
 # Spec — Issue #422: truncation-aligned key-phrase validation for the leave-out gate
 
 **Date:** 2026-12-02
-**Status:** Draft
+**Status:** Reviewed
 **Branch:** lane/422-gate-fidelity
 **Priority:** P3 — test-infrastructure gate fidelity. No production ingest, recall or injection behavior changes.
 
