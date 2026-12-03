@@ -18,8 +18,8 @@
 | Plan rev 6 (r5 findings folded — all 5 rounds' findings closed) | done | (this commit) | Dispositions: `plan-review-r5-dispositions.md`. Cycle: 5 rounds, $3.28/$8 |
 | Confirmation delta round 6 | done | — | **APPROVE WITH NITS** ($0.45, opus medium, turns=10): 1 minor (caller-list wording regression in changed text), 1 optional nit (declined), 5.3 reminder fold. Dispositions: `plan-review-r6-dispositions.md`. Cycle closed: 6 rounds, $3.73/$8 |
 | Plan rev 7 (r6 folds: :512/:5562 pass keyring, :5380 forwards injected store) | done | (this commit) | Plan APPROVED — dispatch T1→T5 next |
-| T1 #397 readiness refactor | pending | — | |
-| T2 #363 build gate | pending | — | plan Task 2 |
+| T1 #397 readiness refactor | done | `a09209e1` | GLM dispatch 1/1, no fix rounds, no deviations. RED: E0425/E0432 compile (t1_red.log). GREEN: targeted 4/0; full lib **2130/0/2** (367s, warm, heavy-build). 3 files, +191/−82. Verified controller-side vs primary state. Unpushed (pre-push reviewer pending) |
+| T2 #363 build gate | done | `0940c5f2` | GLM dispatch 1/1, no fix rounds. 2 deviations, both premise-verified controller-side: (1) plan's literal `unwrap_err()` needs `Debug` on `GenerationProvider` (no derive at inference/mod.rs:22) → match/panic! extraction, semantics unchanged; (2) RED as plan-acceptable E0432 compile error. GREEN: targeted 4/0; full lib **2130/0/2** (367s). 2 files, +102. Gate string `privacy-mode-strict: external generation is disabled` present (:164/:253) + `initialize_provider_headless` (:229) |
 | T3 #363 set_privacy_mode transitions | pending | — | plan Task 3 |
 | T4 #363 generate_text gate | pending | — | plan Task 4 |
 | Lane verification + independent review | pending | — | plan Task 5 |
