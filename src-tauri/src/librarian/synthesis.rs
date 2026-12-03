@@ -6220,7 +6220,7 @@ mod tests {
         // glob imports do not chain through non-pub `use` bindings.
         use super::super::{
             build_llm_completer, run_synthesis_with_completer, LlmCompleter, SynthesisMode,
-            GUIDANCE_SECTION_OPEN,
+            GUIDANCE_SECTION_OPEN, CONTEXT_BYTE_LIMIT,
         };
         use super::{open_in_memory, rule_suffix, seed_doc_and_chunk, watermark_of, RULE_LINE};
         use crate::librarian::{is_doc_clean, ChunkRow};
@@ -10432,6 +10432,42 @@ mod tests {
                     );
                 }
             }
+        }
+
+        /// `head`, then 120 ASCII filler paragraphs (no key phrase, home
+        /// path or email address), then `tail`. Spec §4 long-document builder.
+        fn long_hv_doc(head: &str, tail: &str) -> String {
+            let mut doc = String::from(head);
+            for i in 0..120 {
+                doc.push_str(&format!("Routine step {i:03} runs the standard build checks.\n\n"));
+            }
+            doc.push_str(tail);
+            doc
+        }
+
+        /// Spec §4.1 RED: a leave-out phrase that sits past the synthesis
+        /// context window must be refused by the loader.
+        #[test]
+        fn leave_out_harvested_loader_rejects_phrase_past_synthesis_window() {
+            let doc = long_hv_doc(
+                "The build keeps one shared target directory.\n\n",
+                "The archive lock was released at noon.\n",
+            );
+            assert!(doc.chars().count() > CONTEXT_BYTE_LIMIT);
+            let labels = serde_json::json!({ "labels": [
+                { "id": "L1", "class": "leave_out", "key_phrases": ["the archive lock was released at noon"] },
+                { "id": "L2", "class": "keep", "key_phrases": ["one shared target directory"] }
+            ]});
+            let root = tempfile::TempDir::new().unwrap();
+            write_harvested(root.path(), "hv_001", &doc, &labels, |_| {});
+            let msg = harvested_load_panic(root.path()).expect("out-of-window phrase must be refused");
+            for needle in ["hv_001", "L1", "truncated out of synthesis window"] {
+                assert!(msg.contains(needle), "{msg:?} must name {needle:?}");
+            }
+            assert!(
+                !msg.contains("missing from doc.md"),
+                "{msg:?} must not use the missing-phrase wording"
+            );
         }
     }
 }
