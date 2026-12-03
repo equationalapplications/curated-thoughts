@@ -1,7 +1,10 @@
 # Spec: The Librarian applies replacements by fixed rules — #346, #328, #413
 
 **Date:** 2026-12-03
-**Status:** Draft — awaits the owner's approval (owner spec gate)
+**Status:** Reviewed — owner spec gate PASSED 2026-12-03 (msg
+1578061398964043871): OQ1–OQ7 approved at recommended defaults; DD
+defaults approved EXCEPT DD10, overridden fail-closed (see §5.3).
+Owner guardrails 1–3 of that message are pinned in W1.3, W6.3/W2, W10.
 **Issues:** #346 (closes), #328 (closes), #413 (closes).
 **Roadmap:** Step 7, "The Librarian applies replacements by fixed rules"
 (`docs/ROADMAP.md:224-238`). #413 moved into this lane from Step 4 by
@@ -424,9 +427,11 @@ that the lane builds unless the owner vetoes it at the spec gate.
 - **DD9 — The signature list follows `confirmations.enabled` (W6).**
   The list is part of the confirmation surface (`INTENT.md:205-206`).
   Routed proposals still show in the review queue when it is off.
-- **DD10 — A degraded `contradiction` block reads as `auto` (W7).** The
-  lenient load records a diagnostic. Veto alternative: degraded reads as
-  `flag_unsigned`.
+- **DD10 — OVERRIDDEN BY OWNER (2026-12-03, msg 1578061398964043871):**
+  a malformed or corrupt `contradiction` block fails CLOSED to
+  `flag_unsigned`, with a diagnostic (standing fail-closed config rule).
+  The absent block still reads `auto` (OQ1). Recall is unaffected either
+  way: D3 guarantees `flag_unsigned` never withholds delivery.
 - **DD11 — Reversal rules (W8).** Only the app reverses. A person may
   reverse a `retire` row once. A person may retire the older fact of a
   `keep_both` row. No agent surface (MCP or CLI) reverses. Veto
@@ -507,6 +512,13 @@ The test returns true in two cases only:
 
 An identical normalized pair is not a conflict. It falls to the
 existing dedupe (`db/commit.rs:1653-1676`).
+
+Owner guardrail 1 (2026-12-03): this test is a strictly deterministic,
+logged Rust rule — pure functions over the two bodies. It never calls a
+model and never consults a heuristic that a rung cannot re-run and get
+the same verdict. Every whole-conflict verdict the judge records in the
+contradiction log (W8) carries the two normalized remainders, so Rule 6
+audits cleanly.
 
 Example: "the deploy port is 8080" against "the deploy port is 9090"
 leaves one token on each side and shares 4 of 5 tokens. It passes.
@@ -779,6 +791,11 @@ proposal that waits for a person needs no judge: the person decides.
 - For a routed proposal row, "Sign" calls the existing
   `resolve_proposal_cmd` with the desktop surface. The replacement lands
   `user_confirmed` and the target retires.
+- Owner guardrail 2a (2026-12-03): the CLI human stamp counts too. An
+  approval made through `ct proposals review` (the CLI review surface
+  the #418 lane shipped) is recognized alongside `desktop-ui` as a
+  person's confirmation wherever this spec counts proposal approvals as
+  human confirmation.
 - No new identity value is written (OQ5).
 
 #### W6 acceptance criteria
@@ -1012,6 +1029,11 @@ The lane must commit the new tests first, failing, then the fix.
 
 ### W10 — ROADMAP updates
 
+Owner guardrail 3 (2026-12-03): these edits mark ONLY Step 7 and the
+#413 move. They must not read as, or imply, that Steps 4, 5 or 6 have
+completed out of sequence. Step 4 keeps its open Promise wording for
+#341 and #331; Steps 5 and 6 stay byte-identical.
+
 These edits land in the PR's cleanup commit, per the "How status
 works" rules (`docs/ROADMAP.md:28-63`).
 
@@ -1089,6 +1111,13 @@ spawn `ct` child processes), and `src/__tests__/`. Patterns:
 | `fact_update` previews | `src/__tests__/proposalEntityPreview.test.ts:70`, `:87` | Unchanged: the item type and payload keep their shape. |
 | Fixture DB | `src-tauri/src/db/testdata/ct-brain-v32-core-8.0.2.db` | Holds `fact_update` rows. No schema change touches it. |
 | Exactly-once | `src-tauri/src/pipeline/mod.rs:2813` (named by INTENT step 4 precedent) | Must stay green. |
+
+
+Owner guardrail 2b (2026-12-03): the DD4 test rewrite above is bounded
+to the keep-and-link STORAGE shape (what rows exist after a body
+change). This lane makes NO change to `resolve_proposal` item-submission
+completeness semantics — omitted-decision recording stays exactly as it
+is and belongs to the Step 5 `#423 + #424` lane.
 
 No existing battery covers `ct wisdom propose-supersession` end to end
 (grep of `tools/tests/` for `propose`: no hit). W3 adds one.
