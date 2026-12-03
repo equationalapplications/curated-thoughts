@@ -287,8 +287,12 @@ pub fn stage_backup(backup_path: &Path, db_path: &Path) -> Result<PathBuf> {
 /// checkpointed and fsynced so the rename cannot publish a half-journaled
 /// file.
 pub fn clear_staged_rederive_stamp(staged: &Path) -> Result<()> {
-    let conn = rusqlite::Connection::open(staged)
-        .with_context(|| format!("open staged backup {} for the stamp clear", staged.display()))?;
+    let conn = rusqlite::Connection::open(staged).with_context(|| {
+        format!(
+            "open staged backup {} for the stamp clear",
+            staged.display()
+        )
+    })?;
     let cleared = conn.execute(
         "DELETE FROM llm_wiki_meta WHERE key = 'stated_ledger_rederived'",
         [],

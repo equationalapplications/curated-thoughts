@@ -43,6 +43,11 @@ export function EmbeddingPanel() {
       <p className="settings-hint">
         Local vector engine: <strong>MiniLM-L6-V2 (fastembed)</strong>
       </p>
+      {status?.fastembed_gated && (
+        <p className="settings-hint" role="alert">
+          {`Search is running degraded. Strict privacy mode blocks the local vector model download, and the model is not in the local cache. ${status.unembedded_entries} facts have no embedding; new facts are still saved. To restore it, change the privacy mode and restart the app so the model can download.`}
+        </p>
+      )}
       {(!status || status.profile_kind === "local") && (
         <p className="settings-hint">
           Runs entirely in-process. No external service is required.

@@ -460,9 +460,13 @@ pub fn apply_llm_wiki_resurrect_trigger(conn: &rusqlite::Connection) -> rusqlite
     let has = |c: &str| cols.iter().any(|x| x == c);
     let want: u8 = if !(has("embedding_blob") && has("embedding")) {
         0
-    } else if ["embedding_failed_at", "embedding_failure_kind", "embedding_attempts"]
-        .iter()
-        .all(|c| has(c))
+    } else if [
+        "embedding_failed_at",
+        "embedding_failure_kind",
+        "embedding_attempts",
+    ]
+    .iter()
+    .all(|c| has(c))
     {
         2
     } else {

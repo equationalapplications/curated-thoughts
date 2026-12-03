@@ -5,6 +5,7 @@ pub use ollama::{OllamaEmbedder, OLLAMA_TIMEOUT_SECS};
 use anyhow::{anyhow, Result};
 use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 static LOCAL_EMBEDDER: OnceLock<Mutex<Option<Embedder>>> = OnceLock::new();
@@ -331,6 +332,7 @@ pub(crate) fn external_embedding_allowed(paths: &crate::retrieval::BrainPaths) -
 pub struct EmbeddingGateStatus {
     pub profile_kind: &'static str, // "local" | "cloud" | "external" | "unknown"
     pub gated: bool,                // External profile AND the gate refuses
+    pub fastembed_gated: bool,      // Local profile, Strict, FastEmbed cache cold
 }
 
 /// The one status read behind both W6 warnings. On a config load error the
@@ -341,6 +343,7 @@ pub fn embedding_gate_status(paths: &crate::retrieval::BrainPaths) -> EmbeddingG
         return EmbeddingGateStatus {
             profile_kind: "unknown",
             gated: false,
+            fastembed_gated: false,
         };
     };
     let profile_kind = match report.config.embed_profile.unwrap_or_default() {
@@ -351,6 +354,169 @@ pub fn embedding_gate_status(paths: &crate::retrieval::BrainPaths) -> EmbeddingG
     EmbeddingGateStatus {
         profile_kind,
         gated: profile_kind == "external" && external_embedding_allowed(paths) == EmbedGate::Gated,
+        fastembed_gated: profile_kind == "local"
+            && external_embedding_allowed(paths) == EmbedGate::Gated
+            && fastembed_is_cold(paths),
+    }
+}
+
+// ── #393 W8.5: download refusal + the FastEmbed cache gate ──────────────
+
+/// Stable download privacy-refusal message (#393 W8.5, R5). Covers the
+/// llama-server and model-weight downloads and the FastEmbed model fetch.
+/// `src/lib/privacyRefusal.ts` carries the same literal.
+pub const DOWNLOAD_PRIVACY_REFUSAL_MSG: &str = "privacy-mode-strict: downloads are disabled";
+
+/// Prefix predicate: surfaces that append a hint keep matching.
+pub fn is_download_privacy_refusal(s: &str) -> bool {
+    s.starts_with(DOWNLOAD_PRIVACY_REFUSAL_MSG)
+}
+
+/// The typed download refusal.
+#[derive(Debug)]
+pub struct DownloadPrivacyRefused;
+
+impl std::fmt::Display for DownloadPrivacyRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(DOWNLOAD_PRIVACY_REFUSAL_MSG)
+    }
+}
+
+impl std::error::Error for DownloadPrivacyRefused {}
+
+/// True when any link of the error chain is [`DownloadPrivacyRefused`].
+pub fn is_download_privacy_refusal_err(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<DownloadPrivacyRefused>().is_some()
+        || err
+            .chain()
+            .any(|link| link.downcast_ref::<DownloadPrivacyRefused>().is_some())
+}
+
+/// The pinned FastEmbed cache, under the brain dir.
+pub const FASTEMBED_CACHE_DIR_NAME: &str = ".fastembed_cache";
+
+/// The pre-#393 cache: fastembed's default, relative to the working dir.
+const LEGACY_FASTEMBED_CACHE_DIR: &str = ".fastembed_cache";
+
+/// Where fastembed 4.9.1 looked BEFORE #393 pinned the brain-dir cache
+/// (`fastembed-4.9.1/src/common.rs:10-11`, `get_cache_dir`): the
+/// `FASTEMBED_CACHE_DIR` env var first, then a cwd-relative
+/// `.fastembed_cache`. Detection and migration must mirror this exactly —
+/// a user with the env var set has a warm model that a cwd-only lookup
+/// would miss (gate-review MAJOR 1).
+fn legacy_fastembed_cache_dir(cwd: &Path) -> PathBuf {
+    std::env::var("FASTEMBED_CACHE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| cwd.join(LEGACY_FASTEMBED_CACHE_DIR))
+}
+
+/// hf-hub's folder for `AllMiniLML6V2` (`Qdrant/all-MiniLM-L6-v2-onnx`).
+pub const FASTEMBED_MODEL_DIR: &str = "models--Qdrant--all-MiniLM-L6-v2-onnx";
+
+/// Every file `TextEmbedding::try_new` fetches for `AllMiniLML6V2`, pinned
+/// from fastembed 4.9.1: `model_file` (no `additional_files`) in
+/// `models/text_embedding.rs`, plus `load_tokenizer_hf_hub` in `common.rs`.
+/// "Warm" means all of them are cached. Re-pin on a fastembed upgrade.
+pub const FASTEMBED_REQUIRED_FILES: &[&str] = &[
+    "model.onnx",
+    "tokenizer.json",
+    "config.json",
+    "special_tokens_map.json",
+    "tokenizer_config.json",
+];
+
+/// Where `try_new` will actually look: fastembed lets `HF_HOME` override the
+/// cache dir it is given, so the verdict has to follow it.
+fn effective_fastembed_cache(pinned: &Path) -> PathBuf {
+    std::env::var("HF_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| pinned.to_path_buf())
+}
+
+/// The snapshot hash when every required file is present, resolved exactly as
+/// hf-hub's cache lookup does it (`refs/main` is not trimmed).
+fn warm_snapshot(cache: &Path) -> Option<String> {
+    let model = cache.join(FASTEMBED_MODEL_DIR);
+    let hash = std::fs::read_to_string(model.join("refs").join("main")).ok()?;
+    let snapshot = model.join("snapshots").join(&hash);
+    FASTEMBED_REQUIRED_FILES
+        .iter()
+        .all(|file| snapshot.join(file).exists())
+        .then_some(hash)
+}
+
+/// Cold in the pinned cache AND with nothing migratable. Read-only (the
+/// status surfaces must not move files).
+fn fastembed_is_cold(paths: &crate::retrieval::BrainPaths) -> bool {
+    let pinned = paths.brain_dir.join(FASTEMBED_CACHE_DIR_NAME);
+    warm_snapshot(&effective_fastembed_cache(&pinned)).is_none()
+        && warm_snapshot(&legacy_fastembed_cache_dir(
+            &std::env::current_dir().unwrap_or_default(),
+        ))
+        .is_none()
+}
+
+/// Move a warm legacy model cache to `cache`. Local filesystem only.
+fn migrate_legacy_fastembed_cache(legacy: &Path, cache: &Path, hash: &str) -> std::io::Result<()> {
+    let from = legacy.join(FASTEMBED_MODEL_DIR);
+    let to = cache.join(FASTEMBED_MODEL_DIR);
+    std::fs::create_dir_all(cache)?;
+    // The usual case: same filesystem, nothing at the destination.
+    if !to.exists() && std::fs::rename(&from, &to).is_ok() {
+        return Ok(());
+    }
+    // Cross-device, or a partial destination: copy what loading needs
+    // (following hf-hub's blob symlinks), then drop the source. `refs/main`
+    // is written last, so an interrupted copy stays cold and is retried.
+    let snapshot = Path::new("snapshots").join(hash);
+    std::fs::create_dir_all(to.join(&snapshot))?;
+    for file in FASTEMBED_REQUIRED_FILES {
+        let target = to.join(&snapshot).join(file);
+        // Never write THROUGH an existing (possibly dangling) symlink.
+        if target.symlink_metadata().is_ok() {
+            std::fs::remove_file(&target)?;
+        }
+        std::fs::copy(from.join(&snapshot).join(file), &target)?;
+    }
+    std::fs::create_dir_all(to.join("refs"))?;
+    std::fs::write(to.join("refs").join("main"), hash)?;
+    std::fs::remove_dir_all(&from)
+}
+
+/// Run BEFORE `TextEmbedding::try_new`. Migrates a legacy cache, then lets a
+/// warm cache through in every mode (loading it is offline). A cold cache
+/// means `try_new` would fetch from the model hub, so it needs a mode that
+/// allows downloads. Returns the pinned cache dir to load with.
+pub fn prepare_fastembed_cache(
+    paths: &crate::retrieval::BrainPaths,
+    legacy: &Path,
+) -> Result<PathBuf> {
+    let pinned = paths.brain_dir.join(FASTEMBED_CACHE_DIR_NAME);
+    let cache = effective_fastembed_cache(&pinned);
+    if warm_snapshot(&cache).is_some() {
+        return Ok(pinned);
+    }
+    // Never "migrate" a directory onto itself (cwd == brain dir).
+    let same = matches!(
+        (legacy.canonicalize(), cache.canonicalize()),
+        (Ok(a), Ok(b)) if a == b
+    );
+    if let Some(hash) = warm_snapshot(legacy).filter(|_| !same) {
+        if let Err(e) = migrate_legacy_fastembed_cache(legacy, &cache, &hash) {
+            eprintln!("[embedder] could not migrate the legacy model cache: {e}");
+        }
+        if warm_snapshot(&cache).is_some() {
+            return Ok(pinned);
+        }
+    }
+    match crate::privacy::raw_configured_mode(paths) {
+        Some(crate::privacy::PrivacyMode::Strict) => {
+            Err(anyhow::Error::new(DownloadPrivacyRefused))
+        }
+        Some(_) => Ok(pinned),
+        None => Err(anyhow!(
+            "could not read the privacy mode from config.json; the model was not downloaded"
+        )),
     }
 }
 
@@ -394,9 +560,17 @@ pub struct Embedder {
 }
 
 impl Embedder {
+    /// The single FastEmbed constructor, so the #393 W8.5 gate lives here:
+    /// it covers the desktop app and the `tools/` fixture generators alike.
     pub fn new() -> Result<Self> {
+        let cache_dir = prepare_fastembed_cache(
+            &crate::retrieval::resolve_brain_paths(),
+            &legacy_fastembed_cache_dir(&std::env::current_dir().unwrap_or_default()),
+        )?;
         let model = TextEmbedding::try_new(
-            InitOptions::new(EmbeddingModel::AllMiniLML6V2).with_show_download_progress(false),
+            InitOptions::new(EmbeddingModel::AllMiniLML6V2)
+                .with_cache_dir(cache_dir)
+                .with_show_download_progress(false),
         )?;
         Ok(Embedder { model })
     }
@@ -413,6 +587,34 @@ impl Embedder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_fastembed_cache_dir_mirrors_fastembed_get_cache_dir() {
+        // Gate-review MAJOR 1: the pre-#393 cache location follows
+        // fastembed's `get_cache_dir` — `FASTEMBED_CACHE_DIR` first, then a
+        // cwd-relative `.fastembed_cache`. Detection/migration must see a
+        // warm model regardless of which process cwd it runs from.
+        let tmp = tempfile::TempDir::new().unwrap();
+        temp_env::with_vars(
+            [("FASTEMBED_CACHE_DIR", Some(tmp.path().as_os_str()))],
+            || {
+                // The env var REPLACES the cache dir outright (no
+                // `.fastembed_cache` component appended).
+                assert_eq!(
+                    legacy_fastembed_cache_dir(Path::new("/whatever/cwd")),
+                    tmp.path(),
+                    "env var wins, verbatim"
+                );
+            },
+        );
+        temp_env::with_vars([("FASTEMBED_CACHE_DIR", None::<&str>)], || {
+            assert_eq!(
+                legacy_fastembed_cache_dir(Path::new("/whatever/cwd")),
+                Path::new("/whatever/cwd").join(".fastembed_cache"),
+                "cwd fallback when unset"
+            );
+        });
+    }
 
     #[test]
     fn embed_cloud_errors() {

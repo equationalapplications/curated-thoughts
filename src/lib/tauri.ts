@@ -192,6 +192,8 @@ export interface EmbeddingPrivacyStatus {
   profile_kind: "local" | "cloud" | "external" | "unknown";
   /** True when an External profile is refused by the privacy mode. */
   gated: boolean;
+  /** Local profile, Strict, and the local vector model is not cached. */
+  fastembed_gated: boolean;
   unembedded_chunks: number;
   unembedded_entries: number;
 }

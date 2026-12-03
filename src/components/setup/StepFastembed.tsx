@@ -1,6 +1,10 @@
 import { useEffect, useState } from "react";
 import { initFastembed } from "../../lib/tauri";
 import { onEmbedInitDone, onEmbedInitError, guardListen, safeUnlisten } from "../../lib/events";
+import {
+  DOWNLOAD_REFUSAL_INSTRUCTION,
+  isDownloadPrivacyRefusal,
+} from "../../lib/privacyRefusal";
 import { WizardStep } from "./WizardStep";
 
 interface Props {
@@ -75,7 +79,15 @@ export function StepFastembed({ onNext }: Props) {
           <p className="ollama-hint">You can continue once the local embedding engine is ready.</p>
         </>
       )}
-      {phase === "error" && (
+      {phase === "error" && errorMsg !== null && isDownloadPrivacyRefusal(errorMsg) && (
+        <>
+          <p className="wizard-error" role="alert">
+            {errorMsg}. {DOWNLOAD_REFUSAL_INSTRUCTION}
+          </p>
+          <p>You can finish setup now and change the privacy mode later.</p>
+        </>
+      )}
+      {phase === "error" && !(errorMsg !== null && isDownloadPrivacyRefusal(errorMsg)) && (
         <>
           <p className="wizard-error">Error: {errorMsg}</p>
           <p>Search will fall back to keyword mode. You can retry from Settings.</p>

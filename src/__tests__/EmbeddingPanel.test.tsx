@@ -20,6 +20,7 @@ const WARNING =
 const status = (gated: boolean): tauri.EmbeddingPrivacyStatus => ({
   profile_kind: "external",
   gated,
+  fastembed_gated: false,
   unembedded_chunks: 7,
   unembedded_entries: 3,
 });
@@ -59,6 +60,20 @@ describe("EmbeddingPanel privacy warning", () => {
     expect(screen.getByRole("alert")).toBeInTheDocument();
   });
 
+  it("warns when Strict blocks the local model download (W8.5 c)", async () => {
+    vi.spyOn(tauri, "getEmbeddingPrivacyStatus").mockResolvedValue({
+      profile_kind: "local",
+      gated: false,
+      fastembed_gated: true,
+      unembedded_chunks: 7,
+      unembedded_entries: 3,
+    });
+    render(<EmbeddingPanel />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Search is running degraded. Strict privacy mode blocks the local vector model download, and the model is not in the local cache. 3 facts have no embedding; new facts are still saved. To restore it, change the privacy mode and restart the app so the model can download.",
+    );
+  });
+
   it("shows the in-process hint only for a local profile", async () => {
     // Gate-review minor #2: the static "no external service" line must not
     // sit above the Strict warning about the configured external service.
@@ -72,6 +87,7 @@ describe("EmbeddingPanel privacy warning", () => {
     vi.spyOn(tauri, "getEmbeddingPrivacyStatus").mockResolvedValue({
       profile_kind: "local",
       gated: false,
+      fastembed_gated: false,
       unembedded_chunks: 7,
       unembedded_entries: 3,
     });

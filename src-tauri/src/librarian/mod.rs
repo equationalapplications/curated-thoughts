@@ -12,9 +12,9 @@ use rusqlite::Connection;
 
 pub use synthesis::active_generation_model;
 pub(crate) use synthesis::llm_generation_configured;
+pub(crate) use synthesis::LlmCompleter;
 pub(crate) use synthesis::LlmGenerationReadiness;
 pub use synthesis::SynthesisFailure;
-pub(crate) use synthesis::LlmCompleter;
 
 pub struct ChunkRow {
     pub id: i64,
@@ -444,22 +444,20 @@ fn generate_summary_inner(
                 areas_configured,
             )
         }
-        None => {
-            run_synthesis(
-                conn,
-                source_path,
-                &chunks,
-                trigger_doc_id,
-                model,
-                synthesis_mode,
-                auto_approve,
-                vault_root,
-                force,
-                deposit_hub.as_deref(),
-                deposit_kind.as_deref(),
-                &areas,
-            )
-        }
+        None => run_synthesis(
+            conn,
+            source_path,
+            &chunks,
+            trigger_doc_id,
+            model,
+            synthesis_mode,
+            auto_approve,
+            vault_root,
+            force,
+            deposit_hub.as_deref(),
+            deposit_kind.as_deref(),
+            &areas,
+        ),
     }
 }
 

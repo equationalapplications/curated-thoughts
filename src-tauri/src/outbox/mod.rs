@@ -48,6 +48,24 @@ impl Default for OutboxConfig {
     }
 }
 
+/// #393 W8.4: true only when the raw configured mode is an explicit non-Strict
+/// one. An unreadable config also answers false — the worker idles (it does
+/// not exit) rather than push on an unknown mode.
+pub(crate) fn network_allowed() -> bool {
+    use crate::privacy::PrivacyMode;
+    matches!(
+        crate::privacy::raw_configured_mode(&crate::retrieval::resolve_brain_paths()),
+        Some(PrivacyMode::Ephemeral | PrivacyMode::Connected)
+    )
+}
+
+/// True only for an explicit Strict decision (the spawn gate and the
+/// "configured" signal; a transient read failure must not disable either).
+pub(crate) fn gated_by_strict() -> bool {
+    crate::privacy::raw_configured_mode(&crate::retrieval::resolve_brain_paths())
+        == Some(crate::privacy::PrivacyMode::Strict)
+}
+
 /// Abstracts the remote-write destination. Generic parameter avoids async-trait.
 pub trait Sink: Send + Sync + 'static {
     fn insert_event(
@@ -333,10 +351,19 @@ impl OutboxWorker {
             if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
             }
+            // #393 W8.4: the primary gate, live in every process that holds
+            // a worker (including the MCP binary). Idle: no row is read.
+            if !network_allowed() {
+                continue;
+            }
             match self.sync_batch_with_cancel(&sink, &config, &cancel).await {
                 Ok(true) => loop {
                     if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                         break 'outer;
+                    }
+                    // A backlog drain is many polls: re-read the mode too.
+                    if !network_allowed() {
+                        break;
                     }
                     match self.sync_batch_with_cancel(&sink, &config, &cancel).await {
                         Ok(true) => {}

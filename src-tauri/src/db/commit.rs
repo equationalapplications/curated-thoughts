@@ -3722,7 +3722,11 @@ mod tests {
     /// area rides the fact_add payload; NO re-validation against the areas
     /// file happens at commit time (the validate pass owns the vocabulary
     /// check).
-    fn fact_add_item_with_payload(body: &str, area: Option<&str>, evidence: Vec<StoredEvidenceChunk>) -> LoadedItem {
+    fn fact_add_item_with_payload(
+        body: &str,
+        area: Option<&str>,
+        evidence: Vec<StoredEvidenceChunk>,
+    ) -> LoadedItem {
         let mut payload = serde_json::json!({
             "body": body,
             "tags": [],
@@ -3829,16 +3833,54 @@ mod tests {
     fn wiki_fact_outbox_payload_carries_area() {
         let tags: Vec<String> = vec![];
         let payload = wiki_fact_outbox_payload(
-            "fact_a", "ent_a", "Title", "Body", &tags, "inferred",
-            "librarian_inferred", None, "src", None, None, None, None, 100, 100,
-            None, Some("stable"), None, None, None, None, Some("deploy"),
+            "fact_a",
+            "ent_a",
+            "Title",
+            "Body",
+            &tags,
+            "inferred",
+            "librarian_inferred",
+            None,
+            "src",
+            None,
+            None,
+            None,
+            None,
+            100,
+            100,
+            None,
+            Some("stable"),
+            None,
+            None,
+            None,
+            None,
+            Some("deploy"),
         );
         assert_eq!(payload["area"], serde_json::json!("deploy"));
 
         let payload = wiki_fact_outbox_payload(
-            "fact_a", "ent_a", "Title", "Body", &tags, "inferred",
-            "librarian_inferred", None, "src", None, None, None, None, 100, 100,
-            None, Some("stable"), None, None, None, None, None,
+            "fact_a",
+            "ent_a",
+            "Title",
+            "Body",
+            &tags,
+            "inferred",
+            "librarian_inferred",
+            None,
+            "src",
+            None,
+            None,
+            None,
+            None,
+            100,
+            100,
+            None,
+            Some("stable"),
+            None,
+            None,
+            None,
+            None,
+            None,
         );
         assert!(
             payload.as_object().unwrap().contains_key("area") && payload["area"].is_null(),
@@ -5051,7 +5093,10 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(lt >= 1, "agent-tier resolution must stamp librarian_inferred");
+        assert!(
+            lt >= 1,
+            "agent-tier resolution must stamp librarian_inferred"
+        );
         let ut: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM llm_wiki_entries WHERE source_type = 'user_confirmed'",
@@ -5705,7 +5750,10 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(event_count2, 1, "agent-tier manual resolve writes the event");
+        assert_eq!(
+            event_count2, 1,
+            "agent-tier manual resolve writes the event"
+        );
     }
 
     /// Task 8 anti-arms: MIXED sources (one attested, one not) and ZERO
@@ -5784,7 +5832,10 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(sources, 0, "fixture: the zero-source proposal has no sources");
+        assert_eq!(
+            sources, 0,
+            "fixture: the zero-source proposal has no sources"
+        );
         let decisions = all_accept_decisions(&conn, "prop-zero");
         let result = resolve_proposal(
             &mut conn,

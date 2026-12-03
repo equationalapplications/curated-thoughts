@@ -403,15 +403,33 @@ fn doctor_gate_warning_omits_counts_without_a_brain_db() {
     });
 }
 
-/// AC6.2 — Connected + External and Strict + Local add no line.
+const LOCAL_PROFILE: &str = r#"{"type":"local","model":"nomic-embed-code"}"#;
+const FASTEMBED_WARNING: &str = "WARNING: strict privacy mode blocks the local vector model download and it is not cached — new facts are saved without an embedding.";
+const FASTEMBED_REMEDIATION: &str = "Remediation: choose Ephemeral or Connected mode and restart the app so the model can download, then switch back if you wish.";
+
+/// A warm FastEmbed cache in hf-hub's layout (contents are never read here).
+fn warm_fastembed_cache(temp: &TempDir) {
+    use tauri_app_lib::embedder as e;
+    let model = temp
+        .path()
+        .join(e::FASTEMBED_CACHE_DIR_NAME)
+        .join(e::FASTEMBED_MODEL_DIR);
+    fs::create_dir_all(model.join("refs")).unwrap();
+    fs::create_dir_all(model.join("snapshots/abc")).unwrap();
+    fs::write(model.join("refs/main"), "abc").unwrap();
+    for file in e::FASTEMBED_REQUIRED_FILES {
+        fs::write(model.join("snapshots/abc").join(file), "x").unwrap();
+    }
+}
+
+/// AC6.2 — Connected + External and Strict + Local add no line (the latter
+/// with a warm FastEmbed cache, #393 W8.5).
 #[test]
 fn doctor_is_silent_when_the_embedder_is_not_gated() {
-    for (mode, profile) in [
-        ("connected", EXTERNAL_PROFILE),
-        ("strict", r#"{"type":"local","model":"nomic-embed-code"}"#),
-    ] {
+    for (mode, profile) in [("connected", EXTERNAL_PROFILE), ("strict", LOCAL_PROFILE)] {
         let temp = TempDir::new().unwrap();
         write_gate_config(&temp, Some(mode), profile);
+        warm_fastembed_cache(&temp);
 
         with_temp_brain_dir(&temp, || {
             let (exit_code, out) = doctor_report();
@@ -447,5 +465,21 @@ fn doctor_gate_warning_carries_no_credential_material() {
         assert!(out.contains(GATED_WARNING), "got:\n{out}");
         assert!(!out.contains("sk-test-secret-embed-42"), "got:\n{out}");
         assert!(!out.contains("127.0.0.1:9"), "got:\n{out}");
+    });
+}
+
+/// #393 W8.5 item 3(c) — a Local profile with a cold FastEmbed cache under
+/// Strict is its own warning: the External-only `gated` flag stays false.
+#[test]
+fn doctor_warns_when_strict_blocks_the_fastembed_download() {
+    let temp = TempDir::new().unwrap();
+    write_gate_config(&temp, Some("strict"), LOCAL_PROFILE);
+
+    with_temp_brain_dir(&temp, || {
+        let (exit_code, out) = doctor_report();
+        assert_eq!(exit_code, 0);
+        let expected = format!("{FASTEMBED_WARNING}\n{FASTEMBED_REMEDIATION}\n");
+        assert!(out.contains(&expected), "got:\n{out}");
+        assert!(!out.contains(GATED_WARNING), "got:\n{out}");
     });
 }

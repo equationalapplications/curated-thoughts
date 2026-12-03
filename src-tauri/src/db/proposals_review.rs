@@ -772,8 +772,8 @@ mod tests {
                 let mut conn = open_in_memory().unwrap();
                 let pid = "prop-n1-cli";
                 seed_pending(&conn, pid);
-                let out = review_approve(&mut conn, pid, crate::proposals_api::DESKTOP_REVIEWER)
-                    .unwrap();
+                let out =
+                    review_approve(&mut conn, pid, crate::proposals_api::DESKTOP_REVIEWER).unwrap();
                 assert_eq!(out.status, "approved");
                 assert_eq!(
                     out.reviewed_by, "desktop-ui",

@@ -13,7 +13,7 @@ use tempfile::tempdir;
 use tauri_app_lib::chunker::{Chunk, ChunkStrategyTag};
 use tauri_app_lib::embedder::embed_one;
 use tauri_app_lib::retrieval::{
-    self, AppDb, insert_chunk, insert_embedding, mark_document_indexed, upsert_document,
+    self, insert_chunk, insert_embedding, mark_document_indexed, upsert_document, AppDb,
 };
 
 pub const AST_CHUNK_TEXT: &str = "fn my_fn() { todo!() }";
@@ -257,13 +257,8 @@ pub fn with_scoped_brain<F: FnOnce(&std::path::Path)>(org: Option<&str>, f: F) {
                 serde_json::Value::String(id.to_string()),
             );
         }
-        let config =
-            serde_json::json!({ "wisdom": serde_json::Value::Object(wisdom) }).to_string();
-        std::fs::write(
-            std::path::Path::new(&brain_dir).join("config.json"),
-            config,
-        )
-        .unwrap();
+        let config = serde_json::json!({ "wisdom": serde_json::Value::Object(wisdom) }).to_string();
+        std::fs::write(std::path::Path::new(&brain_dir).join("config.json"), config).unwrap();
         f(checkout);
     });
 }

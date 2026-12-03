@@ -672,6 +672,21 @@ fn sanitize_filename(filename: &str) -> Result<&str, String> {
     Ok(file_name)
 }
 
+pub use crate::embedder::{is_download_privacy_refusal, DOWNLOAD_PRIVACY_REFUSAL_MSG};
+
+/// The `AppHandle`-free download gate (#393 W8.5, R5), called first by both
+/// download commands. It gates the FETCH only: installed binaries and weights
+/// keep running under Strict.
+pub fn download_privacy_gate_inner() -> Result<(), String> {
+    match privacy::raw_configured_mode(&crate::retrieval::resolve_brain_paths()) {
+        Some(privacy::PrivacyMode::Strict) => Err(DOWNLOAD_PRIVACY_REFUSAL_MSG.to_string()),
+        Some(_) => Ok(()),
+        None => Err(
+            "could not read the privacy mode from config.json; nothing was downloaded".to_string(),
+        ),
+    }
+}
+
 fn stream_download(url: &str, dest: &Path, app: &AppHandle, event: &str) -> Result<()> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
@@ -736,6 +751,7 @@ fn llama_server_release_url() -> Result<(String, String)> {
 
 #[tauri::command]
 pub fn download_sidecar_engine(app: AppHandle) -> Result<(), String> {
+    download_privacy_gate_inner()?;
     let brain_dir = crate::get_brain_dir_inner();
     let brain_path = Path::new(&brain_dir);
     let (url, expected_sha) = llama_server_release_url().map_err(|e| e.to_string())?;
@@ -771,6 +787,7 @@ pub fn download_model_weights(
     expected_sha256: String,
     app: AppHandle,
 ) -> Result<(), String> {
+    download_privacy_gate_inner()?;
     let brain_dir = crate::get_brain_dir_inner();
     let brain_path = Path::new(&brain_dir);
     let filename = sanitize_filename(&filename)?;

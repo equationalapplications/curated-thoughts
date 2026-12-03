@@ -210,7 +210,20 @@ pub fn run_doctor_to(out: &mut dyn Write) -> Result<u32> {
 
     // Strict blocks the configured external embedder (#393 W6.3). Warning
     // only: the exit code is unchanged and neither URL nor key is printed.
-    if crate::embedder::embedding_gate_status(&paths).gated {
+    let gate = crate::embedder::embedding_gate_status(&paths);
+    // #393 W8.5: a Local profile with nothing cached is blocked too, and
+    // would otherwise see no warning.
+    if gate.fastembed_gated {
+        writeln!(
+            out,
+            "WARNING: strict privacy mode blocks the local vector model download and it is not cached — new facts are saved without an embedding."
+        )?;
+        writeln!(
+            out,
+            "Remediation: choose Ephemeral or Connected mode and restart the app so the model can download, then switch back if you wish."
+        )?;
+    }
+    if gate.gated {
         writeln!(
             out,
             "WARNING: strict privacy mode blocks the external embedder — semantic search and wisdom match run degraded."

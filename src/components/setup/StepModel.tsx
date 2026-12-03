@@ -14,6 +14,11 @@ import {
   safeUnlisten,
 } from "../../lib/events";
 import { usePrivacyMode } from "../../hooks/usePrivacyMode";
+import {
+  DOWNLOAD_PRIVACY_REFUSAL_MSG,
+  DOWNLOAD_REFUSAL_INSTRUCTION,
+  isDownloadPrivacyRefusal,
+} from "../../lib/privacyRefusal";
 import { WizardStep } from "./WizardStep";
 
 interface Props {
@@ -181,9 +186,17 @@ export function StepModel({ onNext }: Props) {
               Point to an existing OpenAI-compatible endpoint or continue without a provider.
             </p>
           ) : (
-            <p className="ollama-hint">
-              Strict privacy keeps generation local. Use Auto-Install or continue without a provider.
-            </p>
+            <>
+              {/* Auto-Install downloads, which Strict refuses (#393 W8.5):
+                  say so before the click, not only after it. */}
+              <p className="ollama-hint" role="alert">
+                {DOWNLOAD_PRIVACY_REFUSAL_MSG}. {DOWNLOAD_REFUSAL_INSTRUCTION}
+              </p>
+              <p className="ollama-hint">
+                Strict privacy keeps generation local. Continue without a provider; models already
+                on this machine keep working.
+              </p>
+            </>
           )}
         </>
       )}
@@ -208,7 +221,13 @@ export function StepModel({ onNext }: Props) {
 
       {phase === "auto-error" && (
         <>
-          <p className="wizard-error">Error: {errorMsg}</p>
+          {errorMsg !== null && isDownloadPrivacyRefusal(errorMsg) ? (
+            <p className="wizard-error" role="alert">
+              {errorMsg}. {DOWNLOAD_REFUSAL_INSTRUCTION}
+            </p>
+          ) : (
+            <p className="wizard-error">Error: {errorMsg}</p>
+          )}
           <button type="button" className="btn" onClick={() => setPhase("choice")}>
             Back
           </button>

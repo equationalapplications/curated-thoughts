@@ -24,13 +24,15 @@
 use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
-use crate::config::hub_resolver::{configured_survivors, detect_collision, live_survivor, load_areas_file};
+use crate::config::hub_resolver::{
+    configured_survivors, detect_collision, live_survivor, load_areas_file,
+};
 use crate::config::WisdomConfig;
 use crate::db::commit::{
     log_agent_access_checked_with_summary, push_entries_outbox, wiki_fact_outbox_payload,
 };
-use crate::db::outbox_format::OutboxOperation;
 use crate::db::entities::{cluster_ids, in_placeholders};
+use crate::db::outbox_format::OutboxOperation;
 use crate::db::proposals_review::os_account;
 
 /// What one rename invocation did (or would do, on a dry run).
@@ -59,7 +61,10 @@ const AUDIT_TOOL: &str = "wisdom_areas_rename";
 /// window unprotected. `execute=false` (dry run) opens nothing.
 fn open_write_tx(conn: &Connection, execute: bool) -> Result<Option<Transaction<'_>>> {
     Ok(if execute {
-        Some(Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?)
+        Some(Transaction::new_unchecked(
+            conn,
+            TransactionBehavior::Immediate,
+        )?)
     } else {
         None
     })
@@ -222,7 +227,9 @@ pub fn areas_rename(
         let mut params: Vec<Box<dyn rusqlite::ToSql>> =
             vec![Box::new(new.to_string()), Box::new(now_ms)];
         params.extend(ids.iter().cloned().map(|id| Box::new(id) as _));
-        stmt.execute(rusqlite::params_from_iter(params.iter().map(|b| b.as_ref())))?
+        stmt.execute(rusqlite::params_from_iter(
+            params.iter().map(|b| b.as_ref()),
+        ))?
     };
     if changed != ids.len() {
         bail!(
@@ -331,7 +338,13 @@ mod tests {
         .unwrap();
     }
 
-    fn seed_fact(conn: &Connection, id: &str, entity_id: &str, area: Option<&str>, updated_at: i64) {
+    fn seed_fact(
+        conn: &Connection,
+        id: &str,
+        entity_id: &str,
+        area: Option<&str>,
+        updated_at: i64,
+    ) {
         conn.execute(
             "INSERT INTO llm_wiki_entries (
                 id, entity_id, title, body, tags, confidence, source_type,
@@ -447,7 +460,10 @@ mod tests {
         for (_, payload) in &updates {
             let v: serde_json::Value = serde_json::from_str(payload).unwrap();
             assert_eq!(v["area"], serde_json::json!("new"));
-            assert!(v["id"].is_string() && v["body"].is_string(), "full-row payload");
+            assert!(
+                v["id"].is_string() && v["body"].is_string(),
+                "full-row payload"
+            );
         }
     }
 
@@ -533,12 +549,18 @@ mod tests {
         let conn = open_in_memory().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let (mut cfg, _) = cfg_with_hub(dir.path(), AREAS_YAML);
-        cfg.areas_paths.push(("ent-second".to_string(), std::path::PathBuf::from("/nonexistent/.ct-areas.yaml")));
+        cfg.areas_paths.push((
+            "ent-second".to_string(),
+            std::path::PathBuf::from("/nonexistent/.ct-areas.yaml"),
+        ));
         let err = format!(
             "{}",
             areas_rename(&conn, &cfg, "ent-nope", "old", "new", true).unwrap_err()
         );
-        assert!(err.contains("ent-hub") && err.contains("ent-second"), "{err}");
+        assert!(
+            err.contains("ent-hub") && err.contains("ent-second"),
+            "{err}"
+        );
     }
 
     /// Contract item 3: `new` not defined by the hub's areas file refuses.
@@ -683,7 +705,10 @@ mod tests {
             "{}",
             areas_rename(&conn, &cfg, "ent-hub", "old", "new", true).unwrap_err()
         );
-        assert!(err.contains("partial"), "must refuse a partial rename: {err}");
+        assert!(
+            err.contains("partial"),
+            "must refuse a partial rename: {err}"
+        );
 
         let area_of = |id: &str| -> Option<String> {
             conn.query_row(
@@ -693,9 +718,21 @@ mod tests {
             )
             .unwrap()
         };
-        assert_eq!(area_of("fact-a"), Some("old".into()), "rollback: fact-a untouched");
-        assert_eq!(area_of("fact-b"), Some("old".into()), "rollback: fact-b untouched");
-        assert_eq!(outbox_updates(&conn).len(), 0, "rollback stages no outbox rows");
+        assert_eq!(
+            area_of("fact-a"),
+            Some("old".into()),
+            "rollback: fact-a untouched"
+        );
+        assert_eq!(
+            area_of("fact-b"),
+            Some("old".into()),
+            "rollback: fact-b untouched"
+        );
+        assert_eq!(
+            outbox_updates(&conn).len(),
+            0,
+            "rollback stages no outbox rows"
+        );
         assert_eq!(audit_rows(&conn).len(), 0, "rollback writes no audit row");
     }
 
@@ -713,12 +750,15 @@ mod tests {
         conn.execute_batch("CREATE TABLE t (x INTEGER);").unwrap();
         let second = || {
             let c = Connection::open(&db_path).unwrap();
-            c.busy_timeout(std::time::Duration::from_millis(50)).unwrap();
+            c.busy_timeout(std::time::Duration::from_millis(50))
+                .unwrap();
             c
         };
 
         // Execute discipline: write lock held at BEGIN.
-        let tx = open_write_tx(&conn, true).unwrap().expect("execute opens a tx");
+        let tx = open_write_tx(&conn, true)
+            .unwrap()
+            .expect("execute opens a tx");
         let err = second()
             .execute("INSERT INTO t VALUES (1)", [])
             .expect_err("second writer must BUSY while the IMMEDIATE tx is open");
@@ -756,11 +796,18 @@ mod tests {
             "{}",
             areas_rename(&conn, &cfg, "ent-hub", "old", "old", true).unwrap_err()
         );
-        assert!(err.contains("onto itself"), "must refuse a self-rename: {err}");
+        assert!(
+            err.contains("onto itself"),
+            "must refuse a self-rename: {err}"
+        );
         assert_eq!(outbox_updates(&conn).len(), 0, "no outbox rows staged");
         assert_eq!(audit_rows(&conn).len(), 0, "no audit row written");
         let area: String = conn
-            .query_row("SELECT area FROM llm_wiki_entries WHERE id = 'fact-a'", [], |r| r.get(0))
+            .query_row(
+                "SELECT area FROM llm_wiki_entries WHERE id = 'fact-a'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(area, "old", "row untouched");
     }

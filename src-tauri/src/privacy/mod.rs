@@ -44,6 +44,17 @@ pub fn effective_mode(cfg: &PrivacyConfig) -> PrivacyMode {
     cfg.mode.unwrap_or(PrivacyMode::Strict)
 }
 
+/// The raw configured mode behind the #393 W8 egress gates (outbox,
+/// downloads, FastEmbed): the same read as the embedding gate — never
+/// `resolve_privacy_state` (which can hit the keyring and write config), and
+/// never cached. `None` means `config.json` could not be loaded: not a
+/// privacy decision, but callers must not network on it either.
+pub(crate) fn raw_configured_mode(paths: &crate::retrieval::BrainPaths) -> Option<PrivacyMode> {
+    crate::config::BrainConfig::load_lenient(paths)
+        .ok()
+        .map(|report| effective_mode(&report.config.privacy))
+}
+
 pub fn read_privacy_config(brain_dir: &Path) -> Result<PrivacyConfig> {
     let paths = crate::retrieval::brain_paths_for(brain_dir);
     let report = crate::config::BrainConfig::load_lenient(&paths)

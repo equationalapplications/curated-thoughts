@@ -774,13 +774,9 @@ pub fn apply_import(
                         // (export loads the whole cluster via entity_id IN),
                         // so scoping to the survivor alone would leave the
                         // forgotten event live and resurrect its entry.
-                        let cluster = entity_cluster(
-                            &mut entity_cluster_cache,
-                            &tx,
-                            &target_entity_id,
-                        )?;
-                        let placeholders =
-                            crate::db::entities::in_placeholders(&cluster);
+                        let cluster =
+                            entity_cluster(&mut entity_cluster_cache, &tx, &target_entity_id)?;
+                        let placeholders = crate::db::entities::in_placeholders(&cluster);
                         // T4 r4 M1 + r5 M1: the tombstone must refuse a row
                         // whose LINKAGE names an entry owned OUTSIDE the
                         // cluster (tombstoning it would hide a foreign entry).
@@ -804,8 +800,7 @@ pub fn apply_import(
                                   WHERE le.id = llm_wiki_events.related_entry_id \
                                   AND le.entity_id NOT IN ({placeholders}))"
                         );
-                        let mut params: Vec<&dyn rusqlite::ToSql> =
-                            vec![&ms, &id];
+                        let mut params: Vec<&dyn rusqlite::ToSql> = vec![&ms, &id];
                         params.extend(cluster.iter().map(|c| c as &dyn rusqlite::ToSql));
                         params.extend(cluster.iter().map(|c| c as &dyn rusqlite::ToSql));
                         let tombstoned = tx.execute(&sql, params.as_slice())?;
@@ -825,8 +820,7 @@ pub fn apply_import(
                                 .optional()?;
                             if let Some((None, related_entry, owner)) = row {
                                 // T4 r7 m3: `cluster` is already resolved above.
-                                let owned_outside =
-                                    !cluster.iter().any(|c| c == &owner);
+                                let owned_outside = !cluster.iter().any(|c| c == &owner);
                                 let detail = if owned_outside {
                                     "the row is owned by an entity outside the import's \
                                      entity cluster"
@@ -892,16 +886,11 @@ pub fn apply_import(
                             // this runs for every fresh insert with a related
                             // entry.
                             let in_cluster = match entity_cluster_cache.as_ref() {
-                                Some(cluster_ids) => {
-                                    cluster_ids.iter().any(|member| member == &o)
-                                }
+                                Some(cluster_ids) => cluster_ids.iter().any(|member| member == &o),
                                 None => {
-                                    let resolved = crate::db::entities::cluster_ids(
-                                        &tx,
-                                        &target_entity_id,
-                                    )?;
-                                    let hit =
-                                        resolved.iter().any(|member| member == &o);
+                                    let resolved =
+                                        crate::db::entities::cluster_ids(&tx, &target_entity_id)?;
+                                    let hit = resolved.iter().any(|member| member == &o);
                                     entity_cluster_cache = Some(resolved);
                                     hit
                                 }
@@ -1310,17 +1299,32 @@ mod tests {
                 )
                 .unwrap();
             }
-            conn.execute("UPDATE llm_wiki_entries SET deleted_at = 5 WHERE id = 't9_soft'", [])
-                .unwrap();
+            conn.execute(
+                "UPDATE llm_wiki_entries SET deleted_at = 5 WHERE id = 't9_soft'",
+                [],
+            )
+            .unwrap();
             assert_eq!(rows(&conn, "t9_soft"), 1);
             clear_one_entity_content(&conn, "ent_t9", 1).unwrap();
             let left: i64 = conn
-                .query_row("SELECT COUNT(*) FROM llm_wiki_entries WHERE entity_id = 'ent_t9'", [], |r| r.get(0))
+                .query_row(
+                    "SELECT COUNT(*) FROM llm_wiki_entries WHERE entity_id = 'ent_t9'",
+                    [],
+                    |r| r.get(0),
+                )
                 .unwrap();
             assert_eq!(left, 0, "entity wiped");
             let expected = i64::from(marker);
-            assert_eq!(rows(&conn, "t9_soft"), expected, "marker={marker}: soft row");
-            assert_eq!(rows(&conn, "t9_live"), expected, "marker={marker}: live row");
+            assert_eq!(
+                rows(&conn, "t9_soft"),
+                expected,
+                "marker={marker}: soft row"
+            );
+            assert_eq!(
+                rows(&conn, "t9_live"),
+                expected,
+                "marker={marker}: live row"
+            );
         }
     }
 
@@ -2280,10 +2284,7 @@ mod tests {
         };
         let result = apply_import(&mut conn, &bundle, ImportMode::Merge).unwrap();
 
-        assert_eq!(
-            result.events_skipped, 1,
-            "id-collision counted as skipped"
-        );
+        assert_eq!(result.events_skipped, 1, "id-collision counted as skipped");
         let forgotten: Option<i64> = conn
             .query_row(
                 "SELECT forgotten_at FROM llm_wiki_events WHERE id='evt_coll'",
@@ -3008,7 +3009,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            forgotten, Some(1732713600000),
+            forgotten,
+            Some(1732713600000),
             "the dup tombstone applies to the linkage-less row — harmless: \
              with related_entry_id NULL it cannot hide fact_b (asserted below)"
         );
@@ -3056,12 +3058,9 @@ mod tests {
         // T4 r6 m2: the refusal must be observable — an import warning names
         // the refused event.
         assert!(
-            result3
-                .warnings
-                .iter()
-                .any(|w| w.contains("evt_legacy")
-                    && w.contains("dup tombstone refused")
-                    && w.contains("related entry fact_b")),
+            result3.warnings.iter().any(|w| w.contains("evt_legacy")
+                && w.contains("dup tombstone refused")
+                && w.contains("related entry fact_b")),
             "the refused dup tombstone must surface as an import warning \
              naming the foreign-related entry (T4 r7 m1)"
         );
