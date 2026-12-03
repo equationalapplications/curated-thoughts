@@ -6731,6 +6731,19 @@ mod tests {
             }
         }
 
+        /// Sorted `.md` listing of the leave_out corpus. Shared by
+        /// `load_fixtures` and the shared-connection parity pin so the
+        /// pin's seeding order cannot drift from the loader's.
+        fn leave_out_corpus_entries(dir: &Path) -> Vec<PathBuf> {
+            let mut entries: Vec<_> = fs::read_dir(dir)
+                .unwrap_or_else(|e| panic!("fixture dir {}: {e}", dir.display()))
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|x| x == "md"))
+                .collect();
+            entries.sort();
+            entries
+        }
+
         /// Non-harvested loader check (#422): every key phrase of `fix` must
         /// be in the full document and inside the synthesis window.
         /// Validates on a fresh connection.
@@ -6819,12 +6832,7 @@ mod tests {
                 .collect();
             let mut keeps = Vec::new();
             let mut leaves = Vec::new();
-            let mut entries: Vec<_> = fs::read_dir(dir)
-                .unwrap_or_else(|e| panic!("fixture dir {}: {e}", dir.display()))
-                .map(|e| e.unwrap().path())
-                .filter(|p| p.extension().is_some_and(|x| x == "md"))
-                .collect();
-            entries.sort();
+            let entries = leave_out_corpus_entries(dir);
             // One connection for all window checks (spec §3.4 cost fallback).
             let window_conn = open_in_memory()
                 .unwrap_or_else(|e| panic!("load_fixtures {}: open_in_memory: {e:#}", dir.display()));
@@ -9426,7 +9434,9 @@ mod tests {
         // ---- label-harvest test helpers (temp corpora only) ----
 
         /// #422: records every `user` argument it is handed and answers with
-        /// an empty proposal batch. Task 6 reuses it.
+        /// an empty proposal batch. The
+        /// `leave_out_window_check_matches_completer_input` parity pin
+        /// reuses it.
         struct UserCaptureCompleter {
             users: Mutex<Vec<String>>,
         }
@@ -9446,24 +9456,32 @@ mod tests {
             }
         }
 
-        /// #422 golden whole-user-string pin, taken BEFORE the assembly
-        /// extraction so it does not pass through the new helper.
+        /// #422 golden whole-user-string pin. Its independence from the
+        /// assembly code rests on the hand-written literal below — not on
+        /// call ordering (`run_one` does pass through the extracted
+        /// assembly helper). The derivation names the producing symbols,
+        /// never line numbers, so drift cannot stale them.
         #[test]
         fn leave_out_bench_user_prompt_matches_golden() {
             // Derivation (each part byte-exact):
-            //  - "Document to analyze:\n\n"   synthesis.rs:1800 (format! wrapper).
-            //  - candidates line             synthesis.rs:643-644 (no-candidates
-            //    branch, em dash U+2014, one trailing "\n"; fresh DB => none).
-            //  - tier label                  mod.rs:46 — entity_id
-            //    "tier_fact::leave_out_bench" is non-empty so label_key is that
-            //    id (mod.rs:40), matching neither tier arm => WORKING CONTEXT.
-            //  - header                      mod.rs:54-57 (symbol_name None).
-            //  - "[C1] " + text              synthesis.rs:663-673: needle found
-            //    at the chunk text; insert after the preceding '\n' (the
-            //    header's end), label "C1" from synthesis.rs:381.
-            //  - trailing "\n\n"             mod.rs:63. No structural block
-            //    (synthesis.rs:1697-1698, fresh DB has no graph edges) and no
-            //    truncation (synthesis.rs:942: far under CONTEXT_BYTE_LIMIT).
+            //  - "Document to analyze:\n\n"   the synthesis prompt wrapper's
+            //    format! ("Document to analyze:\n\n{truncated}").
+            //  - candidates line             format_candidates_section,
+            //    no-candidates branch (em dash U+2014, one trailing "\n";
+            //    fresh DB => none).
+            //  - tier label                  assemble_librarian_context:
+            //    entity_id "tier_fact::leave_out_bench" is non-empty so
+            //    label_key is that id, matching neither tier arm =>
+            //    WORKING CONTEXT.
+            //  - header                      assemble_librarian_context's
+            //    source header (symbol_name None).
+            //  - "[C1] " + text              assemble_numbered_context:
+            //    needle found at the chunk text; insert after the
+            //    preceding '\n' (the header's end); label from the C1
+            //    chunk-label constant.
+            //  - trailing "\n\n"             assemble_librarian_context's
+            //    tail. No structural block (fresh DB has no graph edges)
+            //    and no truncation (far under CONTEXT_BYTE_LIMIT).
             const GOLDEN_USER: &str = concat!(
                 "Document to analyze:\n\n",
                 "CANDIDATE ENTITIES: none — propose a new entity if warranted.\n",
@@ -10577,12 +10595,7 @@ mod tests {
         #[test]
         fn leave_out_shared_connection_window_matches_fresh() {
             let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/leave_out");
-            let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
-                .unwrap()
-                .map(|e| e.unwrap().path())
-                .filter(|p| p.extension().is_some_and(|x| x == "md"))
-                .collect();
-            entries.sort();
+            let entries = leave_out_corpus_entries(&dir);
             assert_eq!(entries.len(), 80, "expected the full leave_out corpus");
             let shared = open_in_memory().unwrap();
             for (i, md) in entries.iter().enumerate() {
@@ -10788,8 +10801,9 @@ mod tests {
 
             let full = format!("{}日本語のテキスト", "a".repeat(3998));
             let t = truncate_context(&full);
+            // The `ends_with` proves the char-aligned cut (no split code
+            // point) — a `from_utf8` check on a `String` would be tautological.
             assert!(t.ends_with("日本"), "truncated: {t:?}");
-            assert!(std::str::from_utf8(t.as_bytes()).is_ok());
             assert_eq!(
                 phrase_window(&normalize(&full), &normalize(&t), "日本語"),
                 PhraseWindow::TruncatedOut

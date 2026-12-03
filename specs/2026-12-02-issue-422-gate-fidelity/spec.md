@@ -346,6 +346,16 @@ of the corpus. If the bar is missed AND that parity case cannot be made
 to hold, the fallback is not taken — the cost question goes back to the
 owner instead.
 
+**Taken 2026-12-03 (commit `c6842f7b`).** The first measurement tripped
+the bar and the fallback is IN FORCE: `load_fixtures` shares one
+connection for the window checks (`check_fixture_phrases_on`;
+`check_fixture_phrases` remains the fresh single-fixture form the §4.2
+#6 test uses). Measured: baseline 2.62 s vs warm matched-feature 0.76 s
+— delta −1.86 s, bar met. Parity is pinned by
+`leave_out_shared_connection_window_matches_fresh`. The measurement
+receipts lived in `LEDGER.md`, deleted in the same-PR cleanup commit;
+the durable copies are the PR description and the lane session record.
+
 ### 3.5 Visibility
 
 - `assemble_synthesis_context` and `AssembledContext` are module-private

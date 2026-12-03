@@ -5,6 +5,11 @@
 **Lane:** `lane/422-gate-fidelity`, base `d0886cdc` (origin/main, release 3.26.1)
 **Issue:** equationalapplications/curated-thoughts#422 (owner-ruled deferral out of PR #418, 2026-12-01, msg 1577483494475436063)
 **Cite base:** every `file:line` below was read on disk on this branch at base `d0886cdc`.
+**Correction (2026-12-03):** §1.1's "same full-doc rule" reading for the
+non-harvested loader and the exact fixture-size figures below are corrected
+in `spec.md` (§1.1 item 2 and the §6 research receipts) — the non-harvested
+loader had no phrase check before this lane. This file is the converged
+decision record; the spec is authoritative.
 
 ## 1. Verified current-state evidence
 
