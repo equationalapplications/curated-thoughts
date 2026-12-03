@@ -35,7 +35,7 @@ pub enum GenerationProvider {
 pub struct InferenceState(pub Mutex<GenerationProvider>);
 
 /// Outcome of [`apply_privacy_transition`].
-pub enum RebuiltProvider {
+pub enum PrivacyTransitionOutcome {
     /// Refusing mode evicted an active `External` provider to `Unconfigured`.
     EvictedToUnconfigured,
     /// `Unconfigured` state rebuilt from an on-disk External config.
@@ -85,18 +85,28 @@ pub fn apply_privacy_transition(
     state: &InferenceState,
     new_mode: crate::privacy::PrivacyMode,
     brain_dir: &Path,
-) -> RebuiltProvider {
-    let mut guard = state.0.lock().unwrap();
-    if !allows_external_generation(new_mode) {
-        if matches!(*guard, GenerationProvider::External { .. }) {
-            *guard = GenerationProvider::Unconfigured;
-            return RebuiltProvider::EvictedToUnconfigured;
+) -> PrivacyTransitionOutcome {
+    // Phase 1 (lock): refusal eviction and the fast-path rejects happen
+    // under the mutex; no I/O on this path. (#434 m2/n1 via #393 W10.1:
+    // the mutex must NOT be held across `load_lenient` /
+    // `initialize_provider_inner` — `generate_text_inner` waits on the
+    // same lock and the call site runs on the async runtime.)
+    let needs_rebuild = {
+        let mut guard = state.0.lock().unwrap();
+        if !allows_external_generation(new_mode) {
+            if matches!(*guard, GenerationProvider::External { .. }) {
+                *guard = GenerationProvider::Unconfigured;
+                return PrivacyTransitionOutcome::EvictedToUnconfigured;
+            }
+            return PrivacyTransitionOutcome::Untouched;
         }
-        return RebuiltProvider::Untouched;
+        matches!(*guard, GenerationProvider::Unconfigured)
+    };
+    if !needs_rebuild {
+        return PrivacyTransitionOutcome::Untouched;
     }
-    if !matches!(*guard, GenerationProvider::Unconfigured) {
-        return RebuiltProvider::Untouched;
-    }
+    // Phase 2 (unlocked I/O): read the on-disk config and build the
+    // provider. The lock is NOT held here.
     let paths = crate::retrieval::brain_paths_for(brain_dir);
     let report = match crate::config::BrainConfig::load_lenient(&paths) {
         Ok(report) => report,
@@ -105,11 +115,11 @@ pub fn apply_privacy_transition(
             // does — a silent RebuildFailed left a Strict exit with a
             // broken on-disk config undiagnosable.
             eprintln!("[apply_privacy_transition] rebuild failed to load config: {e:#}");
-            return RebuiltProvider::RebuildFailed;
+            return PrivacyTransitionOutcome::RebuildFailed;
         }
     };
     if report.config.generation.provider != GenerationProviderKind::External {
-        return RebuiltProvider::Untouched;
+        return PrivacyTransitionOutcome::Untouched;
     }
     // NOTE (impl review r3 minor 2): the rebuild path here goes through
     // `initialize_provider_inner`, which uses the GLOBAL keyring token
@@ -121,14 +131,83 @@ pub fn apply_privacy_transition(
     // keyring. If that seam is ever needed, thread the store through
     // `initialize_provider_inner` first.
     match initialize_provider_inner(brain_dir, &report.config.generation, None) {
-        Ok(provider) => {
-            *guard = provider;
-            RebuiltProvider::Rebuilt
-        }
+        Ok(provider) => install_rebuilt_provider(state, provider),
         Err(e) => {
             eprintln!("[apply_privacy_transition] rebuild failed: {e:#}");
-            RebuiltProvider::RebuildFailed
+            PrivacyTransitionOutcome::RebuildFailed
         }
+    }
+}
+
+/// Phase 3 (lock) of `apply_privacy_transition` (W10.1, AC10.2): install
+/// the provider built in phase 2 ONLY if the state is still
+/// `Unconfigured` — another writer may have won the unlocked window (for
+/// example a Sidecar install). Otherwise the built provider is dropped.
+/// Outcomes and the "never touch a Sidecar" rule are unchanged.
+fn install_rebuilt_provider(
+    state: &InferenceState,
+    built: GenerationProvider,
+) -> PrivacyTransitionOutcome {
+    let mut guard = state.0.lock().unwrap();
+    if !matches!(*guard, GenerationProvider::Unconfigured) {
+        return PrivacyTransitionOutcome::Untouched;
+    }
+    *guard = built;
+    PrivacyTransitionOutcome::Rebuilt
+}
+
+#[cfg(test)]
+mod privacy_transition_tests {
+    //! W10.1 AC10.2 — phase 3 declines when the unlocked window was lost.
+    use super::*;
+
+    /// Trivial SidecarProcess child, same shape as `call_refused`'s test
+    /// above: a fixed port, a `sleep` child (Unix-only; CI has no Windows
+    /// rust leg — see `trivial_sidecar`'s note). `SidecarProcess`'s Drop
+    /// kills the child when the state is dropped.
+    fn trivial_sidecar_state() -> InferenceState {
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep");
+        InferenceState(Mutex::new(GenerationProvider::Sidecar {
+            process: crate::inference::sidecar::SidecarProcess { port: 45998, child },
+            model: "local.gguf".to_string(),
+        }))
+    }
+
+    #[test]
+    fn install_declines_when_a_sidecar_won_the_window() {
+        let state = trivial_sidecar_state();
+        let built = GenerationProvider::External {
+            base_url: "https://api.example.com/v1".into(),
+            api_key: None,
+            model_name: "m".into(),
+        };
+        let outcome = install_rebuilt_provider(&state, built);
+        assert!(matches!(outcome, PrivacyTransitionOutcome::Untouched));
+        // The "never touch a Sidecar" rule: the built provider is dropped,
+        // the Sidecar stays installed.
+        assert!(matches!(
+            *state.0.lock().unwrap(),
+            GenerationProvider::Sidecar { .. }
+        ));
+    }
+
+    #[test]
+    fn install_rebuilds_an_still_unconfigured_state() {
+        let state = InferenceState(Mutex::new(GenerationProvider::Unconfigured));
+        let built = GenerationProvider::External {
+            base_url: "https://api.example.com/v1".into(),
+            api_key: None,
+            model_name: "m".into(),
+        };
+        let outcome = install_rebuilt_provider(&state, built);
+        assert!(matches!(outcome, PrivacyTransitionOutcome::Rebuilt));
+        assert!(matches!(
+            *state.0.lock().unwrap(),
+            GenerationProvider::External { .. }
+        ));
     }
 }
 
@@ -187,8 +266,7 @@ struct ChatRequest<'a> {
 /// `External` provider under a refusing mode. A `Sidecar` route is
 /// loopback and proceeds under any mode.
 fn call_refused(provider: &GenerationProvider, mode: crate::privacy::PrivacyMode) -> bool {
-    matches!(provider, GenerationProvider::External { .. })
-        && !allows_external_generation(mode)
+    matches!(provider, GenerationProvider::External { .. }) && !allows_external_generation(mode)
 }
 
 /// Per-call-gated core of the `generate_text` command (spec §T4).
@@ -818,8 +896,12 @@ mod tests {
     /// emits provider-error.
     #[test]
     fn is_privacy_refusal_matches_only_the_stable_message() {
-        assert!(crate::inference::is_privacy_refusal(crate::inference::PRIVACY_REFUSAL_MSG));
-        assert!(!crate::inference::is_privacy_refusal("external URL must not be empty"));
+        assert!(crate::inference::is_privacy_refusal(
+            crate::inference::PRIVACY_REFUSAL_MSG
+        ));
+        assert!(!crate::inference::is_privacy_refusal(
+            "external URL must not be empty"
+        ));
         assert!(!crate::inference::is_privacy_refusal(""));
     }
 

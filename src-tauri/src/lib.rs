@@ -73,6 +73,22 @@ use pipeline::PipelineJob;
 use pipeline::{start_pipeline, PipelineStatusEvent};
 #[cfg(feature = "test-utils")]
 pub use pipeline::{PipelineJob, PipelineWorker};
+// #393 W10.4: test-utils-gated re-export conveniences for the integration
+// tests (the W8 battery). SPEC ADAPTATION: the spec's `pub(crate)` +
+// `pub use` pattern does not compile (E0364/E0365 — a `pub use` cannot
+// re-export a `pub(crate)` item), so the items stay `pub` (as lib.rs's
+// existing PipelineJob pattern at line ~69 does) and only the crate-root
+// re-exports are feature-gated. Same-module items (set_privacy_mode_inner,
+// SetPrivacyModeResult) need no re-export; OutboxWorkerState moved to
+// `outbox` and is re-exported here under the feature.
+#[cfg(feature = "test-utils")]
+pub use inference::{apply_privacy_transition, PrivacyTransitionOutcome};
+// OutboxWorkerState is `pub` in the public `outbox` module (reachable as
+// `tauri_app_lib::outbox::OutboxWorkerState` regardless), so this re-export
+// is unconditional — gating it would only change the convenience path.
+pub use outbox::OutboxWorkerState;
+#[cfg(feature = "test-utils")]
+pub use outbox::postgres::dummy_outbox_handle;
 use rusqlite::types::Value as SqlVal;
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value as JsonVal};
@@ -327,7 +343,6 @@ struct WatchdogSupervisorHandle {
     stop: Arc<AtomicBool>,
     join: std::thread::JoinHandle<()>,
 }
-struct OutboxWorkerState(Mutex<Option<OutboxWorkerHandle>>);
 pub struct CloudBridgeState(pub std::sync::Mutex<Option<cloud_bridge::CloudBridgeHandle>>);
 pub struct CloudBridgeLifecycle(pub tokio::sync::Mutex<()>);
 
@@ -5471,7 +5486,7 @@ pub async fn set_privacy_mode_inner<R: tauri::Runtime>(
     // Mode is now persisted to disk — transition the inference provider.
     let outcome =
         crate::inference::apply_privacy_transition(inference, privacy_state.mode, &brain_dir);
-    if matches!(outcome, crate::inference::RebuiltProvider::Rebuilt) {
+    if matches!(outcome, crate::inference::PrivacyTransitionOutcome::Rebuilt) {
         let _ = app.emit("provider-ready", ());
     }
     // EvictedToUnconfigured / RebuildFailed / Untouched: emit NOTHING —
@@ -5953,7 +5968,7 @@ mod drop_destination_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-utils"))]
 mod outbox_runtime_tests {
     use super::{replace_outbox_worker, validate_outbox_database_url, OutboxWorkerState};
     use crate::outbox::postgres::dummy_outbox_handle;

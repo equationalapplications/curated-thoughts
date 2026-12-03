@@ -99,3 +99,32 @@ pub fn grant_connected_privacy(brain_dir: &std::path::Path) {
     cfg["privacy"] = serde_json::json!({ "mode": "connected", "chosen": true });
     std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
 }
+
+// ── #393 W10.3 shared privacy helpers ───────────────────────────────────
+
+/// W10.3.1 — the deduped `allow_external_generation` (was duplicated in
+/// `provider_rollback.rs` and `panel_api_key.rs`).
+#[allow(dead_code)]
+pub fn allow_external_generation(brain_path: &std::path::Path) {
+    tauri_app_lib::privacy::write_privacy_mode(
+        brain_path,
+        tauri_app_lib::privacy::PrivacyMode::Ephemeral,
+        true,
+    )
+    .expect("privacy mode");
+}
+
+/// W10.3.3 — write ANY privacy mode (chosen) into a brain dir. The
+/// `strict_no_egress` battery flips modes with this.
+#[allow(dead_code)]
+pub fn write_privacy_mode(brain_path: &std::path::Path, mode: tauri_app_lib::privacy::PrivacyMode) {
+    tauri_app_lib::privacy::write_privacy_mode(brain_path, mode, true).expect("privacy mode");
+}
+
+/// W10.3.3 — a fresh Strict brain (moved from `provider_privacy_gates.rs`).
+#[allow(dead_code)]
+pub fn strict_brain() -> TempDir {
+    let tmp = TempDir::new().expect("tempdir");
+    write_privacy_mode(tmp.path(), tauri_app_lib::privacy::PrivacyMode::Strict);
+    tmp
+}

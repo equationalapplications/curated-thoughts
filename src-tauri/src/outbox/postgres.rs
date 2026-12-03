@@ -66,7 +66,7 @@ impl Sink for PgSink {
     }
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-utils")]
 pub fn dummy_outbox_handle() -> OutboxWorkerHandle {
     OutboxWorkerHandle {
         config: crate::outbox::OutboxConfig::default(),

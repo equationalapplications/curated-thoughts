@@ -1,5 +1,11 @@
 use std::path::PathBuf;
 
+/// Managed worker-handle state. #393 W10.4: moved here from `lib.rs` so
+/// the W8 battery can construct it in integration tests — the crate root
+/// re-exports it under `test-utils`. The inner handle is `None` until a
+/// worker spawns.
+pub struct OutboxWorkerState(pub std::sync::Mutex<Option<postgres::OutboxWorkerHandle>>);
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct OutboxEvent {
     pub id: String,

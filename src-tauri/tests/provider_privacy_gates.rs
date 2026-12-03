@@ -8,11 +8,8 @@ use tauri_app_lib::inference::{
 use tauri_app_lib::privacy::{self, PrivacyMode};
 use tempfile::TempDir;
 
-fn strict_brain() -> TempDir {
-    let tmp = TempDir::new().expect("tempdir");
-    privacy::write_privacy_mode(tmp.path(), PrivacyMode::Strict, true).expect("privacy mode");
-    tmp
-}
+mod helpers;
+use helpers::strict_brain;
 
 fn external_config() -> GenerationConfig {
     GenerationConfig {
@@ -70,8 +67,8 @@ fn update_provider_rejects_external_under_strict_round_trip() {
     // spec §6.2: the existing save-time gate still holds after Task 2.
     let tmp = strict_brain();
     let state = InferenceState(Mutex::new(GenerationProvider::Unconfigured));
-    let err = update_provider_with_brain_path(tmp.path(), external_config(), &state, None)
-        .unwrap_err();
+    let err =
+        update_provider_with_brain_path(tmp.path(), external_config(), &state, None).unwrap_err();
     assert!(err.contains("privacy-mode-strict"));
     // (T4 r1 m9) The refused save must leave the state Unconfigured —
     // the gate fires BEFORE any provider is installed.
@@ -86,16 +83,8 @@ fn update_provider_rejects_external_under_strict_round_trip() {
 // ---------------------------------------------------------------------------
 
 use tauri_app_lib::inference::sidecar::SidecarProcess;
-use tauri_app_lib::inference::RebuiltProvider;
-use tauri_app_lib::retrieval::BrainPaths;
-
-fn brain_paths_for(brain_dir: &std::path::Path) -> BrainPaths {
-    BrainPaths {
-        brain_dir: brain_dir.to_path_buf(),
-        config_path: brain_dir.join("config.json"),
-        db_path: brain_dir.join("brain.db"),
-    }
-}
+use tauri_app_lib::inference::PrivacyTransitionOutcome;
+use tauri_app_lib::retrieval::brain_paths_for;
 
 /// Writes the External generation block on disk (config.json), as the
 /// update_provider path does: load lenient, overlay generation, write.
@@ -119,10 +108,7 @@ fn trivial_sidecar() -> GenerationProvider {
         .spawn()
         .expect("spawn sleep");
     GenerationProvider::Sidecar {
-        process: SidecarProcess {
-            port,
-            child,
-        },
+        process: SidecarProcess { port, child },
         model: "local.gguf".to_string(),
     }
 }
@@ -136,16 +122,16 @@ fn privacy_transition_evicts_external_on_refusing_mode() {
         model_name: "gpt-test".into(),
     };
     let state = InferenceState(Mutex::new(provider));
-    let outcome = tauri_app_lib::inference::apply_privacy_transition(
-        &state,
-        PrivacyMode::Strict,
-        tmp.path(),
-    );
+    let outcome =
+        tauri_app_lib::inference::apply_privacy_transition(&state, PrivacyMode::Strict, tmp.path());
     assert!(matches!(
         *state.0.lock().unwrap(),
         GenerationProvider::Unconfigured
     ));
-    assert!(matches!(outcome, RebuiltProvider::EvictedToUnconfigured));
+    assert!(matches!(
+        outcome,
+        PrivacyTransitionOutcome::EvictedToUnconfigured
+    ));
 }
 
 #[test]
@@ -159,15 +145,15 @@ fn privacy_transition_leaves_sidecar_untouched_under_strict() {
         GenerationProvider::Sidecar { process, .. } => process.port,
         _ => panic!("trivial_sidecar must build a Sidecar"),
     };
-    let outcome = tauri_app_lib::inference::apply_privacy_transition(
-        &state,
-        PrivacyMode::Strict,
-        tmp.path(),
-    );
+    let outcome =
+        tauri_app_lib::inference::apply_privacy_transition(&state, PrivacyMode::Strict, tmp.path());
     let guard = state.0.lock().unwrap();
     match &*guard {
         GenerationProvider::Sidecar { process, .. } => {
-            assert_eq!(process.port, initial_port, "same port = same process, no respawn");
+            assert_eq!(
+                process.port, initial_port,
+                "same port = same process, no respawn"
+            );
         }
         // NOTE: GenerationProvider derives NO Debug (deliberate — it
         // carries api_key; adding Debug would leak keys into logs). Use a
@@ -175,7 +161,7 @@ fn privacy_transition_leaves_sidecar_untouched_under_strict() {
         _ => panic!("sidecar must survive the privacy transition"),
     }
     drop(guard);
-    assert!(matches!(outcome, RebuiltProvider::Untouched));
+    assert!(matches!(outcome, PrivacyTransitionOutcome::Untouched));
 }
 
 #[test]
@@ -197,23 +183,20 @@ fn privacy_transition_rebuilds_external_when_leaving_refusing_mode() {
         *state.0.lock().unwrap(),
         GenerationProvider::External { .. }
     ));
-    assert!(matches!(outcome, RebuiltProvider::Rebuilt));
+    assert!(matches!(outcome, PrivacyTransitionOutcome::Rebuilt));
 }
 
 #[test]
 fn privacy_transition_leaves_unconfigured_alone_under_strict() {
     let tmp = strict_brain();
     let state = InferenceState(Mutex::new(GenerationProvider::Unconfigured));
-    let outcome = tauri_app_lib::inference::apply_privacy_transition(
-        &state,
-        PrivacyMode::Strict,
-        tmp.path(),
-    );
+    let outcome =
+        tauri_app_lib::inference::apply_privacy_transition(&state, PrivacyMode::Strict, tmp.path());
     assert!(matches!(
         *state.0.lock().unwrap(),
         GenerationProvider::Unconfigured
     ));
-    assert!(matches!(outcome, RebuiltProvider::Untouched));
+    assert!(matches!(outcome, PrivacyTransitionOutcome::Untouched));
 }
 
 #[test]
@@ -224,7 +207,9 @@ fn privacy_transition_rebuild_failure_is_rebuild_failed() {
     // initialize_provider_inner fails → state stays Unconfigured, outcome
     // is RebuildFailed (distinct from Untouched).
     let paths = brain_paths_for(tmp.path());
-    let mut cfg = BrainConfig::load_lenient(&paths).expect("config loads").config;
+    let mut cfg = BrainConfig::load_lenient(&paths)
+        .expect("config loads")
+        .config;
     cfg.generation = GenerationConfig {
         provider: GenerationProviderKind::External,
         model_path: None,
@@ -244,7 +229,7 @@ fn privacy_transition_rebuild_failure_is_rebuild_failed() {
         *state.0.lock().unwrap(),
         GenerationProvider::Unconfigured
     ));
-    assert!(matches!(outcome, RebuiltProvider::RebuildFailed));
+    assert!(matches!(outcome, PrivacyTransitionOutcome::RebuildFailed));
 }
 
 #[test]
@@ -265,7 +250,7 @@ fn privacy_transition_corrupt_config_on_leave_fails_closed() {
         *state.0.lock().unwrap(),
         GenerationProvider::Unconfigured
     ));
-    assert!(matches!(outcome, RebuiltProvider::RebuildFailed));
+    assert!(matches!(outcome, PrivacyTransitionOutcome::RebuildFailed));
 }
 
 // ---------------------------------------------------------------------------
@@ -483,7 +468,10 @@ fn set_privacy_mode_seam_transitions_state_and_pins_events() {
             assert!(res.state.chosen);
             assert_eq!(res.state.mode, "connected");
             assert!(
-                matches!(*inference.0.lock().unwrap(), GenerationProvider::External { .. }),
+                matches!(
+                    *inference.0.lock().unwrap(),
+                    GenerationProvider::External { .. }
+                ),
                 "provider rebuilt to External after leaving Strict"
             );
             assert_eq!(
