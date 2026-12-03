@@ -9267,6 +9267,67 @@ mod tests {
 
         // ---- label-harvest test helpers (temp corpora only) ----
 
+        /// #422: records every `user` argument it is handed and answers with
+        /// an empty proposal batch. Task 6 reuses it.
+        struct UserCaptureCompleter {
+            users: Mutex<Vec<String>>,
+        }
+
+        impl UserCaptureCompleter {
+            fn new() -> Self {
+                Self {
+                    users: Mutex::new(Vec::new()),
+                }
+            }
+        }
+
+        impl LlmCompleter for UserCaptureCompleter {
+            fn complete(&self, _system: &str, user: &str) -> Result<String> {
+                self.users.lock().unwrap().push(user.to_string());
+                Ok(r#"{"proposals":[]}"#.to_string())
+            }
+        }
+
+        /// #422 golden whole-user-string pin, taken BEFORE the assembly
+        /// extraction so it does not pass through the new helper.
+        #[test]
+        fn leave_out_bench_user_prompt_matches_golden() {
+            // Derivation (each part byte-exact):
+            //  - "Document to analyze:\n\n"   synthesis.rs:1800 (format! wrapper).
+            //  - candidates line             synthesis.rs:643-644 (no-candidates
+            //    branch, em dash U+2014, one trailing "\n"; fresh DB => none).
+            //  - tier label                  mod.rs:46 — entity_id
+            //    "tier_fact::leave_out_bench" is non-empty so label_key is that
+            //    id (mod.rs:40), matching neither tier arm => WORKING CONTEXT.
+            //  - header                      mod.rs:54-57 (symbol_name None).
+            //  - "[C1] " + text              synthesis.rs:663-673: needle found
+            //    at the chunk text; insert after the preceding '\n' (the
+            //    header's end), label "C1" from synthesis.rs:381.
+            //  - trailing "\n\n"             mod.rs:63. No structural block
+            //    (synthesis.rs:1697-1698, fresh DB has no graph edges) and no
+            //    truncation (synthesis.rs:942: far under CONTEXT_BYTE_LIMIT).
+            const GOLDEN_USER: &str = concat!(
+                "Document to analyze:\n\n",
+                "CANDIDATE ENTITIES: none — propose a new entity if warranted.\n",
+                "WORKING CONTEXT — summarize patterns and flag contradictions only:\n",
+                "[source: golden/bench.md | lines 1-3]\n",
+                "[C1] The golden fixture body.\n\n",
+            );
+
+            let fix = Fixture {
+                name: "golden".into(),
+                path: "golden/bench.md".into(),
+                body: "The golden fixture body.".into(),
+                key_phrases: vec![],
+            };
+            let mut conn = open_in_memory().unwrap();
+            let stub = UserCaptureCompleter::new();
+            let _ = run_one(&mut conn, &fix, &stub, "golden-model");
+            let captured = stub.users.lock().unwrap();
+            assert_eq!(captured.len(), 1, "exactly one LLM call expected");
+            assert_eq!(captured[0], GOLDEN_USER);
+        }
+
         /// Deterministic stub: when the user prompt contains a marker it
         /// emits that marker's fact bodies (`Some`) or fails (`None`);
         /// otherwise it emits an empty batch. The failure text is not
