@@ -6221,7 +6221,7 @@ mod tests {
         use super::super::{
             assemble_synthesis_context, build_llm_completer, run_synthesis_with_completer,
             AssembledContext, LlmCompleter, SynthesisMode, GUIDANCE_SECTION_OPEN,
-            CONTEXT_BYTE_LIMIT,
+            CONTEXT_BYTE_LIMIT, truncate_context,
         };
         use super::{open_in_memory, rule_suffix, seed_doc_and_chunk, watermark_of, RULE_LINE};
         use crate::librarian::{is_doc_clean, ChunkRow};
@@ -10452,7 +10452,7 @@ mod tests {
                         ));
                         write_harvested(root, "hv_001", HV_DOC, &l, |_| {})
                     }),
-                    &["hv_001", "L1", "not a substring"],
+                    &["hv_001", "L1", "not a substring", "missing from doc.md"],
                 ),
                 (
                     "five phrases",
@@ -10567,6 +10567,158 @@ mod tests {
                 !msg.contains("missing from doc.md"),
                 "{msg:?} must not use the missing-phrase wording"
             );
+        }
+
+        const WINDOW_TAIL: &str = "The archive lock was released at noon.\n";
+        const WINDOW_HEAD: &str = "The build keeps one shared target directory.\n\n";
+
+        /// Spec §4.2 #1: a phrase inside the window is accepted.
+        #[test]
+        fn leave_out_harvested_loader_accepts_phrase_inside_synthesis_window() {
+            let doc = long_hv_doc(
+                "The build keeps one shared target directory.\n\nThe cache was warm on Tuesday morning.\n\n",
+                WINDOW_TAIL,
+            );
+            assert!(doc.chars().count() > CONTEXT_BYTE_LIMIT);
+            let labels = serde_json::json!({ "labels": [
+                { "id": "L1", "class": "leave_out", "key_phrases": ["the cache was warm"] },
+                { "id": "L2", "class": "keep", "key_phrases": ["one shared target directory"] }
+            ]});
+            let root = tempfile::TempDir::new().unwrap();
+            write_harvested(root.path(), "hv_001", &doc, &labels, |_| {});
+            let panic = harvested_load_panic(root.path());
+            assert_eq!(panic, None, "in-window phrases must load");
+            let ctx = assemble_bench_context(&harvested_replay_path("hv_001"), &doc);
+            let head = surviving_doc_slice(&ctx, &doc);
+            assert!(normalize(head).contains("one shared target directory"));
+        }
+
+        /// Spec §4.2 #2: a phrase absent from the document uses the
+        /// missing-phrase wording, not the truncation wording.
+        #[test]
+        fn leave_out_harvested_loader_reports_missing_phrase_distinctly() {
+            let doc = long_hv_doc(WINDOW_HEAD, WINDOW_TAIL);
+            let labels = serde_json::json!({ "labels": [
+                { "id": "L1", "class": "leave_out", "key_phrases": ["absent from every paragraph"] },
+                { "id": "L2", "class": "keep", "key_phrases": ["one shared target directory"] }
+            ]});
+            let root = tempfile::TempDir::new().unwrap();
+            write_harvested(root.path(), "hv_001", &doc, &labels, |_| {});
+            let msg = harvested_load_panic(root.path()).expect("absent phrase must be refused");
+            assert!(msg.contains("missing from doc.md"), "{msg:?}");
+            assert!(!msg.contains("truncated out of synthesis window"), "{msg:?}");
+        }
+
+        /// Spec §4.2 #3: the window edge falls inside the phrase.
+        #[test]
+        fn leave_out_harvested_loader_rejects_phrase_straddling_window_cut() {
+            let probe = long_hv_doc("", "");
+            assert!(probe.chars().count() > CONTEXT_BYTE_LIMIT);
+            let path = harvested_replay_path("hv_001");
+            let n = surviving_doc_slice(&assemble_bench_context(&path, &probe), &probe)
+                .chars()
+                .count();
+            assert!(n > 10, "window slice must exceed 10 characters");
+            let prefix: String = probe.chars().take(n - 10).collect();
+            let doc = format!(
+                "{prefix}The archive lock was released at noon.{}",
+                long_hv_doc("", "")
+            );
+            let ctx = assemble_bench_context(&path, &doc);
+            let slice = surviving_doc_slice(&ctx, &doc);
+            assert!(slice.ends_with("The archiv"), "slice tail: {slice:?}");
+            assert!(!normalize(slice).contains("the archive lock was released at noon"));
+            let labels = serde_json::json!({ "labels": [
+                { "id": "L1", "class": "leave_out", "key_phrases": ["the archive lock was released at noon"] }
+            ]});
+            let root = tempfile::TempDir::new().unwrap();
+            write_harvested(root.path(), "hv_001", &doc, &labels, |_| {});
+            let msg = harvested_load_panic(root.path()).expect("straddling phrase must be refused");
+            for needle in ["hv_001", "L1", "truncated out of synthesis window"] {
+                assert!(msg.contains(needle), "{msg:?} must name {needle:?}");
+            }
+            assert!(!msg.contains("L2"), "{msg:?} must name no other label");
+        }
+
+        /// Spec §4.2 #4: prompt wrapper text is not document text.
+        /// Premise: `run_one` seeds `entity_id: "tier_fact::leave_out_bench"`
+        /// (non-empty), so the label key falls through to WORKING CONTEXT
+        /// (`mod.rs:34-46`); wrapper words like "Summarize patterns" or
+        /// "Candidate entities" are in the full prompt but not in doc.md.
+        #[test]
+        fn leave_out_harvested_loader_ignores_prompt_wrapper_text() {
+            let cases = [
+                (
+                    "Summarize patterns and flag contradictions in the log.\n",
+                    "summarize patterns and flag contradictions",
+                ),
+                (
+                    "Candidate entities are listed in the appendix.\n",
+                    "candidate entities",
+                ),
+            ];
+            for (tail, phrase) in cases {
+                let doc = long_hv_doc("", tail);
+                assert!(doc.chars().count() > CONTEXT_BYTE_LIMIT);
+                let labels = serde_json::json!({ "labels": [
+                    { "id": "L1", "class": "leave_out", "key_phrases": [phrase] }
+                ]});
+                let root = tempfile::TempDir::new().unwrap();
+                write_harvested(root.path(), "hv_001", &doc, &labels, |_| {});
+                let msg = harvested_load_panic(root.path())
+                    .unwrap_or_else(|| panic!("tail {tail:?}: loader must panic"));
+                assert!(
+                    msg.contains("truncated out of synthesis window"),
+                    "tail {tail:?}: {msg:?}"
+                );
+            }
+        }
+
+        /// Spec §4.2 #5: `phrase_window` boundary classification.
+        #[test]
+        fn leave_out_phrase_window_classifies_boundary_cases() {
+            let doc = "alpha beta gamma delta";
+            let phrase = "beta gamma";
+            assert_eq!(phrase_window(doc, "alpha beta gamma delta", phrase), PhraseWindow::InWindow);
+            assert_eq!(phrase_window(doc, "alpha beta gamma delta", "zeta"), PhraseWindow::MissingFromDoc);
+            assert_eq!(phrase_window(doc, "alpha", phrase), PhraseWindow::TruncatedOut);
+            assert_eq!(phrase_window(doc, "alpha beta ga", phrase), PhraseWindow::TruncatedOut);
+            assert_eq!(phrase_window(doc, &normalize("alpha beta "), phrase), PhraseWindow::TruncatedOut);
+            assert_eq!(phrase_window(doc, "alpha beta gamma", phrase), PhraseWindow::InWindow);
+
+            let full = format!("{}日本語のテキスト", "a".repeat(3998));
+            let t = truncate_context(&full);
+            assert!(t.ends_with("日本"), "truncated tail: {:?}", &t[t.len().saturating_sub(12)..]);
+            assert!(std::str::from_utf8(t.as_bytes()).is_ok());
+            assert_eq!(
+                phrase_window(&normalize(&full), &normalize(&t), "日本語"),
+                PhraseWindow::TruncatedOut
+            );
+        }
+
+        /// Spec §4.2 #6: the non-harvested form names the fixture file.
+        #[test]
+        fn leave_out_fixture_window_check_names_fixture_file() {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/leave_out/keep_99.md")
+                .to_string_lossy()
+                .into_owned();
+            let body = long_hv_doc(WINDOW_HEAD, WINDOW_TAIL);
+            assert!(body.chars().count() > CONTEXT_BYTE_LIMIT);
+            let mk = |phrase: &str| Fixture {
+                name: "keep_99".into(),
+                path: path.clone(),
+                body: body.clone(),
+                key_phrases: vec![phrase.to_string()],
+            };
+            let err = check_fixture_phrases(&mk("the archive lock was released at noon"))
+                .expect_err("tail phrase must be refused");
+            for needle in ["fixture keep_99", "keep_99.md", "truncated out of synthesis window"] {
+                assert!(err.contains(needle), "{err:?} must contain {needle:?}");
+            }
+            let err = check_fixture_phrases(&mk("absent from every paragraph"))
+                .expect_err("absent phrase must be refused");
+            assert!(err.contains("missing from keep_99.md"), "{err:?}");
         }
     }
 }
