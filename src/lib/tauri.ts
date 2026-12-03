@@ -1,6 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
+/**
+ * Mirror of Rust `embedder::EMBED_PRIVACY_REFUSAL_MSG` (#393). String
+ * boundaries match on it exactly; both copies are pinned by tests.
+ */
+export const EMBED_PRIVACY_REFUSAL_MSG =
+  "privacy-mode-strict: external embedding is disabled";
+
 export interface OllamaStatus {
   installed: boolean;
   running: boolean;

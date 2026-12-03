@@ -20,7 +20,7 @@ use self::diagnostics::{capture_stacks, record_trip, TripKind, TripRecord};
 use self::heartbeat::{now_ms, Heartbeat, HeartbeatSnapshot, Stage};
 use self::recovery::RespawnLedger;
 use self::sweep::InFlightClaims;
-use crate::embedder::EmbedProfile;
+use crate::embedder::{external_embedding_allowed, EmbedGate, EmbedProfile};
 use crate::pipeline::PipelineJob;
 
 /// How long the queue may sit non-empty and idle before it counts as a drain
@@ -500,16 +500,29 @@ fn supervisor_loop(cfg: SupervisorConfig) {
 /// embed profile would report a healthy local Ollama while the real remote
 /// endpoint is down, and strike an innocent document.
 fn probe_endpoint_for(stage: Stage, cfg: &SupervisorConfig) -> bool {
-    let url = match stage {
+    // `loopback_exempt`: the local runtime is exempt from the privacy gate
+    // only while its host is loopback; the External endpoint never is.
+    let (url, loopback_exempt) = match stage {
         Stage::Embedding => match &cfg.profile {
-            EmbedProfile::Local { .. } => local_llm_base(),
+            EmbedProfile::Local { .. } => (local_llm_base(), true),
             EmbedProfile::Cloud { .. } => return true, // provider host, not ours to probe
-            EmbedProfile::External { profile } => profile.base_url.clone(),
+            EmbedProfile::External { profile } => (profile.base_url.clone(), false),
         },
         // Generation always goes through the local runtime today.
-        Stage::Summarizing => local_llm_base(),
+        Stage::Summarizing => (local_llm_base(), true),
         _ => return true,
     };
+
+    // #393: a probe is networking too (INTENT rule 11).
+    if !(loopback_exempt && crate::privacy::is_loopback_url(&url)) {
+        match external_embedding_allowed(&crate::retrieval::resolve_brain_paths()) {
+            EmbedGate::GateOpen => {}
+            // Strict: not ours to probe.
+            EmbedGate::Gated => return true,
+            // Unknown mode: send nothing, and do not blame the document.
+            EmbedGate::ReadFailed => return false,
+        }
+    }
 
     let client = match reqwest::blocking::Client::builder()
         .no_proxy()
@@ -659,6 +672,76 @@ mod tests {
             Stage::Embedding,
             t0 + DRAIN_STALL_WINDOW + Duration::from_secs(1)
         ));
+    }
+
+    fn probe_cfg(profile: EmbedProfile) -> SupervisorConfig {
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        SupervisorConfig {
+            db_path: PathBuf::from("unused.db"),
+            heartbeat: Arc::new(super::heartbeat::Heartbeat::new()),
+            tx,
+            profile,
+            gen_timeout_secs: 600,
+            on_health: Box::new(|_| {}),
+            stop: Arc::new(AtomicBool::new(false)),
+            on_replace_worker: Box::new(|| None),
+        }
+    }
+
+    /// Run `f` against a temp brain in `mode` with `OLLAMA_HOST` as given.
+    fn with_mode(mode: &str, ollama_host: Option<&str>, f: impl FnOnce()) {
+        let brain = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            brain.path().join("config.json"),
+            format!(r#"{{"privacy":{{"mode":"{mode}","chosen":true}}}}"#),
+        )
+        .unwrap();
+        let dir = brain.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(dir.as_str())),
+                ("CURATED_BRAIN_CONFIG", None),
+                ("CURATED_BRAIN_DB", None),
+                ("OLLAMA_HOST", ollama_host),
+            ],
+            f,
+        );
+    }
+
+    #[test]
+    fn strict_external_probe_is_healthy_without_a_request() {
+        // #393 AC2.9
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let cfg = probe_cfg(EmbedProfile::External {
+            profile: crate::embedder::ExternalEmbedProfile {
+                base_url: format!("http://127.0.0.1:{}", l.local_addr().unwrap().port()),
+                model: "m".into(),
+                api_key: Some("k".into()),
+            },
+        });
+        with_mode("strict", None, || {
+            assert!(probe_endpoint_for(Stage::Embedding, &cfg));
+            let err = l.accept().expect_err("zero connections");
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        });
+    }
+
+    #[test]
+    fn strict_probes_of_a_non_loopback_ollama_host_stay_idle() {
+        // #393 AC2.4 (watchdog half): both the Local embedding probe and the
+        // Summarizing probe. `0.0.0.0` reaches this listener but is outside
+        // the loopback definition.
+        let l = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let host = format!("http://0.0.0.0:{}", l.local_addr().unwrap().port());
+        let cfg = probe_cfg(ollama());
+        with_mode("strict", Some(host.as_str()), || {
+            assert!(probe_endpoint_for(Stage::Embedding, &cfg));
+            assert!(probe_endpoint_for(Stage::Summarizing, &cfg));
+            let err = l.accept().expect_err("zero connections");
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        });
     }
 
     #[test]

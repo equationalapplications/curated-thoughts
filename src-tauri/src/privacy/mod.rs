@@ -3,7 +3,8 @@
 
 mod enforce;
 
-pub use enforce::{allows_cloud_bridge, allows_external_generation};
+pub(crate) use enforce::is_loopback_url;
+pub use enforce::{allows_cloud_bridge, allows_external_embedding, allows_external_generation};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};

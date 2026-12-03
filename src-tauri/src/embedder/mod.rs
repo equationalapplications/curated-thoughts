@@ -20,6 +20,39 @@ pub fn get_or_init_local_embedder() -> Result<MutexGuard<'static, Option<Embedde
     Ok(guard)
 }
 
+/// Stable embedding privacy-refusal message (#393 W3, DD3). It mirrors
+/// `inference::PRIVACY_REFUSAL_MSG` and is a stable contract: every surface
+/// that crosses a string boundary sends THIS string byte-identically, and
+/// `src/lib/tauri.ts` carries the same literal.
+pub const EMBED_PRIVACY_REFUSAL_MSG: &str = "privacy-mode-strict: external embedding is disabled";
+
+/// The typed embedding refusal (the `IngestRefused` shape). Only an explicit
+/// Strict decision produces it; a config read failure does not (T4 M2).
+#[derive(Debug)]
+pub struct EmbedPrivacyRefused;
+
+impl std::fmt::Display for EmbedPrivacyRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(EMBED_PRIVACY_REFUSAL_MSG)
+    }
+}
+
+impl std::error::Error for EmbedPrivacyRefused {}
+
+/// True when any link of the error chain is [`EmbedPrivacyRefused`] (callers
+/// add context on the way up, so a root-only check is not enough).
+pub fn is_embed_privacy_refusal(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<EmbedPrivacyRefused>().is_some()
+        || err
+            .chain()
+            .any(|link| link.downcast_ref::<EmbedPrivacyRefused>().is_some())
+}
+
+/// String-boundary predicate (Tauri `Err(String)`): exact match only.
+pub fn is_embed_privacy_refusal_msg(s: &str) -> bool {
+    s == EMBED_PRIVACY_REFUSAL_MSG
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum CloudProvider {
@@ -79,7 +112,10 @@ impl ExternalEmbedProfile {
 
     /// Batch texts into <=64-input requests so large vaults don't blow up
     /// provider payload limits; each batch is one HTTP call.
-    pub fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
+    ///
+    /// Private on purpose (#393 W2): the External arm of [`embed_batch`],
+    /// behind the privacy gate, is the only path to this HTTP client.
+    fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
         let api_key = self.resolved_api_key()?;
         let client = reqwest::blocking::Client::builder()
             .no_proxy()
@@ -237,10 +273,83 @@ pub fn embed_batch(profile: &EmbedProfile, texts: Vec<String>) -> Result<Vec<Vec
     match profile {
         EmbedProfile::Local { .. } => {
             let embedder = OllamaEmbedder::from_profile(profile)?;
+            // Host-aware (DD1 amended): a loopback Ollama is not networking,
+            // so it is exempt without even reading the config.
+            if !crate::privacy::is_loopback_url(embedder.base_url()) {
+                require_open_embedding_gate()?;
+            }
             embedder.embed(texts)
         }
+        // Never networks, so no privacy read (DD2). A future Cloud backend
+        // must join the gate in the same pull request.
         EmbedProfile::Cloud { .. } => Err(anyhow!("cloud embed not implemented")),
-        EmbedProfile::External { profile } => profile.embed(texts),
+        EmbedProfile::External { profile } => {
+            require_open_embedding_gate()?;
+            profile.embed(texts)
+        }
+    }
+}
+
+/// Tri-state embedding gate (#393 W2; T4 M2 splits the refusal cause).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmbedGate {
+    /// The mode allows outbound embedding.
+    GateOpen,
+    /// Explicit Strict, or no usable `privacy` block (Strict by
+    /// `effective_mode`). The only state that takes a gated branch.
+    Gated,
+    /// `config.json` could not be loaded. NOT a refusal: callers take their
+    /// existing failure path, because this read can fail spuriously.
+    ReadFailed,
+}
+
+/// The one mode read behind every embedding gate. Reads on every call and
+/// never caches.
+///
+/// NOTE: this reads the RAW configured mode, deliberately fail-closed.
+/// `resolve_privacy_state` can auto-upgrade an unchosen config to Connected
+/// (e.g. a pairing token), and it can hit the keyring and write config.json,
+/// so the two can transiently disagree — this gate errs toward blocking.
+/// Other gates (`inference/mod.rs`, `librarian/synthesis.rs`, `classifier`)
+/// resolve the same raw-config way; keep them aligned.
+pub(crate) fn external_embedding_allowed(paths: &crate::retrieval::BrainPaths) -> EmbedGate {
+    match crate::config::BrainConfig::load_lenient(paths) {
+        Ok(report) => {
+            let mode = crate::privacy::effective_mode(&report.config.privacy);
+            if crate::privacy::allows_external_embedding(mode) {
+                EmbedGate::GateOpen
+            } else {
+                EmbedGate::Gated
+            }
+        }
+        Err(_) => EmbedGate::ReadFailed,
+    }
+}
+
+/// Whether an embed under `profile` would get past the gate: a loopback Local
+/// profile always does; everything else needs an open gate.
+pub(crate) fn embedding_gate_open_for(
+    profile: &EmbedProfile,
+    paths: &crate::retrieval::BrainPaths,
+) -> bool {
+    if let Ok(local) = OllamaEmbedder::from_profile(profile) {
+        if crate::privacy::is_loopback_url(local.base_url()) {
+            return true;
+        }
+    }
+    external_embedding_allowed(paths) == EmbedGate::GateOpen
+}
+
+/// Process-level entry of the gate for [`embed_batch`].
+fn require_open_embedding_gate() -> Result<()> {
+    match external_embedding_allowed(&crate::retrieval::resolve_brain_paths()) {
+        EmbedGate::GateOpen => Ok(()),
+        EmbedGate::Gated => Err(anyhow::Error::new(EmbedPrivacyRefused)),
+        // The load error is not chained: a serde message can quote config
+        // values, and config.json holds API keys.
+        EmbedGate::ReadFailed => Err(anyhow!(
+            "could not read the privacy mode from config.json; no embedding request was sent"
+        )),
     }
 }
 
@@ -300,19 +409,37 @@ mod tests {
         //
         // Same stub hazard as `embed_cloud_errors` above: CURATED_EMBED_STUB
         // short-circuits `embed_batch` before the profile is consulted.
-        temp_env::with_vars([("CURATED_EMBED_STUB", None::<&str>)], || {
-            let p = EmbedProfile::External {
-                profile: ExternalEmbedProfile {
-                    base_url: "https://openrouter.ai/api/v1".to_string(),
-                    model: "openai/text-embedding-3-small".to_string(),
-                    api_key: None,
-                },
-            };
-            match std::env::var("OPENROUTER_API_KEY") {
-                Ok(k) if !k.trim().is_empty() => {} // env-provided: fine
-                _ => assert!(embed_batch(&p, vec!["a".into()]).is_err()),
-            }
-        });
+        // #393: the External arm now reads the privacy mode, so the test
+        // needs a temp brain in an ALLOWING mode to keep pinning the
+        // missing-key error.
+        let brain = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            brain.path().join("config.json"),
+            r#"{"privacy":{"mode":"connected","chosen":true}}"#,
+        )
+        .unwrap();
+        let dir = brain.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_EMBED_STUB", None),
+                ("CURATED_BRAIN_DIR", Some(dir.as_str())),
+                ("CURATED_BRAIN_CONFIG", None),
+                ("CURATED_BRAIN_DB", None),
+            ],
+            || {
+                let p = EmbedProfile::External {
+                    profile: ExternalEmbedProfile {
+                        base_url: "https://openrouter.ai/api/v1".to_string(),
+                        model: "openai/text-embedding-3-small".to_string(),
+                        api_key: None,
+                    },
+                };
+                match std::env::var("OPENROUTER_API_KEY") {
+                    Ok(k) if !k.trim().is_empty() => {} // env-provided: fine
+                    _ => assert!(embed_batch(&p, vec!["a".into()]).is_err()),
+                }
+            },
+        );
     }
 
     #[test]
@@ -343,5 +470,233 @@ mod tests {
         };
         let err = p.embed(vec!["a".into()]).unwrap_err().to_string();
         assert!(err.contains("/v1/embeddings"), "got: {err}");
+    }
+
+    // ── #393 W3: the typed refusal ───────────────────────────────────────
+
+    #[test]
+    fn embed_refusal_display_is_the_pinned_literal() {
+        // AC3.1 + AC3.4 (Rust half; `src/__tests__/embedPrivacyRefusal.test.ts`
+        // pins the frontend copy to the same literal).
+        assert_eq!(
+            EMBED_PRIVACY_REFUSAL_MSG,
+            "privacy-mode-strict: external embedding is disabled"
+        );
+        assert_eq!(EmbedPrivacyRefused.to_string(), EMBED_PRIVACY_REFUSAL_MSG);
+    }
+
+    #[test]
+    fn embed_refusal_predicate_walks_the_chain() {
+        // AC3.2
+        use anyhow::Context;
+        let bare = anyhow::Error::new(EmbedPrivacyRefused);
+        assert!(is_embed_privacy_refusal(&bare));
+        let wrapped: Result<()> = Err(anyhow::Error::new(EmbedPrivacyRefused));
+        let wrapped = wrapped
+            .context("failed to embed query")
+            .context("outer")
+            .unwrap_err();
+        assert!(is_embed_privacy_refusal(&wrapped));
+        assert!(!is_embed_privacy_refusal(&anyhow!(
+            "cloud embed not implemented"
+        )));
+        assert!(!is_embed_privacy_refusal(&anyhow::Error::new(
+            crate::pipeline::IngestRefused
+        )));
+    }
+
+    #[test]
+    fn embed_refusal_msg_predicate_is_exact() {
+        // AC3.3
+        assert!(is_embed_privacy_refusal_msg(EMBED_PRIVACY_REFUSAL_MSG));
+        assert!(!is_embed_privacy_refusal_msg("provider-not-ready"));
+        assert!(!is_embed_privacy_refusal_msg(""));
+    }
+
+    // ── #393 W2: the chokepoint gate ─────────────────────────────────────
+
+    const STRICT: &str = r#"{"privacy":{"mode":"strict","chosen":true}}"#;
+    const EPHEMERAL: &str = r#"{"privacy":{"mode":"ephemeral","chosen":true}}"#;
+    const CONNECTED: &str = r#"{"privacy":{"mode":"connected","chosen":true}}"#;
+
+    /// Temp brain holding `config`, env pointed at it, stub unset (the
+    /// production way to set the mode; there is no override variable).
+    fn with_brain(config: &str, extra: &[(&str, Option<&str>)], f: impl FnOnce()) {
+        let brain = tempfile::TempDir::new().unwrap();
+        std::fs::write(brain.path().join("config.json"), config).unwrap();
+        let dir = brain.path().to_string_lossy().into_owned();
+        let mut vars: Vec<(&str, Option<&str>)> = vec![
+            ("CURATED_BRAIN_DIR", Some(dir.as_str())),
+            ("CURATED_BRAIN_CONFIG", None),
+            ("CURATED_BRAIN_DB", None),
+            ("CURATED_EMBED_STUB", None),
+            ("CURATED_EMBED_COUNT_FILE", None),
+        ];
+        for (k, v) in extra {
+            vars.retain(|(name, _)| name != k);
+            vars.push((k, *v));
+        }
+        temp_env::with_vars(vars, f);
+    }
+
+    fn listener() -> (std::net::TcpListener, String) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let base = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        (l, base)
+    }
+
+    fn assert_no_connection(l: &std::net::TcpListener) {
+        match l.accept() {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("expected zero connections, got {other:?}"),
+        }
+    }
+
+    /// Run `call` while a helper thread accepts and immediately closes every
+    /// connection, so an allowed request never waits out the 120s timeout.
+    /// Returns the call's result and the number of accepted connections.
+    fn counting_connections<T>(l: std::net::TcpListener, call: impl FnOnce() -> T) -> (T, usize) {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let helper = std::thread::spawn(move || {
+            let mut accepted = 0usize;
+            loop {
+                match l.accept() {
+                    Ok(_) => accepted += 1,
+                    Err(_) if stop_thread.load(std::sync::atomic::Ordering::SeqCst) => break,
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                }
+            }
+            accepted
+        });
+        let out = call();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        (out, helper.join().unwrap())
+    }
+
+    fn external(base: &str) -> EmbedProfile {
+        EmbedProfile::External {
+            profile: ExternalEmbedProfile {
+                base_url: base.to_string(),
+                model: "m".to_string(),
+                api_key: Some("k".into()),
+            },
+        }
+    }
+
+    fn local() -> EmbedProfile {
+        EmbedProfile::Local {
+            model: "m".to_string(),
+        }
+    }
+
+    #[test]
+    fn strict_external_is_refused_without_a_connection() {
+        // AC2.1
+        let (l, base) = listener();
+        with_brain(STRICT, &[], || {
+            let err = embed_batch(&external(&base), vec!["a".into()]).unwrap_err();
+            assert!(is_embed_privacy_refusal(&err), "got: {err:#}");
+            assert_no_connection(&l);
+        });
+    }
+
+    #[test]
+    fn connected_and_ephemeral_external_reach_the_endpoint() {
+        // AC2.2 + AC2.3
+        for config in [CONNECTED, EPHEMERAL] {
+            let (l, base) = listener();
+            with_brain(config, &[], || {
+                let (out, accepted) =
+                    counting_connections(l, || embed_batch(&external(&base), vec!["a".into()]));
+                assert!(!is_embed_privacy_refusal(&out.unwrap_err()), "{config}");
+                assert!(accepted >= 1, "{config}: no connection arrived");
+            });
+        }
+    }
+
+    #[test]
+    fn strict_local_loopback_host_is_exempt() {
+        // AC2.4 (loopback half)
+        let (l, base) = listener();
+        with_brain(STRICT, &[("OLLAMA_HOST", Some(base.as_str()))], || {
+            let (out, accepted) =
+                counting_connections(l, || embed_batch(&local(), vec!["a".into()]));
+            assert!(!is_embed_privacy_refusal(&out.unwrap_err()));
+            assert!(accepted >= 1, "loopback Ollama must still be called");
+        });
+    }
+
+    #[test]
+    fn strict_local_non_loopback_host_is_refused() {
+        // AC2.4 (non-loopback half). `0.0.0.0` is outside the loopback
+        // definition yet reaches a listener on this machine, so the
+        // zero-connection assertion is observable without a real remote.
+        let l = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let base = format!("http://0.0.0.0:{}", l.local_addr().unwrap().port());
+        with_brain(STRICT, &[("OLLAMA_HOST", Some(base.as_str()))], || {
+            let err = embed_batch(&local(), vec!["a".into()]).unwrap_err();
+            assert!(is_embed_privacy_refusal(&err), "got: {err:#}");
+            assert_no_connection(&l);
+        });
+    }
+
+    #[test]
+    fn strict_stub_short_circuits_before_the_gate() {
+        // AC2.5
+        let (l, base) = listener();
+        with_brain(
+            STRICT,
+            &[("CURATED_EMBED_STUB", Some("constant8"))],
+            || {
+                let out = embed_batch(&external(&base), vec!["a".into()]).unwrap();
+                assert_eq!(out.len(), 1);
+                assert_eq!(out[0].len(), 8);
+                assert_no_connection(&l);
+            },
+        );
+    }
+
+    #[test]
+    fn corrupt_config_is_a_failure_not_a_refusal() {
+        // AC2.6 (ReadFailed half; T4 M2)
+        let (l, base) = listener();
+        with_brain("{ not json", &[], || {
+            let err = embed_batch(&external(&base), vec!["a".into()]).unwrap_err();
+            assert!(!is_embed_privacy_refusal(&err), "got: {err:#}");
+            assert!(err.to_string().contains("privacy mode"), "got: {err:#}");
+            assert_no_connection(&l);
+        });
+    }
+
+    #[test]
+    fn missing_privacy_block_is_gated() {
+        // AC2.6 (missing-block half)
+        let (l, base) = listener();
+        with_brain("{}", &[], || {
+            let err = embed_batch(&external(&base), vec!["a".into()]).unwrap_err();
+            assert!(is_embed_privacy_refusal(&err), "got: {err:#}");
+            assert_no_connection(&l);
+        });
+    }
+
+    #[test]
+    fn refused_calls_still_write_one_count_line_each() {
+        // AC2.7
+        let dir = tempfile::TempDir::new().unwrap();
+        let count = dir.path().join("count");
+        let count_str = count.to_string_lossy().into_owned();
+        let (_l, base) = listener();
+        with_brain(
+            STRICT,
+            &[("CURATED_EMBED_COUNT_FILE", Some(count_str.as_str()))],
+            || {
+                assert!(embed_batch(&external(&base), vec!["a".into()]).is_err());
+                assert!(embed_batch(&external(&base), vec!["a".into(), "b".into()]).is_err());
+                assert_eq!(std::fs::read_to_string(&count).unwrap(), "1\n2\n");
+            },
+        );
     }
 }

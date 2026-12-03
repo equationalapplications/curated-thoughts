@@ -216,6 +216,11 @@ impl OllamaEmbedder {
         }
     }
 
+    /// The resolved Ollama base URL (the privacy gate keys on its host).
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     pub fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
         let client = shared_client().map_err(anyhow::Error::msg)?;
         let url = format!("{}/api/embed", self.base_url.trim_end_matches('/'));

@@ -3169,6 +3169,11 @@ pub(crate) fn run_embedding_sweep(db_state: &DbState) -> Result<embed_sweep::Swe
         // Lock is NOT held here — other Tauri DB commands may interleave.
         let vectors = match embed_batch(&profile, texts) {
             Ok(v) => v,
+            // #393 W4.6: policy, not failure. Rows stay NULL.
+            Err(e) if crate::embedder::is_embed_privacy_refusal(&e) => {
+                report.privacy_gated = true;
+                break;
+            }
             Err(e) => {
                 eprintln!(
                     "embed_sweep: batch of {} entries failed to embed: {e}",
@@ -3211,11 +3216,24 @@ pub(crate) fn run_embedding_sweep(db_state: &DbState) -> Result<embed_sweep::Swe
     Ok(report)
 }
 
+/// Resolve the live brain's profile and queue documents that still lack
+/// embeddings (see [`pipeline::requeue_unembedded_docs`]).
+fn requeue_unembedded_documents(
+    db_state: &DbState,
+    tx: &std::sync::mpsc::SyncSender<PipelineJob>,
+) -> Result<usize, String> {
+    let paths = retrieval::resolve_brain_paths();
+    let profile = retrieval::load_embed_profile(&paths.config_path).map_err(|e| e.to_string())?;
+    let guard = db_state.0.lock().unwrap();
+    pipeline::requeue_unembedded_docs(&guard.0, &profile, &paths, tx).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn run_wiki_heal(
     app: AppHandle,
     db_state: State<'_, DbState>,
     vault_state: State<'_, VaultConfigState>,
+    pipeline: State<'_, PipelineHolder>,
     status_state: State<'_, WikiStatusState>,
 ) -> Result<(), String> {
     update_wiki_status(&app, &status_state, |flags| {
@@ -3239,6 +3257,15 @@ async fn run_wiki_heal(
 
         if let Err(e) = run_embedding_sweep(&db_state) {
             eprintln!("wiki heal: embedding sweep skipped: {e}");
+        }
+
+        // #393 W4.7: documents ingested while embeddings were gated recover
+        // here, once the gate is open.
+        let tx = pipeline.0.lock().unwrap().as_ref().map(|p| p.tx.clone());
+        if let Some(tx) = tx {
+            if let Err(e) = requeue_unembedded_documents(&db_state, &tx) {
+                eprintln!("wiki heal: document re-embed re-queue skipped: {e}");
+            }
         }
         Ok(())
     })();
@@ -5021,6 +5048,12 @@ pub fn run() {
                 std::thread::spawn(move || {
                     let db_state = app_handle.state::<DbState>();
                     match run_embedding_sweep(&db_state) {
+                        Ok(report) if report.privacy_gated => {
+                            eprintln!(
+                                "startup embedding sweep: gated by strict privacy, {} still null",
+                                report.remaining_null
+                            );
+                        }
                         Ok(report) if report.filled > 0 || report.failed > 0 => {
                             eprintln!(
                                 "startup embedding sweep: filled {}, failed {}, {} still null",

@@ -188,7 +188,10 @@ pub fn related_chunks_facade(
 pub fn mcp_error_hint(err: &anyhow::Error) -> String {
     let base = format!("{err:#}");
     let lowered = base.to_lowercase();
-    let hint = if lowered.contains("brain.db not found")
+    let hint = if lowered.contains(crate::embedder::EMBED_PRIVACY_REFUSAL_MSG) {
+        // #393 W3: first, so no connectivity arm can claim a policy refusal.
+        Some("Strict privacy mode blocks the external embedder. Switch to a local embed profile, or choose Ephemeral or Connected mode.")
+    } else if lowered.contains("brain.db not found")
         || lowered.contains("curated_brain_dir")
         || lowered.contains("curated_brain_db")
     {
@@ -220,6 +223,23 @@ pub fn mcp_error_hint(err: &anyhow::Error) -> String {
 mod hint_tests {
     use super::*;
     use anyhow::anyhow;
+
+    #[test]
+    fn hints_embed_privacy_refusal() {
+        // #393 AC3.5: the Strict hint, even under added context that would
+        // otherwise match the generic network arm.
+        let err = anyhow::Error::new(crate::embedder::EmbedPrivacyRefused)
+            .context("error sending request for url");
+        let out = mcp_error_hint(&err);
+        assert!(
+            out.contains("Strict privacy mode blocks the external embedder"),
+            "got: {out}"
+        );
+        assert!(!out.contains("check reachability"), "got: {out}");
+        let bare = mcp_error_hint(&anyhow::Error::new(crate::embedder::EmbedPrivacyRefused));
+        assert!(bare.starts_with(crate::embedder::EMBED_PRIVACY_REFUSAL_MSG));
+        assert!(bare.contains("\n\nHint: Strict privacy mode"), "got: {bare}");
+    }
 
     #[test]
     fn hints_missing_db() {
