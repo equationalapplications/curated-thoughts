@@ -1,9 +1,10 @@
 # Spec — Issue #422: truncation-aligned key-phrase validation for the leave-out gate
 
 **Date:** 2026-12-02
-**Status:** Reviewed
+**Status:** Implemented 2026-12-03 (PR #435)
 **Branch:** lane/422-gate-fidelity
 **Priority:** P3 — test-infrastructure gate fidelity. No production ingest, recall or injection behavior changes.
+**Cleanup:** per `AGENTS.md`, `plan.md` and `LEDGER.md` are transient scaffolding deleted in the same-PR cleanup commit; `investigation.md` STAYS in this folder (plan-review r1 MINOR-5 — the lane's converged decision record, tracked precedent exists in `specs/`).
 
 **Inputs:** `investigation.md` (this folder; owner ruling verbatim in §4),
 `INTENT.md`, issue equationalapplications/curated-thoughts#422.

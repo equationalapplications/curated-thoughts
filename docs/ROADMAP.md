@@ -199,10 +199,10 @@ proposals, and its labels are only as good as these fixes. The fixes
 need a schema change on the side that records decisions, so they come
 after the safety steps.
 
-**Gate:** the owner picks how decisions are recorded for #423 and the
-truncation contract for #422 (cut the check to the 4,000-character
-window the model sees — the constant is named BYTE_LIMIT but cuts
-characters — or document it as a whole-document check). #424 waits on
+**Gate:** the owner picks how decisions are recorded for #423. The #422
+truncation contract is decided (owner ruling 2026-12-02, option 1: the
+loaders check key phrases against the 4,000-character window the model
+sees; `specs/2026-12-02-issue-422-gate-fidelity/`). #424 waits on
 #423's recording shape. The owner deferred #423 and #424 out
 of #418 on 2026-12-01; the ruling is recorded on the issues themselves
 (#423 and #424 both carry "Owner ruling (2026-12-01) … DEFERRED").
