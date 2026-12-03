@@ -1,9 +1,10 @@
 # Spec: Strict privacy gate governs outbound embedding calls — #393
 
 **Date:** 2026-12-03
-**Status:** Draft rev 3 (2026-12-03) — T3 cycle-2 review folded: B1
-(outbox startup spawn path), M1–M6, minors 1–5. Owner rulings R4/R5
-in §5.1. No open owner questions; W1–W10 all unblocked.
+**Status:** Draft rev 4 (2026-12-03) — T3 cycle-3 delta folded: the
+`outbox_is_configured` semantic change (config-keyed, not handle-keyed),
+the `spawn_postgres_worker` `Option` signature, the non-emitting live
+stop path. Owner rulings R4/R5 in §5.1. No open owner questions.
 **Issues:** #393 (closes). Carries the deferred #434 companion items
 (W10).
 **Lane:** kanban `t_511abc4d`, branch `lane/393-strict-embed`, base
@@ -1097,31 +1098,54 @@ in the list with a note.
    - the `start_outbox_worker` Tauri command (`lib.rs:5239-5302`),
      which also calls `spawn_postgres_worker` directly and is covered
      by the same gate.
-   The gate reads the raw mode (W2 helper shape) on entry. Under
-   Strict it returns without spawning anything. Survey row 13 names
-   all three sites.
+   The gate reads the raw mode (W2 helper shape) on entry.
+   **Signature change (T3 cycle 3, finding 2):** `spawn_postgres_worker`
+   returns a plain `OutboxWorkerHandle` today (`outbox/postgres.rs:130-133`)
+   — it changes to return `Option<OutboxWorkerHandle>`. Under Strict it
+   returns `None` WITHOUT spawning a task and WITHOUT emitting
+   `outbox-worker-stopped` (the gate precedes task spawn, so the task's
+   own error path — which emits at `outbox/postgres.rs:235` — never
+   runs). Caller updates: the startup block stores `None` in
+   `OutboxWorkerState`; the `switch_vault` paths skip the store; the
+   `start_outbox_worker` command returns a DEFINED gated result to the
+   UI (a typed "outbox gated by privacy mode" response — not silent
+   success). Survey row 13 names all three sites.
 2. Live stop-on-flip (R4, verbatim: "live when `set_privacy_mode` flips
    to Strict"): the mode-flip handler (`set_privacy_mode`) stops a
    running worker as part of the transition to Strict. Pending outbox
    rows are left INTACT locally — never dropped, never marked failed;
    they are processed when the app next runs in a non-Strict mode.
-3. **A privacy stop must NOT emit `outbox-worker-stopped`** (M1, T3
-   cycle 2). The frontend treats that event as "outbox disabled" and
-   stops queuing (`wiki.ts:553-556`), which would silently strand
-   every fact written during the Strict session. The gate splits
-   "configured" from "worker running": `outbox_is_configured`
-   (`wiki.ts:567` → `lib.rs:5321-5330`) keeps returning true while the
-   vault has a `DATABASE_URL`, so writes under Strict keep queuing as
-   pending rows; only the network worker is stopped. This is the
-   state R4 means by "keeping pending outbox rows intact".
-4. CI sets `DATABASE_URL` for the test job (`.github/workflows/ci.yml:112`).
+3. **A privacy stop must NOT emit `outbox-worker-stopped`, and the
+   "configured" signal must stop keying on the worker handle (M1, T3
+   cycle 2; T3 cycle 3, finding 1).** The frontend treats
+   `outbox-worker-stopped` as "outbox disabled" and stops queuing
+   (`wiki.ts:553-556`), which would silently strand every fact written
+   during the Strict session. Two code facts shape the fix:
+   - `outbox_is_configured` (`lib.rs:5321-5330`) returns true only
+     while a live handle exists (`Some(handle) => !handle.is_finished()`);
+     it NEVER reads `DATABASE_URL`. Under the gate as specced it would
+     return false at startup and after a flip — the exact stranding M1
+     forbids.
+   - The existing stop paths emit `outbox-worker-stopped`
+     unconditionally (`lib.rs:2564`, `:5315`).
+   The spec therefore REQUIRES this semantic change: `outbox_is_configured`
+   keys on the outbox CONFIG (the vault has a configured `DATABASE_URL`)
+   and the privacy mode — NOT on handle liveness. Under Strict with a
+   configured URL it returns TRUE: writes keep queuing as pending rows;
+   only the network worker is stopped. This is the state R4 means by
+   "keeping pending outbox rows intact".
+4. **The live stop-on-flip does not reuse an emitting stop path (T3
+   cycle 3, nit).** The flip's stop cancels the handle directly (take
+   the guard, `handle.stop()`) WITHOUT the `outbox-worker-stopped`
+   emit — it must not route through the `lib.rs:2564`/`:5315` paths.
+5. CI sets `DATABASE_URL` for the test job (`.github/workflows/ci.yml:112`).
    The existing outbox tests call `spawn_postgres_worker` directly; the
    implementer must confirm that no test reaches the startup spawn path
    with a Strict or unchosen brain.
-5. A mode change to Ephemeral or Connected does not start the worker in
+6. A mode change to Ephemeral or Connected does not start the worker in
    this lane. The worker starts when the app next starts. (Live start
    on flip-away is out of scope; R4 rules only the live stop.)
-6. `set_privacy_mode_inner` (`lib.rs:5387`) has no `OutboxWorkerState`
+7. `set_privacy_mode_inner` (`lib.rs:5387`) has no `OutboxWorkerState`
    parameter today; the live stop adds one, and the seam-test calls at
    `provider_privacy_gates.rs:450,472` update with it (W10.2 scope —
    this is more than the rename alone; it is IN scope per R4).
@@ -1184,8 +1208,14 @@ in the list with a note.
   when `set_privacy_mode` flips to Strict, and its pending rows survive
   the flip unchanged.
 - AC8.6: A fact written while Strict is active (worker gated) still
-  becomes a pending outbox row — "configured" stays true while the
-  worker is stopped (W8.4 item 3).
+  becomes a pending outbox row — `outbox_is_configured` returns true
+  under Strict with a configured URL, because it keys on config and
+  privacy mode, not handle liveness (W8.4 item 3).
+- AC8.7: `spawn_postgres_worker` under Strict returns `None` without
+  spawning and without emitting `outbox-worker-stopped`; under
+  non-Strict it returns `Some(handle)` exactly as today; the
+  `start_outbox_worker` gated response is a typed value asserted by a
+  test (W8.4 item 1).
 
 ### W9 — ROADMAP updates
 
