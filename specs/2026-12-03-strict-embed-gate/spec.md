@@ -1,9 +1,9 @@
 # Spec: Strict privacy gate governs outbound embedding calls — #393
 
 **Date:** 2026-12-03
-**Status:** Draft rev 2 (2026-12-03) — owner rulings R4 (Q1) and R5
-(Q2) folded; §5.3 records the resolutions. No open owner questions;
-W1–W10 all unblocked.
+**Status:** Draft rev 3 (2026-12-03) — T3 cycle-2 review folded: B1
+(outbox startup spawn path), M1–M6, minors 1–5. Owner rulings R4/R5
+in §5.1. No open owner questions; W1–W10 all unblocked.
 **Issues:** #393 (closes). Carries the deferred #434 companion items
 (W10).
 **Lane:** kanban `t_511abc4d`, branch `lane/393-strict-embed`, base
@@ -136,7 +136,7 @@ and `tools/src/` (production code only):
 | # | Site | Kind | Today on embed error |
 |---|------|------|----------------------|
 | 1 | `pipeline/mod.rs:1134` (document ingest swap) | write | existing doc keeps prior state; new doc → `error` |
-| 2 | `pipeline/mod.rs:1336` (`repair_embed_key_in_place`) | write | caller resets the row, returns `Ok` (line 1049-1055) |
+| 2 | `pipeline/mod.rs:1326` (`repair_embed_key_in_place`) | write | caller resets the row, returns `Ok` (line 1049-1055) |
 | 3 | `db/commit.rs:2950` (`precompute_entry_embeddings`) | write | the entry lands with `embedding_blob` NULL |
 | 4 | `db/wisdom.rs:317` (`precompute_entry_embedding`) | write | the entry lands with `embedding_blob` NULL |
 | 5 | `embed_sweep.rs:153` (`sweep_null_embeddings`) | write | counts `failed`, stops the run |
@@ -275,15 +275,16 @@ site. It calls site 3.
 
 ### 5.2 Delegated decisions (controller recommendation, vetoable at the owner spec gate)
 
-- **DD1 — Local arm exemption (W2).** The Local arm is not gated under
-  any mode. Rationale: Ollama is loopback in supported setups. The
-  generation gate exempts the Sidecar arm the same way
-  (`synthesis.rs:336-339`). The exemption keys on the profile kind,
-  not on the resolved host. Residual: a user who sets `OLLAMA_HOST` to
-  a remote host networks under Strict. The synthesis Sidecar arm has
-  the same residual through `OLLAMA_BASE_URL` (`synthesis.rs:325`).
-  Veto alternative: gate the Local arm when `OLLAMA_HOST` resolves to
-  a non-loopback host.
+- **DD1 — Local arm exemption, AMENDED (M6, T3 cycle 2).** The Local
+  arm keys on profile kind AND resolved host: under Strict it is
+  gated when the resolved host is NOT loopback (a user with
+  `OLLAMA_HOST=http://gpu-box:11434` networks today — `ollama.rs:31-44`
+  — and the copy must not claim otherwise). Loopback hosts stay
+  exempt. The generation Sidecar arm's same-shaped residual
+  (`OLLAMA_BASE_URL`, `synthesis.rs:325`) is PR #434 territory and
+  stays as shipped; it is a KNOWN RESIDUAL carried to the owner spec
+  gate (W7 item 3). Veto alternative (superseded): kind-only
+  exemption.
 - **DD2 — Cloud arm keeps its error (W2).** The Cloud arm returns
   `"cloud embed not implemented"` before any privacy read. It never
   networks, so the gate has nothing to cut. This also keeps the gate's
@@ -493,6 +494,13 @@ string constant and one predicate.
    `error sending request` arm.
 6. The generation constant `PRIVACY_REFUSAL_MSG` and its startup
    suppression (`lib.rs:5000-5001`) do not change (§11).
+7. **MCP surface text shape (M3, T3 cycle 2).** Every MCP dispatch
+   error flows through `mcp_error_hint` (`retrieval/mod.rs:189,216`),
+   which appends `"\n\nHint: …"` to the error text. So the MCP tool
+   error for a refusal is `EMBED_PRIVACY_REFUSAL_MSG` + hint suffix,
+   never the bare constant. Assertions on THAT surface are
+   prefix-based (`starts_with`); the exact-string predicates (AC3.3)
+   apply to the raw Rust error, not to the MCP hint-suffixed text.
 
 **Acceptance criteria.**
 
@@ -548,7 +556,13 @@ The gated branch must:
    or `error` row to re-queue. This is the no-retry-loop guarantee.
 
 The swap's length guard (`pipeline/mod.rs:1152-1163`) must not run on
-the gated branch, because zero vectors is the intended count.
+the gated branch, because zero vectors is the intended count. On the
+gated branch `vector_of` must stay EMPTY: the insert loop at
+`pipeline/mod.rs:1210-1212` indexes `vectors[pos]` and PANICS (index
+out of bounds) when `need_embed` is non-empty and `vectors` is empty —
+the gated branch skips that loop (or builds `vector_of` from a zip that
+cannot mis-pair), so the kept-chunk and new-chunk arms both write no
+vector (M2, T3 cycle 2).
 
 **Reconciliation with the existing failure test.** The test
 `embed_failure_leaves_prior_state_entirely_for_existing_doc`
@@ -629,7 +643,7 @@ in place of "provider failed". Proposal review
 | Row kind | Marker left by a gated write | Recovery path |
 |----------|------------------------------|---------------|
 | Wiki entry | `embedding_blob IS NULL` | the null sweep at startup and on every heal (`lib.rs:3134-3141`) — automatic |
-| Document chunk | no `embeddings` row; `documents.embed_key` NULL | (a) the next ingest of the doc (NULL key forces a full re-embed); (b) the re-embed action `run_wiki_reembed` (`lib.rs:3378`); (c) `ct reindex repair-embed-key --stale` |
+| Document chunk | no `embeddings` row; `documents.embed_key` NULL | (a) the next ingest of the doc (NULL key forces a full re-embed) — CAVEAT (T3 cycle 2 n5): the key-currency repair arm runs only for `status == 'pending'` (`pipeline/mod.rs:1035`), so a doc the gate left `indexed` is NOT repaired until its bytes change or a user action re-queues it — the W6 warnings say so; (b) the re-embed action `run_wiki_reembed` (`lib.rs:3378`); (c) `ct reindex repair-embed-key --stale` |
 
 Paths (b) and (c) are user actions. W6's warnings name them. DD5
 records the choice not to start them automatically.
@@ -791,7 +805,8 @@ In `recall_cmd` (`tools/src/queries.rs:513-547`):
 - AC5.1: Strict + External: `search_vault` returns exactly
   `Err(EMBED_PRIVACY_REFUSAL_MSG)`.
 - AC5.2: Strict + External: each of the four pure MCP tools returns a
-  tool error whose text is exactly the constant.
+  tool error whose text STARTS WITH the constant (the MCP surface
+  appends a remediation hint via `mcp_error_hint` — W3 item 7).
 - AC5.3: Strict + External: `curated_recall_context` returns its
   `wiki_entries`, `code_chunks: []`, and `privacy_blocked: true`.
   Connected: the output has no `privacy_blocked` key.
@@ -881,7 +896,9 @@ temporary set, so the count stays linear.
    external embedding service in your configuration. {chunks}
    document chunks and {entries} facts have no embedding. To restore
    semantic search, choose a local embedding model or change the
-   privacy mode. Then run Maintenance → Re-embed."
+   privacy mode. Then run Maintenance → Re-embed. Docs already
+   indexed stay searchable through chunk adjacency; their embeddings
+   backfill only when the doc is edited, re-embedded, or re-queued."
 4. When `gated` is false, render nothing new.
 
 #### W6.3 The doctor report
@@ -936,8 +953,14 @@ are answered — R4/R5, 2026-12-03; §5.3.)
    stay on-device; Cloud Bridge, sync, and model downloads are blocked
    while Strict is on."
 3. The copy must not claim more than the W8 survey proves. With R4/R5
-   gated, every remote row in W8.1 has a Strict gate; only loopback
-   sites (rows 9–12) remain open.
+   gated, every remote row in W8.1 has a Strict gate; loopback sites
+   (rows 9–12) remain open and are annotated "loopback by default
+   (configurable host)". KNOWN RESIDUAL for the owner spec gate (M6):
+   the generation Sidecar arm's `OLLAMA_BASE_URL` (`synthesis.rs:325`)
+   is configurable to a remote host and ships as-is from PR #434 — the
+   owner rules at the gate whether that residual blocks the copy's
+   "Nothing leaves this device" absoluteness or is accepted as a
+   non-default configuration.
 4. No test pins the current copy. Repo-wide grep of `src/` for "not
    covered yet", "on-device", "Strict (default)", and "vault text can
    be sent" finds only the component itself. So no existing test
@@ -975,7 +998,7 @@ Repo-wide grep of `src-tauri/src/` and `tools/src/` for `reqwest::`,
 | 10 | watchdog Local probe, `pipeline/watchdog/mod.rs:529-531` | loopback | exempt (DD1) | — |
 | 11 | sidecar health, `inference/sidecar.rs:42-45` | `127.0.0.1` | exempt (loopback) | — |
 | 12 | Ollama setup, `setup/ollama.rs:102, 124, 146` | `localhost:11434` | exempt (loopback) | — |
-| 13 | outbox Postgres worker, `lib.rs:557-588` → `outbox/postgres.rs:15-16` | `DATABASE_URL` host | W8.4 outbox gate (R4) | #393 |
+| 13 | outbox Postgres worker — THREE spawn paths: startup `lib.rs:4858-4867`, `switch_vault` → `spawn_outbox_worker_if_configured` `lib.rs:2532,2554`, `start_outbox_worker` command `lib.rs:5239-5302` → `outbox/postgres.rs:15-16` | `DATABASE_URL` host | W8.4 outbox gate at `spawn_postgres_worker` (R4) | #393 |
 | 14 | `stream_download`, `inference/mod.rs:597` (callers 660, 690) | remote | W8.5 download gate (R5) | #393 |
 | 15 | FastEmbed model fetch, `embedder/mod.rs:12-21` | remote (model hub) | W8.5 FastEmbed cache gate (R5) | #393 |
 
@@ -1010,13 +1033,20 @@ Required tests (one per gated row):
 5. Row 7: `classify_with` under Strict → the `NOT_AVAILABLE` error;
    zero connections.
 6. Row 8: `cloud_bridge_permitted` under Strict → `false`.
-7. Row 13: W8.4's gate → no connection attempt.
+7. Row 13: W8.4's gate → no connection attempt. Two cases: the
+   STARTUP spawn path (`lib.rs:4858-4867`) with a Strict brain →
+   nothing spawns (B1); a live flip to Strict stops the running worker
+   and leaves pending rows intact (AC8.5).
 8. Row 14: `download_sidecar_engine` under Strict → the typed download
-   refusal (W8.5); zero connections. `download_model_weights` → same.
+   refusal (W8.5); zero connections; the refusal fires even when the
+   release URL is unconfigured (the gate precedes
+   `llama_server_release_url`). `download_model_weights` → same.
 9. Row 15: FastEmbed with a WARM cache under Strict → init and embed
    succeed fully offline; zero connections. FastEmbed with a COLD
-   cache → the typed refusal fires BEFORE any outbound request; zero
-   connections.
+   cache → the typed refusal fires BEFORE `TextEmbedding::try_new` is
+   called (that call-order is the proof — the model hub host is not
+   pointed at any listener, so a listener-based assertion proves
+   nothing here); zero connections.
 
 Row 2 is pinned by the W2 unit test (AC2.9), because
 `probe_endpoint_for` is private. Row 6 is pinned by the existing
@@ -1027,8 +1057,11 @@ and lists the known set: #393 plus #363 items 1–4.
 
 Add a test `networked_sites_are_audited` in the same file. It walks
 `src-tauri/src/` and `tools/src/` from `CARGO_MANIFEST_DIR`, and lists
-every `.rs` file that contains `reqwest::`, `connect_async`, or
-`PgPoolOptions`. It asserts the list equals a pinned list of the files
+every `.rs` file that contains `reqwest::`, `connect_async`,
+`PgPoolOptions`, `sqlx::`, `fastembed::`, or `TextEmbedding::` (T3
+cycle 2 n3: without the last two, a refactor that swaps the network
+client for the fastembed SDK or a sqlx client would silently drop
+rows 13/15 from the audit). It asserts the list equals a pinned list of the files
 in the W8.1 table. A new networked file fails CI until a pull request
 adds it to the table and to the pinned list. The pinned list today:
 
@@ -1055,43 +1088,82 @@ in the list with a note.
 
 #### W8.4 The outbox gate (R4 — unconditional)
 
-1. In `spawn_outbox_worker_if_configured` (`lib.rs:557`), read the raw
-   mode (W2 helper shape) before `spawn_postgres_worker`. Under Strict,
-   stop any running worker and return without starting one.
+1. **The gate lives in `spawn_postgres_worker` itself** — the single
+   chokepoint all three spawn paths share (B1, T3 cycle 2):
+   - the app-startup block (`lib.rs:4858-4867`), which spawns the
+     worker DIRECTLY and never calls `spawn_outbox_worker_if_configured`;
+   - `switch_vault` → `spawn_outbox_worker_if_configured`
+     (`lib.rs:2532`, `:2554`);
+   - the `start_outbox_worker` Tauri command (`lib.rs:5239-5302`),
+     which also calls `spawn_postgres_worker` directly and is covered
+     by the same gate.
+   The gate reads the raw mode (W2 helper shape) on entry. Under
+   Strict it returns without spawning anything. Survey row 13 names
+   all three sites.
 2. Live stop-on-flip (R4, verbatim: "live when `set_privacy_mode` flips
    to Strict"): the mode-flip handler (`set_privacy_mode`) stops a
    running worker as part of the transition to Strict. Pending outbox
    rows are left INTACT locally — never dropped, never marked failed;
    they are processed when the app next runs in a non-Strict mode.
-3. CI sets `DATABASE_URL` for the test job (`.github/workflows/ci.yml:112`).
+3. **A privacy stop must NOT emit `outbox-worker-stopped`** (M1, T3
+   cycle 2). The frontend treats that event as "outbox disabled" and
+   stops queuing (`wiki.ts:553-556`), which would silently strand
+   every fact written during the Strict session. The gate splits
+   "configured" from "worker running": `outbox_is_configured`
+   (`wiki.ts:567` → `lib.rs:5321-5330`) keeps returning true while the
+   vault has a `DATABASE_URL`, so writes under Strict keep queuing as
+   pending rows; only the network worker is stopped. This is the
+   state R4 means by "keeping pending outbox rows intact".
+4. CI sets `DATABASE_URL` for the test job (`.github/workflows/ci.yml:112`).
    The existing outbox tests call `spawn_postgres_worker` directly; the
-   implementer must confirm that no test reaches
-   `spawn_outbox_worker_if_configured` with a Strict or unchosen brain.
-4. A mode change to Ephemeral or Connected does not start the worker in
+   implementer must confirm that no test reaches the startup spawn path
+   with a Strict or unchosen brain.
+5. A mode change to Ephemeral or Connected does not start the worker in
    this lane. The worker starts when the app next starts. (Live start
    on flip-away is out of scope; R4 rules only the live stop.)
+6. `set_privacy_mode_inner` (`lib.rs:5387`) has no `OutboxWorkerState`
+   parameter today; the live stop adds one, and the seam-test calls at
+   `provider_privacy_gates.rs:450,472` update with it (W10.2 scope —
+   this is more than the rename alone; it is IN scope per R4).
 
 #### W8.5 The download gates (R5)
 
-1. `download_sidecar_engine` (`inference/mod.rs:660`) and
-   `download_model_weights` (`inference/mod.rs:690`) both route through
-   `stream_download` (`inference/mod.rs:597`). The gate sits in
-   `stream_download` — one check, raw-mode read per W2's helper shape:
-   under Strict it returns the typed download refusal BEFORE any
-   request. The refusal message tells the user to switch out of Strict
-   to download local runtime/model artifacts. Already-installed local
-   binaries and weights keep running under Strict — the gate touches
-   the FETCH path only, never the run path.
-2. FastEmbed (`get_or_init_local_embedder`, `embedder/mod.rs:12-21`):
-   under Strict, if the configured model is already present in the
-   local cache, init proceeds fully offline (zero egress). If the cache
-   is missing — i.e. the init would fetch from the model hub — refuse
-   cleanly BEFORE any outbound request; no implicit first-use CDN fetch
-   under Strict. The implementer must pin the cache-presence probe to
-   the real on-disk cache layout (`.fastembed_cache/`, gitignored at
-   `.gitignore:15-18`) and must not let init start a fetch it cannot
-   refuse.
-3. Ollama model pulls (`setup/ollama.rs:146-150`) stay out of scope —
+1. **Refusal contract (M5, T3 cycle 2).** The download refusal gets its
+   own stable constant + predicate, same pattern as W3 (NOT invented at
+   implementation time). Wording: `privacy-mode-strict: downloads are
+   disabled` — switch out of Strict to download local runtime/model
+   artifacts. The predicate is prefix-based (`starts_with`), same
+   reason as W3 item 5: surfaces that append hints keep working.
+2. **Gate placement (M5).** `download_sidecar_engine`
+   (`inference/mod.rs:660`) and `download_model_weights`
+   (`inference/mod.rs:690`) take a concrete `AppHandle`, and the
+   sidecar path fails in `llama_server_release_url()` (`:663`,
+   "not configured") BEFORE reaching `stream_download`
+   (`inference/mod.rs:597`). So the gate is an `AppHandle`-free helper
+   (raw-mode read per W2's helper shape) called FIRST in each command,
+   before the URL check — under Strict it returns the typed download
+   refusal before any request and before any config-missing error.
+   Already-installed local binaries and weights keep running under
+   Strict — the gate touches the FETCH path only, never the run path.
+3. **FastEmbed (M4, T3 cycle 2).** There is no "configured FastEmbed
+   model": `Embedder::new` hard-codes `AllMiniLML6V2` with default
+   `InitOptions` (`embedder/mod.rs:260-263`), and the default cache
+   directory follows the current working directory (three separate
+   `.fastembed_cache/` folders in `.gitignore:15-18`). The gate
+   therefore pins the cache FIRST: init uses an explicit absolute
+   `with_cache_dir` under the brain dir, and the privacy probe checks
+   THAT path — probe and loader share one constant so a "warm" verdict
+   can never come from a different directory than the loader reads.
+   Under Strict: model present in the pinned cache → init proceeds
+   fully offline (zero egress); cache missing → the typed refusal fires
+   BEFORE `TextEmbedding::try_new` is called (that call order is the
+   proof — AC8.4) — no implicit first-use CDN fetch under Strict.
+   Init runs on every desktop launch (`lib.rs:4883-4895`) and backs
+   `embed_text` (`wiki.ts:377`); a cold-cache refusal surfaces through
+   the existing `embed-init-error` emit and the W5/G2 degraded
+   surfaces — retrieval degrades to chunk adjacency while Strict
+   blocks the fetch, and the W6 warnings name it.
+4. Ollama model pulls (`setup/ollama.rs:146-150`) stay out of scope —
    loopback IPC to the user's external local daemon (R5, verbatim).
 
 **Acceptance criteria (W8).**
@@ -1104,11 +1176,16 @@ in the list with a note.
 - AC8.3: The PR body carries the W8.1 table and the owner's Q1/Q2
   answers (R4/R5).
 - AC8.4: The download-refusal tests (W8.2 items 8–9) assert zero
-  connections; the FastEmbed warm-cache test additionally asserts a
+  connections AND, for FastEmbed cold-cache, that the refusal precedes
+  `TextEmbedding::try_new`; the warm-cache test additionally asserts a
   successful offline init under Strict.
-- AC8.5: The live stop-on-flip test: a running worker stops when
-  `set_privacy_mode` flips to Strict, and its pending rows survive the
-  flip unchanged.
+- AC8.5: The live stop-on-flip test (in
+  `src-tauri/tests/provider_privacy_gates.rs`): a running worker stops
+  when `set_privacy_mode` flips to Strict, and its pending rows survive
+  the flip unchanged.
+- AC8.6: A fact written while Strict is active (worker gated) still
+  becomes a pending outbox row — "configured" stays true while the
+  worker is stopped (W8.4 item 3).
 
 ### W9 — ROADMAP updates
 
