@@ -55,7 +55,6 @@ fn initialize_provider_fails_closed_on_corrupt_config() {
     // Byte-exact message via the headless seam (update_provider_with_
     // brain_path would surface the load error first).
     let result = initialize_provider_headless(tmp.path(), &external_config());
-    assert!(result.is_err());
     let err = match result {
         Err(e) => e,
         Ok(_) => panic!("expected fail-closed refusal"),
@@ -74,10 +73,16 @@ fn update_provider_rejects_external_under_strict_round_trip() {
     let err = update_provider_with_brain_path(tmp.path(), external_config(), &state, None)
         .unwrap_err();
     assert!(err.contains("privacy-mode-strict"));
+    // (T4 r1 m9) The refused save must leave the state Unconfigured —
+    // the gate fires BEFORE any provider is installed.
+    assert!(
+        matches!(*state.0.lock().unwrap(), GenerationProvider::Unconfigured),
+        "refused save must leave the state Unconfigured (spec §6.2)"
+    );
 }
 
 // ---------------------------------------------------------------------------
-// Task 3 — `apply_privacy_transition` + `set_privacy_mode_inner` (plan Task 3)
+// Task 3 — `apply_privacy_transition` + `set_privacy_mode_inner` (spec §T2)
 // ---------------------------------------------------------------------------
 
 use tauri_app_lib::inference::sidecar::SidecarProcess;
@@ -107,6 +112,8 @@ fn trivial_sidecar() -> GenerationProvider {
     // impl review r1 minor 4: never assume a hard-coded port is unbound —
     // pick one that IS free so the route test cannot hang on a listener.
     let port = portpicker::pick_unused_port().expect("no free TCP port for test sidecar");
+    // (T4 r1 m8) `sleep` is a Unix binary; CI runs rust on ubuntu/macOS
+    // only, and the shipped Windows app does not build test targets.
     let child = std::process::Command::new("sleep")
         .arg("60")
         .spawn()
@@ -262,7 +269,7 @@ fn privacy_transition_corrupt_config_on_leave_fails_closed() {
 }
 
 // ---------------------------------------------------------------------------
-// Task 4 — `generate_text` per-call gate: `generate_text_inner` (plan Task 4)
+// Task 4 — `generate_text` per-call gate: `generate_text_inner` (spec §T4)
 // ---------------------------------------------------------------------------
 
 use tauri_app_lib::inference::generate_text_inner;
@@ -306,6 +313,15 @@ async fn generate_text_proceeds_external_under_connected() {
     // The stub never answers with a valid body, so the call errors — that
     // is fine; the pin is that the connection was attempted and accepted.
     let _ = generate_text_inner("sys".into(), "usr".into(), &state, tmp.path()).await;
+    // (T4 r1 m2) Poll with a deadline instead of joining blind: if the
+    // gate ever wrongly refuses, nothing accepts and a bare join would
+    // HANG the serial CI runner to its job timeout instead of failing.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !accepted.load(std::sync::atomic::Ordering::Relaxed)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     handle.join().expect("stub thread");
     assert!(
         accepted.load(std::sync::atomic::Ordering::Relaxed),

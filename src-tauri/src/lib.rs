@@ -4983,10 +4983,21 @@ pub fn run() {
                             let _ = app_handle.emit("provider-ready", ());
                         }
                         Err(e) => {
-                            let _ = app_handle.emit(
-                                "provider-error",
-                                serde_json::json!({ "message": e.to_string() }),
-                            );
+                            // (T4 Fable r1 M1) A privacy refusal at startup
+                            // is the user's intentional policy, not a
+                            // provider failure — case 1's eviction of the
+                            // SAME state is silent, and nothing in the app
+                            // matched the refusal message (frontend has no
+                            // consumer), so the emit only flipped health
+                            // badges to "error" on an intentional
+                            // configuration. Stay silent for the refusal;
+                            // genuine build failures still emit.
+                            if !crate::inference::is_privacy_refusal(&e.to_string()) {
+                                let _ = app_handle.emit(
+                                    "provider-error",
+                                    serde_json::json!({ "message": e.to_string() }),
+                                );
+                            }
                         }
                     }
                 });
@@ -5366,7 +5377,7 @@ pub struct SetPrivacyModeResult {
 /// All `set_privacy_mode` logic, extracted runtime-generically so a
 /// MockRuntime seam test can call it with an injected pairing-token store
 /// (the keyring store is GLOBAL — a tmp brain does not isolate it, so tests
-/// MUST pass an in-memory fake; review r4 blocker).
+/// MUST pass an in-memory fake).
 pub async fn set_privacy_mode_inner<R: tauri::Runtime>(
     mode: String,
     brain_dir: &Path,
