@@ -1,14 +1,21 @@
 # Spec: Step 2 strict-privacy networking cuts — #363 items 1–4 + #397
 
 **Date:** 2026-12-02
-**Status:** Implemented (2026-12-02/03: T1–T5 landed on this PR — #363
-items 1–4 + #397 refactor; gates green: lib 2132/0/2, integration 35/0,
-clippy `--all-targets -D warnings` clean, CI 8/8 on `77afa45d`;
-independent impl review APPROVE WITH NITS with all 5 minors folded in
-`d7872c9f`; 3-3 cycle T3 r2 approved the code, same-PR cleanup landed
-per AGENTS.md). Per the owner's scope ruling, the Step-2
-`docs/ROADMAP.md` done-mark and the strict-card copy flip land
-atomically with the LAST cut (#393), not in this PR.
+**Status:** Implemented (owner-approved conditional rev 2 → rev 3
+amendment: §T2 startup refusal emit suppressed per T4 Fable r1 M1).
+Code verified through the code-fold commit `4a8b85db` (the commit
+immediately preceding this status re-stamp): lib serial
+`--features test-utils,mcp-server` **2133/0/2** (the +1 vs the pre-T4
+ledger is the new emit-suppression unit test), integration battery
+**35/0** (areas_carrier 12, provider_privacy_gates 15, provider_rollback
+4, panel_api_key 4 — count attribution corrected vs the transposed
+handoff row) plus the seam test via `--features test-utils`
+(provider_privacy_gates **16/0**), clippy `--all-targets --features
+test-utils -D warnings` clean. CI re-verified on the pushed head before
+the merge ask. 3-3 review cycle: T3 r1/r2/r3 + T4 Fable r1
+(approve-lineage; fixes down-ladder verified). Per the owner's scope
+ruling, the Step-2 `docs/ROADMAP.md` done-mark and the strict-card copy
+flip land atomically with the LAST cut (#393), not in this PR.
 **Issues:** #363 (items 1–4 only; item 5 lives in #393), #397 (refactor-only).
 **Lane:** kanban `t_2c9dbddc`, branch `lane/step2-privacy-363-397`, base `c4308c50`.
 
@@ -155,9 +162,16 @@ failure, so:
   `provider-error`. The mode UI already refreshes through the existing
   `privacy-mode-changed` emit.
 - The case-2 rebuild emits `provider-ready` on success as usual.
-- The startup path's existing `provider-error` on genuine build failures
-  stays. The genuine-failure vs privacy-refusal distinction rides the
-  stable refusal message (see T3).
+- The startup path still emits `provider-error` on genuine build
+  failures, but NOT on the privacy refusal. (Rev 3 amendment, T4
+  Fable r1 M1: this revision verified nothing in the app matches the
+  refusal message — the earlier "distinction rides the stable refusal
+  message" wording had no implementing consumer, so a refusal at
+  startup emitted `provider-error` and flipped health badges to
+  "error" on the user's intentional policy. The refusal is now
+  startup-silent via `is_privacy_refusal`, matching case 1's eviction
+  silence; `PRIVACY_REFUSAL_MSG` remains the stable string for logs
+  and future consumers.)
 
 Known limitation, accepted: provider-health badges keep reflecting the
 on-disk config ("configured"), not callability, so an on-disk External
@@ -165,6 +179,13 @@ provider under Strict still shows as configured until config changes or
 restart. This badge semantics is pre-existing and unchanged; an honest
 "privacy-gated" health state is frontend work that belongs with the
 Strict-card copy flip (#355/#393, D5 amendment) — NOT this lane.
+
+Additional accepted limitation (T4 r1 m1): a Strict→Connected rebuild
+(case 2) re-reads credentials from disk/keyring, not the panel — a
+panel-entered API key is dropped by the eviction and the rebuilt
+provider announces `provider-ready` while calls fail with 401 until
+the key is re-entered. This matches restart behavior, and case 2
+mandates the rebuild; listed here so it is on record.
 
 ### T3 — #363 items 1+2: call-time gate on provider build
 
