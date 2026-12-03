@@ -1,3 +1,15 @@
+## [3.27.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.26.1...v3.27.0) (2026-12-03)
+
+### Features
+
+* **#363:** per-call privacy gate on generate_text (external-only, raw-config fail-closed) ([8d7dee2](https://github.com/equationalapplications/curated-thoughts/commit/8d7dee26457cdacfe7b4876c05ceece1d122d869)), closes [#363](https://github.com/equationalapplications/curated-thoughts/issues/363)
+* **#363:** refuse External provider build under strict privacy (fail-closed, headless seam) ([0940c5f](https://github.com/equationalapplications/curated-thoughts/commit/0940c5f24dab9ddc51a8baa7a7dcb7f8c096d1e7)), closes [#363](https://github.com/equationalapplications/curated-thoughts/issues/363)
+* **#363:** set_privacy_mode transitions InferenceState (sidecar-safe, silent eviction) ([2f32647](https://github.com/equationalapplications/curated-thoughts/commit/2f326477bb8ff07f6bc61cd397260a019a9cf5a4)), closes [#363](https://github.com/equationalapplications/curated-thoughts/issues/363)
+
+### Bug Fixes
+
+* **#363:** gate calls call_refused on the same lock snapshot (clippy dead-code; plan interface) ([b55dd84](https://github.com/equationalapplications/curated-thoughts/commit/b55dd84168bb3b52c948333022f5a4960494e412)), closes [#363](https://github.com/equationalapplications/curated-thoughts/issues/363)
+
 ## [3.26.1](https://github.com/equationalapplications/curated-thoughts/compare/v3.26.0...v3.26.1) (2026-12-02)
 
 ### Bug Fixes
