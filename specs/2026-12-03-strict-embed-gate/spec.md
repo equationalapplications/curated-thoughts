@@ -1,12 +1,16 @@
 # Spec: Strict privacy gate governs outbound embedding calls — #393
 
 **Date:** 2026-12-03
-**Status:** Draft rev 8 (2026-12-03) — CONVERGED. T4 fix-verify delta
-#2: APPROVE WITH NITS; final nit folded (re-queue starvation disclosed).
-Review ladder: T3 (authoring + 3 review cycles, APPROVE WITH NITS) →
-T4 Fable gate cycle 1 REQUEST CHANGES (rev 6) → fix-verify delta
-REQUEST CHANGES (rev 7, re-queue bound) → fix-verify delta #2 APPROVE
-WITH NITS (rev 8). Owner rulings R4/R5 in §5.1.
+**Status:** Approved (2026-12-03, owner spec gate). Rev 9 folds the
+gate rulings R6: GO on implementation W1–W10; `OLLAMA_BASE_URL` must
+resolve loopback under Strict (W11 — the generation residual is
+CLOSED, no card asterisk); daemon-mediated Ollama pulls accepted as
+disclosed; `DATABASE_URL` not set on deployed `curated_thoughts_mcp`
+runs (B1′ exposure is defense-in-depth). Review ladder: T3 (authoring
++ 3 review cycles, APPROVE WITH NITS) → T4 Fable gate cycle 1 REQUEST
+CHANGES (rev 6) → fix-verify delta REQUEST CHANGES (rev 7, re-queue
+bound) → fix-verify delta #2 APPROVE WITH NITS (rev 8). Owner rulings
+R4/R5 in §5.1.
 **Issues:** #393 (closes). Carries the deferred #434 companion items
 (W10).
 **Lane:** kanban `t_511abc4d`, branch `lane/393-strict-embed`, base
@@ -314,6 +318,20 @@ site. It calls site 3.
   at the moment `set_privacy_mode` leaves Strict (the next heal tick
   handles it). Wiki entries recover automatically as before (sweep at
   startup and every heal).
+- **R6 (owner spec gate, 2026-12-03 — verbatim rulings).**
+  1. "Tighten `OLLAMA_BASE_URL` under Strict: Require `OLLAMA_BASE_URL`
+     (if set) to resolve to a loopback host (`127.0.0.1`, `::1`,
+     `localhost`) when `Strict` is active; refuse non-loopback hosts
+     under `Strict` with a clear `privacy-mode-strict` error so a
+     LAN/remote Ollama URL can't bypass the external-generation cut and
+     no asterisk is needed on the Strict card." → W11.
+  2. "Accept local Ollama daemon pulls: confirmed accepted as
+     out-of-process loopback IPC to the user's own local daemon
+     (consistent with Q2; no Strict card caveat needed)."
+  3. "`DATABASE_URL` on deployed `curated_thoughts_mcp`: No — not set
+     in active `curated_thoughts_mcp` runs (live exposure is
+     defense-in-depth rather than an active leak)." → recorded on row
+     13's disposition; the W8.4 gate still covers both entry points.
 
 ### 5.3 Resolved owner questions (2026-12-03)
 
@@ -1032,16 +1050,14 @@ are answered — R4/R5, 2026-12-03; §5.3.)
 3. The copy must not claim more than the W8 survey proves. With
    R4/R5 gated, every remote row in W8.1 has a Strict gate; loopback
    sites (rows 9–12) remain open and are annotated "loopback by
-   default (configurable host)". KNOWN RESIDUALS for the owner spec
-   gate (M6 + T4 m1): (i) the generation Sidecar arm's
-   `OLLAMA_BASE_URL` (`synthesis.rs:325`) is configurable to a
-   remote host and ships as-is from PR #434; (ii) Ollama model PULLS
-   (`ModelPanel.tsx:56` → `setup/ollama.rs:146`) are loopback IPC to
-   the user's daemon, which itself fetches remotely — R5 exempts
-   them, so the copy says "DIRECT model downloads" rather than
-   claiming the daemon never fetches. The owner rules at the gate
-   whether either residual blocks the copy's absoluteness or is
-   accepted as non-default/disclosed configuration.
+   default (configurable host)". RESIDUALS CLOSED AT THE OWNER
+   GATE (R6, 2026-12-03): (i) `OLLAMA_BASE_URL` is now host-gated
+   under Strict (W11) — the card needs no asterisk; (ii) Ollama
+   model PULLS (`ModelPanel.tsx:56` → `setup/ollama.rs:146`) are
+   loopback IPC to the user's daemon, which itself fetches remotely
+   — R6.2 accepts this as disclosed out-of-process behavior, so the
+   copy says "DIRECT model downloads". The owner has ruled: no
+   caveat text is needed.
 4. No test pins the current copy. Repo-wide grep of `src/` for "not
    covered yet", "on-device", "Strict (default)", and "vault text can
    be sent" finds only the component itself. So no existing test
@@ -1072,7 +1088,7 @@ Repo-wide grep of `src-tauri/src/` and `tools/src/` for `reqwest::`,
 | 3 | `generate_text_inner` HTTP, `inference/mod.rs:205-262` (client at line 280) | remote or loopback | `call_refused`, `inference/mod.rs:189-192` | #363 item 3 |
 | 4 | provider build, `inference/mod.rs:345` | none (build only) | refusal before install | #363 items 1–2 |
 | 5 | `set_privacy_mode` transition, `inference/mod.rs:84-133` | none | evicts External | #363 item 4 |
-| 6 | `HttpLlmCompleter`, `librarian/synthesis.rs:173` | remote or loopback | completer gate, `synthesis.rs:347-349` | prior work (#362) |
+| 6 | `HttpLlmCompleter`, `librarian/synthesis.rs:173` | remote or loopback | completer gate, `synthesis.rs:347-349` + W11 host-aware Sidecar check (R6.1) | prior work (#362) + #393 |
 | 7 | classifier `classify_with`, `inference/classifier.rs:410-420` | remote | `is_available`, `classifier.rs:256-257` | prior work |
 | 8 | cloud bridge `connect_async`, `cloud_bridge/mod.rs:365` | remote | `cloud_bridge_permitted`, `privacy/mod.rs:82-91` | prior work |
 | 9 | `OllamaEmbedder::embed`, `embedder/ollama.rs:219-253` | `OLLAMA_HOST` — loopback BY DEFAULT, configurable to a remote host | host-aware gate (DD1 amended, T4 M1): loopback exempt, non-loopback gated under Strict | #393 |
@@ -1402,6 +1418,33 @@ written. In the cleanup commit of this pull request:
 **Acceptance criteria (W9).** AC9.1: the three ROADMAP edits and the
 status line land in the cleanup commit of this pull request, not in a
 separate pull request.
+
+### W11 — Generation Sidecar `OLLAMA_BASE_URL` host-aware check (R6.1)
+
+**The residual this closes.** PR #434's generation gate exempts the
+Sidecar arm as loopback (`synthesis.rs:336-339`), but its base URL
+comes from `OLLAMA_BASE_URL` (`synthesis.rs:325`) — configurable to a
+LAN/remote host, which would bypass the external-generation cut under
+Strict.
+
+1. In `build_llm_completer_with_cause` (`synthesis.rs:306-371`), the
+   Sidecar arm gains the same host-aware check as W2's Local arm
+   (same loopback definition: `localhost`, `127.0.0.0/8`, `::1`;
+   string rules, no DNS lookups; undecidable → refuse). Under Strict,
+   a non-loopback `OLLAMA_BASE_URL` returns `CompleterOutcome::
+   PrivacyBlocked` — the same typed refusal the External arm uses, so
+   no new message surface is needed (the generation refusal text
+   already covers it).
+2. The check reads the raw configured mode, aligned with the NOTE
+   (`synthesis.rs:341-352`) — add this arm to that NOTE's list.
+3. Unset/loopback `OLLAMA_BASE_URL` → unchanged Sidecar behavior in
+   every mode.
+4. AC11.1: Strict + non-loopback `OLLAMA_BASE_URL` → generation is
+   privacy-blocked (the Sidecar base never receives a request; assert
+   via the test-utils seam used by `provider_privacy_gates.rs`).
+   AC11.2: Strict + loopback/unset → Sidecar generation works exactly
+   as PR #434 shipped. AC11.3: Ephemeral/Connected + remote URL →
+   unchanged (out of Strict's scope, R3).
 
 ### W10 — Companion items from #434
 
