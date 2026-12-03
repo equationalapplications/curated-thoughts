@@ -83,10 +83,14 @@ phrase is vacuous: it cannot show that the model chose to leave it out.
      (`synthesis.rs:9118-9122`). It sets the path to
      `format!("harvested/{}.md", hf.name)` (`synthesis.rs:9114`).
    - `load_candidate_entities` (`synthesis.rs:517-640`) reads the
-     connection it receives. Its only other input is the clock
-     (`synthesis.rs:589`), which filters candidate facts by validity time.
-     A fresh database with the same seeding therefore yields the same
-     candidates at load time and at replay time.
+     connection it receives; its only input from outside the seed is the
+     clock (`synthesis.rs:589`), which filters candidate facts by validity
+     time. On a fresh in-memory database there are no `curated_entities`
+     rows, so it always returns no candidates and
+     `format_candidates_section` emits the fixed line
+     (`synthesis.rs:643-645`). A fresh database with the same seeding
+     therefore yields the same candidates section at load time and at
+     replay time.
    - Unit tests also call `execute_unit_on_conn` on pre-seeded
      connections (`synthesis.rs:7102-7105`). Those tests use stub
      completers. They are not gate runs, and this spec does not cover them.
@@ -134,8 +138,10 @@ length, because the candidates section needs a seeded database. The tree
 shows a narrower fact (§1.1 item 6):
 
 - Both replay paths assemble on a fresh in-memory database.
-- A fresh database with the same seeding gives the same candidates
-  section.
+- A fresh in-memory database has no `curated_entities` rows, so the
+  candidates section is always the fixed no-candidates line
+  (`synthesis.rs:643-645`). The same seeding therefore gives the same
+  candidates section at load time and at replay time.
 - The path that sets the header length is known at load time.
 
 The loader can therefore reproduce the replay inputs exactly. It opens a
@@ -327,7 +333,11 @@ no committed fixture.
 **Cost.** Each loaded fixture opens one extra in-memory database. The
 non-harvested corpus adds 80 such opens per `load_fixtures` call. The
 plan must measure this cost on the first GREEN run and record it in
-`LEDGER.md`.
+`LEDGER.md`. Bar: the extra opens must add less than 2 seconds per
+`load_fixtures` call. If a measurement exceeds the bar, the fallback
+reuses one connection per `load_fixtures` call for the window checks —
+the check only needs the fixture path to vary, and a shared connection
+has no candidate rows that could differ between fixtures.
 
 ### 3.5 Visibility
 
@@ -351,6 +361,12 @@ harvested loader tests sit beside the existing
 the existing `write_harvested` (`synthesis.rs:9340`) and
 `harvested_load_panic` (`synthesis.rs:9382`). No test needs a provider or
 `CT_LIVE_LLM`.
+
+**Plan input — new imports.** `mod leave_out_extraction` imports items
+by name (`synthesis.rs:6185`). The plan must list the new imports the
+helpers need: `assemble_synthesis_context`, `AssembledContext`,
+`truncate_context`, `CONTEXT_BYTE_LIMIT`, `seed_doc_and_chunk` and
+`open_in_memory`.
 
 **Long-document builder.** Add one test helper,
 `fn long_hv_doc(head: &str, tail: &str) -> String`. It returns `head`,
@@ -392,7 +408,11 @@ phrase.
    Expect `"missing from doc.md"`. Expect no
    `"truncated out of synthesis window"`.
 3. `leave_out_harvested_loader_rejects_phrase_straddling_window_cut`:
-   - Compute `n` as the surviving character count of a probe document:
+   - The probe is `long_hv_doc("", "")`, and the test asserts
+     `probe.chars().count() > CONTEXT_BYTE_LIMIT` — the same precondition
+     every long-document test carries. `n` means "characters that survive
+     the window" only when the probe is longer than the window.
+   - Compute `n` as the surviving character count of the probe document:
      `surviving_doc_slice(&assemble_bench_context(&harvested_replay_path("hv_001"), &probe), &probe).chars().count()`.
    - Build `doc.md` as the first `n - 10` characters of the ASCII filler,
      then `"The archive lock was released at noon."`, then more filler.
@@ -404,7 +424,10 @@ phrase.
      for `doc.md`, because both use the same path and the same seed lines.
      The precondition assert fails loud if the lengths differ.
 4. `leave_out_harvested_loader_ignores_prompt_wrapper_text` — two cases,
-   each in its own `TempDir`:
+   each in its own `TempDir`. Premise: `run_one` seeds
+   `entity_id: "tier_fact::leave_out_bench"`, which is not empty, so the
+   label key falls through to the WORKING CONTEXT line
+   (`mod.rs:34-46`), not the ANCHOR TRUTH line:
    - The tail holds `"summarize patterns and flag contradictions"`. Those
      words are also in the tier label line (`mod.rs:46`), inside the
      window.
@@ -425,7 +448,10 @@ phrase.
      `TruncatedOut`. The test also asserts that the truncated string is
      valid UTF-8 and ends with `"日本"`.
 6. `leave_out_fixture_window_check_names_fixture_file` — calls
-   `check_fixture_phrases` on an in-test `Fixture` named `keep_99`, with a
+   `check_fixture_phrases` on an in-test `Fixture` named `keep_99`, with
+   `path`
+   `Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/leave_out/keep_99.md")`
+   (the path form of §4.3 case B) and a
    long body. A tail phrase → `Err` containing `"fixture keep_99"`,
    `"keep_99.md"` and `"truncated out of synthesis window"`. An absent
    phrase → `Err` containing `"missing from keep_99.md"`. This covers the
@@ -450,6 +476,9 @@ phrase.
   Ignore the `run_one` result.
 - Assert that the captured `user` string ends with
   `assemble_bench_context(path, body).truncated`.
+- Assert also that the assembled `candidates_section` equals the fixed
+  no-candidates line (`synthesis.rs:643-645`). A failure then points at a
+  seeding change (§2.2), not just a window mismatch.
 
 ### 4.4 Regression and gate commands
 
@@ -538,6 +567,21 @@ guidance.
 
 - **Rev 1 (2026-12-02).** Initial draft (Opus/high author run, session
   `d56d0562-b33b-4a82-9749-74986ecc83a5`, $2.92 of the $6 cap).
+- **Rev 2 (2026-12-02, T3 cycle 2 fold).** Folds the Opus review verdict
+  (APPROVE WITH NITS, session `d5dc4fab-25d3-4584-8448-839a388f1c74`,
+  $1.22 of the $2.50 cap) — all findings adjudicated REAL and folded:
+  - **MINOR-1** — the empty-candidates premise stated explicitly (§1.1
+    item 6, §2.2); the parity pin asserts `candidates_section` equals the
+    fixed line (§4.3).
+  - **MINOR-2** — the §3.4 cost paragraph gains a pass/fail bar (<2 s per
+    `load_fixtures` call) and a shared-connection fallback.
+  - **MINOR-3** — the §4.2 #3 probe is pinned to `long_hv_doc("", "")`
+    with the longer-than-window precondition.
+  - **NIT-1** — §4 lists the new imports the plan must carry.
+  - **NIT-2** — §4.2 #4 states the WORKING CONTEXT fall-through premise.
+  - **NIT-3** — §4.2 #6 names the `keep_99` path.
+  - **NIT-4** — §1.1 item 6 reworded to "only input from outside the
+    seed".
 
 ## 7. Open questions — RESOLVED (owner, 2026-12-02, msg 1577844523193602131)
 
