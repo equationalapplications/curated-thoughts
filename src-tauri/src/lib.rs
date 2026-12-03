@@ -4992,6 +4992,12 @@ pub fn run() {
                             // badges to "error" on an intentional
                             // configuration. Stay silent for the refusal;
                             // genuine build failures still emit.
+                            // (T4-fix delta n3) This keys on the EXACT
+                            // message — `initialize_provider` must keep
+                            // surfacing the refusal without extra
+                            // `.context(...)` wrapping, or the suppression
+                            // silently stops matching. The unit test on
+                            // `is_privacy_refusal` pins the predicate.
                             if !crate::inference::is_privacy_refusal(&e.to_string()) {
                                 let _ = app_handle.emit(
                                     "provider-error",

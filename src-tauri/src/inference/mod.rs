@@ -813,20 +813,20 @@ mod tests {
         assert_eq!(model, "default");
     }
 
-    /// Pure gate predicate pin (spec §T4): `call_refused` keys on the
-    /// INSTALLED PROVIDER VARIANT, not the route shape — true only for
-    /// `External` under a refusing mode; a `Sidecar` route under Strict
-    /// must NOT be refused (loopback).
+    /// (T4 r1 M1) The startup emit-suppression keys on this predicate:
+    /// the refusal itself is policy-silent, any other error still
+    /// emits provider-error.
     #[test]
     fn is_privacy_refusal_matches_only_the_stable_message() {
-        // (T4 r1 M1) The startup emit-suppression keys on this predicate:
-        // the refusal itself is policy-silent, any other error still
-        // emits provider-error.
         assert!(crate::inference::is_privacy_refusal(crate::inference::PRIVACY_REFUSAL_MSG));
         assert!(!crate::inference::is_privacy_refusal("external URL must not be empty"));
         assert!(!crate::inference::is_privacy_refusal(""));
     }
 
+    /// Pure gate predicate pin (spec §T4): `call_refused` keys on the
+    /// INSTALLED PROVIDER VARIANT, not the route shape — true only for
+    /// `External` under a refusing mode; a `Sidecar` route under Strict
+    /// must NOT be refused (loopback).
     #[test]
     fn call_refused_keys_on_provider_variant_not_route_shape() {
         let external = GenerationProvider::External {
