@@ -1637,6 +1637,56 @@ pub(crate) fn emit_guidance_load_diagnostics_once(
     }
 }
 
+/// The assembled synthesis context, before and after truncation.
+/// Shared by synthesis and the leave-out window check (#422).
+struct AssembledContext {
+    candidates: Vec<CandidateEntity>,
+    numbered: Vec<NumberedChunk>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    candidates_section: String,
+    #[cfg_attr(not(test), allow(dead_code))]
+    context_body: String,
+    #[cfg_attr(not(test), allow(dead_code))]
+    full_context: String,
+    truncated: String,
+}
+
+fn assemble_synthesis_context(
+    conn: &Connection,
+    source_path: &str,
+    source_chunks: &[ChunkRow],
+    deposit_hub: Option<&str>,
+) -> Result<AssembledContext> {
+    let chunk_ids: Vec<i64> = source_chunks.iter().map(|c| c.id).collect();
+    let mean_embedding = mean_chunk_embedding(conn, &chunk_ids)?;
+    let candidates = load_candidate_entities(
+        conn,
+        source_path,
+        source_chunks,
+        mean_embedding.as_deref(),
+        deposit_hub,
+    )?;
+    let numbered = load_numbered_chunks(conn, source_chunks)?;
+
+    let context_body = assemble_numbered_context(source_chunks, &numbered);
+    let structural = build_structural_context(conn, source_chunks);
+    let candidates_section = format_candidates_section(&candidates);
+    let full_context = if structural.is_empty() {
+        format!("{candidates_section}{context_body}")
+    } else {
+        format!("{candidates_section}{context_body}\n{structural}")
+    };
+    let truncated = truncate_context(&full_context);
+    Ok(AssembledContext {
+        candidates,
+        numbered,
+        candidates_section,
+        context_body,
+        full_context,
+        truncated,
+    })
+}
+
 /// Scoped form of [`run_synthesis_with_completer`] (Task 6, spec §6):
 /// `deposit_hub` is the RESOLVED owning hub from the deposit's `hub:`
 /// frontmatter (None = absent/unresolved — degrade, never error) and
@@ -1680,26 +1730,8 @@ pub(crate) fn run_synthesis_areas_with_completer(
             }
         }
     }
-    let chunk_ids: Vec<i64> = source_chunks.iter().map(|c| c.id).collect();
-    let mean_embedding = mean_chunk_embedding(conn, &chunk_ids)?;
-    let candidates = load_candidate_entities(
-        conn,
-        source_path,
-        source_chunks,
-        mean_embedding.as_deref(),
-        deposit_hub,
-    )?;
-    let numbered = load_numbered_chunks(conn, source_chunks)?;
-
-    let context_body = assemble_numbered_context(source_chunks, &numbered);
-    let structural = build_structural_context(conn, source_chunks);
-    let candidates_section = format_candidates_section(&candidates);
-    let full_context = if structural.is_empty() {
-        format!("{candidates_section}{context_body}")
-    } else {
-        format!("{candidates_section}{context_body}\n{structural}")
-    };
-    let truncated = truncate_context(&full_context);
+    let AssembledContext { candidates, numbered, truncated, .. } =
+        assemble_synthesis_context(conn, source_path, source_chunks, deposit_hub)?;
 
     // Constrain edge extraction to each target's declared vocabulary (#158).
     // Summarize mode emits no edges, so it never carries a vocabulary.
