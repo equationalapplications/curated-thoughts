@@ -6685,8 +6685,14 @@ mod tests {
         fn assemble_bench_context(path: &str, body: &str) -> AssembledContext {
             let conn = open_in_memory()
                 .unwrap_or_else(|e| panic!("assemble_bench_context {path}: open_in_memory: {e:#}"));
-            let (_doc_id, chunks) = seed_bench_chunks(&conn, path, body);
-            assemble_synthesis_context(&conn, path, &chunks, None)
+            assemble_bench_context_on(&conn, path, body)
+        }
+
+        /// `assemble_bench_context` on a caller-owned connection (spec §3.4
+        /// cost fallback). Each `path` may be seeded once per connection.
+        fn assemble_bench_context_on(conn: &Connection, path: &str, body: &str) -> AssembledContext {
+            let (_doc_id, chunks) = seed_bench_chunks(conn, path, body);
+            assemble_synthesis_context(conn, path, &chunks, None)
                 .unwrap_or_else(|e| panic!("assemble_bench_context {path}: assembly: {e:#}"))
         }
 
@@ -6725,8 +6731,24 @@ mod tests {
 
         /// Non-harvested loader check (#422): every key phrase of `fix` must
         /// be in the full document and inside the synthesis window.
+        /// Validates on a fresh connection.
         fn check_fixture_phrases(fix: &Fixture) -> std::result::Result<(), String> {
-            let ctx = assemble_bench_context(&fix.path, &fix.body);
+            let conn = open_in_memory().unwrap_or_else(|e| {
+                panic!("check_fixture_phrases {}: open_in_memory: {e:#}", fix.path)
+            });
+            check_fixture_phrases_on(&conn, fix)
+        }
+
+        /// Spec §3.4 cost fallback: `load_fixtures` shares one connection
+        /// across the corpus, because one fresh database per fixture missed
+        /// the <2s bar. Parity with the fresh window is pinned by
+        /// `leave_out_shared_connection_window_matches_fresh`. The harvested
+        /// loader is not the hot path and stays per-fixture.
+        fn check_fixture_phrases_on(
+            conn: &Connection,
+            fix: &Fixture,
+        ) -> std::result::Result<(), String> {
+            let ctx = assemble_bench_context_on(conn, &fix.path, &fix.body);
             let slice = surviving_doc_slice(&ctx, &fix.body);
             let norm_doc = normalize(&fix.body);
             let norm_slice = normalize(slice);
@@ -6801,6 +6823,9 @@ mod tests {
                 .filter(|p| p.extension().is_some_and(|x| x == "md"))
                 .collect();
             entries.sort();
+            // One connection for all window checks (spec §3.4 cost fallback).
+            let window_conn = open_in_memory()
+                .unwrap_or_else(|e| panic!("load_fixtures {}: open_in_memory: {e:#}", dir.display()));
             for md in entries {
                 let sidecar_path = md.with_extension("json");
                 let body_bytes = fs::read(&md)
@@ -6838,7 +6863,7 @@ mod tests {
                     body: String::from_utf8(body_bytes).unwrap(),
                     key_phrases: sidecar.key_phrases,
                 };
-                if let Err(msg) = check_fixture_phrases(&fixture) {
+                if let Err(msg) = check_fixture_phrases_on(&window_conn, &fixture) {
                     panic!("{msg}");
                 }
                 if sidecar.class == "keep" {
@@ -10542,6 +10567,34 @@ mod tests {
             }
             doc.push_str(tail);
             doc
+        }
+
+        /// Spec §3.4 parity obligation: on one shared connection, seeded in
+        /// `load_fixtures` order, the first and last corpus fixtures get the
+        /// same window as on a fresh connection.
+        #[test]
+        fn leave_out_shared_connection_window_matches_fresh() {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/leave_out");
+            let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|x| x == "md"))
+                .collect();
+            entries.sort();
+            assert_eq!(entries.len(), 80, "expected the full leave_out corpus");
+            let shared = open_in_memory().unwrap();
+            for (i, md) in entries.iter().enumerate() {
+                let path = md.to_string_lossy().into_owned();
+                let body = fs::read_to_string(md).unwrap();
+                let on_shared = assemble_bench_context_on(&shared, &path, &body);
+                if i == 0 || i == entries.len() - 1 {
+                    assert_eq!(
+                        on_shared.truncated,
+                        assemble_bench_context(&path, &body).truncated,
+                        "{path}: shared-connection window differs from fresh"
+                    );
+                }
+            }
         }
 
         /// Spec §4.3 parity pin: the window the loaders validate against
