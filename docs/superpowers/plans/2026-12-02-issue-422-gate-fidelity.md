@@ -34,11 +34,12 @@
   top of, not against, AGENTS.md's location rule.
 - **Bisect-window warnings, accepted.** Between the Task 2 and Task 4
   commits, the three `cfg_attr`-carried fields warn as dead code under
-  `--features test-utils`, and Task 3's `CONTEXT_BYTE_LIMIT` import is
-  unused for one commit (RED test reads the const directly; the helper
-  import lands with Task 5). CI clippy runs at HEAD only (Task 0 Step 5),
-  so no CI surface is affected. Accepted for bisect granularity; noted
-  here so an implementer does not "fix" it by reordering tasks.
+  `--features test-utils` (the enforcement wiring that reads them lands
+  in Task 4). The RED test itself is warning-clean: it reads
+  `CONTEXT_BYTE_LIMIT` directly, and its `CONTEXT_BYTE_LIMIT` import is
+  used from the moment it lands. CI clippy runs at HEAD only (Task 0
+  Step 5), so no CI surface is affected. Accepted for bisect granularity;
+  noted here so an implementer does not "fix" it by reordering tasks.
 - **Cite bases.** The three documents name consecutive lane commits as
   their cite bases (investigation `d0886cdc`, spec `8537b11a`, plan
   `3d1dd853`). All line cites re-anchor at THIS plan's base `3d1dd853`
@@ -432,11 +433,12 @@ Expected: `exit=0`, count `0`. The first clippy line is the CI form (Task 0 Step
 
 ```bash
 df -h /mnt/kv-work
+du -sh "$CARGO_TARGET_DIR"
 find /mnt/kv-work/build/worktrees/curated-thoughts/ct-422-gate-fidelity -maxdepth 3 -type d -name target
 git status --short
 ```
 
-Expected: no stray `target/` directory and a clean tree except `LEDGER.md`. Record `df` in `LEDGER.md`. Commit `LEDGER.md` with message `docs(specs): #422 gate receipts + cost note`.
+Expected: no stray `target/` directory and a clean tree except `LEDGER.md`. Record `df` AND the `du -sh` build-tree size in `LEDGER.md` (the AGENTS.md post-session sweep line — it is what makes the next lane's disk accounting possible). Commit `LEDGER.md` with message `docs(specs): #422 gate receipts + cost note`.
 
 - [ ] **Step 9: Wrap.** Push. Run the review ladder on the PR. CI must be green. The owner approves the merge. The same-PR cleanup commit then:
   - (a) sets the spec `**Status:**` to `Implemented`;
