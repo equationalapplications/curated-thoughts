@@ -173,25 +173,26 @@ pub async fn generate_text_inner(
     state: &InferenceState,
     brain_dir: &Path,
 ) -> Result<String, String> {
-    let (is_external, route) = {
+    let paths = crate::retrieval::brain_paths_for(brain_dir);
+    // RAW-config read (fail-closed posture, no per-call side effects —
+    // same NOTE as the synthesis gate). NOT resolve_privacy_state.
+    // Resolved BEFORE the lock so the refusal decision and the route
+    // come from the SAME provider snapshot (T4 fix r1: clippy dead-code —
+    // the gate now actually calls call_refused per the plan interface).
+    let mode = match crate::config::BrainConfig::load_lenient(&paths) {
+        Ok(report) => crate::privacy::effective_mode(&report.config.privacy),
+        Err(_) => crate::privacy::PrivacyMode::Strict,
+    };
+    let (refused, route) = {
         let guard = state.0.lock().unwrap();
         (
-            matches!(*guard, GenerationProvider::External { .. }),
+            call_refused(&guard, mode),
             guard.route_info(), // EXISTING pipeline: URL normalization,
                                 // "default" model fallback, Sidecar loopback URL
         )
     };
-    if is_external {
-        let paths = crate::retrieval::brain_paths_for(brain_dir);
-        // RAW-config read (fail-closed posture, no per-call side effects —
-        // same NOTE as the synthesis gate). NOT resolve_privacy_state.
-        let mode = match crate::config::BrainConfig::load_lenient(&paths) {
-            Ok(report) => crate::privacy::effective_mode(&report.config.privacy),
-            Err(_) => crate::privacy::PrivacyMode::Strict,
-        };
-        if !allows_external_generation(mode) {
-            return Err("privacy-mode-strict: external generation is disabled".to_string());
-        }
+    if refused {
+        return Err("privacy-mode-strict: external generation is disabled".to_string());
     }
     // EXISTING match route continues UNCHANGED (Unconfigured →
     // provider-not-ready; Http → the request build). Sidecar keeps its
