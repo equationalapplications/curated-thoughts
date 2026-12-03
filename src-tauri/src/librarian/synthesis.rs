@@ -6707,7 +6707,12 @@ mod tests {
             if start >= end {
                 ""
             } else {
-                &ctx.full_context[start..end]
+                let slice = &ctx.full_context[start..end];
+                // The offset arithmetic assumes `context_body` sits contiguously
+                // after `candidates_section` in `full_context`. The mapped slice
+                // must be the doc text in full, or its surviving window prefix.
+                debug_assert!(slice == doc || doc.starts_with(slice));
+                slice
             }
         }
 
