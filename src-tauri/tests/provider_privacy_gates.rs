@@ -104,13 +104,16 @@ fn write_external_generation(brain_dir: &std::path::Path) {
 }
 
 fn trivial_sidecar() -> GenerationProvider {
+    // impl review r1 minor 4: never assume a hard-coded port is unbound —
+    // pick one that IS free so the route test cannot hang on a listener.
+    let port = portpicker::pick_unused_port().expect("no free TCP port for test sidecar");
     let child = std::process::Command::new("sleep")
         .arg("60")
         .spawn()
         .expect("spawn sleep");
     GenerationProvider::Sidecar {
         process: SidecarProcess {
-            port: 45999,
+            port,
             child,
         },
         model: "local.gguf".to_string(),
@@ -145,6 +148,10 @@ fn privacy_transition_leaves_sidecar_untouched_under_strict() {
     // no respawn.
     let tmp = strict_brain();
     let state = InferenceState(Mutex::new(trivial_sidecar()));
+    let initial_port = match &*state.0.lock().unwrap() {
+        GenerationProvider::Sidecar { process, .. } => process.port,
+        _ => panic!("trivial_sidecar must build a Sidecar"),
+    };
     let outcome = tauri_app_lib::inference::apply_privacy_transition(
         &state,
         PrivacyMode::Strict,
@@ -153,7 +160,7 @@ fn privacy_transition_leaves_sidecar_untouched_under_strict() {
     let guard = state.0.lock().unwrap();
     match &*guard {
         GenerationProvider::Sidecar { process, .. } => {
-            assert_eq!(process.port, 45999, "same port = same process, no respawn");
+            assert_eq!(process.port, initial_port, "same port = same process, no respawn");
         }
         // NOTE: GenerationProvider derives NO Debug (deliberate — it
         // carries api_key; adding Debug would leak keys into logs). Use a

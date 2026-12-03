@@ -183,6 +183,10 @@ pub async fn generate_text_inner(
         Ok(report) => crate::privacy::effective_mode(&report.config.privacy),
         Err(_) => crate::privacy::PrivacyMode::Strict,
     };
+    // NOTE (impl review r1 minor 2): a refusal in the window between this
+    // read and the lock below can be spurious (mode flipped to Connected
+    // in between) but is SAFE — it errs closed. The opposite race admits
+    // at most one already-in-flight call.
     let (refused, route) = {
         let guard = state.0.lock().unwrap();
         (
@@ -268,6 +272,12 @@ fn initialize_provider_inner(
             // config, unresolvable brain path), treat it as Strict. Same
             // stable refusal message as the save-time gate — callers and
             // tests match on it.
+            // NOTE (impl review r1 minor 1): this startup/save-time gate
+            // DELIBERATELY uses the keyring-aware `resolve_privacy_state`
+            // (not the raw-config read the per-call gate uses): startup
+            // must run the unchosen-mode migration write once, and the
+            // reads currently agree. The per-call gate cannot afford that
+            // read's keyring hit / config write per call.
             let mode = match crate::privacy::resolve_privacy_state(
                 brain_dir,
                 &crate::cloud_bridge::pairing::KeyringPairingTokenStore,
