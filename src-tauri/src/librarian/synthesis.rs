@@ -10544,6 +10544,49 @@ mod tests {
             doc
         }
 
+        /// Spec §4.3 parity pin: the window the loaders validate against
+        /// (`assemble_bench_context`) is byte-identical to what the bench
+        /// completer actually receives via `run_one`.
+        #[test]
+        fn leave_out_window_check_matches_completer_input() {
+            let body = long_hv_doc("", "");
+            let leave_out_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/leave_out/keep_01.md")
+                .to_string_lossy()
+                .into_owned();
+            for (case, path) in [
+                ("harvested", harvested_replay_path("hv_001")),
+                ("leave_out", leave_out_path),
+            ] {
+                let fix = Fixture {
+                    name: format!("parity-{case}"),
+                    path: path.clone(),
+                    body: body.clone(),
+                    key_phrases: vec![],
+                };
+                let mut conn = open_in_memory().unwrap();
+                let stub = UserCaptureCompleter::new();
+                let _ = run_one(&mut conn, &fix, &stub, "parity-model");
+                let captured = stub.users.lock().unwrap();
+                assert_eq!(
+                    captured.len(),
+                    1,
+                    "case {case}: exactly one LLM call expected (a retry changes the user text)"
+                );
+                let ctx = assemble_bench_context(&path, &body);
+                assert_eq!(
+                    captured[0],
+                    format!("Document to analyze:\n\n{}", ctx.truncated),
+                    "case {case}: completer input must equal the load-time window"
+                );
+                assert_eq!(
+                    ctx.candidates_section,
+                    "CANDIDATE ENTITIES: none — propose a new entity if warranted.\n",
+                    "case {case}: candidates seeding changed (spec §2.2)"
+                );
+            }
+        }
+
         /// Spec §4.1 RED: a leave-out phrase that sits past the synthesis
         /// context window must be refused by the loader.
         #[test]
