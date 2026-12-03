@@ -10575,10 +10575,8 @@ mod tests {
         /// Spec §4.2 #1: a phrase inside the window is accepted.
         #[test]
         fn leave_out_harvested_loader_accepts_phrase_inside_synthesis_window() {
-            let doc = long_hv_doc(
-                "The build keeps one shared target directory.\n\nThe cache was warm on Tuesday morning.\n\n",
-                WINDOW_TAIL,
-            );
+            let head = format!("{WINDOW_HEAD}The cache was warm on Tuesday morning.\n\n");
+            let doc = long_hv_doc(&head, WINDOW_TAIL);
             assert!(doc.chars().count() > CONTEXT_BYTE_LIMIT);
             let labels = serde_json::json!({ "labels": [
                 { "id": "L1", "class": "leave_out", "key_phrases": ["the cache was warm"] },
@@ -10671,6 +10669,10 @@ mod tests {
                     msg.contains("truncated out of synthesis window"),
                     "tail {tail:?}: {msg:?}"
                 );
+                assert!(
+                    !msg.contains("missing from doc.md"),
+                    "tail {tail:?}: {msg:?} must not use the missing-phrase wording"
+                );
             }
         }
 
@@ -10688,7 +10690,7 @@ mod tests {
 
             let full = format!("{}日本語のテキスト", "a".repeat(3998));
             let t = truncate_context(&full);
-            assert!(t.ends_with("日本"), "truncated tail: {:?}", &t[t.len().saturating_sub(12)..]);
+            assert!(t.ends_with("日本"), "truncated: {t:?}");
             assert!(std::str::from_utf8(t.as_bytes()).is_ok());
             assert_eq!(
                 phrase_window(&normalize(&full), &normalize(&t), "日本語"),
