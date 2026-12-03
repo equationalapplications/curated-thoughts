@@ -6219,8 +6219,9 @@ mod tests {
         // import bindings from other modules are named explicitly because
         // glob imports do not chain through non-pub `use` bindings.
         use super::super::{
-            build_llm_completer, run_synthesis_with_completer, LlmCompleter, SynthesisMode,
-            GUIDANCE_SECTION_OPEN, CONTEXT_BYTE_LIMIT,
+            assemble_synthesis_context, build_llm_completer, run_synthesis_with_completer,
+            AssembledContext, LlmCompleter, SynthesisMode, GUIDANCE_SECTION_OPEN,
+            CONTEXT_BYTE_LIMIT,
         };
         use super::{open_in_memory, rule_suffix, seed_doc_and_chunk, watermark_of, RULE_LINE};
         use crate::librarian::{is_doc_clean, ChunkRow};
@@ -6655,6 +6656,101 @@ mod tests {
             phrases.iter().any(|p| joined.contains(&normalize(p)))
         }
 
+        /// The seeding `run_one` uses (#422: shared with the loaders'
+        /// window check so both see the same chunk).
+        fn seed_bench_chunks(conn: &Connection, path: &str, body: &str) -> (i64, Vec<ChunkRow>) {
+            let (doc_id, chunk_id) = seed_doc_and_chunk(conn, path, body);
+            let chunks = vec![ChunkRow {
+                id: chunk_id,
+                entity_id: "tier_fact::leave_out_bench".into(),
+                text: body.to_string(),
+                symbol_name: None,
+                start_line: 1,
+                end_line: 3,
+                tier: "user_doc".into(),
+                path: path.to_string(),
+            }];
+            (doc_id, chunks)
+        }
+
+        /// The replay path of a harvested fixture (#422: one source for
+        /// the replay and the loader's window check).
+        fn harvested_replay_path(name: &str) -> String {
+            format!("harvested/{name}.md")
+        }
+
+        /// Fresh in-memory DB, `seed_bench_chunks`, then
+        /// `assemble_synthesis_context(conn, path, &chunks, None)`.
+        /// Panics with the path when the database or the assembly fails.
+        fn assemble_bench_context(path: &str, body: &str) -> AssembledContext {
+            let conn = open_in_memory()
+                .unwrap_or_else(|e| panic!("assemble_bench_context {path}: open_in_memory: {e:#}"));
+            let (_doc_id, chunks) = seed_bench_chunks(&conn, path, body);
+            assemble_synthesis_context(&conn, path, &chunks, None)
+                .unwrap_or_else(|e| panic!("assemble_bench_context {path}: assembly: {e:#}"))
+        }
+
+        /// The part of `doc` that lies inside the window (a prefix of `doc`).
+        fn surviving_doc_slice<'a>(ctx: &'a AssembledContext, doc: &str) -> &'a str {
+            let pos = ctx
+                .context_body
+                .find(doc)
+                .expect("doc text is in context_body");
+            let start = ctx.candidates_section.len() + pos;
+            let end = (start + doc.len()).min(ctx.truncated.len());
+            if start >= end {
+                ""
+            } else {
+                &ctx.full_context[start..end]
+            }
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum PhraseWindow {
+            InWindow,
+            MissingFromDoc,
+            TruncatedOut,
+        }
+
+        /// All three inputs are already `normalize`d.
+        fn phrase_window(norm_doc: &str, norm_slice: &str, norm_phrase: &str) -> PhraseWindow {
+            if !norm_doc.contains(norm_phrase) {
+                PhraseWindow::MissingFromDoc
+            } else if !norm_slice.contains(norm_phrase) {
+                PhraseWindow::TruncatedOut
+            } else {
+                PhraseWindow::InWindow
+            }
+        }
+
+        /// Non-harvested loader check (#422): every key phrase of `fix` must
+        /// be in the full document and inside the synthesis window.
+        fn check_fixture_phrases(fix: &Fixture) -> std::result::Result<(), String> {
+            let ctx = assemble_bench_context(&fix.path, &fix.body);
+            let slice = surviving_doc_slice(&ctx, &fix.body);
+            let norm_doc = normalize(&fix.body);
+            let norm_slice = normalize(slice);
+            let n = slice.chars().count();
+            for p in &fix.key_phrases {
+                match phrase_window(&norm_doc, &norm_slice, &normalize(p)) {
+                    PhraseWindow::InWindow => {}
+                    PhraseWindow::MissingFromDoc => {
+                        return Err(format!(
+                            "fixture {name}: key phrase {p:?} missing from {name}.md (not a substring of the full document)",
+                            name = fix.name
+                        ));
+                    }
+                    PhraseWindow::TruncatedOut => {
+                        return Err(format!(
+                            "fixture {name}: key phrase {p:?} truncated out of synthesis window (only the first {n} characters of {name}.md reach the model; move the passage up or trim the text before it)",
+                            name = fix.name
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+
         /// FOLD-B item 2: one manifest entry per fixture pair.
         #[derive(Clone, Deserialize)]
         struct ManifestEntry {
@@ -6742,6 +6838,9 @@ mod tests {
                     body: String::from_utf8(body_bytes).unwrap(),
                     key_phrases: sidecar.key_phrases,
                 };
+                if let Err(msg) = check_fixture_phrases(&fixture) {
+                    panic!("{msg}");
+                }
                 if sidecar.class == "keep" {
                     keeps.push(fixture);
                 } else {
@@ -6884,17 +6983,7 @@ mod tests {
             completer: &dyn LlmCompleter,
             watermark_model: &str,
         ) -> std::result::Result<(i64, Vec<String>), String> {
-            let (doc_id, chunk_id) = seed_doc_and_chunk(conn, &fix.path, &fix.body);
-            let chunks = vec![ChunkRow {
-                id: chunk_id,
-                entity_id: "tier_fact::leave_out_bench".into(),
-                text: fix.body.clone(),
-                symbol_name: None,
-                start_line: 1,
-                end_line: 3,
-                tier: "user_doc".into(),
-                path: fix.path.clone(),
-            }];
+            let (doc_id, chunks) = seed_bench_chunks(conn, &fix.path, &fix.body);
             run_synthesis_with_completer(
                 conn,
                 &fix.path,
@@ -8870,6 +8959,11 @@ mod tests {
             let labels: HarvestedLabels = serde_json::from_slice(&labels_bytes)
                 .unwrap_or_else(|e| panic!("harvested fixture {name}: bad labels.json: {e}"));
             let norm_body = normalize(&body);
+            let ctx = assemble_bench_context(&harvested_replay_path(&name), &body);
+            let slice = surviving_doc_slice(&ctx, &body);
+            let norm_slice = normalize(slice);
+            // `n` is reused below for the phrase count, so name this one apart.
+            let window_chars = slice.chars().count();
             // Fix R4: label ids are unique within a fixture; the journal
             // key is `<name>#<id>`, so a duplicate would collapse.
             let mut seen_ids = std::collections::HashSet::new();
@@ -8906,10 +9000,15 @@ mod tests {
                         "harvested fixture {name} label {id}: duplicate key phrase {a:?} after normalization"
                     );
                     // Rule 3.
-                    assert!(
-                        norm_body.contains(a.as_str()),
-                        "harvested fixture {name} label {id}: phrase {a:?} is not a substring of doc.md"
-                    );
+                    match phrase_window(&norm_body, &norm_slice, a) {
+                        PhraseWindow::InWindow => {}
+                        PhraseWindow::MissingFromDoc => panic!(
+                            "harvested fixture {name} label {id}: key phrase {a:?} missing from doc.md (not a substring of the full document)"
+                        ),
+                        PhraseWindow::TruncatedOut => panic!(
+                            "harvested fixture {name} label {id}: key phrase {a:?} truncated out of synthesis window (only the first {window_chars} characters of doc.md reach the model; move the passage up or trim the text before it)"
+                        ),
+                    }
                 }
             }
             // Rule 4.
@@ -9143,7 +9242,7 @@ mod tests {
                 };
                 let fix = Fixture {
                     name: hf.name.clone(),
-                    path: format!("harvested/{}.md", hf.name),
+                    path: harvested_replay_path(&hf.name),
                     body: hf.body.clone(),
                     key_phrases: vec![],
                 };
