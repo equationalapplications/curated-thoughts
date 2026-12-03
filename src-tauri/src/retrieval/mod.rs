@@ -238,10 +238,7 @@ mod hint_tests {
         assert!(!out.contains("check reachability"), "got: {out}");
         let bare = mcp_error_hint(&anyhow::Error::new(crate::embedder::EmbedPrivacyRefused));
         assert!(bare.starts_with(crate::embedder::EMBED_PRIVACY_REFUSAL_MSG));
-        assert!(
-            bare.contains("\n\nHint: Strict privacy mode"),
-            "got: {bare}"
-        );
+        assert!(bare.contains("\n\nHint: Strict privacy mode"), "got: {bare}");
     }
 
     #[test]

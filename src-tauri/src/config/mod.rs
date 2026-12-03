@@ -417,15 +417,9 @@ fn guidance_ties(cfg: &IngestConfig) -> Vec<String> {
     let Some(g) = cfg.librarian_guidance.as_ref() else {
         return Vec::new();
     };
-    let view: std::collections::HashMap<String, &str> = g
-        .folders
-        .iter()
-        .map(|(k, v)| (k.clone(), v.as_str()))
-        .collect();
-    normalized_key_ties(&view)
-        .into_iter()
-        .map(|(k, _)| k)
-        .collect()
+    let view: std::collections::HashMap<String, &str> =
+        g.folders.iter().map(|(k, v)| (k.clone(), v.as_str())).collect();
+    normalized_key_ties(&view).into_iter().map(|(k, _)| k).collect()
 }
 
 /// Map-wide `folder_ontology` tie scan: same-normalized-key conflicting
@@ -661,11 +655,7 @@ impl IngestConfig {
         }
         // Q4 cap on the default BEFORE any resolution work: an over-cap
         // part refuses all guidance, never falls back to the folder text.
-        let default = g
-            .default
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty());
+        let default = g.default.as_deref().map(str::trim).filter(|t| !t.is_empty());
         if let Some(d) = default {
             let units = utf16_units(d);
             if units > LIBRARIAN_GUIDANCE_MAX_UTF16_UNITS {
@@ -695,11 +685,8 @@ impl IngestConfig {
         }
         // `resolve_prefix` is generic over `T: Copy`; `String` is not —
         // resolve over a borrowed `HashMap<String, &str>` view.
-        let view: std::collections::HashMap<String, &str> = g
-            .folders
-            .iter()
-            .map(|(k, v)| (k.clone(), v.as_str()))
-            .collect();
+        let view: std::collections::HashMap<String, &str> =
+            g.folders.iter().map(|(k, v)| (k.clone(), v.as_str())).collect();
         let matched_raw: Option<&str> = match resolve_prefix(&view, path, vault_root) {
             PrefixOutcome::Tie(vals) => {
                 // Same normalized prefix with conflicting texts: never
@@ -1402,7 +1389,10 @@ impl serde::Serialize for WisdomConfig {
             );
         }
         let mut map = serde_json::Map::new();
-        map.insert("areas_paths".to_string(), serde_json::Value::Object(areas));
+        map.insert(
+            "areas_paths".to_string(),
+            serde_json::Value::Object(areas),
+        );
         if let Some(org) = &self.org_entity_id {
             map.insert(
                 "org_entity_id".to_string(),
@@ -1498,7 +1488,9 @@ impl WisdomConfig {
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("wisdom.areas_paths[{id}] must be a string path"))?;
             if !std::path::Path::new(s).is_absolute() {
-                bail!("{WISDOM_REL_DROP_PREFIX} {id} ({s}); failing closed to UNSCOPED");
+                bail!(
+                    "{WISDOM_REL_DROP_PREFIX} {id} ({s}); failing closed to UNSCOPED"
+                );
             }
             areas_paths.push((id.clone(), std::path::PathBuf::from(s)));
         }
@@ -2580,7 +2572,10 @@ impl BrainConfig {
             // the wholly-non-object salvage arm, emitted a
             // guidance_malformed diagnostic and froze the whole `ingest`
             // block via `raw_ingest` even though nothing was wrong.
-            if let Some(lg) = ing_obj.get("librarian_guidance").filter(|v| !v.is_null()) {
+            if let Some(lg) = ing_obj
+                .get("librarian_guidance")
+                .filter(|v| !v.is_null())
+            {
                 // m2 (Q3 loudness): an unknown sub-key inside
                 // `librarian_guidance` (a typo of `default`/`folders`) must
                 // never vanish silently. Scanned BEFORE the typed-parse
@@ -2628,7 +2623,9 @@ impl BrainConfig {
                                             // parsed guidance so per-document
                                             // resolution refuses ALL guidance
                                             // (built-in prompt applies).
-                                            salvaged.malformed_keys.push("default".to_string());
+                                            salvaged.malformed_keys.push(
+                                                "default".to_string(),
+                                            );
                                             report.diagnostics.push(format!(
                                                 "ingest.librarian_guidance default dropped: {e} ({GUIDANCE_MALFORMED_CODE}: all documents get the built-in prompt until the config is fixed)"
                                             ));
@@ -2659,9 +2656,10 @@ impl BrainConfig {
                                                         v.clone(),
                                                     ) {
                                                         Ok(text) => {
-                                                            salvaged
-                                                                .folders
-                                                                .insert(k.clone(), text);
+                                                            salvaged.folders.insert(
+                                                                k.clone(),
+                                                                text,
+                                                            );
                                                         }
                                                         Err(e) => {
                                                             any_dropped = true;
@@ -2670,7 +2668,9 @@ impl BrainConfig {
                                                             // parsed guidance so
                                                             // resolution refuses
                                                             // ALL guidance.
-                                                            salvaged.malformed_keys.push(k.clone());
+                                                            salvaged.malformed_keys.push(
+                                                                k.clone(),
+                                                            );
                                                             report.diagnostics.push(
                                                                 format!(
                                                                 "ingest.librarian_guidance folders entry {k:?} dropped: {e} ({GUIDANCE_MALFORMED_CODE}: documents get the built-in prompt until the config is fixed)"
@@ -2686,7 +2686,9 @@ impl BrainConfig {
                                                 // malformed — mark it so
                                                 // resolution refuses ALL
                                                 // guidance (never half-applied).
-                                                salvaged.malformed_keys.push("folders".to_string());
+                                                salvaged
+                                                    .malformed_keys
+                                                    .push("folders".to_string());
                                                 report.diagnostics.push(
                                                     "ingest.librarian_guidance folders unparseable (not an object); no folder guidance applies (guidance_malformed: all documents get the built-in prompt)"
                                                         .to_string(),
@@ -5160,14 +5162,8 @@ mod tests {
     fn wisdom_config_serialize_round_trips_through_from_value() {
         let cfg = WisdomConfig {
             areas_paths: vec![
-                (
-                    "hub-a".to_string(),
-                    std::path::PathBuf::from("/tmp/repo-a/.ct-areas.yaml"),
-                ),
-                (
-                    "hub-b".to_string(),
-                    std::path::PathBuf::from("/tmp/repo b/.ct-areas.yaml"),
-                ),
+                ("hub-a".to_string(), std::path::PathBuf::from("/tmp/repo-a/.ct-areas.yaml")),
+                ("hub-b".to_string(), std::path::PathBuf::from("/tmp/repo b/.ct-areas.yaml")),
             ],
             org_entity_id: Some("org-1".to_string()),
         };
@@ -5224,13 +5220,10 @@ mod tests {
             w.org_entity_id.is_none(),
             "cleared org_entity_id must stay cleared on disk"
         );
-        assert_eq!(
-            w.areas_paths.as_slice(),
-            &[(
-                "hub-a".to_string(),
-                std::path::PathBuf::from("/repo/a/.ct-areas.yaml")
-            )]
-        );
+        assert_eq!(w.areas_paths.as_slice(), &[(
+            "hub-a".to_string(),
+            std::path::PathBuf::from("/repo/a/.ct-areas.yaml")
+        )]);
 
         let raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&paths.config_path).unwrap()).unwrap();
@@ -5479,10 +5472,7 @@ mod tests {
         // 1000 two-unit chars = exactly 2000 UTF-16 units → passes.
         let ok = "\u{1F600}".repeat(1000);
         let cfg = guidance_cfg(Some(&ok), &[]);
-        assert_eq!(
-            cfg.guidance_for_path("a/c.md", None).guidance.as_deref(),
-            Some(ok.as_str())
-        );
+        assert_eq!(cfg.guidance_for_path("a/c.md", None).guidance.as_deref(), Some(ok.as_str()));
         // 1001 two-unit chars = 2002 units → refuses.
         let cfg = guidance_cfg(Some(&"\u{1F600}".repeat(1001)), &[]);
         let r = cfg.guidance_for_path("a/c.md", None);
@@ -5525,11 +5515,7 @@ mod tests {
         )
         .unwrap();
         let cfg = BrainConfig::load(&paths).unwrap();
-        let g = cfg
-            .ingest
-            .librarian_guidance
-            .as_ref()
-            .expect("guidance must parse typed");
+        let g = cfg.ingest.librarian_guidance.as_ref().expect("guidance must parse typed");
         assert_eq!(g.default.as_deref(), Some("base"));
         assert_eq!(g.folders.get("a").map(String::as_str), Some("outer"));
         let preserved = cfg
@@ -5621,7 +5607,9 @@ mod tests {
     /// from `default`, and the `raw_ingest` freeze marker is NOT set.
     #[test]
     fn lenient_null_folders_is_empty_not_malformed() {
-        let text = brain_config_json(r#"{"librarian_guidance":{"default":"x","folders":null}}"#);
+        let text = brain_config_json(
+            r#"{"librarian_guidance":{"default":"x","folders":null}}"#,
+        );
         let report = BrainConfig::load_lenient_from_str(&text).unwrap();
         assert!(
             report.diagnostics.is_empty(),
@@ -5690,11 +5678,7 @@ mod tests {
             "expected exactly ONE guidance_malformed load diagnostic; got {:?}",
             report.diagnostics
         );
-        assert!(
-            hits[0].contains("\"bad\""),
-            "must name the offending key: {}",
-            hits[0]
-        );
+        assert!(hits[0].contains("\"bad\""), "must name the offending key: {}", hits[0]);
         assert!(
             report.config.raw_ingest.is_some(),
             "a dropped malformed entry must set the raw_ingest marker"
@@ -5717,8 +5701,9 @@ mod tests {
     /// refuses ALL guidance — guidance is never half-applied.
     #[test]
     fn malformed_default_value_refuses_all_guidance_with_guidance_malformed() {
-        let text =
-            brain_config_json(r#"{"librarian_guidance":{"default":42,"folders":{"a":"outer"}}}"#);
+        let text = brain_config_json(
+            r#"{"librarian_guidance":{"default":42,"folders":{"a":"outer"}}}"#,
+        );
         let report = BrainConfig::load_lenient_from_str(&text).unwrap();
         assert!(
             report
@@ -5882,8 +5867,9 @@ mod tests {
     /// same shape as the tier/age tie scans.
     #[test]
     fn guidance_tie_load_diagnostic_fires_once() {
-        let text =
-            brain_config_json(r#"{"librarian_guidance":{"folders":{"a/":"one","a":"two"}}}"#);
+        let text = brain_config_json(
+            r#"{"librarian_guidance":{"folders":{"a/":"one","a":"two"}}}"#,
+        );
         let report = BrainConfig::load_lenient_from_str(&text).unwrap();
         let hits: Vec<_> = report
             .diagnostics
@@ -5942,16 +5928,16 @@ mod tests {
     /// and therefore triggers no reprocessing side effect.
     #[test]
     fn guidance_edit_leaves_watermarks_and_clean_state_unchanged() {
-        let base: BrainConfig = serde_json::from_str(&brain_config_json(
-            r#"{"folder_tiers":{"notes":"chunks-only"}}"#,
-        ))
-        .unwrap();
+        let base: BrainConfig =
+            serde_json::from_str(&brain_config_json(r#"{"folder_tiers":{"notes":"chunks-only"}}"#))
+                .unwrap();
         let with_guidance: BrainConfig = serde_json::from_str(&brain_config_json(
             r#"{"folder_tiers":{"notes":"chunks-only"},"librarian_guidance":{"default":"base","folders":{"a":"outer"}}}"#,
         ))
         .unwrap();
-        let hash =
-            |c: &BrainConfig| crate::config::ontology_config_watermark_hash(&c.ingest, None, false);
+        let hash = |c: &BrainConfig| {
+            crate::config::ontology_config_watermark_hash(&c.ingest, None, false)
+        };
         assert_eq!(
             hash(&base),
             hash(&with_guidance),

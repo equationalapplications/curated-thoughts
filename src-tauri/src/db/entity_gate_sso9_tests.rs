@@ -99,9 +99,7 @@ fn refresh_initializes_an_absent_edge_types_key() {
     let mut v: Value = serde_json::from_str(SSO_8_0_2).unwrap();
     v.as_object_mut().unwrap().remove("edge_types");
     let out = refreshed(&v.to_string());
-    let edges = out["edge_types"]
-        .as_array()
-        .expect("edge_types initialized");
+    let edges = out["edge_types"].as_array().expect("edge_types initialized");
     let triples: Vec<(String, String, String)> = edges
         .iter()
         .map(|e| refresh_edge_triple(e).unwrap())
@@ -140,9 +138,7 @@ fn refresh_initializes_a_null_edge_types_value() {
         .unwrap()
         .insert("edge_types".into(), Value::Null);
     let out = refreshed(&v.to_string());
-    let edges = out["edge_types"]
-        .as_array()
-        .expect("edge_types initialized");
+    let edges = out["edge_types"].as_array().expect("edge_types initialized");
     let triples: Vec<(String, String, String)> = edges
         .iter()
         .map(|e| refresh_edge_triple(e).unwrap())

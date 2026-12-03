@@ -213,7 +213,9 @@ pub fn remove_denial(
 pub(crate) fn resolve_vault_root() -> Result<std::path::PathBuf> {
     let paths = crate::retrieval::resolve_brain_paths();
     let root = crate::vault::config::VaultConfig::new(paths.config_path).vault_root()?;
-    root.ok_or_else(|| anyhow!("no vault root configured; cannot locate the stated/ jsonl ledgers"))
+    root.ok_or_else(|| {
+        anyhow!("no vault root configured; cannot locate the stated/ jsonl ledgers")
+    })
 }
 
 /// Append the confirmation to the vault-mirror ledger (spec §8) and upsert the
@@ -277,11 +279,9 @@ pub fn record_confirmation_at(
 /// is harmless — this is ledger hygiene, not lost-state repair.
 pub fn confirmation_ledger_has_key(vault_root: &Path, content_hash: &str) -> Result<bool> {
     let stated = vault_root.join(STATED_DIR);
-    Ok(
-        read_lines::<ConfirmationLine>(&stated.join(CONFIRMATIONS_LEDGER))?
-            .iter()
-            .any(|l| l.content_hash == content_hash),
-    )
+    Ok(read_lines::<ConfirmationLine>(&stated.join(CONFIRMATIONS_LEDGER))?
+        .iter()
+        .any(|l| l.content_hash == content_hash))
 }
 
 /// Stamp every non-deleted entry whose current title+body hash matches a
@@ -492,8 +492,7 @@ fn repopulate_deposit_attribution(conn: &Connection, vault_root: &Path) -> Resul
 
     let mut count = 0;
     for entry in WalkDir::new(vault_root).into_iter().filter_map(Result::ok) {
-        if !entry.file_type().is_file()
-            || entry.path().extension().map(|e| e != "md").unwrap_or(true)
+        if !entry.file_type().is_file() || entry.path().extension().map(|e| e != "md").unwrap_or(true)
         {
             continue;
         }
@@ -528,9 +527,7 @@ fn repopulate_deposit_attribution(conn: &Connection, vault_root: &Path) -> Resul
             .and_then(|m| m.modified().ok())
             .map(chrono::DateTime::<chrono::Utc>::from)
             .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-            .unwrap_or_else(|| {
-                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-            });
+            .unwrap_or_else(|| chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
         conn.execute(
             "INSERT OR REPLACE INTO deposit_attribution
                  (document_path, speaker, kind, source, deposited_at)
@@ -726,8 +723,10 @@ mod tests {
                 seed_fact(&conn, "f1", "Alpha", "Alpha body");
                 let h = confirmation_content_hash("Alpha", "Alpha body");
 
-                record_confirmation(&conn, "f1", &h, "human:kurt", "2026-10-21T00:00:00Z").unwrap();
-                record_confirmation(&conn, "f1", &h, "human:kurt", "2026-10-21T00:01:00Z").unwrap();
+                record_confirmation(&conn, "f1", &h, "human:kurt", "2026-10-21T00:00:00Z")
+                    .unwrap();
+                record_confirmation(&conn, "f1", &h, "human:kurt", "2026-10-21T00:01:00Z")
+                    .unwrap();
 
                 // The ledger is in the vault under stated/ (spec §8), one JSON
                 // object per line, every field JSON-escaped by the serializer.
@@ -832,20 +831,8 @@ mod tests {
         std::fs::write(&changed, b"original bytes").unwrap();
 
         let h = hash_bytes(b"original bytes");
-        append_attestation_line(
-            vault_root,
-            "notes/kept.md",
-            &h,
-            "human:kurt",
-            "2026-10-21T00:00:00Z",
-        );
-        append_attestation_line(
-            vault_root,
-            "notes/changed.md",
-            &h,
-            "human:kurt",
-            "2026-10-21T00:00:00Z",
-        );
+        append_attestation_line(vault_root, "notes/kept.md", &h, "human:kurt", "2026-10-21T00:00:00Z");
+        append_attestation_line(vault_root, "notes/changed.md", &h, "human:kurt", "2026-10-21T00:00:00Z");
 
         std::fs::write(&changed, b"edited bytes").unwrap();
 
@@ -926,13 +913,7 @@ mod tests {
         let conn = open_in_memory().unwrap();
         seed_fact(&conn, "f9", "Beta", "Beta body");
         let h = confirmation_content_hash("Beta", "Beta body");
-        append_confirmation_line(
-            vault_root,
-            "ghost-fact-no-such-row",
-            &h,
-            "human:kurt",
-            "2026-10-21T00:00:00Z",
-        );
+        append_confirmation_line(vault_root, "ghost-fact-no-such-row", &h, "human:kurt", "2026-10-21T00:00:00Z");
 
         let report = rebuild_rederive(&conn, vault_root).unwrap();
         assert_eq!(report.confirmations_read, 1);

@@ -117,10 +117,7 @@ mod tests {
     #[test]
     fn build_event_text_carries_forgotten_key() {
         let text = build_event_text("action", "did a thing", None, "evt_x", Some(1000));
-        assert_eq!(
-            text,
-            "(action) did a thing <!-- id: evt_x forgotten:1000 -->"
-        );
+        assert_eq!(text, "(action) did a thing <!-- id: evt_x forgotten:1000 -->");
         let text = build_event_text("action", "did a thing", None, "evt_x", None);
         assert_eq!(text, "(action) did a thing <!-- id: evt_x -->");
     }

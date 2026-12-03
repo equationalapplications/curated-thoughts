@@ -29,10 +29,7 @@ pub fn register_ct_functions(conn: &rusqlite::Connection) {
 /// Register the function against an EXPLICIT policy snapshot. Production
 /// callers use [`register_ct_functions`]; this variant exists for tests
 /// that must inject a policy an in-memory connection cannot carry.
-pub fn register_ct_functions_with_policy(
-    conn: &rusqlite::Connection,
-    policy: &crate::config::IngestPolicy,
-) {
+pub fn register_ct_functions_with_policy(conn: &rusqlite::Connection, policy: &crate::config::IngestPolicy) {
     let policy: Arc<crate::config::IngestPolicy> = Arc::new(policy.clone());
     // Capture BOTH prefixes ONCE at registration (CodeRabbit PR #350):
     // the configured vault-root prefix AND its canonical form. `walk_vault`
@@ -110,9 +107,11 @@ mod tests {
             .unwrap();
         assert_eq!(ninety, Some(90));
         let other: Option<i64> = conn
-            .query_row("SELECT ct_folder_age_days('/vault/other/a.md')", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT ct_folder_age_days('/vault/other/a.md')",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(other, None, "unaged folder must resolve to NULL");
     }
@@ -186,20 +185,15 @@ mod tests {
         );
 
         // Row under the CONFIGURED (alias) spelling still works too.
-        let alias_row = alias_root
-            .join("records/b.md")
-            .to_string_lossy()
-            .into_owned();
+        let alias_row = alias_root.join("records/b.md").to_string_lossy().into_owned();
         let via_alias: Option<i64> = conn
-            .query_row("SELECT ct_folder_age_days(?1)", [alias_row.as_str()], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT ct_folder_age_days(?1)",
+                [alias_row.as_str()],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(
-            via_alias,
-            Some(90),
-            "configured-prefix strip must keep working"
-        );
+        assert_eq!(via_alias, Some(90), "configured-prefix strip must keep working");
 
         // Outside both prefixes: NULL.
         let outside_row = tmp
@@ -228,9 +222,6 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(
-            none, None,
-            "no config => NULL => the WHERE fragment's NULL arm short-circuits"
-        );
+        assert_eq!(none, None, "no config => NULL => the WHERE fragment's NULL arm short-circuits");
     }
 }

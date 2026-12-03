@@ -470,13 +470,7 @@ mod tests {
         );
     }
 
-    fn seed_backing_event(
-        conn: &Connection,
-        entity_id: &str,
-        id: &str,
-        fact: &str,
-        forgotten: Option<i64>,
-    ) {
+    fn seed_backing_event(conn: &Connection, entity_id: &str, id: &str, fact: &str, forgotten: Option<i64>) {
         conn.execute(
             "INSERT INTO llm_wiki_events
                (id, entity_id, event_type, summary, related_entry_id, created_at, forgotten_at)

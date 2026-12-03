@@ -373,10 +373,7 @@ async function createXIfColumnsExist(db, prefix) {
         let rust = split_ddl_statements(TWO_BLOCK_RUST);
         assert_eq!(trigger_tail(package.clone()), expected_trigger_fragments);
         assert_eq!(trigger_tail(rust.clone()), expected_trigger_fragments);
-        assert_eq!(
-            package, rust,
-            "whole package/Rust statement lists must match"
-        );
+        assert_eq!(package, rust, "whole package/Rust statement lists must match");
     }
 
     /// A one-line block (`execAsync(\`…;\`);`) inside setupDatabase closes at

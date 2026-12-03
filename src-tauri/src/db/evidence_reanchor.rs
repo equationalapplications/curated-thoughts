@@ -493,15 +493,8 @@ pub fn re_anchor(
     // stays held (nothing left to adjudicate). A race-skip rolls the row out
     // of the match-time counter it was counted into (T3 m3 — the flag-writes
     // loop previously left it counted).
-    for (
-        entry_id,
-        snapshot_json,
-        desired_flag,
-        desired_hold,
-        held,
-        flag_at_queue,
-        counted_already,
-    ) in &adjudication_writes
+    for (entry_id, snapshot_json, desired_flag, desired_hold, held, flag_at_queue, counted_already)
+        in &adjudication_writes
     {
         let current: Option<String> = tx
             .query_row(

@@ -148,8 +148,11 @@ pub(crate) fn confirm_or_capture_with(
 /// Open the brain db READ-WRITE, NO-CREATE (the with_rw contract): a vanished
 /// or misconfigured brain must not be resurrected as an empty database.
 fn open_capture_conn(db_path: &std::path::Path) -> Result<Connection> {
-    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .with_context(|| format!("open brain {}", db_path.display()))?;
+    let conn = Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .with_context(|| format!("open brain {}", db_path.display()))?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     Ok(conn)
 }
@@ -189,17 +192,11 @@ fn capture_statement_on(
     // retries with the next `-N` suffix, exactly as the deposit path does.
     let year = chrono::Utc::now().format("%Y");
     let base = slugify(text);
-    let dir = ctx
-        .vault_root
-        .join(format!("stated/{STATED_AUTHOR}/{year}"));
+    let dir = ctx.vault_root.join(format!("stated/{STATED_AUTHOR}/{year}"));
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let mut n = 1u32;
     let (rel, full) = loop {
-        let suffix = if n == 1 {
-            String::new()
-        } else {
-            format!("-{n}")
-        };
+        let suffix = if n == 1 { String::new() } else { format!("-{n}") };
         let rel = format!("stated/{STATED_AUTHOR}/{year}/{base}{suffix}.md");
         let full = dir.join(format!("{base}{suffix}.md"));
         match std::fs::OpenOptions::new()
@@ -706,13 +703,7 @@ mod tests {
         )
         .unwrap();
 
-        update_wisdom(
-            &mut conn,
-            &entity_id,
-            &fact.id,
-            "New body with more detail.",
-        )
-        .unwrap();
+        update_wisdom(&mut conn, &entity_id, &fact.id, "New body with more detail.").unwrap();
 
         let raw: String = conn
             .query_row(
@@ -1010,7 +1001,11 @@ mod tests {
     /// Temp vault + temp brain with a REAL on-disk app db (the kick opens its
     /// own connection by path). Returns the TempDir guard so the tree lives
     /// until the caller's frame ends.
-    fn task9_dirs() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    fn task9_dirs() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
         let tmp = tempfile::TempDir::new().unwrap();
         let vault = tmp.path().join("vault");
         let brain = tmp.path().join("brain");
@@ -1018,6 +1013,7 @@ mod tests {
         std::fs::create_dir_all(&brain).unwrap();
         (tmp, vault, brain)
     }
+
 
     /// Open the temp brain the way the APP does: config.json beside the db
     /// carries the vault root, so the V22/V25 migration ladder actually
@@ -1034,11 +1030,7 @@ mod tests {
             .0
     }
 
-    fn task9_with_env<T>(
-        vault: &std::path::Path,
-        brain: &std::path::Path,
-        f: impl FnOnce() -> T,
-    ) -> T {
+    fn task9_with_env<T>(vault: &std::path::Path, brain: &std::path::Path, f: impl FnOnce() -> T) -> T {
         temp_env::with_vars(
             [
                 ("CURATED_BRAIN_DIR", Some(brain.to_str().unwrap())),
@@ -1339,13 +1331,15 @@ mod tests {
             // (B1 adaptation — the pre-B1 driver ran the kick with no lock
             // holder, masking the key-form defect).
             let lock = crate::watcher::VaultLock::acquire(&brain).unwrap();
-            let super::QueueStatementOutcome::Captured(rel) = super::confirm_or_capture_with(
-                &ctx,
-                None,
-                Some("Alpha ships the release on Friday."),
-                Some(&completer),
-            )
-            .unwrap() else {
+            let super::QueueStatementOutcome::Captured(rel) =
+                super::confirm_or_capture_with(
+                    &ctx,
+                    None,
+                    Some("Alpha ships the release on Friday."),
+                    Some(&completer),
+                )
+                .unwrap()
+            else {
                 panic!("no backing fact ⇒ capture, not confirm");
             };
             drop(lock);

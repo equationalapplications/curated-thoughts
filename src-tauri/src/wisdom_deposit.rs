@@ -213,10 +213,7 @@ fn render_deposit_file(
             out.push_str(&format!("kind: {k}\n"));
         }
         if let Some(a) = attribution {
-            out.push_str(&format!(
-                "attributed_speaker: {}\n",
-                flatten_line(&a.speaker)
-            ));
+            out.push_str(&format!("attributed_speaker: {}\n", flatten_line(&a.speaker)));
             out.push_str(&format!("attribution_kind: {}\n", a.kind.as_str()));
             out.push_str(&format!("attribution_source: {}\n", a.source));
         }
@@ -475,7 +472,10 @@ pub(crate) fn deposit_status_row(
         (Some((s, _, _)), _, _) if s == "failed" => "failed".to_string(),
         (_, true, true) => "chunked".to_string(),
         (Some((s, _, _)), _, _)
-            if matches!(s.as_str(), "pending" | "queued_watcher" | "no_ingest_host") =>
+            if matches!(
+                s.as_str(),
+                "pending" | "queued_watcher" | "no_ingest_host"
+            ) =>
         {
             s.clone()
         }
@@ -864,7 +864,9 @@ async fn audit_and_seed_kick(
 /// from its single config load — no second config read here.
 fn kick_error_marker(readiness: crate::librarian::LlmGenerationReadiness) -> Option<&'static str> {
     match readiness {
-        crate::librarian::LlmGenerationReadiness::PrivacyBlocked => Some("blocked_by_privacy_mode"),
+        crate::librarian::LlmGenerationReadiness::PrivacyBlocked => {
+            Some("blocked_by_privacy_mode")
+        }
         _ => None,
     }
 }
@@ -973,13 +975,12 @@ fn resolve_repo_hub(
     }
     let cfg = crate::librarian::wisdom_config_for_conn(conn);
     use crate::config::hub_resolver::DepositHub;
-    let (hub_id, reason) =
-        match crate::config::hub_resolver::resolve_deposit_hub(conn, cfg.as_ref(), rp) {
-            DepositHub::Hub(id) => (Some(id), None),
-            DepositHub::Unconfigured => (None, Some("wisdom_unconfigured")),
-            DepositHub::NoPrefix => (None, Some("no_prefix")),
-            DepositHub::Unresolved(_) => (None, Some("unresolved")),
-        };
+    let (hub_id, reason) = match crate::config::hub_resolver::resolve_deposit_hub(conn, cfg.as_ref(), rp) {
+        DepositHub::Hub(id) => (Some(id), None),
+        DepositHub::Unconfigured => (None, Some("wisdom_unconfigured")),
+        DepositHub::NoPrefix => (None, Some("no_prefix")),
+        DepositHub::Unresolved(_) => (None, Some("unresolved")),
+    };
     // Quoting-nit guard: the hub id renders UNQUOTED as the `hub:` frontmatter
     // scalar (§6.8.4, both legs re-parse it through the file) — a value the
     // scalar parser would misread must never be rendered; refuse at the door.
@@ -1072,7 +1073,8 @@ async fn deposit_inner(
         if a.speaker.trim().is_empty() {
             bail!("attribution speaker is required");
         }
-        validate_handle(&a.source).map_err(|e| anyhow!("invalid attribution_source: {e}"))?;
+        validate_handle(&a.source)
+            .map_err(|e| anyhow!("invalid attribution_source: {e}"))?;
     }
     // Tier-3 p2 F4: the lexical traversal vet of the user-controlled
     // sub-parent must run BEFORE the existence probe below — otherwise a
@@ -1101,10 +1103,7 @@ async fn deposit_inner(
     // before the resolver runs (tier-3 r1 n1), and a resolved hub renders as
     // the `hub:` frontmatter key (LAST in the block).
     let (hub_id, hub_reason) = {
-        let conn = ctx
-            .conn
-            .lock()
-            .map_err(|_| anyhow!("conn mutex poisoned"))?;
+        let conn = ctx.conn.lock().map_err(|_| anyhow!("conn mutex poisoned"))?;
         resolve_repo_hub(&conn, p.repo_path.as_deref())?
     };
 
@@ -1176,7 +1175,10 @@ async fn deposit_inner(
     let kick_error = kick_error_marker(readiness);
     // Bound once (impl review r2 minor 4): the ledger state, the spawn
     // decision and the reply label read the SAME readiness verdict.
-    let usable = matches!(readiness, crate::librarian::LlmGenerationReadiness::Usable);
+    let usable = matches!(
+        readiness,
+        crate::librarian::LlmGenerationReadiness::Usable
+    );
     if let Err(e) = audit_and_seed_kick(
         ctx,
         "wisdom_deposit",
@@ -1195,8 +1197,17 @@ async fn deposit_inner(
     // Kick (D3): full pipeline, lock-serialized. The ledger row is committed
     // above, before the spawn, so a crash in between leaves an honest trace.
     // Reply label per spec D3: `started` when a kick spawned.
-    let handle = spawn_kick_if(usable, ctx, &vault, &rel);
-    let kick_label: &str = if usable { "started" } else { "no_ingest_host" };
+    let handle = spawn_kick_if(
+        usable,
+        ctx,
+        &vault,
+        &rel,
+    );
+    let kick_label: &str = if usable {
+        "started"
+    } else {
+        "no_ingest_host"
+    };
 
     // Reply contract (§6.8.5): `hub` is always present; `hub_reason` carries
     // the four null-reasons ONLY when `hub` is null (success has no reason in
@@ -1322,7 +1333,8 @@ pub async fn dispatch_wisdom_pending(ctx: &ToolDispatchContext) -> Result<Value>
     // [`deposit_doc_key_forms`]).
     let (canonical_root, virtual_root) = deposit_root_forms(ctx.vault_dir.as_deref());
     for p in paths {
-        let forms = deposit_doc_key_forms(canonical_root.as_deref(), virtual_root.as_deref(), &p);
+        let forms =
+            deposit_doc_key_forms(canonical_root.as_deref(), virtual_root.as_deref(), &p);
         if forms.iter().any(|k| ingested_keys.contains(k)) {
             continue;
         }
@@ -1482,7 +1494,10 @@ async fn supersession_inner(
     let kick_error = kick_error_marker(readiness);
     // Bound once (impl review r2 minor 4): the ledger state, the spawn
     // decision and the reply label read the SAME readiness verdict.
-    let usable = matches!(readiness, crate::librarian::LlmGenerationReadiness::Usable);
+    let usable = matches!(
+        readiness,
+        crate::librarian::LlmGenerationReadiness::Usable
+    );
     if let Err(e) = audit_and_seed_kick(
         ctx,
         "wisdom_propose_supersession",
@@ -1503,8 +1518,17 @@ async fn supersession_inner(
     // the follow-up reconcile spec (rule 4 mechanics); until then status
     // stays pending. Same kick contract as the deposit lane, so the reply
     // label and the ledger always agree.
-    let handle = spawn_kick_if(usable, ctx, &vault, &rel);
-    let kick_label: &str = if usable { "started" } else { "no_ingest_host" };
+    let handle = spawn_kick_if(
+        usable,
+        ctx,
+        &vault,
+        &rel,
+    );
+    let kick_label: &str = if usable {
+        "started"
+    } else {
+        "no_ingest_host"
+    };
 
     Ok((
         json!({
@@ -1685,8 +1709,10 @@ mod tests {
             // ...then the Librarian actually landing evidence for the doc
             // (#325: seeded under the CANONICAL documents key a real kick
             // stages — B1 round 2 — not the vault-relative handle).
-            let doc_key =
-                crate::db::queue::virtual_path_key(&dir.canonicalize().unwrap().join(rel)).unwrap();
+            let doc_key = crate::db::queue::virtual_path_key(
+                &dir.canonicalize().unwrap().join(rel),
+            )
+            .unwrap();
             {
                 let conn = ctx.conn.lock().unwrap();
                 conn.execute_batch(
@@ -2163,9 +2189,10 @@ mod tests {
                 let conn = ctx.conn.lock().unwrap();
                 // #325: seed under the CANONICAL documents key a real kick
                 // stages (B1 round 2), not the vault-relative handle.
-                let doc_key =
-                    crate::db::queue::virtual_path_key(&dir.canonicalize().unwrap().join(rel))
-                        .unwrap();
+                let doc_key = crate::db::queue::virtual_path_key(
+                    &dir.canonicalize().unwrap().join(rel),
+                )
+                .unwrap();
                 conn.execute_batch(
                     "INSERT INTO llm_wiki_entries (
                          id, entity_id, title, body, tags, confidence, source_type,
@@ -2328,9 +2355,7 @@ mod tests {
             // #325: seeded under the CANONICAL documents key a real kick
             // stages (B1 round 2), not the vault-relative handle.
             let done_key = crate::db::queue::virtual_path_key(
-                &dir.canonicalize()
-                    .unwrap()
-                    .join("immutable-source-files/agents/done.md"),
+                &dir.canonicalize().unwrap().join("immutable-source-files/agents/done.md"),
             )
             .unwrap();
             let waiting_key = crate::db::queue::virtual_path_key(
@@ -2775,7 +2800,8 @@ mod tests {
             .await
             .unwrap_err();
             assert!(
-                err.to_string().contains("invalid kind") && err.to_string().contains("book"),
+                err.to_string().contains("invalid kind")
+                    && err.to_string().contains("book"),
                 "got: {err}"
             );
             let refused_path = dir.join("immutable-source-files/agents/bad-kind.md");
@@ -2814,9 +2840,8 @@ mod tests {
                 .await
                 .expect("an empty/whitespace kind must NOT refuse the deposit");
                 let _ = out;
-                let written = dir.join(format!(
-                    "immutable-source-files/agents/empty-kind-{empty}.md"
-                ));
+                let written =
+                    dir.join(format!("immutable-source-files/agents/empty-kind-{empty}.md"));
                 let text = std::fs::read_to_string(&written).unwrap();
                 assert!(
                     !text.contains("kind:"),
@@ -3471,13 +3496,7 @@ mod tests {
                 let db_path = kick_ctx.db_path.clone();
                 let vault_dir = kick_ctx.vault_dir.clone().unwrap();
                 let handle = tokio::task::spawn_blocking(move || {
-                    run_kick_with(
-                        db_path,
-                        vault_dir,
-                        kick_rel,
-                        profile,
-                        Some(&FailingCompleter),
-                    );
+                    run_kick_with(db_path, vault_dir, kick_rel, profile, Some(&FailingCompleter));
                 });
                 handle.await.unwrap();
             }
@@ -4237,10 +4256,7 @@ mod tests {
             kick_error_marker(LlmGenerationReadiness::PrivacyBlocked),
             Some("blocked_by_privacy_mode")
         );
-        assert_eq!(
-            kick_error_marker(LlmGenerationReadiness::Unconfigured),
-            None
-        );
+        assert_eq!(kick_error_marker(LlmGenerationReadiness::Unconfigured), None);
         assert_eq!(kick_error_marker(LlmGenerationReadiness::Usable), None);
     }
 }

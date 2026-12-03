@@ -16,9 +16,7 @@ fn make_vault(root: &Path, name: &str) -> PathBuf {
     std::fs::create_dir_all(&stated).unwrap();
     std::fs::write(
         stated.join(".confirmations.jsonl"),
-        format!(
-            "{{\"fact_id\":\"f_1\",\"content_hash\":\"h_{name}\",\"by\":\"kurt\",\"at\":\"t\"}}\n"
-        ),
+        format!("{{\"fact_id\":\"f_1\",\"content_hash\":\"h_{name}\",\"by\":\"kurt\",\"at\":\"t\"}}\n"),
     )
     .unwrap();
     std::fs::write(stated.join(".attestations.jsonl"), "").unwrap();
@@ -53,12 +51,7 @@ fn fixture() -> Fixture {
     let db = crate::switch_reopen_paths(&db_path, &config_path).unwrap();
     stated_ledger::rebuild_rederive(&db.0, &a.canonicalize().unwrap()).unwrap();
     drop(db);
-    Fixture {
-        _tmp: tmp,
-        b,
-        db_path,
-        config_path,
-    }
+    Fixture { _tmp: tmp, b, db_path, config_path }
 }
 
 fn stamp(db: &AppDb) -> Option<String> {
@@ -66,9 +59,7 @@ fn stamp(db: &AppDb) -> Option<String> {
 }
 
 fn deposit_paths(db: &AppDb) -> Vec<String> {
-    let mut stmt =
-        db.0.prepare("SELECT document_path FROM deposit_attribution")
-            .unwrap();
+    let mut stmt = db.0.prepare("SELECT document_path FROM deposit_attribution").unwrap();
     stmt.query_map([], |r| r.get::<_, String>(0))
         .unwrap()
         .map(Result::unwrap)
@@ -87,11 +78,8 @@ fn sweep(db_path: &Path) {
 fn sweep_and_unstamp(db_path: &Path) {
     sweep(db_path);
     let conn = rusqlite::Connection::open(db_path).unwrap();
-    conn.execute(
-        "DELETE FROM llm_wiki_meta WHERE key='stated_ledger_rederived'",
-        [],
-    )
-    .unwrap();
+    conn.execute("DELETE FROM llm_wiki_meta WHERE key='stated_ledger_rederived'", [])
+        .unwrap();
 }
 
 #[test]
@@ -123,21 +111,12 @@ fn inplace_switch_rederives_from_new_vault_via_open_rederive() {
     let db = crate::switch_reopen_paths(&f.db_path, &f.config_path).unwrap();
 
     let paths = deposit_paths(&db);
-    assert!(
-        paths.iter().any(|p| p.contains("deposit-b.md")),
-        "{paths:?}"
-    );
-    assert!(
-        !paths.iter().any(|p| p.contains("deposit-a.md")),
-        "{paths:?}"
-    );
+    assert!(paths.iter().any(|p| p.contains("deposit-b.md")), "{paths:?}");
+    assert!(!paths.iter().any(|p| p.contains("deposit-a.md")), "{paths:?}");
     for table in ["stated_attestations", "queue_denials"] {
-        let n: i64 =
-            db.0.query_row(
-                &format!("SELECT COUNT(*) FROM {table} WHERE document_path LIKE '%deposit-a%'"),
-                [],
-                |r| r.get(0),
-            )
+        let n: i64 = db
+            .0
+            .query_row(&format!("SELECT COUNT(*) FROM {table} WHERE document_path LIKE '%deposit-a%'"), [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0, "{table} holds an A-derived row");
     }
@@ -164,12 +143,7 @@ fn moved_root_restore_rederives_keys_from_new_root() {
     let f = fixture();
     {
         let conn = rusqlite::Connection::open(&f.db_path).unwrap();
-        let p =
-            f.b.parent()
-                .unwrap()
-                .join("A")
-                .join("notes")
-                .join("deposit-a.md");
+        let p = f.b.parent().unwrap().join("A").join("notes").join("deposit-a.md");
         conn.execute(
             "INSERT OR REPLACE INTO stated_attestations VALUES (?1,'h','kurt','t')",
             [p.to_str().unwrap()],
@@ -190,29 +164,17 @@ fn moved_root_restore_rederives_keys_from_new_root() {
     )
     .unwrap();
     let db = installed_backup_at_b(&f);
-    assert!(
-        stamp(&db).is_some(),
-        "backup carries the stamp; open skips the walk"
-    );
+    assert!(stamp(&db).is_some(), "backup carries the stamp; open skips the walk");
     crate::restore_rederive_with(&db.0, &f.b.canonicalize().unwrap(), |c, r| {
         stated_ledger::rebuild_rederive(c, r)
     })
     .unwrap();
     let paths = deposit_paths(&db);
-    assert!(
-        paths.iter().any(|p| p.contains("deposit-b.md")),
-        "{paths:?}"
-    );
-    assert!(
-        !paths.iter().any(|p| p.contains("deposit-a.md")),
-        "{paths:?}"
-    );
-    let n: i64 =
-        db.0.query_row(
-            "SELECT COUNT(*) FROM stated_attestations WHERE document_path LIKE '%/A/%'",
-            [],
-            |r| r.get(0),
-        )
+    assert!(paths.iter().any(|p| p.contains("deposit-b.md")), "{paths:?}");
+    assert!(!paths.iter().any(|p| p.contains("deposit-a.md")), "{paths:?}");
+    let n: i64 = db
+        .0
+        .query_row("SELECT COUNT(*) FROM stated_attestations WHERE document_path LIKE '%/A/%'", [], |r| r.get(0))
         .unwrap();
     assert_eq!(n, 0, "stated_attestations holds an A-rooted key");
     // The B attestation survived the DELETE and was re-keyed under B.
@@ -241,14 +203,7 @@ fn same_root_restore_rederives_and_keys_unchanged() {
     // Seed a HASH-VALID attestation line in A, so "keys unchanged" is a
     // positive assertion (the fixture's own .attestations.jsonl is empty, and
     // an empty rebuild result is the correct state there).
-    let a_note = f
-        .db_path
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("notes")
-        .join("deposit-a.md");
+    let a_note = f.db_path.parent().unwrap().parent().unwrap().join("notes").join("deposit-a.md");
     let hash = crate::hasher::hash_bytes(&std::fs::read(&a_note).unwrap());
     let att_path = f
         .db_path
@@ -272,14 +227,8 @@ fn same_root_restore_rederives_and_keys_unchanged() {
     crate::db::restore_sync::commit_staged_backup(&staged, &f.db_path).unwrap();
     let db = crate::switch_reopen_paths(&f.db_path, &f.config_path).unwrap();
     let paths = deposit_paths(&db);
-    assert!(
-        paths.iter().any(|p| p.contains("deposit-a.md")),
-        "{paths:?}"
-    );
-    assert!(
-        !paths.iter().any(|p| p.contains("deposit-b.md")),
-        "{paths:?}"
-    );
+    assert!(paths.iter().any(|p| p.contains("deposit-a.md")), "{paths:?}");
+    assert!(!paths.iter().any(|p| p.contains("deposit-b.md")), "{paths:?}");
     let a_keys: Vec<String> = {
         let mut stmt = db
             .0
@@ -314,14 +263,8 @@ fn restore_rederive_failure_unstamps_and_open_gate_retries() {
     drop(db);
     let db = crate::switch_reopen_paths(&b_db, &f.config_path).unwrap();
     let paths = deposit_paths(&db);
-    assert!(
-        paths.iter().any(|p| p.contains("deposit-b.md")),
-        "{paths:?}"
-    );
-    assert!(
-        !paths.iter().any(|p| p.contains("deposit-a.md")),
-        "{paths:?}"
-    );
+    assert!(paths.iter().any(|p| p.contains("deposit-b.md")), "{paths:?}");
+    assert!(!paths.iter().any(|p| p.contains("deposit-a.md")), "{paths:?}");
 }
 
 #[test]
@@ -335,11 +278,8 @@ fn restore_branch_config_before_reopen_rederives_from_new_vault() {
     let f = fixture();
     {
         let conn = rusqlite::Connection::open(&f.db_path).unwrap();
-        conn.execute(
-            "DELETE FROM llm_wiki_meta WHERE key='stated_ledger_rederived'",
-            [],
-        )
-        .unwrap();
+        conn.execute("DELETE FROM llm_wiki_meta WHERE key='stated_ledger_rederived'", [])
+            .unwrap();
         conn.execute("DELETE FROM deposit_attribution", []).unwrap();
     }
     VaultConfig::new(f.config_path.clone())
@@ -347,12 +287,6 @@ fn restore_branch_config_before_reopen_rederives_from_new_vault() {
         .unwrap();
     let db = crate::switch_reopen_paths(&f.db_path, &f.config_path).unwrap();
     let paths = deposit_paths(&db);
-    assert!(
-        !paths.iter().any(|p| p.contains("deposit-a.md")),
-        "{paths:?}"
-    );
-    assert!(
-        paths.iter().any(|p| p.contains("deposit-b.md")),
-        "{paths:?}"
-    );
+    assert!(!paths.iter().any(|p| p.contains("deposit-a.md")), "{paths:?}");
+    assert!(paths.iter().any(|p| p.contains("deposit-b.md")), "{paths:?}");
 }
