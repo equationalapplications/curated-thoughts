@@ -1173,14 +1173,17 @@ async fn deposit_inner(
     // write failed right after the audit commit.
     let readiness = crate::librarian::llm_generation_configured();
     let kick_error = kick_error_marker(readiness);
+    // Bound once (impl review r2 minor 4): the ledger state, the spawn
+    // decision and the reply label read the SAME readiness verdict.
+    let usable = matches!(
+        readiness,
+        crate::librarian::LlmGenerationReadiness::Usable
+    );
     if let Err(e) = audit_and_seed_kick(
         ctx,
         "wisdom_deposit",
         rel.clone(),
-        initial_kick_state(matches!(
-            readiness,
-            crate::librarian::LlmGenerationReadiness::Usable
-        )),
+        initial_kick_state(usable),
         kick_error,
         p.attribution.clone(),
         &vault,
@@ -1195,18 +1198,12 @@ async fn deposit_inner(
     // above, before the spawn, so a crash in between leaves an honest trace.
     // Reply label per spec D3: `started` when a kick spawned.
     let handle = spawn_kick_if(
-        matches!(
-            readiness,
-            crate::librarian::LlmGenerationReadiness::Usable
-        ),
+        usable,
         ctx,
         &vault,
         &rel,
     );
-    let kick_label: &str = if matches!(
-        readiness,
-        crate::librarian::LlmGenerationReadiness::Usable
-    ) {
+    let kick_label: &str = if usable {
         "started"
     } else {
         "no_ingest_host"
@@ -1495,14 +1492,17 @@ async fn supersession_inner(
     // the caller able to retry rather than wedged on a path it never chose.
     let readiness = crate::librarian::llm_generation_configured();
     let kick_error = kick_error_marker(readiness);
+    // Bound once (impl review r2 minor 4): the ledger state, the spawn
+    // decision and the reply label read the SAME readiness verdict.
+    let usable = matches!(
+        readiness,
+        crate::librarian::LlmGenerationReadiness::Usable
+    );
     if let Err(e) = audit_and_seed_kick(
         ctx,
         "wisdom_propose_supersession",
         rel.clone(),
-        initial_kick_state(matches!(
-            readiness,
-            crate::librarian::LlmGenerationReadiness::Usable
-        )),
+        initial_kick_state(usable),
         kick_error,
         None,
         &vault,
@@ -1519,18 +1519,12 @@ async fn supersession_inner(
     // stays pending. Same kick contract as the deposit lane, so the reply
     // label and the ledger always agree.
     let handle = spawn_kick_if(
-        matches!(
-            readiness,
-            crate::librarian::LlmGenerationReadiness::Usable
-        ),
+        usable,
         ctx,
         &vault,
         &rel,
     );
-    let kick_label: &str = if matches!(
-        readiness,
-        crate::librarian::LlmGenerationReadiness::Usable
-    ) {
+    let kick_label: &str = if usable {
         "started"
     } else {
         "no_ingest_host"

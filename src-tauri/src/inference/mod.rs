@@ -179,9 +179,22 @@ pub async fn generate_text_inner(
     // Resolved BEFORE the lock so the refusal decision and the route
     // come from the SAME provider snapshot (T4 fix r1: clippy dead-code —
     // the gate now actually calls call_refused per the plan interface).
-    let mode = match crate::config::BrainConfig::load_lenient(&paths) {
-        Ok(report) => crate::privacy::effective_mode(&report.config.privacy),
-        Err(_) => crate::privacy::PrivacyMode::Strict,
+    // (impl review r2 minor 1) Track whether the mode came from a lenient
+    // fallback (unreadable config or missing privacy section): a refusal
+    // decided by fallback state can be SPURIOUS (the CI 2026-11-20/24
+    // shape — the same path reads a valid file moments later), so that
+    // case leaves an eprintln trace at the refusal, mirroring the
+    // readiness path's diagnostic re-load. The trace never changes the
+    // decision.
+    let (mode, fallback_mode) = match crate::config::BrainConfig::load_lenient(&paths) {
+        Ok(report) => {
+            let fallback = report.privacy_missing;
+            (
+                crate::privacy::effective_mode(&report.config.privacy),
+                fallback,
+            )
+        }
+        Err(_) => (crate::privacy::PrivacyMode::Strict, true),
     };
     // NOTE (impl review r1 minor 2): a refusal in the window between this
     // read and the lock below can be spurious (mode flipped to Connected
@@ -196,6 +209,14 @@ pub async fn generate_text_inner(
         )
     };
     if refused {
+        if fallback_mode {
+            eprintln!(
+                "[generate_text] refused on FALLBACK privacy state (fail-closed \
+                 Strict): cfg={} exists={}",
+                paths.config_path.display(),
+                paths.config_path.exists()
+            );
+        }
         return Err("privacy-mode-strict: external generation is disabled".to_string());
     }
     // EXISTING match route continues UNCHANGED (Unconfigured →
@@ -776,6 +797,10 @@ mod tests {
             .expect("spawn sleep");
         let sidecar = GenerationProvider::Sidecar {
             process: crate::inference::sidecar::SidecarProcess {
+                // Arbitrary fixed port: this assert exercises ONLY the
+                // call_refused predicate — no route is built and no
+                // network is touched — so the integration helper's
+                // portpicker is unnecessary here (impl review r2 minor 5).
                 port: 45999,
                 child,
             },
