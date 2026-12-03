@@ -34,6 +34,69 @@ pub enum GenerationProvider {
 
 pub struct InferenceState(pub Mutex<GenerationProvider>);
 
+/// Outcome of [`apply_privacy_transition`].
+pub enum RebuiltProvider {
+    /// Refusing mode evicted an active `External` provider to `Unconfigured`.
+    EvictedToUnconfigured,
+    /// `Unconfigured` state rebuilt from an on-disk External config.
+    Rebuilt,
+    /// Rebuild through `initialize_provider_inner` failed (or the on-disk
+    /// config was unreadable — fail closed); state stays `Unconfigured`.
+    RebuildFailed,
+    /// Nothing matched an eviction/rebuild case — provider untouched.
+    Untouched,
+}
+
+/// Transitions [`InferenceState`] after a privacy-mode change.
+///
+/// PRECONDITION: the caller persists the new mode to disk BEFORE calling
+/// (production: `set_privacy_mode_config` writes before returning) — this
+/// helper reads disk to decide rebuilds.
+///
+/// Contract (plan Task 3):
+/// - Gate key is `!allows_external_generation(new_mode)` (not `== Strict`),
+///   so the transition follows `enforce.rs`.
+/// - Refusing mode + active `External` → evict to `Unconfigured` (no
+///   substitute provider, no rebuild attempt). SILENT — callers emit nothing.
+/// - Allowing mode + `Unconfigured` + on-disk `generation.provider ==
+///   External` → rebuild through `initialize_provider_inner`; failure keeps
+///   `Unconfigured` and returns `RebuildFailed` (fail closed: an unreadable
+///   config on the leave path is also `RebuildFailed`).
+/// - Everything else → `Untouched`. A `Sidecar` provider is NEVER torn down
+///   or respawned.
+pub fn apply_privacy_transition(
+    state: &InferenceState,
+    new_mode: crate::privacy::PrivacyMode,
+    brain_dir: &Path,
+) -> RebuiltProvider {
+    let mut guard = state.0.lock().unwrap();
+    if !allows_external_generation(new_mode) {
+        if matches!(*guard, GenerationProvider::External { .. }) {
+            *guard = GenerationProvider::Unconfigured;
+            return RebuiltProvider::EvictedToUnconfigured;
+        }
+        return RebuiltProvider::Untouched;
+    }
+    if !matches!(*guard, GenerationProvider::Unconfigured) {
+        return RebuiltProvider::Untouched;
+    }
+    let paths = crate::retrieval::brain_paths_for(brain_dir);
+    let report = match crate::config::BrainConfig::load_lenient(&paths) {
+        Ok(report) => report,
+        Err(_) => return RebuiltProvider::RebuildFailed,
+    };
+    if report.config.generation.provider != GenerationProviderKind::External {
+        return RebuiltProvider::Untouched;
+    }
+    match initialize_provider_inner(brain_dir, &report.config.generation, None) {
+        Ok(provider) => {
+            *guard = provider;
+            RebuiltProvider::Rebuilt
+        }
+        Err(_) => RebuiltProvider::RebuildFailed,
+    }
+}
+
 #[derive(Debug)]
 enum RouteInfo {
     Unconfigured,

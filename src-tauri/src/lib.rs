@@ -328,8 +328,8 @@ struct WatchdogSupervisorHandle {
     join: std::thread::JoinHandle<()>,
 }
 struct OutboxWorkerState(Mutex<Option<OutboxWorkerHandle>>);
-struct CloudBridgeState(Mutex<Option<cloud_bridge::CloudBridgeHandle>>);
-struct CloudBridgeLifecycle(tokio::sync::Mutex<()>);
+pub struct CloudBridgeState(pub std::sync::Mutex<Option<cloud_bridge::CloudBridgeHandle>>);
+pub struct CloudBridgeLifecycle(pub tokio::sync::Mutex<()>);
 
 /// Latest `config-malformed` payload surfaced by the setup hook. The setup
 /// thread can emit before the frontend listener registers (Tauri does not
@@ -464,12 +464,12 @@ fn bridge_no_curated_tools_db_path() -> PathBuf {
     PathBuf::from("/nonexistent/clanker-bridge-no-curated-tools.db")
 }
 
-async fn start_cloud_bridge_if_configured_unlocked(state: &CloudBridgeState) {
+async fn start_cloud_bridge_if_configured_unlocked(
+    state: &CloudBridgeState,
+    token_store: &dyn cloud_bridge::pairing::PairingTokenStore,
+) {
     let brain_dir = PathBuf::from(get_brain_dir_inner());
-    let privacy = match privacy::resolve_privacy_state(
-        &brain_dir,
-        &cloud_bridge::pairing::KeyringPairingTokenStore,
-    ) {
+    let privacy = match privacy::resolve_privacy_state(&brain_dir, token_store) {
         Ok(state) => state,
         Err(e) => {
             eprintln!("[cloud_bridge] failed to resolve privacy state: {e}");
@@ -486,7 +486,7 @@ async fn start_cloud_bridge_if_configured_unlocked(state: &CloudBridgeState) {
     let Some(config) = cloud_bridge::CloudBridgeConfig::resolve() else {
         return;
     };
-    let Ok(Some(token)) = cloud_bridge::pairing::KeyringPairingTokenStore.get() else {
+    let Ok(Some(token)) = token_store.get() else {
         return;
     };
     let ctx = match build_cloud_bridge_ctx() {
@@ -507,9 +507,10 @@ async fn start_cloud_bridge_if_configured_unlocked(state: &CloudBridgeState) {
 async fn start_cloud_bridge_if_configured(
     lifecycle: &CloudBridgeLifecycle,
     state: &CloudBridgeState,
+    token_store: &dyn cloud_bridge::pairing::PairingTokenStore,
 ) {
     let _guard = lifecycle.0.lock().await;
-    start_cloud_bridge_if_configured_unlocked(state).await;
+    start_cloud_bridge_if_configured_unlocked(state, token_store).await;
 }
 
 fn cloud_bridge_is_pairing_configured() -> bool {
@@ -4868,7 +4869,12 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     let state = app_handle.state::<CloudBridgeState>();
                     let lifecycle = app_handle.state::<CloudBridgeLifecycle>();
-                    start_cloud_bridge_if_configured(&lifecycle, &state).await;
+                    start_cloud_bridge_if_configured(
+                        &lifecycle,
+                        &state,
+                        &cloud_bridge::pairing::KeyringPairingTokenStore,
+                    )
+                    .await;
                 });
 
                 let app_handle = app.app_handle().clone();
@@ -5305,11 +5311,11 @@ fn outbox_is_configured(state: tauri::State<'_, OutboxWorkerState>) -> bool {
 }
 
 #[derive(serde::Serialize)]
-struct PrivacyStatePayload {
-    mode: &'static str,
-    chosen: bool,
-    needs_migration_disclosure: bool,
-    ephemeral_disclosure_acknowledged: bool,
+pub struct PrivacyStatePayload {
+    pub mode: &'static str,
+    pub chosen: bool,
+    pub needs_migration_disclosure: bool,
+    pub ephemeral_disclosure_acknowledged: bool,
 }
 
 fn privacy_mode_label(mode: privacy::PrivacyMode) -> &'static str {
@@ -5350,34 +5356,51 @@ fn get_privacy_mode() -> Result<PrivacyStatePayload, String> {
 }
 
 #[derive(serde::Serialize)]
-struct SetPrivacyModeResult {
-    disconnected_bridge: bool,
-    state: PrivacyStatePayload,
+pub struct SetPrivacyModeResult {
+    pub disconnected_bridge: bool,
+    pub state: PrivacyStatePayload,
 }
 
-#[tauri::command]
-async fn set_privacy_mode(
+/// All `set_privacy_mode` logic, extracted runtime-generically so a
+/// MockRuntime seam test can call it with an injected pairing-token store
+/// (the keyring store is GLOBAL — a tmp brain does not isolate it, so tests
+/// MUST pass an in-memory fake; review r4 blocker).
+pub async fn set_privacy_mode_inner<R: tauri::Runtime>(
     mode: String,
-    state: tauri::State<'_, CloudBridgeState>,
-    lifecycle: tauri::State<'_, CloudBridgeLifecycle>,
-    app: tauri::AppHandle,
+    brain_dir: &Path,
+    inference: &crate::inference::InferenceState,
+    bridge_state: &CloudBridgeState,
+    lifecycle: &CloudBridgeLifecycle,
+    token_store: &dyn cloud_bridge::pairing::PairingTokenStore,
+    app: &tauri::AppHandle<R>,
 ) -> Result<SetPrivacyModeResult, String> {
     let mode = parse_privacy_mode(&mode)?;
-    let brain_dir = PathBuf::from(get_brain_dir_inner());
+    let brain_dir = brain_dir.to_path_buf();
     let _guard = lifecycle.0.lock().await;
-    let (privacy_state, disconnected_bridge) = privacy::set_privacy_mode_config(
+    let (privacy_state, disconnected_bridge) =
+        privacy::set_privacy_mode_config(&brain_dir, mode, token_store)
+            .map_err(|e| e.to_string())?;
+    // Mode is now persisted to disk — transition the inference provider.
+    let outcome = crate::inference::apply_privacy_transition(
+        inference,
+        privacy_state.mode,
         &brain_dir,
-        mode,
-        &cloud_bridge::pairing::KeyringPairingTokenStore,
-    )
-    .map_err(|e| e.to_string())?;
+    );
+    if matches!(
+        outcome,
+        crate::inference::RebuiltProvider::Rebuilt
+    ) {
+        let _ = app.emit("provider-ready", ());
+    }
+    // EvictedToUnconfigured / RebuildFailed / Untouched: emit NOTHING —
+    // the mode UI refreshes via the existing privacy-mode-changed emit below.
     if disconnected_bridge {
-        let handle = { state.0.lock().unwrap().take() };
+        let handle = { bridge_state.0.lock().unwrap().take() };
         if let Some(handle) = handle {
             handle.stop().await;
         }
     } else if privacy::allows_cloud_bridge(privacy_state.mode) {
-        start_cloud_bridge_if_configured_unlocked(&state).await;
+        start_cloud_bridge_if_configured_unlocked(bridge_state, token_store).await;
     }
     let payload = privacy_state_payload(privacy_state);
     let _ = app.emit("privacy-mode-changed", &payload);
@@ -5385,6 +5408,27 @@ async fn set_privacy_mode(
         disconnected_bridge,
         state: payload,
     })
+}
+
+#[tauri::command]
+async fn set_privacy_mode(
+    mode: String,
+    inference: tauri::State<'_, crate::inference::InferenceState>,
+    state: tauri::State<'_, CloudBridgeState>,
+    lifecycle: tauri::State<'_, CloudBridgeLifecycle>,
+    app: tauri::AppHandle,
+) -> Result<SetPrivacyModeResult, String> {
+    let brain_dir = PathBuf::from(get_brain_dir_inner());
+    set_privacy_mode_inner(
+        mode,
+        &brain_dir,
+        &inference,
+        &state,
+        &lifecycle,
+        &cloud_bridge::pairing::KeyringPairingTokenStore,
+        &app,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -5559,7 +5603,7 @@ async fn set_cloud_bridge_pairing_token(
     cloud_bridge::pairing::KeyringPairingTokenStore
         .set(&token)
         .map_err(|e| e.to_string())?;
-    start_cloud_bridge_if_configured_unlocked(&state).await;
+    start_cloud_bridge_if_configured_unlocked(&state, &cloud_bridge::pairing::KeyringPairingTokenStore).await;
     Ok(())
 }
 
