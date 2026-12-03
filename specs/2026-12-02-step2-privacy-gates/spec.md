@@ -1,8 +1,14 @@
 # Spec: Step 2 strict-privacy networking cuts — #363 items 1–4 + #397
 
 **Date:** 2026-12-02
-**Status:** Reviewed (owner-approved 2026-12-02, conditional on four fixes —
-all folded in this revision; see §4 and §8).
+**Status:** Implemented (2026-12-02/03: T1–T5 landed on this PR — #363
+items 1–4 + #397 refactor; gates green: lib 2132/0/2, integration 35/0,
+clippy `--all-targets -D warnings` clean, CI 8/8 on `77afa45d`;
+independent impl review APPROVE WITH NITS with all 5 minors folded in
+`d7872c9f`; 3-3 cycle T3 r2 approved the code, same-PR cleanup landed
+per AGENTS.md). Per the owner's scope ruling, the Step-2
+`docs/ROADMAP.md` done-mark and the strict-card copy flip land
+atomically with the LAST cut (#393), not in this PR.
 **Issues:** #363 (items 1–4 only; item 5 lives in #393), #397 (refactor-only).
 **Lane:** kanban `t_2c9dbddc`, branch `lane/step2-privacy-363-397`, base `c4308c50`.
 
