@@ -208,5 +208,31 @@ pub fn run_doctor_to(out: &mut dyn Write) -> Result<u32> {
         }
     }
 
+    // Strict blocks the configured external embedder (#393 W6.3). Warning
+    // only: the exit code is unchanged and neither URL nor key is printed.
+    if crate::embedder::embedding_gate_status(&paths).gated {
+        writeln!(
+            out,
+            "WARNING: strict privacy mode blocks the external embedder — semantic search and wisdom match run degraded."
+        )?;
+        // The counts line needs a readable brain.db; without one it is left out.
+        let counts = crate::retrieval::open_brain_readonly(&paths.db_path).and_then(|conn| {
+            Ok((
+                crate::embed_sweep::count_unembedded_chunks(&conn)?,
+                crate::embed_sweep::count_null_entries(&conn)?,
+            ))
+        });
+        if let Ok((chunks, entries)) = counts {
+            writeln!(
+                out,
+                "  {chunks} document chunks and {entries} facts have no embedding."
+            )?;
+        }
+        writeln!(
+            out,
+            "Remediation: set a local embed_profile, or choose Ephemeral or Connected mode; then run Maintenance → Re-embed or `ct reindex repair-embed-key --stale`."
+        )?;
+    }
+
     Ok(0) // Exit code 0
 }

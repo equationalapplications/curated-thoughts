@@ -1,8 +1,8 @@
 pub mod chunker;
 pub mod cloud_bridge;
 pub mod commands;
-pub mod ct_sql_functions;
 pub mod config;
+pub mod ct_sql_functions;
 pub mod db;
 pub mod doctor;
 
@@ -47,8 +47,8 @@ pub mod walk_vault;
 pub mod watcher;
 pub mod wiki_diagnostics;
 pub mod wiki_graph;
-pub mod wisdom_deposit;
 pub mod wisdom_brief;
+pub mod wisdom_deposit;
 pub mod wisdom_match;
 
 use crate::embedder::embed_batch;
@@ -2326,8 +2326,9 @@ async fn switch_vault(
             // finds no stamp and rederives from the new root. This runs
             // BEFORE the point of no return: a failed clear fails the
             // switch with the outgoing database still in place.
-            db::restore_sync::clear_staged_rederive_stamp(&staged)
-                .map_err(|e| format!("clearing the rederive stamp from the staged backup failed: {e}"))?;
+            db::restore_sync::clear_staged_rederive_stamp(&staged).map_err(|e| {
+                format!("clearing the rederive stamp from the staged backup failed: {e}")
+            })?;
             db::restore_sync::commit_staged_backup(&staged, &db_path)
                 .map_err(|e| format!("installing the backup failed: {e}"))?;
             // The rename is the point of no return — set before the dir
@@ -2403,9 +2404,7 @@ async fn switch_vault(
                     eprintln!("[ct::switch] stated-ledger rederive after restore failed: {e}");
                     pipeline::write_error_log(
                         Some(&canonical_new_root),
-                        &format!(
-                            "[ct::switch] stated-ledger rederive after restore failed: {e}"
-                        ),
+                        &format!("[ct::switch] stated-ledger rederive after restore failed: {e}"),
                     );
                 }
             }
@@ -2417,7 +2416,9 @@ async fn switch_vault(
             let canonical_new_root = new_root.canonicalize().unwrap_or_else(|_| new_root.clone());
             let guard = db_state.0.lock().unwrap();
             match db::stated_ledger::rebuild_rederive(&guard.0, &canonical_new_root) {
-                Ok(report) => eprintln!("[ct::switch] stated-ledger rederive after sweep: {report:?}"),
+                Ok(report) => {
+                    eprintln!("[ct::switch] stated-ledger rederive after sweep: {report:?}")
+                }
                 Err(e) => {
                     // Run 2 does NOT retry the table legs (spec S5: Run 2 is
                     // the confirmations leg) and the stamp gate blocks a
@@ -3719,7 +3720,40 @@ fn search_vault(
         .get_embed_profile()
         .map_err(|e| e.to_string())?;
     let guard = db_state.0.lock().unwrap();
-    retrieval::semantic_search_chunks(&guard.0, &profile, &query, limit).map_err(|e| e.to_string())
+    retrieval::semantic_search_chunks(&guard.0, &profile, &query, limit).map_err(|e| {
+        // #393 W5.1: the frontend matches the bare constant exactly, so no
+        // context may be wrapped around a Strict refusal.
+        if embedder::is_embed_privacy_refusal(&e) {
+            embedder::EMBED_PRIVACY_REFUSAL_MSG.to_string()
+        } else {
+            e.to_string()
+        }
+    })
+}
+
+/// Settings warning data (#393 W6.2). Deliberately carries no URL, model name
+/// or key.
+#[derive(serde::Serialize)]
+struct EmbeddingPrivacyStatus {
+    profile_kind: &'static str,
+    gated: bool,
+    unembedded_chunks: usize,
+    unembedded_entries: usize,
+}
+
+#[tauri::command]
+fn get_embedding_privacy_status(
+    db_state: State<DbState>,
+) -> Result<EmbeddingPrivacyStatus, String> {
+    let gate = embedder::embedding_gate_status(&retrieval::resolve_brain_paths());
+    let guard = db_state.0.lock().unwrap();
+    Ok(EmbeddingPrivacyStatus {
+        profile_kind: gate.profile_kind,
+        gated: gate.gated,
+        unembedded_chunks: embed_sweep::count_unembedded_chunks(&guard.0)
+            .map_err(|e| e.to_string())?,
+        unembedded_entries: embed_sweep::count_null_entries(&guard.0).map_err(|e| e.to_string())?,
+    })
 }
 
 #[tauri::command]
@@ -4576,6 +4610,7 @@ pub fn make_test_app(tmp_path: &std::path::Path) -> tauri::App<tauri::test::Mock
             list_vault_files,
             read_document,
             search_vault,
+            get_embedding_privacy_status,
             get_related_chunks,
             save_wiki_page,
             queue_full_reindex,
@@ -5178,6 +5213,7 @@ pub fn run() {
             start_ollama_server,
             get_recommended_model,
             search_vault,
+            get_embedding_privacy_status,
             get_related_chunks,
             list_vault_files,
             read_document,
@@ -5433,11 +5469,8 @@ pub async fn set_privacy_mode_inner<R: tauri::Runtime>(
         privacy::set_privacy_mode_config(&brain_dir, mode, token_store)
             .map_err(|e| e.to_string())?;
     // Mode is now persisted to disk — transition the inference provider.
-    let outcome = crate::inference::apply_privacy_transition(
-        inference,
-        privacy_state.mode,
-        &brain_dir,
-    );
+    let outcome =
+        crate::inference::apply_privacy_transition(inference, privacy_state.mode, &brain_dir);
     if matches!(outcome, crate::inference::RebuiltProvider::Rebuilt) {
         let _ = app.emit("provider-ready", ());
     }
@@ -7631,6 +7664,82 @@ mod ingest_document_command_tests {
                 );
             },
         );
+    }
+}
+
+/// #393 W5.1 / W6.2 — Strict-gate behaviour of the desktop commands.
+#[cfg(all(test, feature = "test-utils"))]
+mod strict_embed_command_tests {
+    use super::*;
+    use tauri::Manager;
+
+    const BASE_URL: &str = "http://127.0.0.1:9";
+
+    /// Mock app over a temp brain whose config is `mode` + an External
+    /// profile at a closed loopback port, with the embed stub unset.
+    fn with_external_brain(mode: &str, f: impl FnOnce(&tauri::App<tauri::test::MockRuntime>)) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = serde_json::json!({
+            "privacy": {"mode": mode, "chosen": true},
+            "embed_profile": {"type": "external", "model": "secret-model-name",
+                              "base_url": BASE_URL, "api_key": "sk-test-secret-embed-42"},
+        });
+        std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+        let brain = dir.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+                ("CURATED_EMBED_STUB", None::<&str>),
+            ],
+            || f(&make_test_app(dir.path())),
+        );
+    }
+
+    /// AC5.1
+    #[test]
+    fn search_vault_returns_exactly_the_refusal_constant() {
+        with_external_brain("strict", |app| {
+            let err = search_vault("q".into(), 5, app.state(), app.state()).unwrap_err();
+            assert_eq!(err, crate::embedder::EMBED_PRIVACY_REFUSAL_MSG);
+        });
+    }
+
+    /// AC6.5
+    #[test]
+    fn embedding_privacy_status_reports_gate_and_counts_without_credentials() {
+        with_external_brain("strict", |app| {
+            {
+                let db_state = app.state::<DbState>();
+                let guard = db_state.0.lock().unwrap();
+                guard
+                    .0
+                    .execute_batch(
+                        "INSERT INTO documents (id, path, hash, tier, status)
+                             VALUES (1, 'documents/a.md', 'h', 'user_doc', 'indexed');
+                         INSERT INTO chunks (id, doc_id, chunk_text, position)
+                             VALUES (1, 1, 'a', 0), (2, 1, 'b', 1), (3, 1, 'c', 2);
+                         INSERT INTO embeddings (chunk_id, vector) VALUES (1, x'00000000');
+                         INSERT INTO llm_wiki_entries
+                             (id, entity_id, title, body, created_at, updated_at, deleted_at)
+                             VALUES ('live', 'tier_fact', 't', 'b', 1, 1, NULL),
+                                    ('gone', 'tier_fact', 't', 'b', 1, 1, 2);",
+                    )
+                    .unwrap();
+            }
+            let status = get_embedding_privacy_status(app.state()).unwrap();
+            let json = serde_json::to_value(&status).unwrap();
+            assert_eq!(
+                json,
+                serde_json::json!({
+                    "profile_kind": "external",
+                    "gated": true,
+                    "unembedded_chunks": 2,
+                    "unembedded_entries": 1,
+                })
+            );
+        });
     }
 }
 

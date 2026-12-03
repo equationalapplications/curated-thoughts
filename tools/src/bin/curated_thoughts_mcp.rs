@@ -2,16 +2,16 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rmcp::{ServiceExt, handler::server::wrapper::Parameters, tool, tool_router};
+use rmcp::{handler::server::wrapper::Parameters, tool, tool_router, ServiceExt};
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 use curated_thoughts_tools::cli_common::{
-    RECALL_CHUNKS_AST_FILTER, fetch_ranked_chunks, recall_chunks_sql_base,
-    rank_wiki_entries as shared_rank_wiki_entries, resolve_symbol,
+    fetch_ranked_chunks, rank_wiki_entries as shared_rank_wiki_entries, recall_chunks_sql_base,
+    resolve_symbol, RECALL_CHUNKS_AST_FILTER,
 };
-use tauri_app_lib::embedder::{EmbedProfile, embed_batch};
+use tauri_app_lib::embedder::{embed_batch, is_embed_privacy_refusal, EmbedProfile};
 use tauri_app_lib::retrieval;
 
 fn rmcp_internal(e: anyhow::Error) -> rmcp::ErrorData {
@@ -200,20 +200,25 @@ impl VaultMcpServer {
         let limit_code = limit_code.unwrap_or(10);
         let conn = lock_conn(&self.conn)?;
 
-        // Embed the query
-        let query_embedding = embed_batch(&self.profile, vec![query.clone()])
-            .map_err(|e| {
-                rmcp::ErrorData::internal_error(format!("failed to embed query: {e}"), None)
-            })?
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
+        // Embed the query. `None` means Strict privacy refused (#393 W5): the
+        // chunk leg is skipped, the wiki leg still runs, and the response is
+        // marked — the same mixed shape as the `tool_dispatch` twin.
+        let query_embedding = match embed_batch(&self.profile, vec![query.clone()]) {
+            Ok(vectors) => Some(vectors.into_iter().next().ok_or_else(|| {
                 rmcp::ErrorData::internal_error("no embedding returned for query", None)
-            })?;
+            })?),
+            Err(e) if is_embed_privacy_refusal(&e) => None,
+            Err(e) => {
+                return Err(rmcp::ErrorData::internal_error(
+                    retrieval::mcp_error_hint(&e),
+                    None,
+                ));
+            }
+        };
 
         // Helper to fetch and rank chunks by similarity
-        let fetch_ranked = |conn: &Connection, sql: &str, limit: usize| {
-            fetch_ranked_chunks(conn, sql, &[], &query_embedding, limit)
+        let fetch_ranked = |conn: &Connection, sql: &str, vector: &[f32], limit: usize| {
+            fetch_ranked_chunks(conn, sql, &[], vector, limit)
                 .map_err(rmcp_internal)
                 .map(|rows| {
                     rows.into_iter()
@@ -241,14 +246,21 @@ impl VaultMcpServer {
             recall_chunks_sql_base(&conn).map_err(rmcp_internal)?
         );
         tauri_app_lib::register_ct_functions(&conn);
-        let code_chunks = fetch_ranked(&conn, &code_sql, limit_code)?;
+        let code_chunks = match &query_embedding {
+            Some(vector) => fetch_ranked(&conn, &code_sql, vector, limit_code)?,
+            None => Vec::new(),
+        };
 
         // Build response
-        let response = serde_json::json!({
+        let mut response = serde_json::json!({
             "wiki_entries": wiki_entries,
             "code_chunks": code_chunks,
             "query": query
         });
+        // Only when blocked: unblocked output stays byte-identical.
+        if query_embedding.is_none() {
+            response["privacy_blocked"] = serde_json::json!(true);
+        }
         self.log_access("curated_recall_context", None);
         serde_json::to_string(&response)
             .map_err(|e| rmcp::ErrorData::internal_error(format!("json encode: {e}"), None))
@@ -329,9 +341,7 @@ impl VaultMcpServer {
 
         // Embed the query
         let query_embedding = embed_batch(&self.profile, vec![query.clone()])
-            .map_err(|e| {
-                rmcp::ErrorData::internal_error(format!("failed to embed query: {e}"), None)
-            })?
+            .map_err(|e| rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None))?
             .into_iter()
             .next()
             .ok_or_else(|| {
@@ -697,8 +707,8 @@ mod tests {
     fn recall_wiki_tolerates_mixed_updated_at_types() {
         let conn = open_fixture_db();
         insert_entry(&conn, "newest", "Farmhouse Notes", "1756000000", "inferred"); // INTEGER epoch
-        // TEXT-form value from an older writer: unparseable -> coerces to 0,
-        // but its higher confidence keeps the expected order deterministic.
+                                                                                    // TEXT-form value from an older writer: unparseable -> coerces to 0,
+                                                                                    // but its higher confidence keeps the expected order deterministic.
         insert_entry(&conn, "middle", "Farmhouse Ledger", "'[PHONE]'", "verified");
         insert_entry(&conn, "unknown", "Farmhouse Chores", "NULL", "inferred"); // NULL
 

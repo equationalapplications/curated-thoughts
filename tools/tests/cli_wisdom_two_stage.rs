@@ -393,3 +393,137 @@ fn count_file(test: &str) -> std::path::PathBuf {
 fn read_count(path: &std::path::Path) -> usize {
     fs::read_to_string(path).unwrap_or_default().lines().count()
 }
+
+// ---------------------------------------------------------------------------
+// #393 W5.4 (DD4) — Strict-blocked wisdom match abstains (AC5.6/5.7/5.9).
+// ---------------------------------------------------------------------------
+
+const PRIVACY_BLOCKED_LINE: &str =
+    "privacy-blocked: wisdom match abstained (strict privacy blocks the external embedder)";
+
+/// Rewrite the seeded brain's config: `mode` + an External profile at a
+/// closed loopback port.
+fn write_external_config(mode: &str, model: &str) {
+    let dir = std::env::var("CURATED_BRAIN_DIR").expect("with_seeded_brain sets it");
+    let config = serde_json::json!({
+        "privacy": {"mode": mode, "chosen": true},
+        "embed_profile": {"type": "external", "model": model,
+                          "base_url": "http://127.0.0.1:9", "api_key": "k"},
+    });
+    fs::write(
+        std::path::Path::new(&dir).join("config.json"),
+        config.to_string(),
+    )
+    .unwrap();
+}
+
+fn set_read_scheme(scheme: &str) {
+    common::brain_db()
+        .execute(
+            "INSERT OR REPLACE INTO llm_wiki_meta (key, value) VALUES ('wisdom_active_scheme', ?1)",
+            [scheme],
+        )
+        .unwrap();
+}
+
+fn assert_blocked(out: &std::process::Output) {
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["gate"], "privacy_blocked", "{v}");
+    assert_eq!(v["entries"], serde_json::json!([]));
+    assert_eq!(v["corrections"], serde_json::json!([]));
+    assert!(
+        stderr(out).lines().any(|l| l == PRIVACY_BLOCKED_LINE),
+        "stderr={}",
+        stderr(out)
+    );
+}
+
+/// AC5.6 — both read schemes.
+#[test]
+fn strict_blocked_wisdom_match_abstains_under_both_schemes() {
+    for scheme in ["raw", "instr1"] {
+        with_seeded_brain(|| {
+            common::seed_fact("fact_a");
+            write_external_config("strict", "qwen/qwen3-embedding-4b");
+            set_read_scheme(scheme);
+            let out = common::run_ct_with_env(
+                &["wisdom", "match", "--json", "--", "q"],
+                [("CURATED_EMBED_STUB", "")],
+            );
+            assert_blocked(&out);
+        });
+    }
+}
+
+/// AC5.7 — an uncalibrated key plans zero embeds: output byte-identical to
+/// the unblocked (Connected) run.
+#[test]
+fn strict_uncalibrated_wisdom_match_is_unchanged() {
+    with_seeded_brain(|| {
+        let run = |mode: &str| {
+            write_external_config(mode, "mystery-embed-xl");
+            common::run_ct_with_env(
+                &["wisdom", "match", "--json", "--", "q"],
+                [("CURATED_EMBED_STUB", "")],
+            )
+        };
+        let connected = run("connected");
+        let strict = run("strict");
+        assert_eq!(strict.status.code(), Some(0), "{}", stderr(&strict));
+        assert_eq!(strict.stdout, connected.stdout);
+        let v: serde_json::Value = serde_json::from_slice(&strict.stdout).unwrap();
+        assert_eq!(v["gate"], "uncalibrated");
+        assert!(!stderr(&strict).contains("privacy-blocked"));
+    });
+}
+
+/// AC5.9 — a cell-4 (`RawAndSchemed`) blocked run attempts exactly ONE embed.
+/// Raw scheme only: no `instr1` composite floor ships in the production
+/// table, so an `instr1` brain cannot reach cell 4 through the `ct` binary.
+/// Both the message arm and the activity arm are pinned.
+#[test]
+fn strict_blocked_cell_4_attempts_exactly_one_embed() {
+    use tauri_app_lib::embed_scheme::Scheme;
+    use tauri_app_lib::wisdom_match as wm;
+    let arms: [(wm::QueryKind, &str, &[&str]); 2] = [
+        (wm::QueryKind::Message, "message", &["--", "q"]),
+        (
+            wm::QueryKind::Activity,
+            "activity",
+            &["--command=cargo test"],
+        ),
+    ];
+    for (kind, name, target) in arms {
+        with_seeded_brain(|| {
+            write_external_config("strict", "qwen/qwen3-embedding-4b");
+            set_read_scheme("raw");
+            // Fixture precondition: this brain really is on cell 4.
+            let pre = wm::two_stage_pre_embed_check(
+                &common::brain_db(),
+                "external:qwen/qwen3-embedding-4b",
+                Scheme::Raw,
+                0,
+                kind,
+            )
+            .unwrap();
+            assert_eq!(pre.projected_cell, 4, "{name}");
+
+            let counts = count_file(&format!("privacy_cell4_{name}"));
+            let _ = fs::remove_file(&counts);
+            let counts_str = counts.to_str().unwrap().to_string();
+            let mut args = vec!["wisdom", "match", "--two-stage", "--json"];
+            args.extend_from_slice(target);
+            let out = common::run_ct_with_env(
+                &args,
+                [
+                    ("CURATED_EMBED_STUB", ""),
+                    ("CURATED_EMBED_COUNT_FILE", counts_str.as_str()),
+                ],
+            );
+            assert_blocked(&out);
+            assert_eq!(read_count(&counts), 1, "{name}");
+            let _ = fs::remove_file(&counts);
+        });
+    }
+}

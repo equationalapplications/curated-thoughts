@@ -326,6 +326,34 @@ pub(crate) fn external_embedding_allowed(paths: &crate::retrieval::BrainPaths) -
     }
 }
 
+/// What the settings panel and `--doctor` report (#393 W6.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbeddingGateStatus {
+    pub profile_kind: &'static str, // "local" | "cloud" | "external" | "unknown"
+    pub gated: bool,                // External profile AND the gate refuses
+}
+
+/// The one status read behind both W6 warnings. On a config load error the
+/// profile is unreadable, so nothing is claimed ("unknown", not gated); the
+/// embedding gate itself still fails closed on that error.
+pub fn embedding_gate_status(paths: &crate::retrieval::BrainPaths) -> EmbeddingGateStatus {
+    let Ok(report) = crate::config::BrainConfig::load_lenient(paths) else {
+        return EmbeddingGateStatus {
+            profile_kind: "unknown",
+            gated: false,
+        };
+    };
+    let profile_kind = match report.config.embed_profile.unwrap_or_default() {
+        EmbedProfile::Local { .. } => "local",
+        EmbedProfile::Cloud { .. } => "cloud",
+        EmbedProfile::External { .. } => "external",
+    };
+    EmbeddingGateStatus {
+        profile_kind,
+        gated: profile_kind == "external" && external_embedding_allowed(paths) == EmbedGate::Gated,
+    }
+}
+
 /// Whether an embed under `profile` would get past the gate: a loopback Local
 /// profile always does; everything else needs an open gate.
 pub(crate) fn embedding_gate_open_for(
@@ -647,16 +675,12 @@ mod tests {
     fn strict_stub_short_circuits_before_the_gate() {
         // AC2.5
         let (l, base) = listener();
-        with_brain(
-            STRICT,
-            &[("CURATED_EMBED_STUB", Some("constant8"))],
-            || {
-                let out = embed_batch(&external(&base), vec!["a".into()]).unwrap();
-                assert_eq!(out.len(), 1);
-                assert_eq!(out[0].len(), 8);
-                assert_no_connection(&l);
-            },
-        );
+        with_brain(STRICT, &[("CURATED_EMBED_STUB", Some("constant8"))], || {
+            let out = embed_batch(&external(&base), vec!["a".into()]).unwrap();
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].len(), 8);
+            assert_no_connection(&l);
+        });
     }
 
     #[test]

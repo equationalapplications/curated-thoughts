@@ -187,6 +187,18 @@ export interface SearchResult {
 export const searchVault = (query: string, limit = 10): Promise<SearchResult[]> =>
   invoke("search_vault", { query, limit });
 
+/** Mirror of the Rust `get_embedding_privacy_status` return (#393 W6). */
+export interface EmbeddingPrivacyStatus {
+  profile_kind: "local" | "cloud" | "external" | "unknown";
+  /** True when an External profile is refused by the privacy mode. */
+  gated: boolean;
+  unembedded_chunks: number;
+  unembedded_entries: number;
+}
+
+export const getEmbeddingPrivacyStatus = (): Promise<EmbeddingPrivacyStatus> =>
+  invoke("get_embedding_privacy_status");
+
 export const getRelatedChunks = (docPath: string, limit = 5): Promise<SearchResult[]> =>
   invoke("get_related_chunks", { docPath, limit });
 

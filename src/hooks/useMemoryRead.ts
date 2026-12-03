@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { getStructuralNeighbors, searchVault, SearchResult } from "../lib/tauri";
+import {
+  EMBED_PRIVACY_REFUSAL_MSG,
+  getStructuralNeighbors,
+  searchVault,
+  SearchResult,
+} from "../lib/tauri";
 
 const DEBOUNCE_MS = 300;
 const MAX_CACHE_ENTRIES = 500;
@@ -31,6 +36,7 @@ export function useMemoryRead(vaultPath: string) {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<SearchResult[]>([]);
   const [searching, setSearching] = useState(false);
+  const [privacyBlocked, setPrivacyBlocked] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestRequestId = useRef(0);
   const cache = useRef<Map<string, SearchResult[]>>(new Map());
@@ -41,6 +47,7 @@ export function useMemoryRead(vaultPath: string) {
     setQuery("");
     setResults([]);
     setSearching(false);
+    setPrivacyBlocked(false);
     cache.current.clear();
   }, [vaultPath]);
 
@@ -52,6 +59,7 @@ export function useMemoryRead(vaultPath: string) {
 
     const trimmed = query.trim();
     if (!trimmed) {
+      setPrivacyBlocked(false);
       setResults([]);
       return;
     }
@@ -59,6 +67,7 @@ export function useMemoryRead(vaultPath: string) {
     const cacheKey = makeCacheKey(trimmed);
     const cached = cache.current.get(cacheKey);
     if (cached) {
+      setPrivacyBlocked(false);
       setResults(cached);
       return;
     }
@@ -66,6 +75,7 @@ export function useMemoryRead(vaultPath: string) {
     const requestId = ++latestRequestId.current;
     timer.current = setTimeout(async () => {
       setSearching(true);
+      setPrivacyBlocked(false);
       try {
         const semanticResults = await searchVault(trimmed, 10);
         if (latestRequestId.current !== requestId || vaultPathRef.current !== vaultPath) return;
@@ -99,8 +109,12 @@ export function useMemoryRead(vaultPath: string) {
         }
 
         setResults(merged);
-      } catch {
+      } catch (err) {
         if (latestRequestId.current !== requestId || vaultPathRef.current !== vaultPath) return;
+        // A Strict refusal is its own state, never "no results" (#393 W5.2).
+        // Nothing is cached, so the query re-runs once the block is lifted.
+        const message = err instanceof Error ? err.message : String(err);
+        setPrivacyBlocked(message === EMBED_PRIVACY_REFUSAL_MSG);
         setResults([]);
       } finally {
         if (latestRequestId.current === requestId && vaultPathRef.current === vaultPath) {
@@ -117,5 +131,5 @@ export function useMemoryRead(vaultPath: string) {
     };
   }, [query, vaultPath]);
 
-  return { query, setQuery, results, searching };
+  return { query, setQuery, results, searching, privacyBlocked };
 }

@@ -503,7 +503,9 @@ pub(crate) fn rank_wiki_entries_at(
                 row.get::<_, Option<String>>(6)?,                 // source_type (TEXT)
                 row.get::<_, Option<String>>(7)?,                 // okf_verified (TEXT json)
                 row.get::<_, Option<rusqlite::types::Value>>(8)?, // updated_at
-                crate::wisdom_match::okf_type_text(row.get::<_, Option<rusqlite::types::Value>>(9)?), // okf_type (TEXT only)
+                crate::wisdom_match::okf_type_text(
+                    row.get::<_, Option<rusqlite::types::Value>>(9)?,
+                ), // okf_type (TEXT only)
             ))
         };
         // `:now` is bound only when an arm references it (rusqlite rejects an
@@ -519,7 +521,18 @@ pub(crate) fn rank_wiki_entries_at(
         for row in rows {
             // A single malformed row must never abort the whole tool call:
             // log it and skip.
-            let (id, entity_id, title, text, source_ref, confidence, stored_source_type, okf_verified, updated_at_raw, okf_type) = match row {
+            let (
+                id,
+                entity_id,
+                title,
+                text,
+                source_ref,
+                confidence,
+                stored_source_type,
+                okf_verified,
+                updated_at_raw,
+                okf_type,
+            ) = match row {
                 Ok(row) => row,
                 Err(e) => {
                     eprintln!("curated-thoughts-mcp: skipping unreadable wiki row: {e}");
@@ -690,8 +703,14 @@ pub async fn dispatch_curated_recall_context(
     let limit_wiki = p.limit_wiki.unwrap_or(5);
     let limit_code = p.limit_code.unwrap_or(10);
 
-    // Embed OUTSIDE the DB lock (blocking network call).
-    let query_vec = embed_query(&ctx.profile, p.query.clone()).await?;
+    // Embed OUTSIDE the DB lock (blocking network call). `None` means Strict
+    // privacy refused (#393 W5): the code-chunk leg is skipped, the wiki leg
+    // still runs, and the response is marked.
+    let query_vec = match embed_query(&ctx.profile, p.query.clone()).await {
+        Ok(vector) => Some(vector),
+        Err(e) if crate::embedder::is_embed_privacy_refusal(&e) => None,
+        Err(e) => return Err(e),
+    };
 
     let conn = ctx.conn.clone();
     let query = p.query.clone();
@@ -726,26 +745,34 @@ pub async fn dispatch_curated_recall_context(
 
         // Code chunks: real chunker strategies (ast_*). Vectors live in the
         // separate embeddings table.
-        let code_sql = {
-            crate::register_ct_functions(&conn_guard);
-            format!(
-                "{}{RECALL_CHUNKS_AST_FILTER}",
-                recall_chunks_sql_base(&conn_guard)?
-            )
+        let code_chunks = match &query_vec {
+            Some(vector) => {
+                crate::register_ct_functions(&conn_guard);
+                let code_sql = format!(
+                    "{}{RECALL_CHUNKS_AST_FILTER}",
+                    recall_chunks_sql_base(&conn_guard)?
+                );
+                code_rows_to_json(fetch_ranked_chunks(
+                    &conn_guard,
+                    &code_sql,
+                    &[],
+                    vector,
+                    limit_code,
+                )?)
+            }
+            None => Vec::new(),
         };
-        let code_chunks = code_rows_to_json(fetch_ranked_chunks(
-            &conn_guard,
-            &code_sql,
-            &[],
-            &query_vec,
-            limit_code,
-        )?);
 
-        Ok(serde_json::json!({
+        let mut response = serde_json::json!({
             "wiki_entries": wiki_entries,
             "code_chunks": code_chunks,
             "query": query
-        }))
+        });
+        // Only when blocked: unblocked output stays byte-identical.
+        if query_vec.is_none() {
+            response["privacy_blocked"] = serde_json::json!(true);
+        }
+        Ok(response)
     })
     .await
     .map_err(|e| anyhow::anyhow!("recall task join error: {e}"))??;
@@ -1226,7 +1253,17 @@ pub async fn dispatch_curated_queue_list(ctx: ToolDispatchContext) -> Result<ser
 /// `reqwest::blocking` client — it must never run on the async runtime).
 async fn embed_query(profile: &EmbedProfile, query: String) -> Result<Vec<f32>> {
     let profile = profile.clone();
-    tokio::task::spawn_blocking(move || crate::embedder::embed_one(&profile, query)).await?
+    tokio::task::spawn_blocking(move || crate::embedder::embed_one(&profile, query))
+        .await?
+        .map_err(|e| {
+            // #393 W5.1: a Strict refusal leaves here bare, so the MCP text
+            // starts with the constant.
+            if crate::embedder::is_embed_privacy_refusal(&e) {
+                anyhow::Error::new(crate::embedder::EmbedPrivacyRefused)
+            } else {
+                e
+            }
+        })
 }
 
 /// Scheme-aware query text for the wiki READ tools (spec §Decision:
@@ -1362,8 +1399,7 @@ pub async fn dispatch_tool_call(
             let (entity_ids, tier, limit) = (p.entity_ids, p.tier, p.limit);
             let vault_dir = ctx.vault_dir.clone();
             let drop_query = p.query.clone();
-            let hits = tokio::task::spawn_blocking(
-                move || -> Result<Vec<WikiSearchHit>> {
+            let hits = tokio::task::spawn_blocking(move || -> Result<Vec<WikiSearchHit>> {
                 let conn_guard = lock_conn(&conn)?;
                 let hits =
                     dispatch_wiki_search(&conn_guard, &query_vec, entity_ids, tier, limit, scheme)?;
@@ -1402,8 +1438,7 @@ pub async fn dispatch_tool_call(
             let (tier, depth, max_facts) = (p.tier, p.depth, p.max_facts);
             let vault_dir = ctx.vault_dir.clone();
             let drop_query = p.query.clone();
-            let result = tokio::task::spawn_blocking(
-                move || -> Result<WikiContextResult> {
+            let result = tokio::task::spawn_blocking(move || -> Result<WikiContextResult> {
                 let conn_guard = lock_conn(&conn)?;
                 let result =
                     dispatch_wiki_context(&conn_guard, &query_vec, tier, depth, max_facts, scheme)?;
@@ -1848,6 +1883,105 @@ mod dispatch_tests {
             dispatch_wiki_traverse_graph(&conn, Some("tier_fact"), "a", None, None, None).unwrap();
         assert_eq!(result.nodes.len(), 1);
         assert!(!result.truncated);
+    }
+}
+
+/// #393 W5 — Strict-refused query embeds on the MCP tools (AC5.2, AC5.3).
+#[cfg(test)]
+mod strict_embed_tests {
+    use super::*;
+    use crate::db::connection::open_app_db;
+    use crate::embedder::{EmbedPrivacyRefused, EMBED_PRIVACY_REFUSAL_MSG};
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    /// Migrated file brain whose config is `mode` + an External profile at a
+    /// closed loopback port, with one wiki entry matching "zebra". `f` runs
+    /// with the brain env pointed at it and `stub` as the embed stub.
+    fn with_brain(mode: &str, stub: Option<&str>, f: impl FnOnce(&ToolDispatchContext)) {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("brain.db");
+        let conn = open_app_db(&db_path, None).unwrap();
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (id, entity_id, title, body, created_at, updated_at)
+             VALUES ('z', 'tier_fact', 'zebra note', 'zebra body', 1, 1)",
+            [],
+        )
+        .unwrap();
+        let config = json!({
+            "privacy": {"mode": mode, "chosen": true},
+            "embed_profile": {"type": "external", "model": "qwen/qwen3-embedding-4b",
+                              "base_url": "http://127.0.0.1:9", "api_key": "k"},
+        });
+        std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+        let ctx = ToolDispatchContext {
+            conn: Arc::new(Mutex::new(conn)),
+            profile: serde_json::from_value(config["embed_profile"].clone()).unwrap(),
+            vault_dir: None,
+            client: "test".into(),
+            db_path,
+            rw_conn: Arc::new(Mutex::new(None)),
+        };
+        let brain = dir.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+                ("CURATED_EMBED_STUB", stub),
+            ],
+            || f(&ctx),
+        );
+    }
+
+    fn call(ctx: &ToolDispatchContext, tool: &str) -> Result<Value> {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(dispatch_tool_call(ctx, tool, json!({"query": "zebra"})))
+    }
+
+    /// AC5.2 — the bare refusal, so the MCP text starts with the constant.
+    #[test]
+    fn pure_semantic_tools_return_the_bare_refusal() {
+        with_brain("strict", None, |ctx| {
+            for tool in [
+                "vault_semantic_search",
+                "wiki_search",
+                "wiki_context",
+                "curated_search_code",
+            ] {
+                let err = call(ctx, tool).unwrap_err();
+                assert!(
+                    err.downcast_ref::<EmbedPrivacyRefused>().is_some(),
+                    "{tool}"
+                );
+                assert_eq!(format!("{err:#}"), EMBED_PRIVACY_REFUSAL_MSG, "{tool}");
+                assert!(
+                    crate::retrieval::mcp_error_hint(&err).starts_with(EMBED_PRIVACY_REFUSAL_MSG),
+                    "{tool}"
+                );
+            }
+        });
+    }
+
+    /// AC5.3 — mixed shape under Strict.
+    #[test]
+    fn recall_context_keeps_the_wiki_leg_and_marks_blocked() {
+        with_brain("strict", None, |ctx| {
+            let v = call(ctx, "curated_recall_context").unwrap();
+            assert_eq!(v["privacy_blocked"], true, "{v}");
+            assert_eq!(v["code_chunks"], json!([]));
+            assert_eq!(v["wiki_entries"][0]["id"], "z", "{v}");
+        });
+    }
+
+    /// AC5.3 — no marker key when the embed is not blocked.
+    #[test]
+    fn unblocked_recall_context_has_no_privacy_key() {
+        with_brain("connected", Some("constant8"), |ctx| {
+            let v = call(ctx, "curated_recall_context").unwrap();
+            assert!(v.get("privacy_blocked").is_none(), "{v}");
+        });
     }
 }
 
@@ -2325,8 +2459,11 @@ mod curated_memory_tests {
     fn recall_excludes_expired_valid_to() {
         let conn = crate::db::connection::open_in_memory().unwrap();
         recall_seed(&conn, "expired", "inferred", None, 100);
-        conn.execute("UPDATE llm_wiki_entries SET valid_to=500 WHERE id='expired'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET valid_to=500 WHERE id='expired'",
+            [],
+        )
+        .unwrap();
         assert!(recall_ids(&conn, 1_000).is_empty());
     }
 
@@ -2334,8 +2471,11 @@ mod curated_memory_tests {
     fn recall_future_valid_to_included() {
         let conn = crate::db::connection::open_in_memory().unwrap();
         recall_seed(&conn, "fresh", "inferred", None, 100);
-        conn.execute("UPDATE llm_wiki_entries SET valid_to=5000 WHERE id='fresh'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET valid_to=5000 WHERE id='fresh'",
+            [],
+        )
+        .unwrap();
         assert_eq!(recall_ids(&conn, 1_000), vec!["fresh"]);
     }
 
@@ -2345,8 +2485,11 @@ mod curated_memory_tests {
         recall_seed(&conn, "kept", "inferred", None, 100);
         recall_seed(&conn, "gone", "inferred", None, 100);
         recall_seed(&conn, "deleted", "inferred", None, 100);
-        conn.execute("UPDATE llm_wiki_entries SET deleted_at=1 WHERE id='deleted'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET deleted_at=1 WHERE id='deleted'",
+            [],
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO llm_wiki_events
                (id, entity_id, event_type, summary, related_entry_id, created_at, forgotten_at)
@@ -2437,8 +2580,11 @@ mod curated_memory_tests {
     fn recall_blob_okf_type_row_survives_without_kind() {
         let conn = crate::db::connection::open_in_memory().unwrap();
         recall_seed(&conn, "blobby", "inferred", None, 100);
-        conn.execute("UPDATE llm_wiki_entries SET okf_type = x'0102' WHERE id='blobby'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET okf_type = x'0102' WHERE id='blobby'",
+            [],
+        )
+        .unwrap();
         let hits = rank_wiki_entries_at(&conn, "zebra", 10, 1_000).unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].get("kind").is_none());

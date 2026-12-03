@@ -122,6 +122,16 @@ pub fn count_null_entries(conn: &Connection) -> Result<usize> {
     )? as usize)
 }
 
+/// Count chunks with no embedding row (#393 W6). `embeddings.chunk_id` has no
+/// index; the `NOT IN` form builds one temporary set, so this stays linear.
+pub fn count_unembedded_chunks(conn: &Connection) -> Result<usize> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM chunks WHERE id NOT IN (SELECT chunk_id FROM embeddings)",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? as usize)
+}
+
 /// Fill `embedding_blob` for live entries that have none.
 ///
 /// Does at most `max_batches` provider calls of up to `SWEEP_BATCH_SIZE`
