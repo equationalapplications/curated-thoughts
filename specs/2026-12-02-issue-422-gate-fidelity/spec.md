@@ -337,7 +337,13 @@ plan must measure this cost on the first GREEN run and record it in
 `load_fixtures` call. If a measurement exceeds the bar, the fallback
 reuses one connection per `load_fixtures` call for the window checks —
 the check only needs the fixture path to vary, and a shared connection
-has no candidate rows that could differ between fixtures.
+has no candidate rows that could differ between fixtures. The fallback
+departs from the exact-validation premise (§2.2), so taking it carries a
+parity obligation: a test asserting the shared-connection `truncated`
+equals the fresh-connection `truncated` for the first and last fixture
+of the corpus. If the bar is missed AND that parity case cannot be made
+to hold, the fallback is not taken — the cost question goes back to the
+owner instead.
 
 ### 3.5 Visibility
 
@@ -365,8 +371,24 @@ the existing `write_harvested` (`synthesis.rs:9340`) and
 **Plan input — new imports.** `mod leave_out_extraction` imports items
 by name (`synthesis.rs:6185`). The plan must list the new imports the
 helpers need: `assemble_synthesis_context`, `AssembledContext`,
-`truncate_context`, `CONTEXT_BYTE_LIMIT`, `seed_doc_and_chunk` and
-`open_in_memory`.
+`truncate_context` and `CONTEXT_BYTE_LIMIT`. (`open_in_memory` and
+`seed_doc_and_chunk` are already imported at `synthesis.rs:6193`;
+re-adding them is E0252.)
+
+**Golden prompt pin (lands BEFORE the extraction commit).** §3.1 moves
+production lines, and the §4.3 parity pin compares the helper's output
+with a completer input produced through the same helper — it cannot
+detect a change the extraction itself introduces. So the plan lands a
+golden pin first: a `UserCaptureCompleter` test over a short fixed
+document that asserts the whole captured `user` string equals a
+hand-written literal (`format!("Document to analyze:\n\n{}", ...)`
+shape, but with the literal spelled out). The extraction commit must
+keep that golden green. This is the byte-level pin §3.1's "prompt bytes
+stay identical" claim rests on. INTENT rule 4's two-machine benchmark
+gate is NOT triggered by this lane: the extraction changes no production
+behavior (the golden pins byte identity), touches no ingest write path,
+and adds no recall surface — the statement is recorded here so the plan
+does not re-derive it.
 
 **Long-document builder.** Add one test helper,
 `fn long_hv_doc(head: &str, tail: &str) -> String`. It returns `head`,
@@ -379,7 +401,11 @@ without truncation.
 
 ### 4.1 RED first
 
-The RED commit must hold only the RED test and the `long_hv_doc` helper.
+The RED commit must hold only the RED test, the `long_hv_doc` helper, and
+the one import the helper needs (`CONTEXT_BYTE_LIMIT` — it is not among
+`mod leave_out_extraction`'s current named imports). "RED" means the
+commit compiles and the test fails on its assertion
+(`harvested_load_panic` returns `None`); a compile error is not RED.
 The test must fail on the current loader, because `load_harvested`
 accepts the fixture and `harvested_load_panic` returns `None`. The
 fixture passes every current rule: the phrases are in `doc.md`, the
@@ -416,10 +442,15 @@ phrase.
      `surviving_doc_slice(&assemble_bench_context(&harvested_replay_path("hv_001"), &probe), &probe).chars().count()`.
    - Build `doc.md` as the first `n - 10` characters of the ASCII filler,
      then `"The archive lock was released at noon."`, then more filler.
+   - The fixture carries ONE label: `L1`, `leave_out`, phrase
+     `"the archive lock was released at noon"` (Rule 4 needs only a
+     `leave_out` label; no keep phrase exists, so no second defect can
+     mask the straddle).
    - Assert the precondition: the surviving slice of `doc.md` ends with
      the first 10 characters of the phrase and does not hold the whole
      phrase.
-   - Expect `"truncated out of synthesis window"` for `L1`.
+   - Expect `"truncated out of synthesis window"` for `L1`, and expect
+     the panic to name no other label (`hv_001` and `L1` only).
    - The test expects the wrapper length to be the same for the probe and
      for `doc.md`, because both use the same path and the same seed lines.
      The precondition assert fails loud if the lengths differ.
@@ -474,8 +505,12 @@ phrase.
   the same path form as `load_fixtures` (`synthesis.rs:6709`).
 - For each case, call `run_one` on a fresh `open_in_memory()` connection.
   Ignore the `run_one` result.
-- Assert that the captured `user` string ends with
-  `assemble_bench_context(path, body).truncated`.
+- Assert that the captured `user` string equals
+  `format!("Document to analyze:\n\n{}", assemble_bench_context(path, body).truncated)`
+  exactly — not merely `ends_with` — and that `complete` was called
+  exactly once. A retry (`call_llm_with_retry`, `synthesis.rs:1370-1384`)
+  mutates the user text on its second call, so a count assertion is what
+  keeps the capture the original prompt.
 - Assert also that the assembled `candidates_section` equals the fixed
   no-candidates line (`synthesis.rs:643-645`). A failure then points at a
   seeding change (§2.2), not just a window mismatch.
@@ -537,7 +572,16 @@ guidance.
 
 **Roadmap.** `docs/ROADMAP.md` Step 5 absorbs #422, #423 and #424
 (`ROADMAP.md:195-210`). This PR closes #422 only. Step 5 stays
-**PLANNED**, and the cleanup commit writes no Step 5 done mark.
+**PLANNED**, and the cleanup commit writes no Step 5 done mark. The
+cleanup commit DOES amend the Step 5 gate sentence that still reads
+"the owner picks how decisions are recorded for #423 and the truncation
+contract for #422" (`ROADMAP.md:202-205`): the #422 truncation contract
+is decided (owner ruling 2026-12-02, option 1 — this spec), so the
+amended sentence keeps only the #423 decision as the open gate, with a
+pointer to this spec folder for the #422 ruling. That is the
+"how status works" rule the roadmap's own header prescribes: status
+text that a landed decision has made false is updated, not left
+stale.
 
 ## 6. Out of scope
 
@@ -582,21 +626,55 @@ guidance.
   - **NIT-3** — §4.2 #6 names the `keep_99` path.
   - **NIT-4** — §1.1 item 6 reworded to "only input from outside the
     seed".
+- **Rev 3 (2026-12-02, T4 cycle 1 fold).** Folds the Fable-high gate
+  verdict (APPROVE WITH NITS, session
+  `9c6fbbdd-3927-41b8-a4b1-794ca43be407`, $2.95 of the $4.00 cap) —
+  0 blockers, 0 majors; all 5 MINORs + 3 NITs adjudicated REAL and
+  folded; all 4 RESEARCH_REQUESTs resolved from the tree first:
+  - **MINOR-1** — §4.2 #3 now carries exactly one label (`L1` alone) and
+    asserts the panic names no other label.
+  - **MINOR-2** — §7 rewritten as decided items with the owner ruling
+    verbatim (the "owner confirms at review" wording is gone).
+  - **MINOR-3** — a golden prompt pin (whole-`user`-string literal
+    equality) lands BEFORE the extraction commit; INTENT rule 4's
+    two-machine gate recorded as not triggered, with the reason.
+  - **MINOR-4** — the RED commit may add the `CONTEXT_BYTE_LIMIT`
+    import; RED = compiles + assertion failure.
+  - **MINOR-5** — the §3.4 fallback carries a parity obligation
+    (shared-connection `truncated` == fresh-connection for first and
+    last fixture); otherwise the cost question returns to the owner.
+  - **NIT-1** — the imports list drops `seed_doc_and_chunk` and
+    `open_in_memory` (already imported; E0252).
+  - **NIT-2** — the §4.3 parity assertion is whole-string equality plus
+    an exactly-once `complete` count.
+  - **NIT-3** — the cleanup commit amends the stale ROADMAP.md gate
+    sentence (owner-picks-the-#422-contract), keeping Step 5 PLANNED.
+  - **Research receipts:** fixture sizes re-verified live (`keep_15.md`
+    261 B, `leave_out_40.md` 253 B); migrations only CREATE
+    `curated_entities`, no seeding (premise holds, parity assertion is
+    the tripwire); `call_llm_with_retry` mutates the user text on retry
+    (justifies the exactly-once count); no `doc.md` size cap in
+    `load_harvested`/`load_one_harvested` (layout rules only).
 
 ## 7. Open questions — RESOLVED (owner, 2026-12-02, msg 1577844523193602131)
 
-1. **Non-harvested scope (non-blocking; owner confirms at review).** The
-   ruling names "the fixture loader". This spec applies the window check
-   to both loaders, `load_one_harvested` and `load_fixtures`. Reason: both
-   corpora feed `run_one` and the same `phrases_hit` scoring, so the
-   vacuous-pass defect applies to both. No committed fixture is refused.
-   If the owner limits the ruling to the harvested loader, strike
-   §3.4 "Non-harvested path" and §4.2 item 6. The rest of the design does
-   not change.
-2. **Visibility reading (non-blocking).** This spec reads guardrail 2,
-   "keep any shared `synthesis` helper `pub(crate)`", as a ceiling. The
-   helper is module-private, which is tighter (§3.5). A literal
-   `pub(crate)` on a function that returns private types would draw the
-   `private_interfaces` lint. If the owner wants literal `pub(crate)`,
-   `CandidateEntity` and `NumberedChunk` must widen too; this spec does
-   not do that.
+Both questions were presented to the owner with the spec draft and are
+decided. The ruling, verbatim: "1, 1 — Q1 (`1`): Apply the
+truncation-window check to **both** loaders (`harvested` and legacy
+`leave_out`) so the entire scoring surface is protected uniformly. Q2
+(`1`): Module-private (`fn`) is preferred — `pub(crate)` is the maximum
+visibility ceiling (no `pub` API growth), never a requirement to widen
+private helpers or types."
+
+1. **Non-harvested scope — DECIDED: both loaders.** This spec applies the
+   window check to both loaders, `load_one_harvested` and `load_fixtures`.
+   Reason: both corpora feed `run_one` and the same `phrases_hit`
+   scoring, so the vacuous-pass defect applies to both. No committed
+   fixture is refused. §3.4 "Non-harvested path" and §4.2 item 6 stand.
+2. **Visibility reading — DECIDED: module-private satisfies the
+   ceiling.** Guardrail 2's "keep any shared `synthesis` helper
+   `pub(crate)`" is a maximum, not a requirement. The helper is
+   module-private (§3.5), which is tighter; a literal `pub(crate)` on a
+   function that returns private types would draw the
+   `private_interfaces` lint. `CandidateEntity` and `NumberedChunk` do
+   not widen.
