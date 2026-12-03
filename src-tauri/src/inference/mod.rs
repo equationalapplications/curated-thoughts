@@ -147,6 +147,23 @@ fn initialize_provider_inner(
     match config.provider {
         GenerationProviderKind::Unconfigured => Ok(GenerationProvider::Unconfigured),
         GenerationProviderKind::External => {
+            // INTENT rule 11: strict privacy mode cuts all networking. Fail
+            // closed: if the privacy state cannot be resolved (corrupt
+            // config, unresolvable brain path), treat it as Strict. Same
+            // stable refusal message as the save-time gate — callers and
+            // tests match on it.
+            let mode = match crate::privacy::resolve_privacy_state(
+                brain_dir,
+                &crate::cloud_bridge::pairing::KeyringPairingTokenStore,
+            ) {
+                Ok(state) => state.mode,
+                Err(_) => crate::privacy::PrivacyMode::Strict,
+            };
+            if !crate::privacy::allows_external_generation(mode) {
+                return Err(anyhow::anyhow!(
+                    "privacy-mode-strict: external generation is disabled"
+                ));
+            }
             let base_url = config.external_url.clone().unwrap_or_default();
             if base_url.trim().is_empty() {
                 return Err(anyhow::anyhow!("external URL must not be empty"));
@@ -205,6 +222,15 @@ pub fn initialize_provider(
     app: &AppHandle,
 ) -> Result<GenerationProvider> {
     initialize_provider_inner(brain_dir, config, Some(app))
+}
+
+/// Headless provider build for tests and non-GUI callers: no AppHandle,
+/// so no Sidecar support (Sidecar returns the existing app-handle error).
+pub fn initialize_provider_headless(
+    brain_dir: &Path,
+    config: &GenerationConfig,
+) -> Result<GenerationProvider> {
+    initialize_provider_inner(brain_dir, config, None)
 }
 
 /// Route a panel save through the unified loader + writer so we honor
