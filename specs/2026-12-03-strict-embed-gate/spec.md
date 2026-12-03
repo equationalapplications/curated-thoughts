@@ -1,8 +1,9 @@
 # Spec: Strict privacy gate governs outbound embedding calls — #393
 
 **Date:** 2026-12-03
-**Status:** Draft. Not yet reviewed. Two owner questions (§5.3, Q1 and
-Q2) block the Strict-card copy flip (W7). They do not block W1–W6.
+**Status:** Draft rev 2 (2026-12-03) — owner rulings R4 (Q1) and R5
+(Q2) folded; §5.3 records the resolutions. No open owner questions;
+W1–W10 all unblocked.
 **Issues:** #393 (closes). Carries the deferred #434 companion items
 (W10).
 **Lane:** kanban `t_511abc4d`, branch `lane/393-strict-embed`, base
@@ -251,6 +252,26 @@ site. It calls site 3.
   no-egress check keyed to INTENT rule 11, with #393 plus #363 items
   1–4 as the known set (`docs/ROADMAP.md:122-131`).
 - **R3 (dossier §3).** No Ephemeral gating. The cut is Strict only.
+- **R4 (2026-12-03, answers §5.3 Q1 — verbatim).** "Gate the outbox
+  Postgres worker under Strict in this lane (both at startup and live
+  when `set_privacy_mode` flips to Strict, keeping pending outbox rows
+  intact locally rather than dropping them) so the Strict card copy can
+  honestly say Strict cuts all networking without asterisks."
+- **R5 (2026-12-03, answers §5.3 Q2 — verbatim).** "Gate all three
+  remote downloads under Strict too, so INTENT rule 11 ('Strict privacy
+  mode cuts all networking') and the Strict card copy hold literally
+  with zero fine-print exceptions: Sidecar binary + model-weights
+  downloads: refuse under Strict with a clear message telling the user
+  to switch out of Strict to download local runtime/model artifacts
+  (already-installed local binaries/weights continue to run normally
+  under Strict). FastEmbed model fetch: if the configured FastEmbed
+  model is already present in the local cache, load and run it offline
+  under Strict with zero network egress; if cache files are missing and
+  FastEmbed would attempt a remote fetch, refuse cleanly under Strict
+  before any outbound request (do not allow implicit first-use CDN
+  fetches under Strict). Ollama loopback pulls: agreed out of scope
+  (loopback IPC to the user's external local daemon, same boundary as
+  local HTTP/Ollama providers)."
 
 ### 5.2 Delegated decisions (controller recommendation, vetoable at the owner spec gate)
 
@@ -289,45 +310,22 @@ site. It calls site 3.
   repair-embed-key --stale`. The warnings (W6) name both actions. Veto
   alternative: queue `run_wiki_reembed` when the mode leaves Strict.
 
-### 5.3 Open owner questions (block W7 only)
+### 5.3 Resolved owner questions (2026-12-03)
 
 The no-egress survey (W8) found two networked paths outside the D5
-known set. INTENT rule 11 says Strict cuts ALL networking. The copy
-flip must not claim more than the audit proves. The owner must rule on
-each question before W7 lands. W1–W6, W8's test, W9, and W10 do not
-wait.
+known set. Both are now answered; the rulings are **R4** and **R5** in
+§5.1 (folded verbatim there). Consequences for this spec:
 
-- **Q1 — The outbox Postgres worker.** `spawn_outbox_worker_if_configured`
-  (`src-tauri/src/lib.rs:557-588`) starts `spawn_postgres_worker`
-  whenever `DATABASE_URL` is configured. It has no privacy check. It
-  connects to the configured Postgres host
-  (`src-tauri/src/outbox/postgres.rs:15-16`). Options:
-  - (a) Gate the worker under Strict in this lane (one check,
-    plus a test).
-  - (b) Rule it out of rule 11's scope (an operator-set sink), and
-    word the card copy to match.
-  - (c) File it as a follow-up issue and hold the flip until it lands.
-- **Q2 — User-started asset downloads.** Three downloads run on a user
-  action, carry no vault text, and have no privacy check:
-  - `download_sidecar_engine` (`inference/mod.rs:660`),
-  - `download_model_weights` (`inference/mod.rs:690`),
-  - the FastEmbed model fetch on first `get_or_init_local_embedder`
-    (`embedder/mod.rs:12-21`; reached from `init_fastembed`,
-    `lib.rs:3609`, and `embed_text`, `lib.rs:3601`).
-
-  Ollama model pulls (`setup/ollama.rs:146-150`) talk to loopback; the
-  Ollama daemon does the remote fetch. Options:
-  - (a) Rule user-started downloads out of rule 11's scope, and word
-    the card copy to say so.
-  - (b) Gate them under Strict in this lane.
-  - (c) File a follow-up issue and hold the flip.
-
-Recommendation: Q1 (a) — gate the outbox worker under Strict in this
-lane, because its payloads derive from vault content. Q2 (a) — rule
-user-started asset downloads out of scope, because they carry no vault
-text and run only on an explicit user action. The W7 copy and the W8
-conditional item W8.4 are written for these answers. Any other answer
-changes W7 and the W8 survey table.
+- Q1 → R4: the outbox Postgres worker joins the gated known set. W8.4
+  is UNCONDITIONAL and carries the live stop-on-flip with pending rows
+  preserved; the "live restart is a separate change" framing is
+  withdrawn.
+- Q2 → R5: all three remote downloads join the gated known set. New
+  work item W8.5 specifies the download gates (fetch-path-only; the
+  run path for already-installed artifacts is untouched). The old W8.1
+  rows 14–15 "none (user action)" annotations are superseded.
+- W7's copy is written for the no-asterisks state (all networking cut
+  except loopback); W1–W10 are all unblocked.
 
 ## 6. Work items
 
@@ -925,21 +923,21 @@ test in `lib.rs`. AC6.6 is a new `src/__tests__/EmbeddingPanel.test.tsx`.
 
 ### W7 — Strict-card copy flip (D5)
 
-**Precondition.** The owner has answered Q1 and Q2 (§5.3). W2–W6 and
-W8 are on the branch and green.
+**Precondition.** W2–W6 and W8 are on the branch and green. (Q1 and Q2
+are answered — R4/R5, 2026-12-03; §5.3.)
 
 1. Change the Strict `summary` in
    `src/components/privacy/PrivacyModeCards.tsx:11-12`. Remove the
    sentence "Cloud embeddings are not covered yet: if a cloud embedding
    endpoint is set, vault text can be sent to it."
-2. The new summary, written for the recommended answers (Q1 (a),
-   Q2 (a)):
+2. The new summary (R4/R5 state: every remote path gated, loopback
+   exempt):
    "Nothing leaves this device. Chat, agent generation, and embeddings
-   stay on-device; external services and Cloud Bridge are off. Model
-   downloads run only when you start them."
-3. If the owner answers Q1 or Q2 differently, the summary must name
-   every networked path that stays open under Strict. The copy must
-   not claim more than the W8 survey proves.
+   stay on-device; Cloud Bridge, sync, and model downloads are blocked
+   while Strict is on."
+3. The copy must not claim more than the W8 survey proves. With R4/R5
+   gated, every remote row in W8.1 has a Strict gate; only loopback
+   sites (rows 9–12) remain open.
 4. No test pins the current copy. Repo-wide grep of `src/` for "not
    covered yet", "on-device", "Strict (default)", and "vault text can
    be sent" finds only the component itself. So no existing test
@@ -977,9 +975,9 @@ Repo-wide grep of `src-tauri/src/` and `tools/src/` for `reqwest::`,
 | 10 | watchdog Local probe, `pipeline/watchdog/mod.rs:529-531` | loopback | exempt (DD1) | — |
 | 11 | sidecar health, `inference/sidecar.rs:42-45` | `127.0.0.1` | exempt (loopback) | — |
 | 12 | Ollama setup, `setup/ollama.rs:102, 124, 146` | `localhost:11434` | exempt (loopback) | — |
-| 13 | outbox Postgres worker, `lib.rs:557-588` → `outbox/postgres.rs:15-16` | `DATABASE_URL` host | **none today** | Q1 |
-| 14 | `stream_download`, `inference/mod.rs:597` (callers 660, 690) | remote | none (user action) | Q2 |
-| 15 | FastEmbed model fetch, `embedder/mod.rs:12-21` | remote (model hub) | none (user action) | Q2 |
+| 13 | outbox Postgres worker, `lib.rs:557-588` → `outbox/postgres.rs:15-16` | `DATABASE_URL` host | W8.4 outbox gate (R4) | #393 |
+| 14 | `stream_download`, `inference/mod.rs:597` (callers 660, 690) | remote | W8.5 download gate (R5) | #393 |
+| 15 | FastEmbed model fetch, `embedder/mod.rs:12-21` | remote (model hub) | W8.5 FastEmbed cache gate (R5) | #393 |
 
 #### W8.2 The no-egress battery
 
@@ -1012,7 +1010,13 @@ Required tests (one per gated row):
 5. Row 7: `classify_with` under Strict → the `NOT_AVAILABLE` error;
    zero connections.
 6. Row 8: `cloud_bridge_permitted` under Strict → `false`.
-7. Row 13 (only when Q1 = (a)): W8.4's gate → no connection attempt.
+7. Row 13: W8.4's gate → no connection attempt.
+8. Row 14: `download_sidecar_engine` under Strict → the typed download
+   refusal (W8.5); zero connections. `download_model_weights` → same.
+9. Row 15: FastEmbed with a WARM cache under Strict → init and embed
+   succeed fully offline; zero connections. FastEmbed with a COLD
+   cache → the typed refusal fires BEFORE any outbound request; zero
+   connections.
 
 Row 2 is pinned by the W2 unit test (AC2.9), because
 `probe_endpoint_for` is private. Row 6 is pinned by the existing
@@ -1049,18 +1053,46 @@ access goes through `embed_query` → `embed_batch` (row 1). No file in
 implementation time and pin the real list. A comment-only match stays
 in the list with a note.
 
-#### W8.4 Conditional: the outbox gate (only when Q1 = (a))
+#### W8.4 The outbox gate (R4 — unconditional)
 
 1. In `spawn_outbox_worker_if_configured` (`lib.rs:557`), read the raw
    mode (W2 helper shape) before `spawn_postgres_worker`. Under Strict,
    stop any running worker and return without starting one.
-2. CI sets `DATABASE_URL` for the test job (`.github/workflows/ci.yml:112`).
+2. Live stop-on-flip (R4, verbatim: "live when `set_privacy_mode` flips
+   to Strict"): the mode-flip handler (`set_privacy_mode`) stops a
+   running worker as part of the transition to Strict. Pending outbox
+   rows are left INTACT locally — never dropped, never marked failed;
+   they are processed when the app next runs in a non-Strict mode.
+3. CI sets `DATABASE_URL` for the test job (`.github/workflows/ci.yml:112`).
    The existing outbox tests call `spawn_postgres_worker` directly; the
    implementer must confirm that no test reaches
    `spawn_outbox_worker_if_configured` with a Strict or unchosen brain.
-3. A mode change to Ephemeral or Connected does not start the worker
-   in this lane. The worker starts when the app next starts. (A live
-   restart is a separate change.)
+4. A mode change to Ephemeral or Connected does not start the worker in
+   this lane. The worker starts when the app next starts. (Live start
+   on flip-away is out of scope; R4 rules only the live stop.)
+
+#### W8.5 The download gates (R5)
+
+1. `download_sidecar_engine` (`inference/mod.rs:660`) and
+   `download_model_weights` (`inference/mod.rs:690`) both route through
+   `stream_download` (`inference/mod.rs:597`). The gate sits in
+   `stream_download` — one check, raw-mode read per W2's helper shape:
+   under Strict it returns the typed download refusal BEFORE any
+   request. The refusal message tells the user to switch out of Strict
+   to download local runtime/model artifacts. Already-installed local
+   binaries and weights keep running under Strict — the gate touches
+   the FETCH path only, never the run path.
+2. FastEmbed (`get_or_init_local_embedder`, `embedder/mod.rs:12-21`):
+   under Strict, if the configured model is already present in the
+   local cache, init proceeds fully offline (zero egress). If the cache
+   is missing — i.e. the init would fetch from the model hub — refuse
+   cleanly BEFORE any outbound request; no implicit first-use CDN fetch
+   under Strict. The implementer must pin the cache-presence probe to
+   the real on-disk cache layout (`.fastembed_cache/`, gitignored at
+   `.gitignore:15-18`) and must not let init start a fetch it cannot
+   refuse.
+3. Ollama model pulls (`setup/ollama.rs:146-150`) stay out of scope —
+   loopback IPC to the user's external local daemon (R5, verbatim).
 
 **Acceptance criteria (W8).**
 
@@ -1070,7 +1102,13 @@ in the list with a note.
   file adds a `reqwest::` line to a new source file (verified by hand
   once, recorded in the PR body).
 - AC8.3: The PR body carries the W8.1 table and the owner's Q1/Q2
-  answers.
+  answers (R4/R5).
+- AC8.4: The download-refusal tests (W8.2 items 8–9) assert zero
+  connections; the FastEmbed warm-cache test additionally asserts a
+  successful offline init under Strict.
+- AC8.5: The live stop-on-flip test: a running worker stops when
+  `set_privacy_mode` flips to Strict, and its pending rows survive the
+  flip unchanged.
 
 ### W9 — ROADMAP updates
 
@@ -1241,12 +1279,12 @@ way for External generation.
 ## 8. Files touched
 
 - `src-tauri/src/privacy/enforce.rs`, `privacy/mod.rs` — W1.
-- `src-tauri/src/embedder/mod.rs` — W2, W3, W6.1.
+- `src-tauri/src/embedder/mod.rs` — W2, W3, W6.1, W8.5.
 - `src-tauri/src/pipeline/watchdog/mod.rs` — W2 item 6.
 - `src-tauri/src/pipeline/mod.rs` — W4.1–W4.3.
 - `src-tauri/src/db/commit.rs`, `db/wisdom.rs` — W4.5 (log text only).
 - `src-tauri/src/embed_sweep.rs` — W4.6, W6.1.
-- `src-tauri/src/lib.rs` — W4.6, W5.1, W6.2, W8.4 (conditional), W10.2,
+- `src-tauri/src/lib.rs` — W4.6, W5.1, W6.2, W8.4, W10.2,
   W10.4.
 - `src-tauri/src/retrieval/mod.rs` — W3 item 5.
 - `src-tauri/src/tool_dispatch.rs` — W5.1.
@@ -1254,7 +1292,7 @@ way for External generation.
 - `src-tauri/src/doctor/mod.rs` — W6.3.
 - `src-tauri/src/librarian/synthesis.rs` — W2 item 2 (the NOTE's list of
   aligned gates; comment only).
-- `src-tauri/src/inference/mod.rs` — W10.1, W10.2, W10.4.
+- `src-tauri/src/inference/mod.rs` — W8.5, W10.1, W10.2, W10.4.
 - `tools/src/queries.rs` — W5.1, W5.3, W5.4.
 - `tools/src/reindex.rs` — W4.4.
 - `src/lib/tauri.ts`, `src/hooks/useMemoryRead.ts`,
@@ -1347,16 +1385,18 @@ The implementation lane runs these. The spec does not run them.
 - No new credential or config schema. The warnings read existing
   fields.
 - No automatic document re-embed on a mode change (DD5).
-- No live restart of the outbox worker on a mode change (W8.4 item 3).
+- No live START of the outbox worker on a flip away from Strict — the
+  worker starts when the app next starts (R4 rules only the live stop;
+  W8.4 item 2 is the live stop, which IS in scope).
 - No change to the provider-health badges. The predecessor's known
   limitation (on-disk config shows as "configured") stays.
 
 ## 12. Bindings carried from the owner
 
 - Every pull request merge is HELD for Kurt.
-- The Strict-card copy flip (W7) waits for the owner's answers to Q1
-  and Q2, and lands in the same pull request as the embedding cut and
-  the no-egress check (R2).
+- The Strict-card copy flip (W7) lands in the same pull request as the
+  embedding cut and the no-egress check (R2). Q1 and Q2 are ANSWERED
+  (R4/R5, 2026-12-03); W7 is unblocked.
 - The delegated decisions DD1–DD5 stand unless the owner vetoes them
   at the spec gate.
 - Reviews run the current ladder (T1.5 Haiku/Sonnet → Opus T3 → Fable
