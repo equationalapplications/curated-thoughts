@@ -34,6 +34,104 @@ pub enum GenerationProvider {
 
 pub struct InferenceState(pub Mutex<GenerationProvider>);
 
+/// Outcome of [`apply_privacy_transition`].
+pub enum RebuiltProvider {
+    /// Refusing mode evicted an active `External` provider to `Unconfigured`.
+    EvictedToUnconfigured,
+    /// `Unconfigured` state rebuilt from an on-disk External config.
+    Rebuilt,
+    /// Rebuild through `initialize_provider_inner` failed (or the on-disk
+    /// config was unreadable — fail closed); state stays `Unconfigured`.
+    RebuildFailed,
+    /// Nothing matched an eviction/rebuild case — provider untouched.
+    Untouched,
+}
+
+/// Stable privacy-refusal message (spec §T2). Every refusal producer
+/// returns THIS string byte-identically (a verified gate property), and
+/// `lib.rs`'s startup path keys on it to stay silent for the refusal
+/// (T4 Fable r1 M1: nothing in the app matched the message, so the
+/// startup emit only flipped health badges to "error" on the user's
+/// intentional policy — matching case 1's eviction silence instead).
+pub const PRIVACY_REFUSAL_MSG: &str = "privacy-mode-strict: external generation is disabled";
+
+/// True when a provider-build error is the privacy refusal (see
+/// [`PRIVACY_REFUSAL_MSG`]).
+pub fn is_privacy_refusal(err: &str) -> bool {
+    err == PRIVACY_REFUSAL_MSG
+}
+
+/// Transitions [`InferenceState`] after a privacy-mode change.
+///
+/// PRECONDITION: the caller persists the new mode to disk BEFORE calling
+/// (production: `set_privacy_mode_config` writes before returning) — this
+/// helper reads disk to decide rebuilds.
+///
+/// Contract (spec §T2 set-privacy transitions):
+/// - Gate key is `!allows_external_generation(new_mode)` (not `== Strict`),
+///   so the transition follows `enforce.rs`.
+/// - Refusing mode + active `External` → evict to `Unconfigured` (no
+///   substitute provider, no rebuild attempt). SILENT — callers emit nothing.
+/// - Allowing mode + `Unconfigured` + on-disk `generation.provider ==
+///   External` → rebuild through `initialize_provider_inner`; failure keeps
+///   `Unconfigured` and returns `RebuildFailed` (fail closed: an unreadable
+///   config on the leave path is also `RebuildFailed`). The trigger is
+///   intentionally wider than the spec's two named cases: ANY
+///   Allowing-mode set (Connected→Ephemeral, a re-set) also retries a
+///   previously failed build — benign; failures now log (T4 r1 m4).
+/// - Everything else → `Untouched`. A `Sidecar` provider is NEVER torn down
+///   or respawned.
+pub fn apply_privacy_transition(
+    state: &InferenceState,
+    new_mode: crate::privacy::PrivacyMode,
+    brain_dir: &Path,
+) -> RebuiltProvider {
+    let mut guard = state.0.lock().unwrap();
+    if !allows_external_generation(new_mode) {
+        if matches!(*guard, GenerationProvider::External { .. }) {
+            *guard = GenerationProvider::Unconfigured;
+            return RebuiltProvider::EvictedToUnconfigured;
+        }
+        return RebuiltProvider::Untouched;
+    }
+    if !matches!(*guard, GenerationProvider::Unconfigured) {
+        return RebuiltProvider::Untouched;
+    }
+    let paths = crate::retrieval::brain_paths_for(brain_dir);
+    let report = match crate::config::BrainConfig::load_lenient(&paths) {
+        Ok(report) => report,
+        Err(e) => {
+            // (T4 r1 m4) Surface rebuild failures like the startup path
+            // does — a silent RebuildFailed left a Strict exit with a
+            // broken on-disk config undiagnosable.
+            eprintln!("[apply_privacy_transition] rebuild failed to load config: {e:#}");
+            return RebuiltProvider::RebuildFailed;
+        }
+    };
+    if report.config.generation.provider != GenerationProviderKind::External {
+        return RebuiltProvider::Untouched;
+    }
+    // NOTE (impl review r3 minor 2): the rebuild path here goes through
+    // `initialize_provider_inner`, which uses the GLOBAL keyring token
+    // store — the `token_store` injected into `set_privacy_mode_inner`
+    // for tests is NOT threaded through this rebuild leg. That is safe
+    // today because this arm only runs when the mode is CHOSEN (chosen
+    // mode ⇒ no keyring read, no config write), but a future test that
+    // reaches this arm with an UNCHOSEN mode would touch the real
+    // keyring. If that seam is ever needed, thread the store through
+    // `initialize_provider_inner` first.
+    match initialize_provider_inner(brain_dir, &report.config.generation, None) {
+        Ok(provider) => {
+            *guard = provider;
+            RebuiltProvider::Rebuilt
+        }
+        Err(e) => {
+            eprintln!("[apply_privacy_transition] rebuild failed: {e:#}");
+            RebuiltProvider::RebuildFailed
+        }
+    }
+}
+
 #[derive(Debug)]
 enum RouteInfo {
     Unconfigured,
@@ -85,17 +183,80 @@ struct ChatRequest<'a> {
     messages: Vec<ChatMessage<'a>>,
 }
 
-#[tauri::command]
-pub async fn generate_text(
+/// Pure gate predicate (spec §T4): true only for an installed
+/// `External` provider under a refusing mode. A `Sidecar` route is
+/// loopback and proceeds under any mode.
+fn call_refused(provider: &GenerationProvider, mode: crate::privacy::PrivacyMode) -> bool {
+    matches!(provider, GenerationProvider::External { .. })
+        && !allows_external_generation(mode)
+}
+
+/// Per-call-gated core of the `generate_text` command (spec §T4).
+///
+/// The EXISTING `route_info()` pipeline is untouched — it normalizes the
+/// External URL, applies the `"default"` model fallback, and builds the
+/// Sidecar loopback URL. This fn ADDS a mode check before the existing
+/// `match route`; it does NOT re-derive the route. Mode resolution uses the
+/// RAW-CONFIG read (`BrainConfig::load_lenient` + `privacy::effective_mode`),
+/// NOT `resolve_privacy_state` (the latter hits the keyring and can WRITE
+/// config.json on an unchosen mode — unacceptable per-call side effects).
+/// Unchosen/unreadable reads as Strict (fail-closed), mirroring the
+/// synthesis gate's documented NOTE.
+pub async fn generate_text_inner(
     system_prompt: String,
     user_prompt: String,
-    state: State<'_, InferenceState>,
+    state: &InferenceState,
+    brain_dir: &Path,
 ) -> Result<String, String> {
-    let route = {
-        let guard = state.0.lock().unwrap();
-        guard.route_info()
+    let paths = crate::retrieval::brain_paths_for(brain_dir);
+    // RAW-config read (fail-closed posture, no per-call side effects —
+    // same NOTE as the synthesis gate). NOT resolve_privacy_state.
+    // Resolved BEFORE the lock so the refusal decision and the route
+    // come from the SAME provider snapshot (the gate calls call_refused
+    // on that snapshot).
+    // (impl review r2 minor 1) Track whether the mode came from a lenient
+    // fallback (unreadable config or missing privacy section): a refusal
+    // decided by fallback state can be SPURIOUS (the CI 2026-11-20/24
+    // shape — the same path reads a valid file moments later), so that
+    // case leaves an eprintln trace at the refusal, mirroring the
+    // readiness path's diagnostic re-load. The trace never changes the
+    // decision.
+    let (mode, fallback_mode) = match crate::config::BrainConfig::load_lenient(&paths) {
+        Ok(report) => {
+            let fallback = report.privacy_missing;
+            (
+                crate::privacy::effective_mode(&report.config.privacy),
+                fallback,
+            )
+        }
+        Err(_) => (crate::privacy::PrivacyMode::Strict, true),
     };
-
+    // NOTE (impl review r1 minor 2): a refusal in the window between this
+    // read and the lock below can be spurious (mode flipped to Connected
+    // in between) but is SAFE — it errs closed. The opposite race admits
+    // at most one already-in-flight call.
+    let (refused, route) = {
+        let guard = state.0.lock().unwrap();
+        (
+            call_refused(&guard, mode),
+            guard.route_info(), // EXISTING pipeline: URL normalization,
+                                // "default" model fallback, Sidecar loopback URL
+        )
+    };
+    if refused {
+        if fallback_mode {
+            eprintln!(
+                "[generate_text] refused on FALLBACK privacy state (fail-closed \
+                 Strict): cfg={} exists={}",
+                paths.config_path.display(),
+                paths.config_path.exists()
+            );
+        }
+        return Err(PRIVACY_REFUSAL_MSG.to_string());
+    }
+    // EXISTING match route continues UNCHANGED (Unconfigured →
+    // provider-not-ready; Http → the request build). Sidecar keeps its
+    // request path under any mode.
     match route {
         RouteInfo::Unconfigured => Err("provider-not-ready".to_string()),
         RouteInfo::Http {
@@ -131,6 +292,21 @@ pub async fn generate_text(
     }
 }
 
+#[tauri::command]
+pub async fn generate_text(
+    system_prompt: String,
+    user_prompt: String,
+    state: State<'_, InferenceState>,
+) -> Result<String, String> {
+    generate_text_inner(
+        system_prompt,
+        user_prompt,
+        &state,
+        &crate::retrieval::resolve_brain_paths().brain_dir,
+    )
+    .await
+}
+
 fn sidecar_binary_name() -> &'static str {
     if cfg!(target_os = "windows") {
         "llama-server.exe"
@@ -147,6 +323,27 @@ fn initialize_provider_inner(
     match config.provider {
         GenerationProviderKind::Unconfigured => Ok(GenerationProvider::Unconfigured),
         GenerationProviderKind::External => {
+            // INTENT rule 11: strict privacy mode cuts all networking. Fail
+            // closed: if the privacy state cannot be resolved (corrupt
+            // config, unresolvable brain path), treat it as Strict. Same
+            // stable refusal message as the save-time gate — callers and
+            // tests match on it.
+            // NOTE (impl review r1 minor 1): this startup/save-time gate
+            // DELIBERATELY uses the keyring-aware `resolve_privacy_state`
+            // (not the raw-config read the per-call gate uses): startup
+            // must run the unchosen-mode migration write once, and the
+            // reads currently agree. The per-call gate cannot afford that
+            // read's keyring hit / config write per call.
+            let mode = match crate::privacy::resolve_privacy_state(
+                brain_dir,
+                &crate::cloud_bridge::pairing::KeyringPairingTokenStore,
+            ) {
+                Ok(state) => state.mode,
+                Err(_) => crate::privacy::PrivacyMode::Strict,
+            };
+            if !crate::privacy::allows_external_generation(mode) {
+                return Err(anyhow::anyhow!(PRIVACY_REFUSAL_MSG));
+            }
             let base_url = config.external_url.clone().unwrap_or_default();
             if base_url.trim().is_empty() {
                 return Err(anyhow::anyhow!("external URL must not be empty"));
@@ -207,6 +404,15 @@ pub fn initialize_provider(
     initialize_provider_inner(brain_dir, config, Some(app))
 }
 
+/// Headless provider build for tests and non-GUI callers: no AppHandle,
+/// so no Sidecar support (Sidecar returns the existing app-handle error).
+pub fn initialize_provider_headless(
+    brain_dir: &Path,
+    config: &GenerationConfig,
+) -> Result<GenerationProvider> {
+    initialize_provider_inner(brain_dir, config, None)
+}
+
 /// Route a panel save through the unified loader + writer so we honor
 /// `CURATED_BRAIN_DB` / `CURATED_BRAIN_CONFIG`, atomic temp files, and
 /// malformed-JSON safety.  Preserves any legacy plaintext `api_key` already
@@ -224,8 +430,14 @@ pub fn update_provider_with_brain_path(
     if config.provider == GenerationProviderKind::External
         && !allows_external_generation(privacy_state.mode)
     {
-        return Err("privacy-mode-strict: external generation is disabled".to_string());
+        return Err(PRIVACY_REFUSAL_MSG.to_string());
     }
+    // NOTE (T4 r1 m5): the build below and the install at the end of this
+    // fn do NOT hold the lifecycle lock `set_privacy_mode_inner` holds. A
+    // Strict switch landing in that window finds nothing to evict and the
+    // External provider installs afterwards — the T2 guarantee is
+    // best-effort in that window. No leak either way: the per-call gate
+    // (`generate_text_inner`) re-checks the mode before every call.
 
     // Use the incoming config (including its api_key) for the immediate
     // provider init only — never for disk persistence.  Credentials on disk
@@ -502,6 +714,7 @@ pub fn download_model_weights(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::privacy::PrivacyMode;
     use tempfile::TempDir;
 
     #[test]
@@ -598,6 +811,53 @@ mod tests {
             panic!()
         };
         assert_eq!(model, "default");
+    }
+
+    /// (T4 r1 M1) The startup emit-suppression keys on this predicate:
+    /// the refusal itself is policy-silent, any other error still
+    /// emits provider-error.
+    #[test]
+    fn is_privacy_refusal_matches_only_the_stable_message() {
+        assert!(crate::inference::is_privacy_refusal(crate::inference::PRIVACY_REFUSAL_MSG));
+        assert!(!crate::inference::is_privacy_refusal("external URL must not be empty"));
+        assert!(!crate::inference::is_privacy_refusal(""));
+    }
+
+    /// Pure gate predicate pin (spec §T4): `call_refused` keys on the
+    /// INSTALLED PROVIDER VARIANT, not the route shape — true only for
+    /// `External` under a refusing mode; a `Sidecar` route under Strict
+    /// must NOT be refused (loopback).
+    #[test]
+    fn call_refused_keys_on_provider_variant_not_route_shape() {
+        let external = GenerationProvider::External {
+            base_url: "https://api.example.com/v1".into(),
+            api_key: None,
+            model_name: "m".into(),
+        };
+        assert!(call_refused(&external, PrivacyMode::Strict));
+        assert!(!call_refused(&external, PrivacyMode::Connected));
+        assert!(!call_refused(&external, PrivacyMode::Ephemeral));
+        // A Sidecar route under Strict must NOT be refused (loopback).
+        // Trivial SidecarProcess child, same shape as the integration
+        // test's trivial_sidecar helper.
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep");
+        let sidecar = GenerationProvider::Sidecar {
+            process: crate::inference::sidecar::SidecarProcess {
+                // Arbitrary fixed port: this assert exercises ONLY the
+                // call_refused predicate — no route is built and no
+                // network is touched — so the integration helper's
+                // portpicker is unnecessary here (impl review r2 minor 5).
+                // (T4 r1 m8) `sleep` is Unix-only; see trivial_sidecar's
+                // note — CI has no Windows rust leg.
+                port: 45999,
+                child,
+            },
+            model: "local.gguf".to_string(),
+        };
+        assert!(!call_refused(&sidecar, PrivacyMode::Strict));
     }
 
     #[test]
