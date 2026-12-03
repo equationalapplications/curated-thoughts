@@ -71,7 +71,11 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         if: steps.release_guard.outputs.should_release == 'true'
         with:
-          node-version: 22
+          # semantic-release 26 requires node >=26.13 (engines field in
+          # pnpm-lock.yaml); the explicit floor in the range stops a cached
+          # runner-image 26.x below it from matching (setup-node's
+          # check-latest defaults to false).
+          node-version: ^26.13.0
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         if: steps.release_guard.outputs.should_release == 'true'
