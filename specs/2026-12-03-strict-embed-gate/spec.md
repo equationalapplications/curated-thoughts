@@ -1,10 +1,10 @@
 # Spec: Strict privacy gate governs outbound embedding calls — #393
 
 **Date:** 2026-12-03
-**Status:** Draft rev 4 (2026-12-03) — T3 cycle-3 delta folded: the
-`outbox_is_configured` semantic change (config-keyed, not handle-keyed),
-the `spawn_postgres_worker` `Option` signature, the non-emitting live
-stop path. Owner rulings R4/R5 in §5.1. No open owner questions.
+**Status:** Draft rev 5 (2026-12-03) — T3 cycle-4 delta APPROVE WITH
+NITS; both nits folded (non-Strict liveness rule preserved; env-source
+wording). T3 phase complete (3 review cycles). Owner rulings R4/R5 in
+§5.1. No open owner questions.
 **Issues:** #393 (closes). Carries the deferred #434 companion items
 (W10).
 **Lane:** kanban `t_511abc4d`, branch `lane/393-strict-embed`, base
@@ -1129,11 +1129,16 @@ in the list with a note.
    - The existing stop paths emit `outbox-worker-stopped`
      unconditionally (`lib.rs:2564`, `:5315`).
    The spec therefore REQUIRES this semantic change: `outbox_is_configured`
-   keys on the outbox CONFIG (the vault has a configured `DATABASE_URL`)
-   and the privacy mode — NOT on handle liveness. Under Strict with a
-   configured URL it returns TRUE: writes keep queuing as pending rows;
-   only the network worker is stopped. This is the state R4 means by
-   "keeping pending outbox rows intact".
+   keys on the process env having a `DATABASE_URL` (read via
+   `configured_database_url()`, `lib.rs:425-429` — environment, NOT
+   vault config) and the privacy mode — NOT on handle liveness. Under
+   Strict with a configured URL it returns TRUE: writes keep queuing as
+   pending rows; only the network worker is stopped. **Non-Strict
+   modes keep today's handle-liveness rule unchanged** (T3 cycle 4
+   nit 1): in Ephemeral or Connected, a finished/crashed handle still
+   returns false — the config-keyed rule exists only in the gated
+   state, so a dead worker outside Strict never reports "configured".
+   This is the state R4 means by "keeping pending outbox rows intact".
 4. **The live stop-on-flip does not reuse an emitting stop path (T3
    cycle 3, nit).** The flip's stop cancels the handle directly (take
    the guard, `handle.stop()`) WITHOUT the `outbox-worker-stopped`
@@ -1209,8 +1214,10 @@ in the list with a note.
   the flip unchanged.
 - AC8.6: A fact written while Strict is active (worker gated) still
   becomes a pending outbox row — `outbox_is_configured` returns true
-  under Strict with a configured URL, because it keys on config and
-  privacy mode, not handle liveness (W8.4 item 3).
+  under Strict with a process-env `DATABASE_URL`, because it keys on
+  the env + privacy mode, not handle liveness (W8.4 item 3). In
+  Ephemeral/Connected the liveness rule is unchanged: a finished
+  handle returns false (W8.4 item 3, non-Strict clause).
 - AC8.7: `spawn_postgres_worker` under Strict returns `None` without
   spawning and without emitting `outbox-worker-stopped`; under
   non-Strict it returns `Some(handle)` exactly as today; the
