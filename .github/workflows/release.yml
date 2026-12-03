@@ -71,7 +71,9 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         if: steps.release_guard.outputs.should_release == 'true'
         with:
-          node-version: 22
+          # semantic-release 26 requires node >=26.13 (engines field); setup-node
+          # resolves the major to the newest 26.x (26.14.0 at the time of writing).
+          node-version: 26
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         if: steps.release_guard.outputs.should_release == 'true'
