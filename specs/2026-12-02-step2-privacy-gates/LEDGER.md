@@ -24,7 +24,7 @@
 | T4 #363 generate_text gate | done | `8d7dee26` | GLM dispatch 1/1, no fix rounds. 2 deviations, both premise-verified (inner gate uses is_external && !allows_external_generation — semantically identical to call_refused per plan's own Step 3 sketch; test-only PrivacyMode import). route_info NOT re-derived (only removal is the clone-under-lock move). Targeted 15/0; full lib **2132/0/2** |
 | T4 fix r1 (controller-side mechanical fold) | done | `b55dd841` | clippy dead-code: gate now calls `call_refused(&guard, mode)` per plan interface, decision+route from the SAME lock snapshot; mode read moved before lock (Sidecar path pays one lenient raw-config read — traded for snapshot consistency). |
 | Lane verification (gates) | done | — | Full lib **2132/0/2** (378s, heavy-build, serial). Integration battery: provider_privacy_gates 15 + provider_rollback 12 + panel_api_key 4 + areas_carrier 4, all ok. clippy --all-targets -D warnings CLEAN (run r2 after fix r1; r1 caught the dead-code). git clean; sweeps: 0 stale `llm_generation_privacy_blocked`, refusal string byte-identical ×3. Disk dip 27G→34G recovered (pruned 7G shared incremental cache; sibling cards notified). |
-| Independent reviewer (pre-push) | pending | — | opus-review range 2608ad68..HEAD; cap \$1.50, 1 dispatch + ≤2 fix rounds |
+| Independent reviewer (pre-push) | pending | — | opus-review range 2608ad68..HEAD; cap $1.50, 1 dispatch + ≤2 fix rounds |
 
 ## Authority chain
 
