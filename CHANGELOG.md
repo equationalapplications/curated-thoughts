@@ -1,3 +1,13 @@
+## [3.28.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.27.0...v3.28.0) (2026-12-03)
+
+### Features
+
+* **synthesis-tests:** [#422](https://github.com/equationalapplications/curated-thoughts/issues/422) enforce truncation-aligned key-phrase validation in both leave-out loaders ([1cc6ad3](https://github.com/equationalapplications/curated-thoughts/commit/1cc6ad3c91de31a359d25b1ddfd6de18b5db286d))
+
+### Bug Fixes
+
+* **synthesis-tests:** [#422](https://github.com/equationalapplications/curated-thoughts/issues/422) §3.4 cost fallback — shared connection per load_fixtures window check + parity pin ([c6842f7](https://github.com/equationalapplications/curated-thoughts/commit/c6842f7b14c6322bf0f627b353fd665e26f50de9))
+
 ## [3.27.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.26.1...v3.27.0) (2026-12-03)
 
 ### Features
