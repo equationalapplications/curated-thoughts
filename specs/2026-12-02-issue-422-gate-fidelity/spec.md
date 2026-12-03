@@ -581,7 +581,12 @@ amended sentence keeps only the #423 decision as the open gate, with a
 pointer to this spec folder for the #422 ruling. That is the
 "how status works" rule the roadmap's own header prescribes: status
 text that a landed decision has made false is updated, not left
-stale.
+stale. **Owner directive (2026-12-02, msg 1577850908765716693),
+verbatim: "update `#422`'s status line only — do not mark Roadmap Step 5
+complete overall while `#420` and `#423` + `#424` remain open."** The
+amendment above already conforms: #422's own gate text is the only line
+that changes; Step 5's Promise stays **PLANNED** and no sibling status
+moves.
 
 ## 6. Out of scope
 
