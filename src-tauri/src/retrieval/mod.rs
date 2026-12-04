@@ -192,7 +192,7 @@ pub fn mcp_error_hint(err: &anyhow::Error) -> String {
         // #393 W3: first, so no connectivity arm can claim a policy refusal.
         // T4 M3: the fix must not assume an External profile — a Local
         // profile with a non-loopback OLLAMA_HOST is refused too.
-        Some("Strict privacy mode blocks non-loopback embedding endpoints. Point the embed profile at a loopback host (the built-in local model qualifies), or choose Ephemeral or Connected mode.")
+        Some("Strict privacy mode blocks non-loopback and external embedding endpoints. Switch to a local (on-device) embed profile, point a local Ollama profile at a loopback host, or choose Ephemeral or Connected mode.")
     } else if lowered.contains("brain.db not found")
         || lowered.contains("curated_brain_dir")
         || lowered.contains("curated_brain_db")

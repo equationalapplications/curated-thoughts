@@ -96,9 +96,10 @@ export function LibraryMode({
               privacyBlocked ? (
                 <p className="settings-hint" role="status">
                   Search is unavailable. Strict privacy mode blocks
-                  non-loopback embedding endpoints. To search, point the
-                  embed profile at a loopback host (the built-in local model
-                  qualifies) or change the privacy mode in Settings.
+                  non-loopback and external embedding endpoints. To search,
+                  switch to a local (on-device) embed profile, point a local
+                  Ollama profile at a loopback host, or change the privacy
+                  mode in Settings.
                 </p>
               ) : (
                 <SearchResults results={results} onSelect={onDocSelect} />

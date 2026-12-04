@@ -15,7 +15,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 import { EmbeddingPanel } from "../components/settings/EmbeddingPanel";
 
 const WARNING =
-  "Search is running degraded. Strict privacy mode blocks the external embedding service in your configuration. 7 document chunks and 3 facts have no embedding. To restore semantic search, choose a local embedding model or change the privacy mode. Then run Maintenance → Re-embed — or simply keep using the app: once the block is removed, the next heal tick re-queues every affected document and the sweeps backfill every fact automatically.";
+  "Search is running degraded. Strict privacy mode blocks the external embedding service in your configuration. 7 document chunks and 3 facts have no embedding. To restore semantic search, choose a local embedding model or change the privacy mode. Then run Maintenance → Re-embed — or simply keep using the app: once the block is removed, the heal ticks re-queue the affected documents in bounded batches and the sweeps backfill every fact automatically.";
 
 const status = (gated: boolean): tauri.EmbeddingPrivacyStatus => ({
   profile_kind: "external",

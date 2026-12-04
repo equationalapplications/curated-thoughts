@@ -524,13 +524,17 @@ fn probe_endpoint_for(stage: Stage, cfg: &SupervisorConfig) -> bool {
         }
     }
 
-    let client = match reqwest::blocking::Client::builder()
-        .no_proxy()
-        // Loopback probe: redirects must never take it off-machine
-        // (#393 W8, T4/CodeRabbit).
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5))
-        .build()
+    // T4 c3 nit: `no_proxy` is unconditional (the predecessor discipline —
+    // probes never ride a proxy); the redirect clamp is loopback-only so a
+    // non-loopback External probe in an allowing mode keeps default
+    // redirect behavior.
+    let loopback = crate::privacy::is_loopback_url(&url);
+    let mut builder = reqwest::blocking::Client::builder().no_proxy();
+    if loopback {
+        builder = builder
+            .redirect(reqwest::redirect::Policy::none());
+    }
+    let client = match builder.timeout(Duration::from_secs(5)).build()
     {
         Ok(c) => c,
         Err(_) => return false,

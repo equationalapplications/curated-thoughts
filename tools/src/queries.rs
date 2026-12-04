@@ -498,7 +498,7 @@ fn run_query(
     let chunks = match chunk_leg(&conn, &profile, query, k, ast_only) {
         Err(e) if is_embed_privacy_refusal(&e) => {
             eprintln!(
-                "hint: Strict privacy mode blocks non-loopback embedding endpoints; point the embed profile at a loopback host (the built-in local model qualifies) or choose Ephemeral or Connected."
+                "hint: Strict privacy mode blocks non-loopback and external embedding endpoints; switch to a local (on-device) embed profile, point a local Ollama profile at a loopback host, or choose Ephemeral or Connected."
             );
             // Bare: drop the "failed to embed query" context.
             return Err(EmbedPrivacyRefused.into());
@@ -537,7 +537,7 @@ pub fn recall_cmd(query: &str, k: usize, json_mode: bool) -> Result<i32> {
     let (chunks, privacy_blocked) = match chunk_leg(&conn, &profile, query, k, false) {
         Err(e) if is_embed_privacy_refusal(&e) => {
             eprintln!(
-                "privacy-blocked: semantic chunk search skipped (strict privacy blocks the external embedder)"
+                "privacy-blocked: semantic chunk search skipped (strict privacy blocks non-loopback and external embedding)"
             );
             (Vec::new(), true)
         }
@@ -1520,7 +1520,7 @@ fn finish_privacy_blocked(
         corrections: Vec::new(),
     };
     eprintln!(
-        "privacy-blocked: wisdom match abstained (strict privacy blocks the external embedder)"
+        "privacy-blocked: wisdom match abstained (strict privacy blocks non-loopback and external embedding)"
     );
     print_wisdom_match(&result, json_mode);
     finish_match_delivery(

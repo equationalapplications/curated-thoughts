@@ -273,8 +273,10 @@ impl OutboxWorker {
             // #393 W8.4 (CodeRabbit, T4 round): a mode flip to Strict
             // mid-batch must stop pushes immediately. The standalone MCP
             // worker has no cancellable handle, so this per-event check is
-            // its only live stop; remaining rows stay pending.
-            if crate::outbox::gated_by_strict() {
+            // its only live stop; remaining rows stay pending. Uses the
+            // FAIL-CLOSED predicate (CodeRabbit round 2): an unreadable
+            // config must stop sends, not allow them.
+            if !crate::outbox::network_allowed() {
                 break;
             }
             let id = event.id.clone();
@@ -359,9 +361,13 @@ impl OutboxWorker {
                 break;
             }
             // #393 W8.4: the primary gate, live in every process that holds
-            // a worker (including the MCP binary). Idle: no row is read.
+            // a worker (including the MCP binary). Gated: EXIT the loop —
+            // returning ends the task, which drops the sink and closes the
+            // remote TCP session (T4 c3: an idle-continue kept the session
+            // open; §11's "starts when the app next starts" covers the
+            // respawn). No row is read either way.
             if !network_allowed() {
-                continue;
+                break 'outer;
             }
             match self.sync_batch_with_cancel(&sink, &config, &cancel).await {
                 Ok(true) => loop {
@@ -443,7 +449,11 @@ mod sync_batch_tests {
     /// `temp_env::with_vars` + `block_on`): the tokio test runtime already
     /// owns this thread, so nesting a runtime is a panic; manual env
     /// mutation is safe because the gate suite runs serially.
-    struct ConnectedBrainEnv(#[allow(dead_code)] tempfile::TempDir);
+    struct ConnectedBrainEnv {
+        #[allow(dead_code)]
+        tmp: tempfile::TempDir,
+        prev: Option<std::ffi::OsString>,
+    }
 
     impl ConnectedBrainEnv {
         fn new() -> Self {
@@ -451,14 +461,19 @@ mod sync_batch_tests {
             let cfg =
                 serde_json::json!({ "privacy": { "mode": "connected", "chosen": true } });
             std::fs::write(tmp.path().join("config.json"), cfg.to_string()).unwrap();
+            let prev = std::env::var_os("CURATED_BRAIN_DIR");
             std::env::set_var("CURATED_BRAIN_DIR", tmp.path());
-            ConnectedBrainEnv(tmp)
+            ConnectedBrainEnv { tmp, prev }
         }
     }
 
     impl Drop for ConnectedBrainEnv {
         fn drop(&mut self) {
-            std::env::remove_var("CURATED_BRAIN_DIR");
+            // Restore any prior value (test-hygiene: T4 c2 m8).
+            match self.prev.take() {
+                Some(v) => std::env::set_var("CURATED_BRAIN_DIR", v),
+                None => std::env::remove_var("CURATED_BRAIN_DIR"),
+            }
         }
     }
 
@@ -505,7 +520,6 @@ mod sync_batch_tests {
             .unwrap();
         assert_eq!(counter.load(Ordering::SeqCst), 2);
         assert_eq!(count_remaining(&worker.conn), 0);
-
 
     }
 
@@ -566,7 +580,6 @@ mod sync_batch_tests {
         // "a" was acked, "b" and "c" remain
         assert_eq!(count_remaining(&worker.conn), 2);
 
-
     }
 
     #[tokio::test]
@@ -600,7 +613,6 @@ mod sync_batch_tests {
             0,
             "all events are acknowledged including skipped ones"
         );
-
 
     }
 
@@ -636,7 +648,6 @@ mod sync_batch_tests {
             "skipped events are acknowledged"
         );
 
-
     }
 
     #[tokio::test]
@@ -658,7 +669,6 @@ mod sync_batch_tests {
             .await
             .unwrap();
         assert!(drained, "should signal backlog drain when batch was full");
-
 
     }
 }

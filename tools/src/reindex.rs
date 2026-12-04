@@ -255,7 +255,7 @@ pub fn repair_embed_key_stale() -> Result<i32> {
             // The error chain is never printed (see the arm below).
             Err(e) if is_embed_privacy_refusal(&e) => {
                 eprintln!(
-                    "[{}/{}] skip (strict privacy blocks the external embedder): {}",
+                    "[{}/{}] skip (strict privacy blocks non-loopback and external embedding): {}",
                     i + 1,
                     docs.len(),
                     doc.path

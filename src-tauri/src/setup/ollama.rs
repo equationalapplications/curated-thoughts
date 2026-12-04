@@ -90,6 +90,17 @@ fn find_ollama() -> Option<std::path::PathBuf> {
         .map(|p| p.to_path_buf())
 }
 
+
+/// T4 c3 m3: every loopback Ollama IPC client is clamped — no proxies, no
+/// redirects (localhost literal; a redirect must never take the call
+/// off-machine).
+fn clamped_client() -> anyhow::Result<reqwest::blocking::Client> {
+    Ok(reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
+}
+
 pub fn check_ollama() -> OllamaStatus {
     let Some(bin) = find_ollama() else {
         return OllamaStatus {
@@ -99,7 +110,20 @@ pub fn check_ollama() -> OllamaStatus {
         };
     };
 
-    match reqwest::blocking::get("http://localhost:11434/api/tags") {
+    // T4 c3 m3: the read-only tag lookups get the same loopback clamp
+    // as `/api/pull` — no proxies, no redirects (localhost literal).
+    let Ok(client) = clamped_client() else {
+        let _ = bin; // binary found but client build failed
+        return OllamaStatus {
+            installed: true,
+            running: false,
+            models: vec![],
+        };
+    };
+    match client
+        .get("http://localhost:11434/api/tags")
+        .send()
+    {
         Ok(resp) if resp.status().is_success() => {
             let text = resp.text().unwrap_or_default();
             let models = parse_models_response(&text).unwrap_or_default();
@@ -121,7 +145,10 @@ pub fn check_ollama() -> OllamaStatus {
 }
 
 pub fn list_local_models() -> Result<Vec<String>> {
-    let text = reqwest::blocking::get("http://localhost:11434/api/tags")?.text()?;
+    let text = clamped_client()?
+        .get("http://localhost:11434/api/tags")
+        .send()?
+        .text()?;
     parse_models_response(&text)
 }
 
@@ -153,6 +180,14 @@ where
         .post("http://localhost:11434/api/pull")
         .json(&serde_json::json!({ "name": model_id }))
         .send()?;
+    // With Policy::none() a redirect arrives as THIS response (CodeRabbit
+    // round 2): an empty 307 must not read as a successful pull.
+    if resp.status().is_redirection() {
+        anyhow::bail!(
+            "ollama pull redirected ({}) — refusing to follow",
+            resp.status()
+        );
+    }
 
     let reader = BufReader::new(resp);
     for line in reader.lines() {

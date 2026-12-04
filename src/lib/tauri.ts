@@ -190,7 +190,9 @@ export const searchVault = (query: string, limit = 10): Promise<SearchResult[]> 
 /** Mirror of the Rust `get_embedding_privacy_status` return (#393 W6). */
 export interface EmbeddingPrivacyStatus {
   profile_kind: "local" | "cloud" | "external" | "unknown";
-  /** True when an External profile is refused by the privacy mode. */
+  /** True when the CURRENT embed profile is refused by the privacy mode
+   *  (External profiles, and Local profiles whose OLLAMA_HOST is not
+   *  loopback — T4 c2 m4). */
   gated: boolean;
   /** Local profile, Strict, and the local vector model is not cached. */
   fastembed_gated: boolean;

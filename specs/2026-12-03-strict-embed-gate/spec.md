@@ -851,12 +851,14 @@ search is pure as well.
 2. `src/components/modes/LibraryMode.tsx` (the `useSearch` consumer,
    `src/hooks/useSearch.ts:3-5`): when `privacyBlocked` is true, show a
    notice with `role="status"` in place of the empty-results view. The
-   notice text (updated in-PR, T4 M3: the fix must not assume an External
-   profile — a Local profile with a non-loopback OLLAMA_HOST is refused
-   too): "Search is unavailable. Strict privacy mode blocks
-   non-loopback embedding endpoints. To search, point the embed profile
-   at a loopback host (the built-in local model qualifies) or change the
-   privacy mode in Settings."
+   notice text (updated in-PR, T4 M3 + CodeRabbit round 2: the fix must
+   not assume an External profile — a Local profile with a non-loopback
+   OLLAMA_HOST is refused too, AND an External profile is refused even
+   when its endpoint is loopback): "Search is unavailable. Strict
+   privacy mode blocks non-loopback and external embedding endpoints.
+   To search, switch to a local (on-device) embed profile, point a
+   local Ollama profile at a loopback host, or change the privacy mode
+   in Settings."
 3. The notice must not render for a genuine zero-result search.
 
 #### W5.3 `ct recall` (mixed)
@@ -1286,7 +1288,12 @@ in the list with a note.
    answers false. Combined with the §11 non-goal (no live start on a
    flip away), leaving Strict sets queuing OFF until restart — the
    W8.4-item-3/AC8.6 conflict the predecessor flagged is resolved the
-   §11 way; live-start remains an owner amendment if wanted.)
+   §11 way; live-start remains an owner amendment if wanted. NOTE
+   (CodeRabbit round 2): item 3's earlier prose ("STAYS true, so a
+   webview reload cannot silently stop queuing") conflicts with §11 as
+   written — under the refined formula, leaving Strict with a live
+   worker sets queuing OFF until restart. That contradiction is an
+   owner ruling, not a controller choice; flagged on the owner menu.)
 4. **The live stop-on-flip does not reuse an emitting stop path (T3
    cycle 3, nit).** The flip's stop cancels the handle directly (take
    the guard, `handle.stop()`) WITHOUT the `outbox-worker-stopped`
@@ -1528,10 +1535,12 @@ exact pattern does not compile — `pub use` cannot re-export a
 existing `PipelineJob` pattern at `lib.rs:69-76`, with the crate-root
 re-exports gated under `test-utils` where the item is not otherwise
 publicly reachable. Recorded here because the adaptation is load-bearing.)
-Apply the same rule in
+Apply the same ADAPTATION in
 `inference/mod.rs` to `apply_privacy_transition`,
-`PrivacyTransitionOutcome`, and `generate_text_inner`: `pub(crate)`
-items with a `test-utils` re-export. The CI `Clippy (tools)` step
+`PrivacyTransitionOutcome`, and `generate_text_inner` (CodeRabbit round
+2 alignment: the `pub(crate)` + re-export instruction in this sentence
+does not compile for the same E0364/E0365 reason; the items remain
+`pub` with gated crate-root re-exports). The CI `Clippy (tools)` step
 lints the library without `test-utils`. The T4 m3 scope addition:
 `OutboxWorkerState` (`lib.rs:330`, private) and a test-only dummy
 outbox handle (today `#[cfg(test)]` at `outbox/postgres.rs:69`) get

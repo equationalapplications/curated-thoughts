@@ -9,7 +9,7 @@ vi.mock("../components/shell/RelatedNotes", () => ({ RelatedNotes: () => null })
 import { LibraryMode } from "../components/modes/LibraryMode";
 
 const NOTICE =
-  "Search is unavailable. Strict privacy mode blocks non-loopback embedding endpoints. To search, point the embed profile at a loopback host (the built-in local model qualifies) or change the privacy mode in Settings.";
+  "Search is unavailable. Strict privacy mode blocks non-loopback and external embedding endpoints. To search, switch to a local (on-device) embed profile, point a local Ollama profile at a loopback host, or change the privacy mode in Settings.";
 
 const renderMode = (selectedDoc: string | null = null) =>
   render(

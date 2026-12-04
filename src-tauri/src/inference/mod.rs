@@ -131,7 +131,7 @@ pub fn apply_privacy_transition(
     // keyring. If that seam is ever needed, thread the store through
     // `initialize_provider_inner` first.
     match initialize_provider_inner(brain_dir, &report.config.generation, None) {
-        Ok(provider) => install_rebuilt_provider(state, provider),
+        Ok(provider) => install_rebuilt_provider(state, brain_dir, provider),
         Err(e) => {
             eprintln!("[apply_privacy_transition] rebuild failed: {e:#}");
             PrivacyTransitionOutcome::RebuildFailed
@@ -146,13 +146,17 @@ pub fn apply_privacy_transition(
 /// Outcomes and the "never touch a Sidecar" rule are unchanged.
 fn install_rebuilt_provider(
     state: &InferenceState,
+    brain_dir: &Path,
     built: GenerationProvider,
 ) -> PrivacyTransitionOutcome {
-    // T4 m4: re-check the mode under the phase-3 lock. A Strict flip during
-    // the unlocked phase 2 must not end with an External provider installed.
-    // (The per-call `call_refused` gate already prevents egress; this closes
-    // the state/UI inconsistency.)
-    if crate::privacy::raw_configured_mode(&crate::retrieval::resolve_brain_paths())
+    // T4 m1: re-check the mode right before install, resolved from the SAME
+    // brain the caller used (not the process-global resolution). A Strict
+    // flip during the unlocked phase 2 must not end with an External
+    // provider installed. (The per-call `call_refused` gate already
+    // prevents egress; this closes the state/UI inconsistency. The read is
+    // before the lock — it narrows the window; eliminating it entirely
+    // would hold the mutex across I/O, which W10.1 forbids.)
+    if crate::privacy::raw_configured_mode(&crate::retrieval::brain_paths_for(brain_dir))
         == Some(crate::privacy::PrivacyMode::Strict)
     {
         return PrivacyTransitionOutcome::Untouched;
@@ -187,27 +191,25 @@ mod privacy_transition_tests {
 
     #[test]
     fn install_declines_when_a_sidecar_won_the_window() {
-        // The phase-3 re-check reads the resolved brain: isolate from the
-        // machine's real (Strict) brain so Connected is what it sees.
+        // The phase-3 re-check resolves from brain_dir: this tmp brain is
+        // Connected, so the decline must come from the Sidecar, not Strict.
         let tmp = tempfile::TempDir::new().unwrap();
         let cfg = serde_json::json!({ "privacy": { "mode": "connected", "chosen": true } });
         std::fs::write(tmp.path().join("config.json"), cfg.to_string()).unwrap();
-        temp_env::with_vars([("CURATED_BRAIN_DIR", Some(tmp.path().as_os_str()))], || {
-            let state = trivial_sidecar_state();
-            let built = GenerationProvider::External {
-                base_url: "https://api.example.com/v1".into(),
-                api_key: None,
-                model_name: "m".into(),
-            };
-            let outcome = install_rebuilt_provider(&state, built);
-            assert!(matches!(outcome, PrivacyTransitionOutcome::Untouched));
-            // The "never touch a Sidecar" rule: the built provider is dropped,
-            // the Sidecar stays installed.
-            assert!(matches!(
-                *state.0.lock().unwrap(),
-                GenerationProvider::Sidecar { .. }
-            ));
-        });
+        let state = trivial_sidecar_state();
+        let built = GenerationProvider::External {
+            base_url: "https://api.example.com/v1".into(),
+            api_key: None,
+            model_name: "m".into(),
+        };
+        let outcome = install_rebuilt_provider(&state, tmp.path(), built);
+        assert!(matches!(outcome, PrivacyTransitionOutcome::Untouched));
+        // The "never touch a Sidecar" rule: the built provider is dropped,
+        // the Sidecar stays installed.
+        assert!(matches!(
+            *state.0.lock().unwrap(),
+            GenerationProvider::Sidecar { .. }
+        ));
     }
 
     #[test]
@@ -215,20 +217,18 @@ mod privacy_transition_tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let cfg = serde_json::json!({ "privacy": { "mode": "connected", "chosen": true } });
         std::fs::write(tmp.path().join("config.json"), cfg.to_string()).unwrap();
-        temp_env::with_vars([("CURATED_BRAIN_DIR", Some(tmp.path().as_os_str()))], || {
-            let state = InferenceState(Mutex::new(GenerationProvider::Unconfigured));
-            let built = GenerationProvider::External {
-                base_url: "https://api.example.com/v1".into(),
-                api_key: None,
-                model_name: "m".into(),
-            };
-            let outcome = install_rebuilt_provider(&state, built);
-            assert!(matches!(outcome, PrivacyTransitionOutcome::Rebuilt));
-            assert!(matches!(
-                *state.0.lock().unwrap(),
-                GenerationProvider::External { .. }
-            ));
-        });
+        let state = InferenceState(Mutex::new(GenerationProvider::Unconfigured));
+        let built = GenerationProvider::External {
+            base_url: "https://api.example.com/v1".into(),
+            api_key: None,
+            model_name: "m".into(),
+        };
+        let outcome = install_rebuilt_provider(&state, tmp.path(), built);
+        assert!(matches!(outcome, PrivacyTransitionOutcome::Rebuilt));
+        assert!(matches!(
+            *state.0.lock().unwrap(),
+            GenerationProvider::External { .. }
+        ));
     }
 }
 
@@ -376,15 +376,21 @@ pub async fn generate_text_inner(
                     },
                 ],
             };
-            // #393 W8 (T4 M1): generation under Strict targets the loopback
-            // Sidecar only; env/system proxies must never route it (INTENT
-            // rule 11 — same discipline as the embedder clients). Redirects
-            // must not take it off-machine either.
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|e| e.to_string())?;
+            // #393 W8 (T4 M1, refined T4 c2): the clamp protects LOOPBACK
+            // targets — their authorization rests on being on-machine, so
+            // proxies/redirects must never carry them off it. External
+            // endpoints in allowing modes are ordinary remote services and
+            // keep default proxy/redirect behavior.
+            let clamp = crate::privacy::is_loopback_url(&url);
+            let client = if clamp {
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .map_err(|e| e.to_string())?
+            } else {
+                reqwest::Client::new()
+            };
             let mut req = client.post(&url).json(&payload);
             if let Some(key) = api_key {
                 req = req.header("Authorization", format!("Bearer {key}"));

@@ -75,7 +75,6 @@ export function useMemoryRead(vaultPath: string) {
     const requestId = ++latestRequestId.current;
     timer.current = setTimeout(async () => {
       setSearching(true);
-      setPrivacyBlocked(false);
       try {
         const semanticResults = await searchVault(trimmed, 10);
         if (latestRequestId.current !== requestId || vaultPathRef.current !== vaultPath) return;
@@ -108,6 +107,10 @@ export function useMemoryRead(vaultPath: string) {
           }
         }
 
+        // A successful search clears the blocked notice here — NOT at search
+        // start — so a Strict refusal never flickers to an empty result
+        // list while the debounced call is in flight (T4 c2 m6).
+        setPrivacyBlocked(false);
         setResults(merged);
       } catch (err) {
         if (latestRequestId.current !== requestId || vaultPathRef.current !== vaultPath) return;

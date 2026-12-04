@@ -356,7 +356,7 @@ fn strict_gated_repair_skips_without_failing_or_leaking() {
         assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
         let combined = format!("{}{}", stdout(&out), stderr(&out));
         assert!(
-            combined.contains("skip (strict privacy blocks the external embedder)"),
+            combined.contains("skip (strict privacy blocks non-loopback and external embedding)"),
             "output: {combined}"
         );
         assert!(

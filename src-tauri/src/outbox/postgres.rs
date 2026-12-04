@@ -66,7 +66,10 @@ impl Sink for PgSink {
     }
 }
 
-#[cfg(feature = "test-utils")]
+// T4 c3 m6: `any(test, feature)` keeps the helper available to the
+// plain `cargo test` unit tests below while the crate-root re-export
+// stays test-utils-gated for integration tests.
+#[cfg(any(test, feature = "test-utils"))]
 pub fn dummy_outbox_handle() -> OutboxWorkerHandle {
     OutboxWorkerHandle {
         config: crate::outbox::OutboxConfig::default(),

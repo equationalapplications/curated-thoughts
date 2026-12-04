@@ -1353,7 +1353,8 @@ pub(crate) fn requeue_unembedded_docs(
         "SELECT path FROM documents d \
           WHERE status = 'indexed' AND embed_key IS NULL AND quarantined_at IS NULL \
             AND EXISTS (SELECT 1 FROM chunks c WHERE c.doc_id = d.id) \
-          ORDER BY id",
+          ORDER BY id \
+          LIMIT 512",
     )?;
     let mut queued = 0usize;
     for path in stmt.query_map([], |r| r.get::<_, String>(0))? {

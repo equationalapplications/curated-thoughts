@@ -476,9 +476,12 @@ fn row13_connect_retry_loop_idles_after_a_flip_to_strict() {
     assert_eq!(outbox_rows(&sqlite), 2);
 }
 
-/// B1′ — the drain loop reads the raw mode each poll.
+/// B1′ — the drain loop reads the raw mode each poll and EXITS under
+/// Strict (T4 c3: exit closes the sink and the remote session; §11's
+/// "the worker starts when the app next starts" covers the respawn, so
+/// there is deliberately NO in-process resume).
 #[test]
-fn row13_run_loop_leaves_rows_untouched_under_strict_and_resumes() {
+fn row13_sync_loop_exits_under_strict_and_does_not_resume() {
     let brain = strict_brain();
     let sqlite = seed_outbox(brain.path());
     let pushed = Arc::new(AtomicUsize::new(0));
@@ -495,14 +498,20 @@ fn row13_run_loop_leaves_rows_untouched_under_strict_and_resumes() {
         std::thread::sleep(Duration::from_millis(600));
         assert_eq!(pushed.load(Ordering::SeqCst), 0, "idle under Strict");
         assert_eq!(outbox_rows(&sqlite), 2, "no row touched");
+        // The sync loop EXITS under Strict (T4 c3): the task joins and the
+        // sink drops — no open session survives the gate.
+        tauri::async_runtime::block_on(task).expect("run loop exits under Strict");
+        assert_eq!(pushed.load(Ordering::SeqCst), 0, "still nothing pushed");
 
-        // The rows are processed once the mode allows it again.
+        // Flipping back does NOT resume in-process (§11): rows stay pending
+        // until the next app start.
         write_privacy_mode(brain.path(), PrivacyMode::Connected);
         std::thread::sleep(Duration::from_millis(900));
-        cancel.store(true, Ordering::SeqCst);
-        tauri::async_runtime::block_on(task).expect("join");
+        assert_eq!(pushed.load(Ordering::SeqCst), 0, "no resume in-process");
+        assert_eq!(outbox_rows(&sqlite), 2, "rows still pending, untouched");
     });
-    assert_eq!(pushed.load(Ordering::SeqCst), 2);
+    assert_eq!(pushed.load(Ordering::SeqCst), 0);
+    assert_eq!(outbox_rows(&sqlite), 2);
 }
 
 /// AC8.7 — the command's gated response is a typed value.
@@ -793,26 +802,29 @@ const NETWORK_SYMBOLS: &[&str] = &[
     "TcpStream",
 ];
 
-/// Every source file naming a network symbol. A new entry means: add the
-/// site to the spec's W8.1 survey table, give it a Strict gate and a battery
-/// case, and only then pin it here.
-const AUDITED_FILES: &[&str] = &[
-    "src-tauri/src/cloud_bridge/mod.rs",      // row 8
-    "src-tauri/src/embedder/mod.rs",          // rows 1, 15
-    "src-tauri/src/embedder/ollama.rs",       // row 9
-    "src-tauri/src/inference/classifier.rs",  // row 7
-    "src-tauri/src/inference/mod.rs",         // rows 3–5, 14
-    "src-tauri/src/inference/sidecar.rs",     // row 11 (loopback)
-    "src-tauri/src/lib.rs",                   // row 13 spawn sites
-    "src-tauri/src/librarian/synthesis.rs",   // row 6
-    "src-tauri/src/outbox/postgres.rs",       // row 13
-    "src-tauri/src/pipeline/watchdog/mod.rs", // rows 2, 10
-    "src-tauri/src/privacy/enforce.rs",       // URL PARSING only (reqwest::Url)
-    "src-tauri/src/setup/ollama.rs",          // row 12 (loopback)
-    "src-tauri/src/tool_dispatch.rs",         // doc COMMENT only; egress is row 1
-    "tools/src/bin/curated_thoughts_mcp.rs",  // row 13 (MCP binary spawn)
-    "tools/src/bin/embed_bench_fixture.rs",   // row 15 (Embedder::new)
-    "tools/src/bin/embed_scifact.rs",         // row 15 (Embedder::new)
+/// Every source file naming a network symbol, with its pinned occurrence
+/// count (T4 c2 m7: the audit is per-OCCURRENCE, not per-file — a new
+/// ungated call in an already-listed file trips the wire). A new entry
+/// means: add the site to the spec's W8.1 survey table, give it a Strict
+/// gate and a battery case, and only then pin it here. Update a count only
+/// in the same commit as the audited change.
+const AUDITED_OCCURRENCES: &[(&str, usize)] = &[
+    ("src-tauri/src/cloud_bridge/mod.rs", 13),      // row 8
+    ("src-tauri/src/embedder/mod.rs", 6),           // rows 1, 15
+    ("src-tauri/src/embedder/ollama.rs", 8),        // row 9
+    ("src-tauri/src/inference/classifier.rs", 1),   // row 7
+    ("src-tauri/src/inference/mod.rs", 4),          // rows 3–5, 14
+    ("src-tauri/src/inference/sidecar.rs", 2),      // row 11 (loopback)
+    ("src-tauri/src/lib.rs", 4),                    // row 13 spawn sites
+    ("src-tauri/src/librarian/synthesis.rs", 2),    // row 6
+    ("src-tauri/src/outbox/postgres.rs", 13),       // row 13
+    ("src-tauri/src/pipeline/watchdog/mod.rs", 2),  // rows 2, 10
+    ("src-tauri/src/privacy/enforce.rs", 1),        // URL PARSING only (reqwest::Url)
+    ("src-tauri/src/setup/ollama.rs", 5),           // row 12 (loopback)
+    ("src-tauri/src/tool_dispatch.rs", 1),          // doc COMMENT only; egress is row 1
+    ("tools/src/bin/curated_thoughts_mcp.rs", 1),   // row 13 (MCP binary spawn)
+    ("tools/src/bin/embed_bench_fixture.rs", 1),    // row 15 (Embedder::new)
+    ("tools/src/bin/embed_scifact.rs", 1),          // row 15 (Embedder::new)
 ];
 
 fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -834,22 +846,31 @@ fn networked_sites_are_audited() {
     let mut files = Vec::new();
     collect_rs(&repo.join("src-tauri/src"), &mut files);
     collect_rs(&repo.join("tools/src"), &mut files);
-    let mut found: Vec<String> = files
+    // Per-FILE occurrence counts (T4 c2 m7): a new ungated call in an
+    // already-audited file must trip this wire, not hide behind it.
+    let mut found: Vec<(String, usize)> = files
         .iter()
-        .filter(|path| {
+        .filter_map(|path| {
             let text = std::fs::read_to_string(path).expect("read source");
-            NETWORK_SYMBOLS.iter().any(|s| text.contains(s))
-        })
-        .map(|path| {
-            path.strip_prefix(repo)
-                .expect("inside repo")
-                .to_string_lossy()
-                .replace('\\', "/")
+            let count = NETWORK_SYMBOLS.iter().map(|s| text.matches(s).count()).sum();
+            (count > 0).then(|| {
+                (
+                    path.strip_prefix(repo)
+                        .expect("inside repo")
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                    count,
+                )
+            })
         })
         .collect();
     found.sort();
+    let expected: Vec<(String, usize)> = AUDITED_OCCURRENCES
+        .iter()
+        .map(|(p, n)| ((*p).to_string(), *n))
+        .collect();
     assert_eq!(
-        found, AUDITED_FILES,
-        "networked source files differ from the audited list (#393 W8.1/W8.3)"
+        found, expected,
+        "networked sites or their counts differ from the audited list (#393 W8.1/W8.3)"
     );
 }

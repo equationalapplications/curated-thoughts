@@ -243,7 +243,7 @@ pub fn run_doctor_to(out: &mut dyn Write) -> Result<u32> {
         }
         writeln!(
             out,
-            "Remediation: set a local embed_profile, or choose Ephemeral or Connected mode; then run Maintenance → Re-embed or `ct reindex repair-embed-key --stale`."
+            "Remediation: switch to a local (on-device) embed profile, point a local Ollama profile at a loopback host, or choose Ephemeral or Connected mode; then run Maintenance → Re-embed or `ct reindex repair-embed-key --stale`."
         )?;
     }
 

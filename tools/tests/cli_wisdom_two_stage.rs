@@ -399,7 +399,7 @@ fn read_count(path: &std::path::Path) -> usize {
 // ---------------------------------------------------------------------------
 
 const PRIVACY_BLOCKED_LINE: &str =
-    "privacy-blocked: wisdom match abstained (strict privacy blocks the external embedder)";
+    "privacy-blocked: wisdom match abstained (strict privacy blocks non-loopback and external embedding)";
 
 /// Rewrite the seeded brain's config: `mode` + an External profile at a
 /// closed loopback port.

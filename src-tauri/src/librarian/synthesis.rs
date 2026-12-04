@@ -170,18 +170,23 @@ pub(crate) const GUIDANCE_SECTION_CLOSE: &str = "\n--- End brain guidance ---";
 
 impl LlmCompleter for HttpLlmCompleter {
     fn complete(&self, system: &str, user: &str) -> Result<String> {
-        let client = reqwest::blocking::Client::builder()
-            // Reasoning models on OpenRouter can take minutes per synthesis call;
-            // reqwest's default 30s would drop long documents.
-            .timeout(std::time::Duration::from_secs(self.timeout_secs))
-            .connect_timeout(std::time::Duration::from_secs(30))
-            // #393 W8 (T4 M1): this client only ever talks to the loopback
-            // Sidecar; env/system proxies must never route it (INTENT
-            // rule 11 — the same discipline the embedder clients use). A
-            // redirect must not take it off-machine either.
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let client = {
+            // #393 W8 (T4 M1, refined T4 c2): clamp only LOOPBACK targets —
+            // their authorization rests on being on-machine. External
+            // endpoints in allowing modes keep default proxy/redirect
+            // behavior (a 307/308 or an HTTPS_PROXY provider is ordinary
+            // remote-service operation).
+            let clamp = crate::privacy::is_loopback_url(&self.endpoint_url);
+            let mut builder = reqwest::blocking::Client::builder()
+                // Reasoning models on OpenRouter can take minutes per synthesis call;
+                // reqwest's default 30s would drop long documents.
+                .timeout(std::time::Duration::from_secs(self.timeout_secs))
+                .connect_timeout(std::time::Duration::from_secs(30));
+            if clamp {
+                builder = builder.no_proxy().redirect(reqwest::redirect::Policy::none());
+            }
+            builder.build()?
+        };
         let body = serde_json::json!({
             "model": self.model_name,
             "messages": [

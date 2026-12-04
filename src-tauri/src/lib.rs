@@ -82,7 +82,7 @@ pub use pipeline::{PipelineJob, PipelineWorker};
 // SetPrivacyModeResult) need no re-export.
 #[cfg(feature = "test-utils")]
 pub use inference::{apply_privacy_transition, PrivacyTransitionOutcome};
-#[cfg(feature = "test-utils")]
+#[cfg(any(test, feature = "test-utils"))]
 pub use outbox::postgres::dummy_outbox_handle;
 // OutboxWorkerState is `pub` in the public `outbox` module (reachable as
 // `tauri_app_lib::outbox::OutboxWorkerState` regardless), so this re-export
