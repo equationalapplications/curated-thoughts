@@ -188,11 +188,11 @@ taken before any code changes, of how many facts the new rule would
 treat differently. #341 needs the owner to pick option (a), (b) or (c).
 #331's retry policy is ruled (D9): stamp a "dropped" marker, auto-retry
 once, park the document for human review after a second failure — its
-spec encodes that. #413 still needs its own spec. #410 goes before #341
-because they change the same code.
-**Absorbs:** #410, #341, #413, #331.
+spec encodes that. #413 moved to step 7 by owner directive (2026-12-03).
+#410 goes before #341 because they change the same code.
+**Absorbs:** #410, #341, #331.
 **Promise:** **BINDING** for #410 (fix shape owner-approved
-2026-11-28); **PLANNED** for #341, #413 and #331 inside the step.
+2026-11-28); **PLANNED** for #341 and #331 inside the step.
 
 ### Step 5 — The rejected-proposal test set is trustworthy
 
@@ -225,6 +225,8 @@ the commit step stays config-free.
 
 ### Step 7 — The Librarian applies replacements by fixed rules
 
+Done — merged 2026-12-04, PR #438, spec specs/2026-12-03-contradiction-precedence/spec.md
+
 *Why here:* **supersession** — marking an old fact as replaced instead
 of deleting it — and contradiction handling are the core of the
 Librarian's job (rule 4). The owner ruled the #346 conflicts on
@@ -236,7 +238,8 @@ and surfaces but never withholds delivery; rule 10 stands unchanged
 (D3). No INTENT amendment is needed.
 
 **Gate:** a spec for #328 and #346 inside those rulings.
-**Absorbs:** #328, #346.
+**Absorbs:** #328, #346, #413 (moved from step 4 by owner directive,
+2026-12-03).
 **Promise:** **PLANNED**.
 
 ### Step 8 — Many machines, project scoping, and the remaining INTENT gaps
