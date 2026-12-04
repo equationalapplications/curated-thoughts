@@ -1,8 +1,8 @@
 pub mod chunker;
 pub mod cloud_bridge;
 pub mod commands;
-pub mod ct_sql_functions;
 pub mod config;
+pub mod ct_sql_functions;
 pub mod db;
 pub mod doctor;
 
@@ -47,8 +47,8 @@ pub mod walk_vault;
 pub mod watcher;
 pub mod wiki_diagnostics;
 pub mod wiki_graph;
-pub mod wisdom_deposit;
 pub mod wisdom_brief;
+pub mod wisdom_deposit;
 pub mod wisdom_match;
 
 use crate::embedder::embed_batch;
@@ -73,6 +73,21 @@ use pipeline::PipelineJob;
 use pipeline::{start_pipeline, PipelineStatusEvent};
 #[cfg(feature = "test-utils")]
 pub use pipeline::{PipelineJob, PipelineWorker};
+// #393 W10.4: test-utils-gated re-export conveniences for the integration
+// tests (the W8 battery). SPEC ADAPTATION: the spec's `pub(crate)` +
+// `pub use` pattern does not compile (E0364/E0365 — a `pub use` cannot
+// re-export a `pub(crate)` item), so the items stay `pub` (as the
+// PipelineJob pattern above does) and only the crate-root re-exports are
+// feature-gated. Same-module items (set_privacy_mode_inner,
+// SetPrivacyModeResult) need no re-export.
+#[cfg(feature = "test-utils")]
+pub use inference::{apply_privacy_transition, PrivacyTransitionOutcome};
+#[cfg(any(test, feature = "test-utils"))]
+pub use outbox::postgres::dummy_outbox_handle;
+// OutboxWorkerState is `pub` in the public `outbox` module (reachable as
+// `tauri_app_lib::outbox::OutboxWorkerState` regardless), so this re-export
+// is unconditional — gating it would only change the convenience path.
+pub use outbox::OutboxWorkerState;
 use rusqlite::types::Value as SqlVal;
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value as JsonVal};
@@ -327,7 +342,6 @@ struct WatchdogSupervisorHandle {
     stop: Arc<AtomicBool>,
     join: std::thread::JoinHandle<()>,
 }
-struct OutboxWorkerState(Mutex<Option<OutboxWorkerHandle>>);
 pub struct CloudBridgeState(pub std::sync::Mutex<Option<cloud_bridge::CloudBridgeHandle>>);
 pub struct CloudBridgeLifecycle(pub tokio::sync::Mutex<()>);
 
@@ -582,7 +596,10 @@ async fn spawn_outbox_worker_if_configured(
         return;
     };
 
-    let handle = spawn_postgres_worker(config, Some(app.clone()));
+    // Gated by Strict (#393 W8.4): no store, no started event.
+    let Some(handle) = spawn_postgres_worker(config, Some(app.clone())) else {
+        return;
+    };
     *outbox_state.0.lock().unwrap() = Some(handle);
     let _ = app.emit("outbox-worker-started", ());
 }
@@ -2326,8 +2343,9 @@ async fn switch_vault(
             // finds no stamp and rederives from the new root. This runs
             // BEFORE the point of no return: a failed clear fails the
             // switch with the outgoing database still in place.
-            db::restore_sync::clear_staged_rederive_stamp(&staged)
-                .map_err(|e| format!("clearing the rederive stamp from the staged backup failed: {e}"))?;
+            db::restore_sync::clear_staged_rederive_stamp(&staged).map_err(|e| {
+                format!("clearing the rederive stamp from the staged backup failed: {e}")
+            })?;
             db::restore_sync::commit_staged_backup(&staged, &db_path)
                 .map_err(|e| format!("installing the backup failed: {e}"))?;
             // The rename is the point of no return — set before the dir
@@ -2403,9 +2421,7 @@ async fn switch_vault(
                     eprintln!("[ct::switch] stated-ledger rederive after restore failed: {e}");
                     pipeline::write_error_log(
                         Some(&canonical_new_root),
-                        &format!(
-                            "[ct::switch] stated-ledger rederive after restore failed: {e}"
-                        ),
+                        &format!("[ct::switch] stated-ledger rederive after restore failed: {e}"),
                     );
                 }
             }
@@ -2417,7 +2433,9 @@ async fn switch_vault(
             let canonical_new_root = new_root.canonicalize().unwrap_or_else(|_| new_root.clone());
             let guard = db_state.0.lock().unwrap();
             match db::stated_ledger::rebuild_rederive(&guard.0, &canonical_new_root) {
-                Ok(report) => eprintln!("[ct::switch] stated-ledger rederive after sweep: {report:?}"),
+                Ok(report) => {
+                    eprintln!("[ct::switch] stated-ledger rederive after sweep: {report:?}")
+                }
                 Err(e) => {
                     // Run 2 does NOT retry the table legs (spec S5: Run 2 is
                     // the confirmations leg) and the stamp gate blocks a
@@ -3169,6 +3187,11 @@ pub(crate) fn run_embedding_sweep(db_state: &DbState) -> Result<embed_sweep::Swe
         // Lock is NOT held here — other Tauri DB commands may interleave.
         let vectors = match embed_batch(&profile, texts) {
             Ok(v) => v,
+            // #393 W4.6: policy, not failure. Rows stay NULL.
+            Err(e) if crate::embedder::is_embed_privacy_refusal(&e) => {
+                report.privacy_gated = true;
+                break;
+            }
             Err(e) => {
                 eprintln!(
                     "embed_sweep: batch of {} entries failed to embed: {e}",
@@ -3211,11 +3234,24 @@ pub(crate) fn run_embedding_sweep(db_state: &DbState) -> Result<embed_sweep::Swe
     Ok(report)
 }
 
+/// Resolve the live brain's profile and queue documents that still lack
+/// embeddings (see [`pipeline::requeue_unembedded_docs`]).
+fn requeue_unembedded_documents(
+    db_state: &DbState,
+    tx: &std::sync::mpsc::SyncSender<PipelineJob>,
+) -> Result<usize, String> {
+    let paths = retrieval::resolve_brain_paths();
+    let profile = retrieval::load_embed_profile(&paths.config_path).map_err(|e| e.to_string())?;
+    let guard = db_state.0.lock().unwrap();
+    pipeline::requeue_unembedded_docs(&guard.0, &profile, &paths, tx).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn run_wiki_heal(
     app: AppHandle,
     db_state: State<'_, DbState>,
     vault_state: State<'_, VaultConfigState>,
+    pipeline: State<'_, PipelineHolder>,
     status_state: State<'_, WikiStatusState>,
 ) -> Result<(), String> {
     update_wiki_status(&app, &status_state, |flags| {
@@ -3239,6 +3275,15 @@ async fn run_wiki_heal(
 
         if let Err(e) = run_embedding_sweep(&db_state) {
             eprintln!("wiki heal: embedding sweep skipped: {e}");
+        }
+
+        // #393 W4.7: documents ingested while embeddings were gated recover
+        // here, once the gate is open.
+        let tx = pipeline.0.lock().unwrap().as_ref().map(|p| p.tx.clone());
+        if let Some(tx) = tx {
+            if let Err(e) = requeue_unembedded_documents(&db_state, &tx) {
+                eprintln!("wiki heal: document re-embed re-queue skipped: {e}");
+            }
         }
         Ok(())
     })();
@@ -3614,11 +3659,16 @@ fn init_fastembed(app: AppHandle) -> Result<(), String> {
             Ok(())
         }
         Err(e) => {
-            let _ = app.emit(
-                "embed-init-error",
-                serde_json::json!({ "message": e.to_string() }),
-            );
-            Err(e.to_string())
+            // Gate-review minor 3: surface a download refusal as the bare
+            // constant wherever it sits in the error chain (W3 boundary
+            // rule), not just when it happens to be the outermost error.
+            let msg = if crate::embedder::is_download_privacy_refusal_err(&e) {
+                crate::embedder::DOWNLOAD_PRIVACY_REFUSAL_MSG.to_string()
+            } else {
+                e.to_string()
+            };
+            let _ = app.emit("embed-init-error", serde_json::json!({ "message": msg }));
+            Err(msg)
         }
     }
 }
@@ -3692,7 +3742,43 @@ fn search_vault(
         .get_embed_profile()
         .map_err(|e| e.to_string())?;
     let guard = db_state.0.lock().unwrap();
-    retrieval::semantic_search_chunks(&guard.0, &profile, &query, limit).map_err(|e| e.to_string())
+    retrieval::semantic_search_chunks(&guard.0, &profile, &query, limit).map_err(|e| {
+        // #393 W5.1: the frontend matches the bare constant exactly, so no
+        // context may be wrapped around a Strict refusal.
+        if embedder::is_embed_privacy_refusal(&e) {
+            embedder::EMBED_PRIVACY_REFUSAL_MSG.to_string()
+        } else {
+            e.to_string()
+        }
+    })
+}
+
+/// Settings warning data (#393 W6.2). Deliberately carries no URL, model name
+/// or key.
+#[derive(serde::Serialize)]
+struct EmbeddingPrivacyStatus {
+    profile_kind: &'static str,
+    gated: bool,
+    /// Local profile, Strict, FastEmbed cache cold (#393 W8.5).
+    fastembed_gated: bool,
+    unembedded_chunks: usize,
+    unembedded_entries: usize,
+}
+
+#[tauri::command]
+fn get_embedding_privacy_status(
+    db_state: State<DbState>,
+) -> Result<EmbeddingPrivacyStatus, String> {
+    let gate = embedder::embedding_gate_status(&retrieval::resolve_brain_paths());
+    let guard = db_state.0.lock().unwrap();
+    Ok(EmbeddingPrivacyStatus {
+        profile_kind: gate.profile_kind,
+        gated: gate.gated,
+        fastembed_gated: gate.fastembed_gated,
+        unembedded_chunks: embed_sweep::count_unembedded_chunks(&guard.0)
+            .map_err(|e| e.to_string())?,
+        unembedded_entries: embed_sweep::count_null_entries(&guard.0).map_err(|e| e.to_string())?,
+    })
 }
 
 #[tauri::command]
@@ -4549,6 +4635,7 @@ pub fn make_test_app(tmp_path: &std::path::Path) -> tauri::App<tauri::test::Mock
             list_vault_files,
             read_document,
             search_vault,
+            get_embedding_privacy_status,
             get_related_chunks,
             save_wiki_page,
             queue_full_reindex,
@@ -4861,9 +4948,10 @@ pub fn run() {
                         db_url,
                         ..OutboxConfig::default()
                     };
+                    // `None` under Strict (#393 W8.4).
                     let handle = spawn_postgres_worker(config, Some(app.app_handle().clone()));
                     let state = app.state::<OutboxWorkerState>();
-                    *state.0.lock().unwrap() = Some(handle);
+                    *state.0.lock().unwrap() = handle;
                 }
 
                 let app_handle = app.app_handle().clone();
@@ -5021,6 +5109,12 @@ pub fn run() {
                 std::thread::spawn(move || {
                     let db_state = app_handle.state::<DbState>();
                     match run_embedding_sweep(&db_state) {
+                        Ok(report) if report.privacy_gated => {
+                            eprintln!(
+                                "startup embedding sweep: gated by strict privacy, {} still null",
+                                report.remaining_null
+                            );
+                        }
                         Ok(report) if report.filled > 0 || report.failed > 0 => {
                             eprintln!(
                                 "startup embedding sweep: filled {}, failed {}, {} still null",
@@ -5145,6 +5239,7 @@ pub fn run() {
             start_ollama_server,
             get_recommended_model,
             search_vault,
+            get_embedding_privacy_status,
             get_related_chunks,
             list_vault_files,
             read_document,
@@ -5235,6 +5330,57 @@ pub fn run() {
         .expect("error running Tauri application");
 }
 
+/// What `start_outbox_worker` did (#393 W8.4): a privacy-gated start is a
+/// defined answer, never a silent success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum StartOutboxWorkerResult {
+    Started,
+    /// "Outbox gated by privacy mode": Strict is active, nothing was spawned.
+    PrivacyGated,
+}
+
+/// `AppHandle`-optional core of `start_outbox_worker`.
+pub async fn start_outbox_worker_inner(
+    state: &OutboxWorkerState,
+    config: OutboxConfig,
+    app_handle: Option<tauri::AppHandle>,
+) -> StartOutboxWorkerResult {
+    // Before the same-config shortcut: an idling worker is not "started".
+    if outbox::gated_by_strict() {
+        return StartOutboxWorkerResult::PrivacyGated;
+    }
+
+    // Take the existing handle out of state before any await to avoid
+    // holding MutexGuard across await (which violates Send bounds).
+    let existing = {
+        let mut guard = state.0.lock().unwrap();
+        match &*guard {
+            Some(handle) if !handle.is_finished() && handle.config == config => {
+                return StartOutboxWorkerResult::Started;
+            }
+            Some(_) => guard.take(),
+            None => None,
+        }
+    };
+    if let Some(handle) = existing {
+        handle.stop().await;
+    }
+
+    let Some(handle) = spawn_postgres_worker(config, app_handle.clone()) else {
+        return StartOutboxWorkerResult::PrivacyGated;
+    };
+    let _ = replace_outbox_worker(state, handle).await;
+
+    // Notify frontend that outbox is now active so it can recreate the wiki
+    // with enableOutbox: true for runtime worker starts.
+    if let Some(app_handle) = app_handle {
+        let _ = app_handle.emit("outbox-worker-started", ());
+    }
+
+    StartOutboxWorkerResult::Started
+}
+
 #[tauri::command]
 async fn start_outbox_worker(
     app_handle: tauri::AppHandle,
@@ -5243,7 +5389,7 @@ async fn start_outbox_worker(
     batch_size: Option<usize>,
     on_error: Option<String>,
     state: tauri::State<'_, OutboxWorkerState>,
-) -> Result<(), String> {
+) -> Result<StartOutboxWorkerResult, String> {
     let db_url = validate_outbox_database_url(database_url)?;
 
     let sqlite_path = {
@@ -5274,31 +5420,7 @@ async fn start_outbox_worker(
         ..OutboxConfig::default()
     };
 
-    // Take the existing handle out of state before any await to avoid
-    // holding MutexGuard across await (which violates Send bounds).
-    let existing = {
-        let mut guard = state.0.lock().unwrap();
-        match &*guard {
-            Some(handle) if !handle.is_finished() && handle.config == config => return Ok(()),
-            Some(_) => guard.take(),
-            None => None,
-        }
-    };
-    if let Some(handle) = existing {
-        handle.stop().await;
-    }
-
-    let _ = replace_outbox_worker(
-        &state,
-        spawn_postgres_worker(config.clone(), Some(app_handle.clone())),
-    )
-    .await;
-
-    // Notify frontend that outbox is now active so it can recreate the wiki
-    // with enableOutbox: true for runtime worker starts.
-    let _ = app_handle.emit("outbox-worker-started", ());
-
-    Ok(())
+    Ok(start_outbox_worker_inner(&state, config, Some(app_handle)).await)
 }
 
 #[tauri::command]
@@ -5317,16 +5439,33 @@ async fn stop_outbox_worker(
     Ok(())
 }
 
-#[tauri::command]
-fn outbox_is_configured(state: tauri::State<'_, OutboxWorkerState>) -> bool {
-    state
+/// Whether the frontend should keep queuing outbox rows (#393 W8.4 item 3):
+/// `env_configured AND (mode == Strict OR a live handle)`. Under Strict the
+/// network worker is gated but writes still queue as pending rows. Outside
+/// Strict a finished or missing worker answers false.
+pub fn outbox_is_configured_inner(state: &OutboxWorkerState) -> bool {
+    // T4/CodeRabbit formula refinement (W8.4 item 3): under Strict the
+    // frontend queues while a restart would find the configuration (the
+    // env URL). Outside Strict the frontend queues to a LIVE worker —
+    // including one started via `start_outbox_worker` with an EXPLICIT
+    // database URL while `DATABASE_URL` is unset — and a finished or
+    // missing worker answers false (a restart without env would not
+    // respawn it).
+    let handle_live = state
         .0
         .lock()
-        .map(|guard| match &*guard {
-            Some(handle) => !handle.is_finished(),
-            None => false,
-        })
-        .unwrap_or(false)
+        .map(|guard| matches!(&*guard, Some(handle) if !handle.is_finished()))
+        .unwrap_or(false);
+    if outbox::gated_by_strict() {
+        configured_database_url().is_some()
+    } else {
+        handle_live
+    }
+}
+
+#[tauri::command]
+fn outbox_is_configured(state: tauri::State<'_, OutboxWorkerState>) -> bool {
+    outbox_is_configured_inner(&state)
 }
 
 #[derive(serde::Serialize)]
@@ -5384,12 +5523,14 @@ pub struct SetPrivacyModeResult {
 /// MockRuntime seam test can call it with an injected pairing-token store
 /// (the keyring store is GLOBAL — a tmp brain does not isolate it, so tests
 /// MUST pass an in-memory fake).
+#[allow(clippy::too_many_arguments)]
 pub async fn set_privacy_mode_inner<R: tauri::Runtime>(
     mode: String,
     brain_dir: &Path,
     inference: &crate::inference::InferenceState,
     bridge_state: &CloudBridgeState,
     lifecycle: &CloudBridgeLifecycle,
+    outbox_state: &OutboxWorkerState,
     token_store: &dyn cloud_bridge::pairing::PairingTokenStore,
     app: &tauri::AppHandle<R>,
 ) -> Result<SetPrivacyModeResult, String> {
@@ -5399,13 +5540,28 @@ pub async fn set_privacy_mode_inner<R: tauri::Runtime>(
     let (privacy_state, disconnected_bridge) =
         privacy::set_privacy_mode_config(&brain_dir, mode, token_store)
             .map_err(|e| e.to_string())?;
+    // #393 W8.4 live stop-on-flip (fast path; the per-poll check is what
+    // reaches other processes). Deliberately NOT `stop_outbox_worker`: no
+    // `outbox-worker-stopped`, which would make the frontend stop queuing.
+    // Pending rows stay in SQLite untouched.
+    if privacy_state.mode == privacy::PrivacyMode::Strict {
+        let handle = { outbox_state.0.lock().unwrap().take() };
+        if let Some(handle) = handle {
+            handle.stop().await;
+        }
+    }
+    // NOTE (#393 spec §11 non-goal): there is deliberately NO live start of
+    // the worker on a flip AWAY from Strict — R4 rules only the live stop;
+    // the worker starts when the app next starts. Pending rows stay in
+    // SQLite untouched and `outbox_is_configured` reads false until then
+    // (spec W8.4 item 3's formula: env_configured AND (Strict OR live
+    // handle)). The T4 review (2026-12-03) confirmed the §11 reading after
+    // an earlier controller fix respawned here; live-start is an owner
+    // spec amendment if wanted, not a mid-fold choice.
     // Mode is now persisted to disk — transition the inference provider.
-    let outcome = crate::inference::apply_privacy_transition(
-        inference,
-        privacy_state.mode,
-        &brain_dir,
-    );
-    if matches!(outcome, crate::inference::RebuiltProvider::Rebuilt) {
+    let outcome =
+        crate::inference::apply_privacy_transition(inference, privacy_state.mode, &brain_dir);
+    if matches!(outcome, crate::inference::PrivacyTransitionOutcome::Rebuilt) {
         let _ = app.emit("provider-ready", ());
     }
     // EvictedToUnconfigured / RebuildFailed / Untouched: emit NOTHING —
@@ -5432,6 +5588,7 @@ async fn set_privacy_mode(
     inference: tauri::State<'_, crate::inference::InferenceState>,
     state: tauri::State<'_, CloudBridgeState>,
     lifecycle: tauri::State<'_, CloudBridgeLifecycle>,
+    outbox_state: tauri::State<'_, OutboxWorkerState>,
     app: tauri::AppHandle,
 ) -> Result<SetPrivacyModeResult, String> {
     let brain_dir = PathBuf::from(get_brain_dir_inner());
@@ -5441,6 +5598,7 @@ async fn set_privacy_mode(
         &inference,
         &state,
         &lifecycle,
+        &outbox_state,
         &cloud_bridge::pairing::KeyringPairingTokenStore,
         &app,
     )
@@ -5887,7 +6045,7 @@ mod drop_destination_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-utils"))]
 mod outbox_runtime_tests {
     use super::{replace_outbox_worker, validate_outbox_database_url, OutboxWorkerState};
     use crate::outbox::postgres::dummy_outbox_handle;
@@ -7598,6 +7756,83 @@ mod ingest_document_command_tests {
                 );
             },
         );
+    }
+}
+
+/// #393 W5.1 / W6.2 — Strict-gate behaviour of the desktop commands.
+#[cfg(all(test, feature = "test-utils"))]
+mod strict_embed_command_tests {
+    use super::*;
+    use tauri::Manager;
+
+    const BASE_URL: &str = "http://127.0.0.1:9";
+
+    /// Mock app over a temp brain whose config is `mode` + an External
+    /// profile at a closed loopback port, with the embed stub unset.
+    fn with_external_brain(mode: &str, f: impl FnOnce(&tauri::App<tauri::test::MockRuntime>)) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = serde_json::json!({
+            "privacy": {"mode": mode, "chosen": true},
+            "embed_profile": {"type": "external", "model": "secret-model-name",
+                              "base_url": BASE_URL, "api_key": "sk-test-secret-embed-42"},
+        });
+        std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+        let brain = dir.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+                ("CURATED_EMBED_STUB", None::<&str>),
+            ],
+            || f(&make_test_app(dir.path())),
+        );
+    }
+
+    /// AC5.1
+    #[test]
+    fn search_vault_returns_exactly_the_refusal_constant() {
+        with_external_brain("strict", |app| {
+            let err = search_vault("q".into(), 5, app.state(), app.state()).unwrap_err();
+            assert_eq!(err, crate::embedder::EMBED_PRIVACY_REFUSAL_MSG);
+        });
+    }
+
+    /// AC6.5
+    #[test]
+    fn embedding_privacy_status_reports_gate_and_counts_without_credentials() {
+        with_external_brain("strict", |app| {
+            {
+                let db_state = app.state::<DbState>();
+                let guard = db_state.0.lock().unwrap();
+                guard
+                    .0
+                    .execute_batch(
+                        "INSERT INTO documents (id, path, hash, tier, status)
+                             VALUES (1, 'documents/a.md', 'h', 'user_doc', 'indexed');
+                         INSERT INTO chunks (id, doc_id, chunk_text, position)
+                             VALUES (1, 1, 'a', 0), (2, 1, 'b', 1), (3, 1, 'c', 2);
+                         INSERT INTO embeddings (chunk_id, vector) VALUES (1, x'00000000');
+                         INSERT INTO llm_wiki_entries
+                             (id, entity_id, title, body, created_at, updated_at, deleted_at)
+                             VALUES ('live', 'tier_fact', 't', 'b', 1, 1, NULL),
+                                    ('gone', 'tier_fact', 't', 'b', 1, 1, 2);",
+                    )
+                    .unwrap();
+            }
+            let status = get_embedding_privacy_status(app.state()).unwrap();
+            let json = serde_json::to_value(&status).unwrap();
+            assert_eq!(
+                json,
+                serde_json::json!({
+                    "profile_kind": "external",
+                    "gated": true,
+                    "fastembed_gated": false,
+                    "unembedded_chunks": 2,
+                    "unembedded_entries": 1,
+                })
+            );
+        });
     }
 }
 

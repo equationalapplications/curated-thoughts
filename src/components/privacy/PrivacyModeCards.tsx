@@ -9,7 +9,7 @@ export const PRIVACY_MODES: {
     id: "strict",
     label: "Strict (default)",
     summary:
-      "Chat and agent generation stay on-device, and Cloud Bridge is off. Cloud embeddings are not covered yet: if a cloud embedding endpoint is set, vault text can be sent to it.",
+      "Nothing leaves this device. Chat, agent generation, and embeddings stay on-device; Cloud Bridge, sync, and direct model downloads are blocked while Strict is on.",
   },
   {
     id: "ephemeral",

@@ -1,5 +1,11 @@
 use std::path::PathBuf;
 
+/// Managed worker-handle state. #393 W10.4: moved here from `lib.rs` so
+/// the W8 battery can construct it in integration tests — the crate root
+/// re-exports it under `test-utils`. The inner handle is `None` until a
+/// worker spawns.
+pub struct OutboxWorkerState(pub std::sync::Mutex<Option<postgres::OutboxWorkerHandle>>);
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct OutboxEvent {
     pub id: String,
@@ -40,6 +46,24 @@ impl Default for OutboxConfig {
             on_error: ErrorPolicy::Halt,
         }
     }
+}
+
+/// #393 W8.4: true only when the raw configured mode is an explicit non-Strict
+/// one. An unreadable config also answers false — the worker idles (it does
+/// not exit) rather than push on an unknown mode.
+pub(crate) fn network_allowed() -> bool {
+    use crate::privacy::PrivacyMode;
+    matches!(
+        crate::privacy::raw_configured_mode(&crate::retrieval::resolve_brain_paths()),
+        Some(PrivacyMode::Ephemeral | PrivacyMode::Connected)
+    )
+}
+
+/// True only for an explicit Strict decision (the spawn gate and the
+/// "configured" signal; a transient read failure must not disable either).
+pub(crate) fn gated_by_strict() -> bool {
+    crate::privacy::raw_configured_mode(&crate::retrieval::resolve_brain_paths())
+        == Some(crate::privacy::PrivacyMode::Strict)
 }
 
 /// Abstracts the remote-write destination. Generic parameter avoids async-trait.
@@ -246,6 +270,15 @@ impl OutboxWorker {
             if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
                 break;
             }
+            // #393 W8.4 (CodeRabbit, T4 round): a mode flip to Strict
+            // mid-batch must stop pushes immediately. The standalone MCP
+            // worker has no cancellable handle, so this per-event check is
+            // its only live stop; remaining rows stay pending. Uses the
+            // FAIL-CLOSED predicate (CodeRabbit round 2): an unreadable
+            // config must stop sends, not allow them.
+            if !crate::outbox::network_allowed() {
+                break;
+            }
             let id = event.id.clone();
             let insert_result = match tokio::time::timeout(
                 std::time::Duration::from_secs(10),
@@ -327,10 +360,23 @@ impl OutboxWorker {
             if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
             }
+            // #393 W8.4: the primary gate, live in every process that holds
+            // a worker (including the MCP binary). Gated: EXIT the loop —
+            // returning ends the task, which drops the sink and closes the
+            // remote TCP session (T4 c3: an idle-continue kept the session
+            // open; §11's "starts when the app next starts" covers the
+            // respawn). No row is read either way.
+            if !network_allowed() {
+                break 'outer;
+            }
             match self.sync_batch_with_cancel(&sink, &config, &cancel).await {
                 Ok(true) => loop {
                     if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                         break 'outer;
+                    }
+                    // A backlog drain is many polls: re-read the mode too.
+                    if !network_allowed() {
+                        break;
                     }
                     match self.sync_batch_with_cancel(&sink, &config, &cancel).await {
                         Ok(true) => {}
@@ -396,6 +442,41 @@ mod sync_batch_tests {
             .unwrap()
     }
 
+    /// The W8.4 per-event gated bail (CodeRabbit round) reads the resolved
+    /// brain, which without isolation is the machine's real (Strict) brain
+    /// — every push would `break`. Point `CURATED_BRAIN_DIR` at a connected
+    /// temp brain for the duration of each sync test. Drop-based (NOT
+    /// `temp_env::with_vars` + `block_on`): the tokio test runtime already
+    /// owns this thread, so nesting a runtime is a panic; manual env
+    /// mutation is safe because the gate suite runs serially.
+    struct ConnectedBrainEnv {
+        #[allow(dead_code)]
+        tmp: tempfile::TempDir,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl ConnectedBrainEnv {
+        fn new() -> Self {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let cfg =
+                serde_json::json!({ "privacy": { "mode": "connected", "chosen": true } });
+            std::fs::write(tmp.path().join("config.json"), cfg.to_string()).unwrap();
+            let prev = std::env::var_os("CURATED_BRAIN_DIR");
+            std::env::set_var("CURATED_BRAIN_DIR", tmp.path());
+            ConnectedBrainEnv { tmp, prev }
+        }
+    }
+
+    impl Drop for ConnectedBrainEnv {
+        fn drop(&mut self) {
+            // Restore any prior value (test-hygiene: T4 c2 m8).
+            match self.prev.take() {
+                Some(v) => std::env::set_var("CURATED_BRAIN_DIR", v),
+                None => std::env::remove_var("CURATED_BRAIN_DIR"),
+            }
+        }
+    }
+
     /// Sink that succeeds for all events and records call count.
     struct CountingSink(Arc<AtomicUsize>);
     impl Sink for CountingSink {
@@ -422,6 +503,7 @@ mod sync_batch_tests {
 
     #[tokio::test]
     async fn sync_batch_processes_all_events_and_acks() {
+        let _brain_env = ConnectedBrainEnv::new();
         let (_f, conn) = setup_outbox_db();
         insert_raw(&conn, "a", 1000);
         insert_raw(&conn, "b", 2000);
@@ -438,6 +520,7 @@ mod sync_batch_tests {
             .unwrap();
         assert_eq!(counter.load(Ordering::SeqCst), 2);
         assert_eq!(count_remaining(&worker.conn), 0);
+
     }
 
     #[tokio::test]
@@ -467,6 +550,7 @@ mod sync_batch_tests {
 
     #[tokio::test]
     async fn halt_policy_stops_on_first_failure_and_acks_prior() {
+        let _brain_env = ConnectedBrainEnv::new();
         let (_f, conn) = setup_outbox_db();
         insert_raw(&conn, "a", 1000);
         insert_raw(&conn, "b", 2000);
@@ -495,10 +579,12 @@ mod sync_batch_tests {
         );
         // "a" was acked, "b" and "c" remain
         assert_eq!(count_remaining(&worker.conn), 2);
+
     }
 
     #[tokio::test]
     async fn skip_policy_continues_after_failure() {
+        let _brain_env = ConnectedBrainEnv::new();
         let (_f, conn) = setup_outbox_db();
         insert_raw(&conn, "a", 1000);
         insert_raw(&conn, "b", 2000);
@@ -527,10 +613,12 @@ mod sync_batch_tests {
             0,
             "all events are acknowledged including skipped ones"
         );
+
     }
 
     #[tokio::test]
     async fn skip_policy_reports_error_for_failed_insert() {
+        let _brain_env = ConnectedBrainEnv::new();
         let (_f, conn) = setup_outbox_db();
         insert_raw(&conn, "a", 1000);
         insert_raw(&conn, "b", 2000);
@@ -559,10 +647,12 @@ mod sync_batch_tests {
             0,
             "skipped events are acknowledged"
         );
+
     }
 
     #[tokio::test]
     async fn backlog_drain_triggered_when_full_batch_consumed() {
+        let _brain_env = ConnectedBrainEnv::new();
         let (_f, conn) = setup_outbox_db();
         for i in 0..3 {
             insert_raw(&conn, &format!("id{i}"), i as i64 * 1000);
@@ -579,6 +669,7 @@ mod sync_batch_tests {
             .await
             .unwrap();
         assert!(drained, "should signal backlog drain when batch was full");
+
     }
 }
 

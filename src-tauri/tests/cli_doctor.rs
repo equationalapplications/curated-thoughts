@@ -340,3 +340,146 @@ fn doctor_corrupt_brain_db_prints_scheme_unreadable_warning() {
         );
     });
 }
+
+// ── #393 W6.3 — Strict blocks the external embedder (AC6.1–AC6.4) ────────
+
+const GATED_WARNING: &str = "WARNING: strict privacy mode blocks non-loopback embedding endpoints — semantic search and wisdom match run degraded.";
+const GATED_REMEDIATION: &str = "Remediation: switch to a local (on-device) embed profile, point a local Ollama profile at a loopback host, or choose Ephemeral or Connected mode; then run Maintenance → Re-embed or `ct reindex repair-embed-key --stale`.";
+const EXTERNAL_PROFILE: &str = r#"{"type":"external","model":"qwen/qwen3-embedding-4b","base_url":"http://127.0.0.1:9","api_key":"sk-test-secret-embed-42"}"#;
+
+/// Valid config with the given privacy mode (`None` omits the block) and
+/// embed profile.
+fn write_gate_config(temp: &TempDir, mode: Option<&str>, profile: &str) {
+    let mut config = serde_json::json!({
+        "vault_path": "~/vault",
+        "generation": {"model": "gpt4"},
+        "embedding": {},
+        "embed_profile": serde_json::from_str::<serde_json::Value>(profile).unwrap(),
+    });
+    if let Some(mode) = mode {
+        config["privacy"] = serde_json::json!({"mode": mode, "chosen": true});
+    }
+    fs::write(temp.path().join("config.json"), config.to_string()).unwrap();
+}
+
+/// AC6.1 — warning, counts and remediation; exit 0.
+#[test]
+fn doctor_warns_when_strict_blocks_the_external_embedder() {
+    let temp = TempDir::new().unwrap();
+    write_gate_config(&temp, Some("strict"), EXTERNAL_PROFILE);
+    let conn = rusqlite::Connection::open(temp.path().join("brain.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE chunks (id INTEGER PRIMARY KEY);
+         CREATE TABLE embeddings (chunk_id INTEGER);
+         CREATE TABLE llm_wiki_entries (id TEXT, deleted_at INTEGER, embedding_blob BLOB);
+         INSERT INTO chunks (id) VALUES (1), (2), (3);
+         INSERT INTO embeddings (chunk_id) VALUES (1);
+         INSERT INTO llm_wiki_entries VALUES ('live', NULL, NULL), ('gone', 2, NULL);",
+    )
+    .unwrap();
+
+    with_temp_brain_dir(&temp, || {
+        let (exit_code, out) = doctor_report();
+        assert_eq!(exit_code, 0);
+        let expected = format!(
+            "{GATED_WARNING}\n  2 document chunks and 1 facts have no embedding.\n{GATED_REMEDIATION}\n"
+        );
+        assert!(out.contains(&expected), "got:\n{out}");
+    });
+}
+
+/// W6.3 item 3 — no brain.db: warning and remediation, no counts line.
+#[test]
+fn doctor_gate_warning_omits_counts_without_a_brain_db() {
+    let temp = TempDir::new().unwrap();
+    write_gate_config(&temp, Some("strict"), EXTERNAL_PROFILE);
+
+    with_temp_brain_dir(&temp, || {
+        let (exit_code, out) = doctor_report();
+        assert_eq!(exit_code, 0);
+        let expected = format!("{GATED_WARNING}\n{GATED_REMEDIATION}\n");
+        assert!(out.contains(&expected), "got:\n{out}");
+        assert!(!out.contains("have no embedding"), "got:\n{out}");
+    });
+}
+
+const LOCAL_PROFILE: &str = r#"{"type":"local","model":"nomic-embed-code"}"#;
+const FASTEMBED_WARNING: &str = "WARNING: strict privacy mode blocks the local vector model download and it is not cached — new facts are saved without an embedding.";
+const FASTEMBED_REMEDIATION: &str = "Remediation: choose Ephemeral or Connected mode and restart the app so the model can download, then switch back if you wish.";
+
+/// A warm FastEmbed cache in hf-hub's layout (contents are never read here).
+fn warm_fastembed_cache(temp: &TempDir) {
+    use tauri_app_lib::embedder as e;
+    let model = temp
+        .path()
+        .join(e::FASTEMBED_CACHE_DIR_NAME)
+        .join(e::FASTEMBED_MODEL_DIR);
+    fs::create_dir_all(model.join("refs")).unwrap();
+    fs::create_dir_all(model.join("snapshots/abc")).unwrap();
+    fs::write(model.join("refs/main"), "abc").unwrap();
+    for file in e::FASTEMBED_REQUIRED_FILES {
+        fs::write(model.join("snapshots/abc").join(file), "x").unwrap();
+    }
+}
+
+/// AC6.2 — Connected + External and Strict + Local add no line (the latter
+/// with a warm FastEmbed cache, #393 W8.5).
+#[test]
+fn doctor_is_silent_when_the_embedder_is_not_gated() {
+    for (mode, profile) in [("connected", EXTERNAL_PROFILE), ("strict", LOCAL_PROFILE)] {
+        let temp = TempDir::new().unwrap();
+        write_gate_config(&temp, Some(mode), profile);
+        warm_fastembed_cache(&temp);
+
+        with_temp_brain_dir(&temp, || {
+            let (exit_code, out) = doctor_report();
+            assert_eq!(exit_code, 0);
+            assert!(!out.contains("strict privacy mode blocks"), "got:\n{out}");
+            assert!(!out.contains(GATED_REMEDIATION), "got:\n{out}");
+        });
+    }
+}
+
+/// AC6.3 — no `privacy` block is fail-closed Strict.
+#[test]
+fn doctor_warns_when_the_privacy_block_is_missing() {
+    let temp = TempDir::new().unwrap();
+    write_gate_config(&temp, None, EXTERNAL_PROFILE);
+
+    with_temp_brain_dir(&temp, || {
+        let (exit_code, out) = doctor_report();
+        assert_eq!(exit_code, 0);
+        assert!(out.contains(GATED_WARNING), "got:\n{out}");
+    });
+}
+
+/// AC6.4 — the gated report carries neither the key nor the `base_url`.
+#[test]
+fn doctor_gate_warning_carries_no_credential_material() {
+    let temp = TempDir::new().unwrap();
+    write_gate_config(&temp, Some("strict"), EXTERNAL_PROFILE);
+
+    with_temp_brain_dir(&temp, || {
+        let (exit_code, out) = doctor_report();
+        assert_eq!(exit_code, 0);
+        assert!(out.contains(GATED_WARNING), "got:\n{out}");
+        assert!(!out.contains("sk-test-secret-embed-42"), "got:\n{out}");
+        assert!(!out.contains("127.0.0.1:9"), "got:\n{out}");
+    });
+}
+
+/// #393 W8.5 item 3(c) — a Local profile with a cold FastEmbed cache under
+/// Strict is its own warning: the External-only `gated` flag stays false.
+#[test]
+fn doctor_warns_when_strict_blocks_the_fastembed_download() {
+    let temp = TempDir::new().unwrap();
+    write_gate_config(&temp, Some("strict"), LOCAL_PROFILE);
+
+    with_temp_brain_dir(&temp, || {
+        let (exit_code, out) = doctor_report();
+        assert_eq!(exit_code, 0);
+        let expected = format!("{FASTEMBED_WARNING}\n{FASTEMBED_REMEDIATION}\n");
+        assert!(out.contains(&expected), "got:\n{out}");
+        assert!(!out.contains(GATED_WARNING), "got:\n{out}");
+    });
+}

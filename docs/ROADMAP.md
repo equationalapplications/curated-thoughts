@@ -113,20 +113,20 @@ the lane worktree (not on origin); no pull request existed then.
 
 ### Step 2 — Strict privacy and agent trust boundaries hold
 
+#393 — Done — merged 2026-12-03, PR #437, spec specs/2026-12-03-strict-embed-gate/spec.md
+
 *Why here:* INTENT rule 11 says strict privacy mode cuts all networking,
 and today outbound embedding calls and call-time text generation still
 break that. Rules 1 and 9 (agents never write facts directly; agents
 only add files to their deposit folder) are safety rules too.
 
-**Gate:** #363 items 1–4 and #397 can start now. #393 needs a spec first
-(a search-only fallback when embeddings are blocked). The Strict-card
-wording flip from PR #394 is keyed to the last cut (D5, amended
-2026-12-01): it flips in the pull request that closes the LAST remaining
-Strict-mode networking path — #393's embedding cut together with #363
-items 1–4 — whether those ship in one pull request or sequentially
-across small ones; the flip is atomic with the final networking cut and
-never before it. The flip pull request must carry a no-egress check — a
-test or audit showing nothing networks under Strict — keyed to INTENT
+**Gate:** #363 items 1–4 shipped in PR #434, and #397 can start now. The
+embedding cut (#393)
+shipped in PR #437; the Strict-card copy flipped in it (D5, amended
+2026-12-01), atomically with that final networking cut, and the pull
+request carries the no-egress check — `src-tauri/tests/strict_no_egress.rs`,
+a test audit showing no REMOTE networking under Strict (loopback sites
+are exempt per the survey table), keyed to INTENT
 rule 11's "cuts all networking", with #393 plus #363 items 1–4 as the
 known set. #396 is ruled a bug: the deposit ledger advances on
 successful synthesis (D11); the ledger change touches ingest records, so
@@ -293,6 +293,9 @@ log `records/decision-logs/2026-12-01-ct-roadmap-pr426-owner-rulings.md`
    flips atomically with the pull request that closes the LAST remaining
    Strict-mode networking path (#393 plus #363 items 1–4) — one pull
    request or several small ones; it never flips before the last cut.
+   Flipped in PR #437 (merged 2026-12-03), the last Strict-mode
+   networking cut, with the no-egress check
+   `src-tauri/tests/strict_no_egress.rs`.
 5. **heal → reconcile rename (D6).** First commit of step 4's own pull
    request.
 6. **#354 cleanup (D7).** Folded into PR #426; the residual

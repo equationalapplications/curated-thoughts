@@ -12,7 +12,7 @@
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection};
 
-use crate::embedder::{embed_batch, EmbedProfile};
+use crate::embedder::{embed_batch, is_embed_privacy_refusal, EmbedProfile};
 use crate::wiki_graph::f32_vec_to_blob;
 
 pub const SWEEP_BATCH_SIZE: usize = 64;
@@ -25,6 +25,9 @@ pub struct SweepReport {
     pub failed: usize,
     /// Live entries still NULL after this run (including `failed`).
     pub remaining_null: usize,
+    /// The run stopped because Strict privacy refused the external embedder
+    /// (#393 W4.6). Not a failure: the gated rows are not in `failed`.
+    pub privacy_gated: bool,
 }
 
 /// The text an entry embeds to: the WRITE-scheme document text (see
@@ -119,6 +122,16 @@ pub fn count_null_entries(conn: &Connection) -> Result<usize> {
     )? as usize)
 }
 
+/// Count chunks with no embedding row (#393 W6). `embeddings.chunk_id` has no
+/// index; the `NOT IN` form builds one temporary set, so this stays linear.
+pub fn count_unembedded_chunks(conn: &Connection) -> Result<usize> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM chunks WHERE id NOT IN (SELECT chunk_id FROM embeddings)",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? as usize)
+}
+
 /// Fill `embedding_blob` for live entries that have none.
 ///
 /// Does at most `max_batches` provider calls of up to `SWEEP_BATCH_SIZE`
@@ -152,6 +165,11 @@ pub fn sweep_null_embeddings(
         // Outside any transaction: this is the blocking network call.
         let vectors = match embed_batch(profile, texts) {
             Ok(v) => v,
+            // #393 W4.6: policy, not failure. Rows stay NULL.
+            Err(e) if is_embed_privacy_refusal(&e) => {
+                report.privacy_gated = true;
+                break;
+            }
             Err(e) => {
                 eprintln!(
                     "embed_sweep: batch of {} entries failed to embed: {e}",
@@ -229,6 +247,8 @@ pub struct SchemeSweepReport {
     /// Live non-null rows still not stamped `instr1` after this run — the
     /// cutover precondition count.
     pub remaining_raw: usize,
+    /// Same meaning as [`SweepReport::privacy_gated`].
+    pub privacy_gated: bool,
 }
 
 /// Persist a scheme re-embed batch: blob + stamp in one statement, guarded on
@@ -356,6 +376,10 @@ pub fn sweep_scheme_embeddings(
         // Outside any transaction: this is the blocking network call.
         let vectors = match embed_batch(profile, texts) {
             Ok(v) => v,
+            Err(e) if is_embed_privacy_refusal(&e) => {
+                report.privacy_gated = true;
+                break;
+            }
             Err(e) => {
                 eprintln!(
                     "embed_sweep: scheme batch of {} entries failed to embed: {e}",
@@ -592,6 +616,50 @@ mod tests {
             assert_eq!(report.remaining_null, 1);
             assert_eq!(blob_of(&conn, "fact_a"), None);
         });
+    }
+
+    #[test]
+    fn strict_gated_sweeps_report_privacy_gated_and_count_no_failure() {
+        // #393 AC4.9, plus the scheme sweep (W4.6).
+        let brain = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            brain.path().join("config.json"),
+            r#"{"privacy":{"mode":"strict","chosen":true}}"#,
+        )
+        .unwrap();
+        let dir = brain.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(dir.as_str())),
+                ("CURATED_BRAIN_CONFIG", None),
+                ("CURATED_BRAIN_DB", None),
+                ("CURATED_EMBED_STUB", None),
+            ],
+            || {
+                let conn = open_in_memory().unwrap();
+                seed_entry(&conn, "fact_a", None, None);
+                seed_entry(&conn, "fact_b", None, Some(vec![0u8; 32]));
+                let profile = EmbedProfile::External {
+                    profile: crate::embedder::ExternalEmbedProfile {
+                        base_url: "http://127.0.0.1:1".into(),
+                        model: "m".into(),
+                        api_key: Some("k".into()),
+                    },
+                };
+
+                let report = sweep_null_embeddings(&conn, &profile, 10).unwrap();
+                assert!(report.privacy_gated);
+                assert_eq!(report.failed, 0);
+                assert_eq!(report.filled, 0);
+                assert_eq!(report.remaining_null, 1);
+
+                let scheme = sweep_scheme_embeddings(&conn, &profile, 10).unwrap();
+                assert!(scheme.privacy_gated);
+                assert_eq!(scheme.failed, 0);
+                assert_eq!(scheme.reembedded, 0);
+                assert_eq!(scheme.remaining_raw, 1);
+            },
+        );
     }
 
     #[test]

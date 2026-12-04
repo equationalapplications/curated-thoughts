@@ -208,5 +208,44 @@ pub fn run_doctor_to(out: &mut dyn Write) -> Result<u32> {
         }
     }
 
+    // Strict blocks the configured external embedder (#393 W6.3). Warning
+    // only: the exit code is unchanged and neither URL nor key is printed.
+    let gate = crate::embedder::embedding_gate_status(&paths);
+    // #393 W8.5: a Local profile with nothing cached is blocked too, and
+    // would otherwise see no warning.
+    if gate.fastembed_gated {
+        writeln!(
+            out,
+            "WARNING: strict privacy mode blocks the local vector model download and it is not cached — new facts are saved without an embedding."
+        )?;
+        writeln!(
+            out,
+            "Remediation: choose Ephemeral or Connected mode and restart the app so the model can download, then switch back if you wish."
+        )?;
+    }
+    if gate.gated {
+        writeln!(
+            out,
+            "WARNING: strict privacy mode blocks non-loopback embedding endpoints — semantic search and wisdom match run degraded."
+        )?;
+        // The counts line needs a readable brain.db; without one it is left out.
+        let counts = crate::retrieval::open_brain_readonly(&paths.db_path).and_then(|conn| {
+            Ok((
+                crate::embed_sweep::count_unembedded_chunks(&conn)?,
+                crate::embed_sweep::count_null_entries(&conn)?,
+            ))
+        });
+        if let Ok((chunks, entries)) = counts {
+            writeln!(
+                out,
+                "  {chunks} document chunks and {entries} facts have no embedding."
+            )?;
+        }
+        writeln!(
+            out,
+            "Remediation: switch to a local (on-device) embed profile, point a local Ollama profile at a loopback host, or choose Ephemeral or Connected mode; then run Maintenance → Re-embed or `ct reindex repair-embed-key --stale`."
+        )?;
+    }
+
     Ok(0) // Exit code 0
 }

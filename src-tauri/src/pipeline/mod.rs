@@ -21,7 +21,7 @@ use crate::db::queries::{
     delete_document_chunks, get_document_by_path, insert_chunk, insert_embedding,
     mark_document_error, mark_document_indexed, upsert_document,
 };
-use crate::embedder::{embed_batch, EmbedProfile};
+use crate::embedder::{embed_batch, is_embed_privacy_refusal, EmbedProfile};
 use crate::hasher::hash_bytes;
 use crate::indexer::{extract_references, RefLang};
 use crate::retrieval::BrainPaths;
@@ -1128,11 +1128,20 @@ fn ingest_file_virtual(
     // so calling `embed_batch` with an empty batch can error on a missing
     // key; the error path keeps the prior state, which would leave the
     // removed chunks stored forever.
+    // #393 W4.1: set when Strict privacy refused the embed. The swap still
+    // runs, with zero vectors and `embed_key` NULL.
+    let mut gated = false;
     let vectors = if need_embed.is_empty() {
         Vec::new()
     } else {
         match embed_batch(profile, texts) {
             Ok(v) => v,
+            // Deterministic policy, not a failure and not retried. A config
+            // read failure is NOT this error and takes the arm below.
+            Err(e) if is_embed_privacy_refusal(&e) => {
+                gated = true;
+                Vec::new()
+            }
             Err(e) => {
                 // Embed failure BEFORE the swap opens: an EXISTING doc keeps its
                 // prior state ENTIRELY (rev 9, Opus r7 MINOR-1 — NOT moved to
@@ -1151,7 +1160,8 @@ fn ingest_file_virtual(
     };
     let vectors: Vec<Vec<f32>> = {
         // Length guard (R6): a provider that drops rows must not mis-pair.
-        if vectors.len() != need_embed.len() {
+        // Zero vectors is the intended count on the gated branch.
+        if !gated && vectors.len() != need_embed.len() {
             let msg = format!(
                 "embedder returned {} vectors for {} chunks",
                 vectors.len(),
@@ -1207,8 +1217,11 @@ fn ingest_file_virtual(
 
     let mut vector_of: std::collections::HashMap<usize, &Vec<f32>> =
         std::collections::HashMap::new();
-    for (pos, &i) in need_embed.iter().enumerate() {
-        vector_of.insert(i, &vectors[pos]);
+    // `zip`, not indexing: on the gated branch `vectors` is empty while
+    // `need_embed` is not, and `vector_of` must stay empty. Every other path
+    // has already passed the length guard.
+    for (&i, vector) in need_embed.iter().zip(vectors.iter()) {
+        vector_of.insert(i, vector);
     }
 
     for i in 0..chunks.len() {
@@ -1216,15 +1229,17 @@ fn ingest_file_virtual(
         if existing_doc.is_some() && stored_set.contains(hash_i) {
             // KEPT chunk: UPDATE its embeddings row in place (never a bare
             // INSERT — no unique constraint on chunk_id; duplicates would
-            // double-return in semantic_search). Only when this chunk was
-            // re-embedded; otherwise the existing vector already matches.
+            // double-return in semantic_search). A chunk a gated ingest left
+            // bare has no row, so only a 0-row UPDATE inserts (#393 W4.3).
+            // Only when this chunk was re-embedded; otherwise the existing
+            // vector already matches.
             if let Some(v) = vector_of.get(&i) {
-                let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
-                tx.execute(
-                    "UPDATE embeddings SET vector = ?1 WHERE chunk_id = \
-                     (SELECT id FROM chunks WHERE doc_id = ?2 AND content_hash = ?3)",
-                    rusqlite::params![bytes, doc_id, hash_i],
+                let chunk_id: i64 = tx.query_row(
+                    "SELECT id FROM chunks WHERE doc_id = ?1 AND content_hash = ?2",
+                    rusqlite::params![doc_id, hash_i],
+                    |r| r.get(0),
                 )?;
+                upsert_embedding(&tx, chunk_id, v)?;
             }
             // pr283-review finding 11: compute_chunk_hash covers text/path/
             // position ONLY — an unforced edit that adds lines shifts later
@@ -1277,9 +1292,12 @@ fn ingest_file_virtual(
     }
 
     // §8(a) primary writer: embed_key = the key actually used, inside the swap.
+    // Gated (#393 W4.1): NULL, which is "stale" to every key-currency check,
+    // so every recovery path selects the doc.
+    let stamped_key = (!gated).then_some(key);
     tx.execute(
         "UPDATE documents SET embed_key = ?1 WHERE id = ?2",
-        rusqlite::params![key, doc_id],
+        rusqlite::params![stamped_key, doc_id],
     )?;
 
     // Sole last_indexed_hash writer: the hash of the bytes actually chunked.
@@ -1287,7 +1305,74 @@ fn ingest_file_virtual(
     tx.commit()?;
 
     let _ = crate::pipeline::watchdog::recovery::clear_strikes(conn, virtual_path);
+    if gated {
+        eprintln!("[pipeline] embeddings gated (strict privacy): {virtual_path}");
+    }
     Ok(())
+}
+
+/// Update a chunk's embeddings row in place, inserting it only when there is
+/// none (#393 E7).
+fn upsert_embedding(conn: &Connection, chunk_id: i64, vector: &[f32]) -> Result<()> {
+    let bytes: Vec<u8> = vector.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let updated = conn.execute(
+        "UPDATE embeddings SET vector = ?1 WHERE chunk_id = ?2",
+        rusqlite::params![bytes, chunk_id],
+    )?;
+    if updated == 0 {
+        insert_embedding(conn, chunk_id, vector)?;
+    }
+    Ok(())
+}
+
+/// Heal-tick recovery for documents left without embeddings (#393 W4.7):
+/// while the embedding gate is open, re-queue up to
+/// [`crate::embed_sweep::SWEEP_BATCH_SIZE`] `indexed` docs with a NULL
+/// `embed_key`, ordered by id. Returns the number queued.
+///
+/// The job is FORCED because a plain ingest returns early on an `indexed` doc
+/// with unchanged bytes. No row is touched here: a failing doc keeps its
+/// state and gets one more attempt on the next tick, never a tighter loop.
+///
+/// NULL keys come from embed failures too, hence the cap. Known limit: id
+/// order can starve — 64 permanently failing low-id docs fill every tick; the
+/// manual re-embed actions remain the way out.
+///
+/// Docs with no chunks are skipped: the zero-chunk path never writes a key,
+/// so they would hold a slot forever with nothing to embed.
+pub(crate) fn requeue_unembedded_docs(
+    conn: &Connection,
+    profile: &EmbedProfile,
+    paths: &BrainPaths,
+    tx: &SyncSender<PipelineJob>,
+) -> Result<usize> {
+    if !crate::embedder::embedding_gate_open_for(profile, paths) {
+        return Ok(0);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT path FROM documents d \
+          WHERE status = 'indexed' AND embed_key IS NULL AND quarantined_at IS NULL \
+            AND EXISTS (SELECT 1 FROM chunks c WHERE c.doc_id = d.id) \
+          ORDER BY id \
+          LIMIT 512",
+    )?;
+    let mut queued = 0usize;
+    for path in stmt.query_map([], |r| r.get::<_, String>(0))? {
+        if queued == crate::embed_sweep::SWEEP_BATCH_SIZE {
+            break;
+        }
+        let path = path?;
+        // Same filter as `run_wiki_reembed`: a missing file cannot ingest.
+        if !Path::new(&path).exists() {
+            continue;
+        }
+        // Never block: whatever does not fit waits for the next tick.
+        if tx.try_send(PipelineJob::rechunk(path)).is_err() {
+            break;
+        }
+        queued += 1;
+    }
+    Ok(queued)
 }
 
 /// r27 m3 refusal/no-op row reset — ONE statement: restore the row to its
@@ -1348,11 +1433,7 @@ fn repair_embed_key_in_place(
         ));
     }
     for ((id, _), v) in rows.iter().zip(vectors.iter()) {
-        let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
-        tx.execute(
-            "UPDATE embeddings SET vector = ?1 WHERE chunk_id = ?2",
-            rusqlite::params![bytes, id],
-        )?;
+        upsert_embedding(&tx, *id, v)?;
     }
     // pr283-review finding 12: same doc-scoped dup-cleanup shape as the
     // swap (no whole-table GROUP BY per ingest).
@@ -2662,6 +2743,315 @@ mod diff_swap_tests {
         let (_, _, status, ek, _) = doc_state(&conn, &p);
         assert_eq!(status, "error", "new doc failure marks the row error");
         assert_eq!(ek, None, "embed_key never written on failure");
+    }
+
+    // ── #393 W4: gated-ingest semantics ──────────────────────────────────
+
+    const STRICT_CFG: &str = r#"{"privacy":{"mode":"strict","chosen":true}}"#;
+    const CONNECTED_CFG: &str = r#"{"privacy":{"mode":"connected","chosen":true}}"#;
+
+    /// External profile at a closed loopback port: an ungated call fails
+    /// fast, a gated call never opens a socket.
+    fn external_profile() -> EmbedProfile {
+        EmbedProfile::External {
+            profile: crate::embedder::ExternalEmbedProfile {
+                base_url: "http://127.0.0.1:1".to_string(),
+                model: "m".to_string(),
+                api_key: Some("k".into()),
+            },
+        }
+    }
+
+    /// Run `f` against a temp brain holding `config`, with the stub and the
+    /// count file set as given (the production way to set the mode).
+    fn in_brain<T>(
+        config: &str,
+        stub: Option<&str>,
+        count_file: Option<&str>,
+        f: impl FnOnce(&crate::retrieval::BrainPaths) -> T,
+    ) -> T {
+        let brain = tempfile::TempDir::new().unwrap();
+        std::fs::write(brain.path().join("config.json"), config).unwrap();
+        let dir = brain.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(dir.as_str())),
+                ("CURATED_BRAIN_CONFIG", None),
+                ("CURATED_BRAIN_DB", None),
+                ("CURATED_EMBED_STUB", stub),
+                ("CURATED_EMBED_COUNT_FILE", count_file),
+            ],
+            || f(&crate::retrieval::brain_paths_for(brain.path())),
+        )
+    }
+
+    fn ingest_external(conn: &Connection, p: &str, force: bool) -> anyhow::Result<()> {
+        ingest_file_virtual(conn, &external_profile(), p, p, force, None, &hb())
+    }
+
+    /// Embeddings-row count per chunk of `doc_id`, in position order.
+    fn rows_per_chunk(conn: &Connection, doc_id: i64) -> Vec<i64> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT (SELECT COUNT(*) FROM embeddings e WHERE e.chunk_id = c.id) \
+                 FROM chunks c WHERE c.doc_id = ?1 ORDER BY c.position",
+            )
+            .unwrap();
+        stmt.query_map([doc_id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    /// A new doc ingested under Strict + External (the AC4.1 state).
+    fn seed_gated(conn: &Connection, file: &Path, body: &str) -> String {
+        let p = write_doc(file, body);
+        in_brain(STRICT_CFG, None, None, |_| {
+            ingest_external(conn, &p, false).expect("gated ingest is not a failure");
+        });
+        p
+    }
+
+    #[test]
+    fn gated_new_doc_is_indexed_without_embeddings_and_logs_no_error() {
+        // AC4.1 + AC4.10
+        let conn = open_in_memory().unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("documents").join("gated.md");
+        let p = write_doc(&file, &prose_body("gated", 30));
+        let root = tmp.path().to_string_lossy().into_owned();
+        in_brain(STRICT_CFG, None, None, |_| {
+            ingest_file_virtual(
+                &conn,
+                &external_profile(),
+                &p,
+                &p,
+                false,
+                Some(root.as_str()),
+                &hb(),
+            )
+            .expect("gated ingest returns Ok");
+        });
+        let (doc_id, hash, status, ek, lih) = doc_state(&conn, &p);
+        assert_eq!(status, "indexed");
+        assert_eq!(ek, None, "embed_key NULL keeps every recovery path open");
+        assert_eq!(lih.as_deref(), Some(hash.as_str()));
+        let rows = rows_per_chunk(&conn, doc_id);
+        assert!(rows.len() >= 2, "chunks present");
+        assert!(rows.iter().all(|&n| n == 0), "no embeddings rows: {rows:?}");
+        assert!(
+            !walkdir::WalkDir::new(tmp.path())
+                .into_iter()
+                .flatten()
+                .any(|e| e.file_name() == "errors.log"),
+            "a gated ingest writes nothing to errors.log"
+        );
+    }
+
+    #[test]
+    fn gated_edit_of_existing_doc_completes_the_swap() {
+        // AC4.2
+        let conn = open_in_memory().unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("documents").join("edit.md");
+        let p = write_doc(&file, &prose_body("edit", 30));
+        in_brain(CONNECTED_CFG, Some("constant8"), None, |_| {
+            ingest_external(&conn, &p, false).unwrap();
+        });
+        let (doc_id, _, _, ek_seed, lih_seed) = doc_state(&conn, &p);
+        assert!(ek_seed.is_some());
+        let ids_before: HashSet<i64> = chunk_ids(&conn, doc_id).into_iter().collect();
+
+        std::fs::write(
+            &file,
+            prose_body("edit", 30) + " Tail sentence adds fresh words entirely.",
+        )
+        .unwrap();
+        in_brain(STRICT_CFG, None, None, |_| {
+            ingest_external(&conn, &p, false).unwrap();
+        });
+
+        let (_, hash, status, ek, lih) = doc_state(&conn, &p);
+        assert_eq!(status, "indexed");
+        assert_eq!(ek, None);
+        assert_ne!(lih, lih_seed);
+        assert_eq!(lih.as_deref(), Some(hash.as_str()));
+        let ids = chunk_ids(&conn, doc_id);
+        let rows = rows_per_chunk(&conn, doc_id);
+        let (mut kept, mut new) = (0, 0);
+        for (id, n) in ids.iter().zip(rows) {
+            if ids_before.contains(id) {
+                kept += 1;
+                assert_eq!(n, 1, "kept chunk keeps its row");
+            } else {
+                new += 1;
+                assert_eq!(n, 0, "new chunk has no row");
+            }
+        }
+        assert!(kept > 0 && new > 0, "fixture: kept={kept} new={new}");
+    }
+
+    #[test]
+    fn unreadable_config_takes_the_failure_path_not_the_gated_one() {
+        // T4 M2: ReadFailed is not a refusal.
+        let conn = open_in_memory().unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("documents").join("corrupt.md");
+        let p = write_doc(&file, &prose_body("corrupt", 30));
+        in_brain("{ not json", None, None, |_| {
+            assert!(ingest_external(&conn, &p, false).is_err());
+        });
+        let (_, _, status, ek, _) = doc_state(&conn, &p);
+        assert_eq!(status, "error");
+        assert_eq!(ek, None);
+    }
+
+    #[test]
+    fn forced_reembed_after_gating_gives_every_chunk_one_row() {
+        // AC4.4 (closes E7 for the swap's kept-chunk branch)
+        let conn = open_in_memory().unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("documents").join("force.md");
+        let p = seed_gated(&conn, &file, &prose_body("force", 30));
+        in_brain(CONNECTED_CFG, Some("constant8"), None, |_| {
+            ingest_external(&conn, &p, true).unwrap();
+        });
+        let (doc_id, _, _, ek, _) = doc_state(&conn, &p);
+        let rows = rows_per_chunk(&conn, doc_id);
+        assert!(rows.iter().all(|&n| n == 1), "{rows:?}");
+        let want = gate_model_key(&external_profile(), Some("constant8"));
+        assert_eq!(ek.as_deref(), Some(want.as_str()));
+    }
+
+    #[test]
+    fn key_repair_after_gating_inserts_missing_rows() {
+        // AC4.5 (closes E7 for repair_embed_key_in_place)
+        let conn = open_in_memory().unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("documents").join("repair.md");
+        let p = seed_gated(&conn, &file, &prose_body("repair", 30));
+        let (doc_id, ..) = doc_state(&conn, &p);
+        let want = gate_model_key(&external_profile(), Some("constant8"));
+        in_brain(CONNECTED_CFG, Some("constant8"), None, |_| {
+            repair_embed_key_in_place(&conn, &external_profile(), doc_id, &want).unwrap();
+        });
+        let rows = rows_per_chunk(&conn, doc_id);
+        assert!(rows.iter().all(|&n| n == 1), "{rows:?}");
+        assert_eq!(doc_state(&conn, &p).3.as_deref(), Some(want.as_str()));
+    }
+
+    // ── #393 W4.7: the bounded heal-tick re-queue ────────────────────────
+
+    /// One heal tick followed by the worker draining what it queued.
+    fn heal_tick(
+        conn: &Connection,
+        profile: &EmbedProfile,
+        paths: &crate::retrieval::BrainPaths,
+    ) -> usize {
+        let (tx, rx) = mpsc::sync_channel(256);
+        let queued = requeue_unembedded_docs(conn, profile, paths, &tx).unwrap();
+        drop(tx);
+        for PipelineJob::Ingest { path, force, .. } in rx {
+            let _ = ingest_file_virtual(conn, profile, &path, &path, force, None, &hb());
+        }
+        queued
+    }
+
+    #[test]
+    fn heal_tick_reembeds_gated_docs_once_the_gate_opens() {
+        let conn = open_in_memory().unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("documents").join("heal.md");
+        let p = seed_gated(&conn, &file, &prose_body("heal", 30));
+        let (doc_id, ..) = doc_state(&conn, &p);
+
+        in_brain(STRICT_CFG, None, None, |paths| {
+            assert_eq!(
+                heal_tick(&conn, &external_profile(), paths),
+                0,
+                "closed gate re-queues nothing"
+            );
+        });
+        in_brain("{ not json", None, None, |paths| {
+            assert_eq!(heal_tick(&conn, &external_profile(), paths), 0);
+        });
+        in_brain(CONNECTED_CFG, Some("constant8"), None, |paths| {
+            assert_eq!(heal_tick(&conn, &external_profile(), paths), 1);
+            assert_eq!(heal_tick(&conn, &external_profile(), paths), 0, "healed");
+        });
+        let rows = rows_per_chunk(&conn, doc_id);
+        assert!(rows.iter().all(|&n| n == 1), "{rows:?}");
+        assert!(doc_state(&conn, &p).3.is_some());
+    }
+
+    #[test]
+    fn heal_tick_gate_is_open_for_loopback_local_under_strict() {
+        let conn = open_in_memory().unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("documents").join("local.md");
+        seed_gated(&conn, &file, &prose_body("local", 30));
+        in_brain(STRICT_CFG, None, None, |paths| {
+            temp_env::with_vars([("OLLAMA_HOST", Some("http://127.0.0.1:1"))], || {
+                let (tx, _rx) = mpsc::sync_channel(8);
+                assert_eq!(
+                    requeue_unembedded_docs(&conn, &EmbedProfile::default(), paths, &tx).unwrap(),
+                    1
+                );
+            });
+            temp_env::with_vars([("OLLAMA_HOST", Some("http://gpu-box:11434"))], || {
+                let (tx, _rx) = mpsc::sync_channel(8);
+                assert_eq!(
+                    requeue_unembedded_docs(&conn, &EmbedProfile::default(), paths, &tx).unwrap(),
+                    0
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn persistently_failing_doc_is_attempted_once_per_heal_tick() {
+        // W4.7 AC (T4 fix-verify)
+        let conn = open_in_memory().unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("documents").join("sick.md");
+        seed_gated(&conn, &file, &prose_body("sick", 30));
+        let count = tmp.path().join("count").to_string_lossy().into_owned();
+        in_brain(
+            CONNECTED_CFG,
+            Some("constant8_short"),
+            Some(count.as_str()),
+            |paths| {
+                for tick in 1..=3 {
+                    assert_eq!(heal_tick(&conn, &external_profile(), paths), 1);
+                    let lines = std::fs::read_to_string(&count).unwrap().lines().count();
+                    assert_eq!(lines, tick, "exactly one attempt per tick");
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn heal_tick_requeue_is_bounded_and_id_ordered() {
+        let conn = open_in_memory().unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let total = crate::embed_sweep::SWEEP_BATCH_SIZE + 2;
+        let paths_in_id_order: Vec<String> = (0..total)
+            .map(|i| {
+                let file = tmp.path().join("documents").join(format!("d{i:03}.md"));
+                seed_gated(&conn, &file, &prose_body(&format!("d{i}"), 3))
+            })
+            .collect();
+        in_brain(CONNECTED_CFG, Some("constant8"), None, |paths| {
+            let (tx, rx) = mpsc::sync_channel(256);
+            let queued = requeue_unembedded_docs(&conn, &external_profile(), paths, &tx).unwrap();
+            assert_eq!(queued, crate::embed_sweep::SWEEP_BATCH_SIZE);
+            drop(tx);
+            let got: Vec<String> = rx
+                .into_iter()
+                .map(|PipelineJob::Ingest { path, .. }| path)
+                .collect();
+            assert_eq!(got, paths_in_id_order[..queued]);
+        });
     }
 
     #[test]

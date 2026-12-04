@@ -8,11 +8,8 @@ use tauri_app_lib::inference::{
 use tauri_app_lib::privacy::{self, PrivacyMode};
 use tempfile::TempDir;
 
-fn strict_brain() -> TempDir {
-    let tmp = TempDir::new().expect("tempdir");
-    privacy::write_privacy_mode(tmp.path(), PrivacyMode::Strict, true).expect("privacy mode");
-    tmp
-}
+mod helpers;
+use helpers::strict_brain;
 
 fn external_config() -> GenerationConfig {
     GenerationConfig {
@@ -70,8 +67,8 @@ fn update_provider_rejects_external_under_strict_round_trip() {
     // spec §6.2: the existing save-time gate still holds after Task 2.
     let tmp = strict_brain();
     let state = InferenceState(Mutex::new(GenerationProvider::Unconfigured));
-    let err = update_provider_with_brain_path(tmp.path(), external_config(), &state, None)
-        .unwrap_err();
+    let err =
+        update_provider_with_brain_path(tmp.path(), external_config(), &state, None).unwrap_err();
     assert!(err.contains("privacy-mode-strict"));
     // (T4 r1 m9) The refused save must leave the state Unconfigured —
     // the gate fires BEFORE any provider is installed.
@@ -86,16 +83,8 @@ fn update_provider_rejects_external_under_strict_round_trip() {
 // ---------------------------------------------------------------------------
 
 use tauri_app_lib::inference::sidecar::SidecarProcess;
-use tauri_app_lib::inference::RebuiltProvider;
-use tauri_app_lib::retrieval::BrainPaths;
-
-fn brain_paths_for(brain_dir: &std::path::Path) -> BrainPaths {
-    BrainPaths {
-        brain_dir: brain_dir.to_path_buf(),
-        config_path: brain_dir.join("config.json"),
-        db_path: brain_dir.join("brain.db"),
-    }
-}
+use tauri_app_lib::inference::PrivacyTransitionOutcome;
+use tauri_app_lib::retrieval::brain_paths_for;
 
 /// Writes the External generation block on disk (config.json), as the
 /// update_provider path does: load lenient, overlay generation, write.
@@ -119,10 +108,7 @@ fn trivial_sidecar() -> GenerationProvider {
         .spawn()
         .expect("spawn sleep");
     GenerationProvider::Sidecar {
-        process: SidecarProcess {
-            port,
-            child,
-        },
+        process: SidecarProcess { port, child },
         model: "local.gguf".to_string(),
     }
 }
@@ -136,16 +122,16 @@ fn privacy_transition_evicts_external_on_refusing_mode() {
         model_name: "gpt-test".into(),
     };
     let state = InferenceState(Mutex::new(provider));
-    let outcome = tauri_app_lib::inference::apply_privacy_transition(
-        &state,
-        PrivacyMode::Strict,
-        tmp.path(),
-    );
+    let outcome =
+        tauri_app_lib::inference::apply_privacy_transition(&state, PrivacyMode::Strict, tmp.path());
     assert!(matches!(
         *state.0.lock().unwrap(),
         GenerationProvider::Unconfigured
     ));
-    assert!(matches!(outcome, RebuiltProvider::EvictedToUnconfigured));
+    assert!(matches!(
+        outcome,
+        PrivacyTransitionOutcome::EvictedToUnconfigured
+    ));
 }
 
 #[test]
@@ -159,15 +145,15 @@ fn privacy_transition_leaves_sidecar_untouched_under_strict() {
         GenerationProvider::Sidecar { process, .. } => process.port,
         _ => panic!("trivial_sidecar must build a Sidecar"),
     };
-    let outcome = tauri_app_lib::inference::apply_privacy_transition(
-        &state,
-        PrivacyMode::Strict,
-        tmp.path(),
-    );
+    let outcome =
+        tauri_app_lib::inference::apply_privacy_transition(&state, PrivacyMode::Strict, tmp.path());
     let guard = state.0.lock().unwrap();
     match &*guard {
         GenerationProvider::Sidecar { process, .. } => {
-            assert_eq!(process.port, initial_port, "same port = same process, no respawn");
+            assert_eq!(
+                process.port, initial_port,
+                "same port = same process, no respawn"
+            );
         }
         // NOTE: GenerationProvider derives NO Debug (deliberate — it
         // carries api_key; adding Debug would leak keys into logs). Use a
@@ -175,7 +161,7 @@ fn privacy_transition_leaves_sidecar_untouched_under_strict() {
         _ => panic!("sidecar must survive the privacy transition"),
     }
     drop(guard);
-    assert!(matches!(outcome, RebuiltProvider::Untouched));
+    assert!(matches!(outcome, PrivacyTransitionOutcome::Untouched));
 }
 
 #[test]
@@ -184,36 +170,43 @@ fn privacy_transition_rebuilds_external_when_leaving_refusing_mode() {
     // On-disk generation = External with a valid URL, and the mode on
     // disk must ALREADY be the NEW mode (Connected) — the precondition
     // mirrors production, where set_privacy_mode_config persists before
-    // the helper runs.
+    // the helper runs. The phase-3 re-check reads the resolved brain, so
+    // the resolution must point at THIS tmp brain.
     privacy::write_privacy_mode(tmp.path(), PrivacyMode::Connected, true).expect("privacy mode");
     write_external_generation(tmp.path());
     let state = InferenceState(Mutex::new(GenerationProvider::Unconfigured));
-    let outcome = tauri_app_lib::inference::apply_privacy_transition(
-        &state,
-        PrivacyMode::Connected,
-        tmp.path(),
+    temp_env::with_vars(
+        [
+            ("CURATED_BRAIN_DIR", Some(tmp.path().as_os_str())),
+            ("CURATED_BRAIN_CONFIG", None),
+            ("CURATED_BRAIN_DB", None),
+        ],
+        || {
+            let outcome = tauri_app_lib::inference::apply_privacy_transition(
+                &state,
+                PrivacyMode::Connected,
+                tmp.path(),
+            );
+            assert!(matches!(
+                *state.0.lock().unwrap(),
+                GenerationProvider::External { .. }
+            ));
+            assert!(matches!(outcome, PrivacyTransitionOutcome::Rebuilt));
+        },
     );
-    assert!(matches!(
-        *state.0.lock().unwrap(),
-        GenerationProvider::External { .. }
-    ));
-    assert!(matches!(outcome, RebuiltProvider::Rebuilt));
 }
 
 #[test]
 fn privacy_transition_leaves_unconfigured_alone_under_strict() {
     let tmp = strict_brain();
     let state = InferenceState(Mutex::new(GenerationProvider::Unconfigured));
-    let outcome = tauri_app_lib::inference::apply_privacy_transition(
-        &state,
-        PrivacyMode::Strict,
-        tmp.path(),
-    );
+    let outcome =
+        tauri_app_lib::inference::apply_privacy_transition(&state, PrivacyMode::Strict, tmp.path());
     assert!(matches!(
         *state.0.lock().unwrap(),
         GenerationProvider::Unconfigured
     ));
-    assert!(matches!(outcome, RebuiltProvider::Untouched));
+    assert!(matches!(outcome, PrivacyTransitionOutcome::Untouched));
 }
 
 #[test]
@@ -224,7 +217,9 @@ fn privacy_transition_rebuild_failure_is_rebuild_failed() {
     // initialize_provider_inner fails → state stays Unconfigured, outcome
     // is RebuildFailed (distinct from Untouched).
     let paths = brain_paths_for(tmp.path());
-    let mut cfg = BrainConfig::load_lenient(&paths).expect("config loads").config;
+    let mut cfg = BrainConfig::load_lenient(&paths)
+        .expect("config loads")
+        .config;
     cfg.generation = GenerationConfig {
         provider: GenerationProviderKind::External,
         model_path: None,
@@ -244,7 +239,7 @@ fn privacy_transition_rebuild_failure_is_rebuild_failed() {
         *state.0.lock().unwrap(),
         GenerationProvider::Unconfigured
     ));
-    assert!(matches!(outcome, RebuiltProvider::RebuildFailed));
+    assert!(matches!(outcome, PrivacyTransitionOutcome::RebuildFailed));
 }
 
 #[test]
@@ -265,7 +260,7 @@ fn privacy_transition_corrupt_config_on_leave_fails_closed() {
         *state.0.lock().unwrap(),
         GenerationProvider::Unconfigured
     ));
-    assert!(matches!(outcome, RebuiltProvider::RebuildFailed));
+    assert!(matches!(outcome, PrivacyTransitionOutcome::RebuildFailed));
 }
 
 // ---------------------------------------------------------------------------
@@ -424,6 +419,8 @@ fn set_privacy_mode_seam_transitions_state_and_pins_events() {
     let bridge_state = tauri_app_lib::CloudBridgeState(std::sync::Mutex::new(None));
     let lifecycle = tauri_app_lib::CloudBridgeLifecycle(tokio::sync::Mutex::new(()));
     let tokens = FakeTokenStore;
+    // No worker running in this seam test (#393 W8.4 added the parameter).
+    let outbox = tauri_app_lib::OutboxWorkerState(Mutex::new(None));
 
     // Isolation for the brain-dir side (get_brain_dir_inner falls back
     // to ~/.brain — pin it). temp-env 0.3 has NO async feature, so the
@@ -453,6 +450,7 @@ fn set_privacy_mode_seam_transitions_state_and_pins_events() {
                 &inference,
                 &bridge_state,
                 &lifecycle,
+                &outbox,
                 &tokens,
                 app.handle(),
             )
@@ -475,6 +473,7 @@ fn set_privacy_mode_seam_transitions_state_and_pins_events() {
                 &inference,
                 &bridge_state,
                 &lifecycle,
+                &outbox,
                 &tokens,
                 app.handle(),
             )
@@ -483,7 +482,10 @@ fn set_privacy_mode_seam_transitions_state_and_pins_events() {
             assert!(res.state.chosen);
             assert_eq!(res.state.mode, "connected");
             assert!(
-                matches!(*inference.0.lock().unwrap(), GenerationProvider::External { .. }),
+                matches!(
+                    *inference.0.lock().unwrap(),
+                    GenerationProvider::External { .. }
+                ),
                 "provider rebuilt to External after leaving Strict"
             );
             assert_eq!(
@@ -494,4 +496,190 @@ fn set_privacy_mode_seam_transitions_state_and_pins_events() {
             assert_eq!(error_count.load(Relaxed), 0);
         });
     });
+}
+
+/// #393 AC8.5 — flipping to Strict stops a running outbox worker, leaves its
+/// pending rows untouched, and does NOT emit `outbox-worker-stopped` (the
+/// frontend would read that as "stop queuing").
+#[cfg(feature = "test-utils")]
+#[test]
+fn set_privacy_mode_strict_stops_the_outbox_worker_and_keeps_pending_rows() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use tauri::Listener;
+    use tauri_app_lib::cloud_bridge::pairing::PairingTokenStore;
+    use tauri_app_lib::outbox::postgres::spawn_postgres_worker;
+    use tauri_app_lib::outbox::OutboxConfig;
+    use tauri_app_lib::{set_privacy_mode_inner, OutboxWorkerState};
+
+    struct FakeTokenStore;
+    impl PairingTokenStore for FakeTokenStore {
+        fn get(&self) -> anyhow::Result<Option<String>> {
+            Ok(None)
+        }
+        fn set(&self, _token: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn delete(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    privacy::write_privacy_mode(tmp.path(), PrivacyMode::Connected, true).expect("privacy mode");
+    let sqlite = tmp.path().join("outbox.db");
+    let rows = |path: &std::path::Path| -> Vec<(String, String, i64)> {
+        let conn = rusqlite::Connection::open(path).expect("open");
+        let mut stmt = conn
+            .prepare("SELECT id, payload, created_at FROM outbox ORDER BY id")
+            .expect("prepare");
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .expect("query")
+            .map(|r| r.expect("row"))
+            .collect()
+    };
+    rusqlite::Connection::open(&sqlite)
+        .expect("open")
+        .execute_batch(
+            "CREATE TABLE outbox (
+                id TEXT PRIMARY KEY, entity_id TEXT NOT NULL, table_name TEXT NOT NULL,
+                record_id TEXT NOT NULL, operation TEXT NOT NULL, payload TEXT NOT NULL,
+                created_at INTEGER NOT NULL);
+             INSERT INTO outbox VALUES ('e1','tier_fact','entries','r1','INSERT','{}',1);",
+        )
+        .expect("seed");
+    let before = rows(&sqlite);
+
+    temp_env::with_vars(
+        [
+            ("CURATED_BRAIN_DIR", Some(tmp.path().as_os_str())),
+            ("CURATED_BRAIN_CONFIG", None),
+            ("CURATED_BRAIN_DB", None),
+        ],
+        || {
+            let app = tauri_app_lib::make_test_app(tmp.path());
+            let stopped = std::sync::Arc::new(AtomicUsize::new(0));
+            {
+                let stopped = stopped.clone();
+                app.listen_any("outbox-worker-stopped", move |_| {
+                    stopped.fetch_add(1, Relaxed);
+                });
+            }
+            // A closed port: the worker stays alive in its retry loop.
+            let handle = spawn_postgres_worker(
+                OutboxConfig {
+                    sqlite_path: sqlite.clone(),
+                    db_url: "postgres://u:p@127.0.0.1:9/db".into(),
+                    poll_interval_ms: 100,
+                    ..OutboxConfig::default()
+                },
+                None,
+            )
+            .expect("spawns under Connected");
+            assert!(!handle.is_finished());
+            let outbox = OutboxWorkerState(Mutex::new(Some(handle)));
+            let inference = InferenceState(Mutex::new(GenerationProvider::Unconfigured));
+            let bridge_state = tauri_app_lib::CloudBridgeState(Mutex::new(None));
+            let lifecycle = tauri_app_lib::CloudBridgeLifecycle(tokio::sync::Mutex::new(()));
+
+            tauri::async_runtime::block_on(set_privacy_mode_inner(
+                "strict".to_string(),
+                tmp.path(),
+                &inference,
+                &bridge_state,
+                &lifecycle,
+                &outbox,
+                &FakeTokenStore,
+                app.handle(),
+            ))
+            .expect("strict set");
+
+            assert!(
+                outbox.0.lock().unwrap().is_none(),
+                "the running worker was stopped and removed"
+            );
+            assert_eq!(stopped.load(Relaxed), 0, "no outbox-worker-stopped");
+        },
+    );
+    assert_eq!(rows(&sqlite), before, "pending rows survive unchanged");
+}
+
+/// #393 W8.4 (T4 gate-review MAJOR 2, spec §11 non-goal) — flipping BACK
+/// to a non-Strict mode does NOT live-start the worker: R4 rules only the
+/// live stop; the worker starts when the app next starts. The rows queued
+/// during Strict stay pending (never dropped, never failed) and
+/// `outbox_is_configured` reads false until that restart. Live-start is an
+/// owner spec amendment if ever wanted — this test pins the §11 behavior.
+#[cfg(feature = "test-utils")]
+#[test]
+fn set_privacy_mode_does_not_live_start_the_outbox_worker_when_leaving_strict() {
+    use std::sync::Mutex;
+    use tauri_app_lib::cloud_bridge::pairing::PairingTokenStore;
+    use tauri_app_lib::inference::GenerationProvider;
+    use tauri_app_lib::inference::InferenceState;
+    use tauri_app_lib::outbox::OutboxWorkerState;
+    use tauri_app_lib::privacy::PrivacyMode;
+    use tauri_app_lib::{outbox_is_configured_inner, set_privacy_mode_inner};
+
+    struct FakeTokenStore;
+    impl PairingTokenStore for FakeTokenStore {
+        fn get(&self) -> anyhow::Result<Option<String>> {
+            Ok(None)
+        }
+        fn set(&self, _token: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn delete(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    privacy::write_privacy_mode(tmp.path(), PrivacyMode::Strict, true).expect("privacy mode");
+    let inference = InferenceState(Mutex::new(GenerationProvider::Unconfigured));
+    let bridge_state = tauri_app_lib::CloudBridgeState(Mutex::new(None));
+    let lifecycle = tauri_app_lib::CloudBridgeLifecycle(tokio::sync::Mutex::new(()));
+    let outbox = OutboxWorkerState(Mutex::new(None));
+
+    temp_env::with_vars(
+        [
+            ("CURATED_BRAIN_DIR", Some(tmp.path().as_os_str())),
+            ("CURATED_BRAIN_CONFIG", None),
+            ("CURATED_BRAIN_DB", None),
+            // DATABASE_URL configured: even with the env present, the flip
+            // away from Strict must NOT spawn (spec §11 non-goal).
+            (
+                "DATABASE_URL",
+                Some(std::ffi::OsStr::new("postgres://u:***@127.0.0.1:9/db")),
+            ),
+        ],
+        || {
+            let app = tauri_app_lib::make_test_app(tmp.path());
+
+            tauri::async_runtime::block_on(set_privacy_mode_inner(
+                "connected".to_string(),
+                tmp.path(),
+                &inference,
+                &bridge_state,
+                &lifecycle,
+                &outbox,
+                &FakeTokenStore,
+                app.handle(),
+            ))
+            .expect("connected set");
+
+            let live = {
+                let guard = outbox.0.lock().unwrap();
+                guard.as_ref().map(|h| !h.is_finished())
+            };
+            assert_eq!(
+                live,
+                None,
+                "no live worker spawned on a flip away from Strict (spec §11)"
+            );
+            assert!(
+                !outbox_is_configured_inner(&outbox),
+                "no handle and not Strict -> configured reads false; restart required"
+            );
+        },
+    );
 }

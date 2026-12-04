@@ -170,12 +170,35 @@ pub(crate) const GUIDANCE_SECTION_CLOSE: &str = "\n--- End brain guidance ---";
 
 impl LlmCompleter for HttpLlmCompleter {
     fn complete(&self, system: &str, user: &str) -> Result<String> {
-        let client = reqwest::blocking::Client::builder()
-            // Reasoning models on OpenRouter can take minutes per synthesis call;
-            // reqwest's default 30s would drop long documents.
-            .timeout(std::time::Duration::from_secs(self.timeout_secs))
-            .connect_timeout(std::time::Duration::from_secs(30))
-            .build()?;
+        // T4 c3 CodeRabbit: re-check per ATTEMPT (the JSON-retry path calls
+        // complete() twice) — a Strict flip during synthesis must not send
+        // the payload to a remote endpoint. Loopback completers are exempt.
+        if !crate::privacy::is_loopback_url(&self.endpoint_url)
+            && crate::privacy::raw_configured_mode(
+                &crate::retrieval::resolve_brain_paths_raw(),
+            ) == Some(crate::privacy::PrivacyMode::Strict)
+        {
+            anyhow::bail!(
+                "privacy-mode-strict: synthesis aborted mid-flight — the configured endpoint is not loopback"
+            );
+        }
+        let client = {
+            // #393 W8 (T4 M1, refined T4 c2): clamp only LOOPBACK targets —
+            // their authorization rests on being on-machine. External
+            // endpoints in allowing modes keep default proxy/redirect
+            // behavior (a 307/308 or an HTTPS_PROXY provider is ordinary
+            // remote-service operation).
+            let clamp = crate::privacy::is_loopback_url(&self.endpoint_url);
+            let mut builder = reqwest::blocking::Client::builder()
+                // Reasoning models on OpenRouter can take minutes per synthesis call;
+                // reqwest's default 30s would drop long documents.
+                .timeout(std::time::Duration::from_secs(self.timeout_secs))
+                .connect_timeout(std::time::Duration::from_secs(30));
+            if clamp {
+                builder = builder.no_proxy().redirect(reqwest::redirect::Policy::none());
+            }
+            builder.build()?
+        };
         let body = serde_json::json!({
             "model": self.model_name,
             "messages": [
@@ -300,8 +323,9 @@ pub(crate) enum CompleterOutcome {
     PrivacyBlocked,
 }
 
-/// Single-load completer build: the External arm's strict-refusal
-/// early-return returns [`CompleterOutcome::PrivacyBlocked`] (not `Ok(None)`)
+/// Single-load completer build: a strict-refusal early-return (External arm,
+/// or Sidecar with a non-loopback base) returns
+/// [`CompleterOutcome::PrivacyBlocked`] (not `Ok(None)`)
 /// so the privacy cause rides the SAME load that made the decision.
 fn build_llm_completer_with_cause(model: &str) -> Result<CompleterOutcome> {
     let brain_dir_str = crate::get_brain_dir_inner();
@@ -325,6 +349,18 @@ fn build_llm_completer_with_cause(model: &str) -> Result<CompleterOutcome> {
             let base = std::env::var("OLLAMA_BASE_URL")
                 .unwrap_or_else(|_| "http://localhost:11434".to_string());
             let base = base.trim_end_matches('/');
+            // #393 R6.1: the Sidecar arm is exempt only while its base is
+            // loopback. `OLLAMA_BASE_URL` can point at a LAN/remote host, and
+            // that is networking. Same raw-config read and the same typed
+            // refusal as the External arm below (see its NOTE); an
+            // undecidable base refuses.
+            if !crate::privacy::is_loopback_url(base)
+                && !crate::privacy::allows_external_generation(crate::privacy::effective_mode(
+                    &report.config.privacy,
+                ))
+            {
+                return Ok(CompleterOutcome::PrivacyBlocked);
+            }
             Box::new(HttpLlmCompleter {
                 endpoint_url: format!("{base}/v1/chat/completions"),
                 api_key: None,
@@ -334,15 +370,17 @@ fn build_llm_completer_with_cause(model: &str) -> Result<CompleterOutcome> {
         }
         GenerationProviderKind::External => {
             // INTENT rule 11: strict privacy mode cuts all networking. The
-            // External branch is the only networked arm here (Sidecar is
-            // loopback), so gate it on the effective privacy mode; Strict
-            // behaves like an unconfigured provider downstream.
+            // External branch is always networked, so gate it on the
+            // effective privacy mode (the Sidecar arm above gates only a
+            // non-loopback base); Strict behaves like an unconfigured
+            // provider downstream.
             //
             // NOTE: this reads the RAW configured mode, deliberately
             // fail-closed. `resolve_privacy_state` can auto-upgrade an
             // unchosen config to Connected (e.g. a pairing token), so the
             // two can transiently disagree — this gate errs toward
-            // blocking. Other gates (`inference/mod.rs`, `classifier`)
+            // blocking. Other gates (`inference/mod.rs`, `classifier`,
+            // `embedder/mod.rs`, and the non-loopback Sidecar check above)
             // resolve the same raw-config way; keep them aligned.
             let mode = crate::privacy::effective_mode(&report.config.privacy);
             if !crate::privacy::allows_external_generation(mode) {
@@ -10912,6 +10950,73 @@ mod completer_privacy_tests {
                 assert!(built, "Sidecar must still build in Strict mode");
             },
         );
+    }
+
+    /// Sidecar provider under `mode` with `OLLAMA_BASE_URL = base`.
+    fn sidecar_outcome(mode: &str, base: Option<&str>) -> super::CompleterOutcome {
+        let brain = tempfile::TempDir::new().unwrap();
+        let brain_str = brain.path().to_string_lossy().into_owned();
+        let config = format!(
+            r#"{{"vault_path":"/v","generation":{{"provider":"sidecar"}},"privacy":{{"mode":"{mode}","chosen":true}}}}"#
+        );
+        std::fs::write(brain.path().join("config.json"), config).unwrap();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain_str.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+                ("OLLAMA_BASE_URL", base),
+            ],
+            || super::build_llm_completer_with_cause("llama3.2:3b").unwrap(),
+        )
+    }
+
+    #[test]
+    fn strict_sidecar_with_non_loopback_base_is_privacy_blocked() {
+        // #393 AC11.1: no completer is built, so the remote base can never
+        // receive a request. Undecidable values refuse too.
+        for base in ["http://gpu-box:11434", "http://192.168.1.5:11434", ""] {
+            assert!(
+                matches!(
+                    sidecar_outcome("strict", Some(base)),
+                    super::CompleterOutcome::PrivacyBlocked
+                ),
+                "Strict + {base:?} must be privacy-blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_sidecar_with_loopback_or_unset_base_still_builds() {
+        // #393 AC11.2
+        for base in [
+            None,
+            Some("http://localhost:11434"),
+            Some("http://127.0.0.1:4321/"),
+            Some("http://[::1]:11434"),
+        ] {
+            assert!(
+                matches!(
+                    sidecar_outcome("strict", base),
+                    super::CompleterOutcome::Built(_)
+                ),
+                "Strict + {base:?} must build"
+            );
+        }
+    }
+
+    #[test]
+    fn non_strict_sidecar_with_remote_base_is_unchanged() {
+        // #393 AC11.3
+        for mode in ["ephemeral", "connected"] {
+            assert!(
+                matches!(
+                    sidecar_outcome(mode, Some("http://gpu-box:11434")),
+                    super::CompleterOutcome::Built(_)
+                ),
+                "{mode} must build"
+            );
+        }
     }
 }
 

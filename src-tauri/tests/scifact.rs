@@ -179,7 +179,7 @@ fn run_recall_benchmark(label: &str, embeddings_gzip_filename: &str, strategy: S
     println!("[{label}] Seeding {} corpus docs…", fixtures.corpus.len());
     seed_corpus(&app, &fixtures, strategy);
 
-    let embedder = tauri_app_lib::embedder::Embedder::new().expect("embedder");
+    let embedder = helpers::bench_embedder(app.tmp.path());
 
     let total = fixtures.queries.len();
     let mut hits = 0usize;

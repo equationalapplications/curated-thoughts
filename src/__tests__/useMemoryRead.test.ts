@@ -161,4 +161,63 @@ describe('useMemoryRead', () => {
     expect(result.current.results).toHaveLength(4);
     expect(result.current.results.filter((r) => r.structural).length).toBe(2);
   });
+
+  // #393 W5.2 (AC5.8) — Strict-blocked search.
+  const runQuery = async (
+    result: { current: ReturnType<typeof useMemoryRead> },
+    query: string,
+  ) => {
+    act(() => {
+      result.current.setQuery(query);
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(300));
+  };
+
+  it('sets privacyBlocked on the refusal and never caches it', async () => {
+    const searchVault = vi
+      .spyOn(tauri, 'searchVault')
+      .mockRejectedValue(tauri.EMBED_PRIVACY_REFUSAL_MSG);
+
+    const { result } = renderHook(() => useMemoryRead('/Users/test/Vault'));
+    await runQuery(result, 'hello');
+
+    expect(result.current.privacyBlocked).toBe(true);
+    expect(result.current.results).toEqual([]);
+    expect(result.current.searching).toBe(false);
+
+    await runQuery(result, '');
+    expect(result.current.privacyBlocked).toBe(false);
+    await runQuery(result, 'hello');
+    expect(searchVault).toHaveBeenCalledTimes(2);
+    expect(result.current.privacyBlocked).toBe(true);
+  });
+
+  it('clears privacyBlocked when the next search runs', async () => {
+    vi.spyOn(tauri, 'searchVault')
+      .mockRejectedValueOnce(tauri.EMBED_PRIVACY_REFUSAL_MSG)
+      .mockResolvedValue([]);
+    vi.spyOn(tauri, 'getStructuralNeighbors').mockResolvedValue([]);
+
+    const { result } = renderHook(() => useMemoryRead('/Users/test/Vault'));
+    await runQuery(result, 'hello');
+    expect(result.current.privacyBlocked).toBe(true);
+
+    await runQuery(result, 'world');
+    expect(result.current.privacyBlocked).toBe(false);
+  });
+
+  it('does not set privacyBlocked for zero results or other errors', async () => {
+    vi.spyOn(tauri, 'searchVault')
+      .mockResolvedValueOnce([])
+      .mockRejectedValue('connection refused');
+    vi.spyOn(tauri, 'getStructuralNeighbors').mockResolvedValue([]);
+
+    const { result } = renderHook(() => useMemoryRead('/Users/test/Vault'));
+    await runQuery(result, 'hello');
+    expect(result.current.privacyBlocked).toBe(false);
+
+    await runQuery(result, 'world');
+    expect(result.current.privacyBlocked).toBe(false);
+    expect(result.current.results).toEqual([]);
+  });
 });
