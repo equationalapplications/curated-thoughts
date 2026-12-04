@@ -1288,6 +1288,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // read-only-dir premise comes from POSIX mode bits (0444)
     fn open_activation_u10_read_only_openers_skip() {
         use rusqlite::OpenFlags;
         use std::os::unix::fs::PermissionsExt;

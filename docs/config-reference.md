@@ -149,7 +149,7 @@ scheme activated for them automatically (issue #414). Operator contract:
    `ct wisdom pending`).
 7. **Activity gate.** The flip makes the message gate deliver. The activity
    gate (`--path`, `--command`, `--pattern`) still abstains with
-   `gate_uncalibrated` until `:activity:instr1` floors exist.
+   `uncalibrated` until `:activity:instr1` floors exist.
 
 The older E7 statement, "recall still returns nothing for instr1-stamped
 deposits until the brain's instr1 scheme is activated" (`activate_instr1`,

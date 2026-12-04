@@ -105,7 +105,7 @@ Affected surfaces (investigation §Affected surfaces, verified):
 - The **activity** gate (`ct wisdom match --path|--command|--pattern`, CTI
   activity delivery, issue #282) is silent too. This spec does NOT make it
   deliver. After the flip it moves from `raw closed 0` to
-  `gate_uncalibrated`, because `WISDOM_GATE_FLOORS` has no
+  `uncalibrated`, because `WISDOM_GATE_FLOORS` has no
   `:activity:instr1` rows (`wisdom_match.rs:88-137`; §8) (r5-M1).
 - MCP `wiki_search` / `wiki_context` — the sidecar recall surface for agents
   (`tool_dispatch.rs:224-226`, `:258-270` → `wiki_graph.rs:417-431`).
@@ -125,7 +125,7 @@ Affected brain classes:
   (`lib.rs:2298-2361`), so it brings back the `raw` read scheme with `instr1`
   rows.
 - **Literal default installs** (`local:nomic-embed-code`). MCP `wiki_search`
-  is silent. The gate abstains (`gate_uncalibrated`) before and after any
+  is silent. The gate abstains (`uncalibrated`) before and after any
   flip, because no floor row exists for that profile under either scheme.
 
 INTENT rule 10 states that every live fact is recallable on demand. INTENT
@@ -639,11 +639,11 @@ composite `external:qwen/qwen3-embedding-4b:activity:two-stage:restricted-cosine
 |---|---|---|---|
 | `external:qwen/qwen3-embedding-4b` | message v1 gate | `raw closed 0` | delivers, floor 0.64 (`wisdom_match.rs:101`) |
 | `external:qwen/qwen3-embedding-4b` | message `--two-stage` | `raw closed 0` | §4 cell 1, v1 fallback at 0.64 (`wisdom_match.rs:1827-1830`); no `:instr1:two-stage:*` row, so the 0.65 chunk-hop composite does not apply |
-| `external:qwen/qwen3-embedding-4b` | activity gate (#282) | `raw closed 0` | `gate_uncalibrated` (§4 cell 2, `wisdom_match.rs:1824-1826`); no `:activity:instr1` floor; delivers nothing |
+| `external:qwen/qwen3-embedding-4b` | activity gate (#282) | `raw closed 0` | `uncalibrated` (§4 cell 2, `wisdom_match.rs:1824-1826`); no `:activity:instr1` floor; delivers nothing |
 | `external:qwen/qwen3-embedding-4b` | MCP `wiki_search` | silent | returns rows |
 | `external:qwen/qwen3-embedding-8b` | message v1 gate | `raw closed 0` | delivers, floor 0.63 (`wisdom_match.rs:106`) |
 | `external:qwen/qwen3-embedding-8b` | message `--two-stage` | `raw closed 0` (raw composite absent; v1 floor present) | delivers via the cell-1 v1 fallback at 0.63 (§4 cell 1, `wisdom_match.rs:1827-1830`; r6-m1) |
-| `external:qwen/qwen3-embedding-8b` | activity gate (#282) | `gate_uncalibrated` (no rows) | `gate_uncalibrated` (no rows under either scheme) |
+| `external:qwen/qwen3-embedding-8b` | activity gate (#282) | `uncalibrated` (no rows) | `uncalibrated` (no rows under either scheme) |
 | `external:qwen/qwen3-embedding-8b` | MCP `wiki_search` | silent | returns rows |
 | `stub:constant8` (tests only) | message v1 gate | `raw closed 0` | delivers, floor 0.5 (`wisdom_match.rs:94`) |
 
@@ -651,9 +651,9 @@ Profiles that do not flip:
 
 | Profile | `instr1` gate key floor | Open-time activation | Gate after | MCP `wiki_search` after |
 |---|---|---|---|---|
-| `local:nomic-embed-code` (literal default) | none | skips | `gate_uncalibrated` (no change) | silent (no change) |
-| Any `cloud:*` profile | none | skips | `gate_uncalibrated` (no change) | silent if rows are `instr1` (no change) |
-| Any other external model | none | skips | `gate_uncalibrated` (no change) | silent if rows are `instr1` (no change) |
+| `local:nomic-embed-code` (literal default) | none | skips | `uncalibrated` (no change) | silent (no change) |
+| Any `cloud:*` profile | none | skips | `uncalibrated` (no change) | silent if rows are `instr1` (no change) |
+| Any other external model | none | skips | `uncalibrated` (no change) | silent if rows are `instr1` (no change) |
 
 Only the two external Qwen3 profiles become deliverable, and only on the
 **message** gate surface and MCP `wiki_search` (r5-M1). On the message gate
@@ -661,7 +661,7 @@ the fix moves no brain from "empty" to "abstains", because it flips only
 where the message `instr1` key has a floor.
 
 On the **activity** surface the flip does move a 4b brain from "silent" to
-"abstains" (`gate_uncalibrated`). This is fail-safe under E9: an
+"abstains" (`uncalibrated`). This is fail-safe under E9: an
 uncalibrated key is reported as uncalibrated, never as deliverable. It is
 not a regression: the activity gate delivered nothing before the flip,
 because its filter found zero `raw` rows. The CTI activity path therefore
@@ -804,7 +804,7 @@ facts:
    change or a completed sweep, restart the host or run any `ct wisdom`
    write command (deposit, supersession) or `ct wisdom pending` (§9, r5-m5).
 7. The flip makes the message gate deliver. The activity gate (`--path`,
-   `--command`, `--pattern`) still abstains with `gate_uncalibrated` until
+   `--command`, `--pattern`) still abstains with `uncalibrated` until
    `:activity:instr1` floors exist (§8, r5-M1).
 
 The E7 sentence "recall still returns nothing … until … activated" stays true
@@ -1066,7 +1066,7 @@ the real hook points.
   `TwoStageEmbedPlan::None` — the probe is guaranteed to abstain BEFORE any
   query embed, so the test stays offline. Scope the stub with `temp_env` per
   leg (do not flip the process global mid-test; see the fallout rules).
-  Assert the gate reports `gate_uncalibrated` and delivers no entries. This
+  Assert the gate reports `uncalibrated` and delivers no entries. This
   pins that the flip does not make the activity surface deliver without an
   `:activity:instr1` floor.
 - **I2 — the clear-branch vault switch fires again.** Build a brain with
@@ -1148,7 +1148,7 @@ brain under `/mnt/kv-work/scratch/`, the external 4b profile, and
 or sidecar open, `ct wisdom scheme status` must show `instr1`. `ct wisdom
 match` must deliver the deposited fact on its own wording with no manual
 command. Add one activity probe (r5-M1): `ct wisdom match --path <a vault
-path>` must report `gate_uncalibrated` and deliver nothing. Record the
+path>` must report `uncalibrated` and deliver nothing. Record the
 transcript in the PR body.
 
 Transcript checklist:
@@ -1156,7 +1156,7 @@ Transcript checklist:
 - [ ] `ct wisdom scheme status` before the first hooked open (`raw`).
 - [ ] `ct wisdom scheme status` after the first hooked open (`instr1`).
 - [ ] Message gate on the deposited fact's wording: open, delivers.
-- [ ] Activity gate (`--path`): `gate_uncalibrated`, no entries.
+- [ ] Activity gate (`--path`): `uncalibrated`, no entries.
 - [ ] The one stderr activation line from the hooked host.
 
 ## Out of scope / open questions
