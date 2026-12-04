@@ -1,3 +1,15 @@
+## [3.28.2](https://github.com/equationalapplications/curated-thoughts/compare/v3.28.1...v3.28.2) (2026-12-04)
+
+### Bug Fixes
+
+* **scheme:** fail-closed open-time activation check activate_instr1_on_open (issue [#414](https://github.com/equationalapplications/curated-thoughts/issues/414)) ([830a55f](https://github.com/equationalapplications/curated-thoughts/commit/830a55f95ba90283467429b71cc83cc1cf72f2ec))
+* **scheme:** fold 2 CodeRabbit minors — spec gate-value literal + unix-only test guard ([#414](https://github.com/equationalapplications/curated-thoughts/issues/414)) ([0455c46](https://github.com/equationalapplications/curated-thoughts/commit/0455c462dd4300549b0efeef4890229cdd07a259))
+* **scheme:** H2 — sidecar startup and wisdom_ctx activate on open (issue [#414](https://github.com/equationalapplications/curated-thoughts/issues/414)) ([60d78dc](https://github.com/equationalapplications/curated-thoughts/commit/60d78dcb72566138deb02bcfa2b858c67cdaa345))
+* **scheme:** H3 — ct watch startup activates on open (issue [#414](https://github.com/equationalapplications/curated-thoughts/issues/414)) ([c6c4ea6](https://github.com/equationalapplications/curated-thoughts/commit/c6c4ea62acdd4bffcd138ed79b47b8564f391757))
+* **scheme:** open-time activation hooks — H1 split + non-host reroutes (issue [#414](https://github.com/equationalapplications/curated-thoughts/issues/414)) ([70c0919](https://github.com/equationalapplications/curated-thoughts/commit/70c091944663af3c02214d6c0a4796367dd14b5b))
+* **scheme:** stamp mcp_integration wiki fixture rows instr1 ([#414](https://github.com/equationalapplications/curated-thoughts/issues/414)) ([f5404d5](https://github.com/equationalapplications/curated-thoughts/commit/f5404d5154ea3a6c59f0ffd7e6b0350c98b807e8))
+* **scheme:** unstamped-row EXISTS probe beside count_unstamped_entries (issue [#414](https://github.com/equationalapplications/curated-thoughts/issues/414)) ([b7d322d](https://github.com/equationalapplications/curated-thoughts/commit/b7d322dde55a0c22f858947b62b11fbda9ad616d))
+
 ## [3.28.1](https://github.com/equationalapplications/curated-thoughts/compare/v3.28.0...v3.28.1) (2026-12-04)
 
 ### Bug Fixes
