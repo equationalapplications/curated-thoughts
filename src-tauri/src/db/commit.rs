@@ -1314,16 +1314,24 @@ impl FactTemporal {
     /// The loaders' one decoding rule; `first` is the `valid_from` column,
     /// followed by `superseded_by` and `superseded_at`.
     pub(crate) fn from_row(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Self> {
-        let int = |v: rusqlite::types::Value| match v {
-            rusqlite::types::Value::Integer(i) => Some(i),
-            _ => None,
-        };
         Ok(Self {
-            valid_from: int(r.get(first)?),
+            valid_from: integer_or_absent(r, first)?,
             superseded_by: r.get(first + 1)?,
-            superseded_at: int(r.get(first + 2)?),
+            superseded_at: integer_or_absent(r, first + 2)?,
         })
     }
+}
+
+/// An INTEGER temporal column, else absent. Classified on the borrowed value:
+/// converting invalid UTF-8 TEXT to an owned `Value` panics.
+pub(crate) fn integer_or_absent(
+    r: &rusqlite::Row<'_>,
+    index: usize,
+) -> rusqlite::Result<Option<i64>> {
+    Ok(match r.get_ref(index)? {
+        rusqlite::types::ValueRef::Integer(i) => Some(i),
+        _ => None,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4543,6 +4551,38 @@ mod tests {
         assert_eq!(judge(&candidate, target.as_ref()).verdict, Verdict::Retire);
         let new_id = run_body_update(&conn, serde_json::json!({ "body": "A totally new body." }));
         assert_eq!(link_row(&conn, "fact_old").1, Some(new_id));
+    }
+
+    /// A temporal column holding invalid UTF-8 or a BLOB reads as absent.
+    fn seed_malformed_temporals(conn: &Connection) {
+        seed_keep_link(conn);
+        conn.execute(
+            "UPDATE llm_wiki_entries
+                SET valid_from = CAST(x'80' AS TEXT), superseded_at = x'80'
+              WHERE id = 'fact_old'",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn invalid_utf8_temporal_does_not_panic_the_fact_loader() {
+        let conn = open_in_memory().unwrap();
+        seed_malformed_temporals(&conn);
+        let temporal = FactTemporal::load(&conn, "fact_old").unwrap();
+        assert_eq!(temporal.valid_from, None);
+        assert_eq!(temporal.superseded_at, None);
+    }
+
+    #[test]
+    fn invalid_utf8_temporal_does_not_panic_the_judge_read() {
+        let conn = open_in_memory().unwrap();
+        seed_malformed_temporals(&conn);
+        let target = crate::librarian::precedence::load_target_snapshot(&conn, "fact_old")
+            .unwrap()
+            .unwrap();
+        assert_eq!(target.valid_from, None);
+        assert_eq!(target.superseded_at, None);
     }
 
     /// A replaced fact does not suppress its own re-assertion; a live copy does.

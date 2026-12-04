@@ -224,6 +224,33 @@ fn reverse_restores_target_and_relinks() {
     });
 }
 
+/// `updated_at` is the remote ordering token: a reversal only moves it forward.
+#[test]
+fn reverse_never_moves_updated_at_backwards() {
+    const AHEAD: i64 = 4_000_000_000_000;
+    with_brain(|conn, root| {
+        target(conn, "fact_a", "librarian_inferred");
+        deposit(conn, root, "retire", "fact_a", LATER);
+        let retire = row(conn, "retire");
+        conn.execute(
+            "UPDATE llm_wiki_entries SET updated_at = ?1 WHERE id = 'fact_a'",
+            [AHEAD],
+        )
+        .unwrap();
+
+        reverse(conn, &retire.id).unwrap();
+
+        let updated_at: i64 = conn
+            .query_row(
+                "SELECT updated_at FROM llm_wiki_entries WHERE id = 'fact_a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(updated_at > AHEAD, "{updated_at}");
+    });
+}
+
 #[test]
 fn reverse_twice_refuses() {
     with_brain(|conn, root| {
@@ -335,6 +362,53 @@ fn gone_targets_lend_no_title() {
             summaries.iter().all(|s| !s.contains("SECRET")),
             "{summaries:?}"
         );
+    });
+}
+
+/// The incoming title is guarded like the target's.
+#[test]
+fn gone_incoming_facts_lend_no_title() {
+    with_brain(|conn, root| {
+        target(conn, "fact_a", "librarian_inferred");
+        target(conn, "fact_b", "librarian_inferred");
+        deposit(conn, root, "one", "fact_a", LATER);
+        deposit(conn, root, "two", "fact_b", LATER);
+        let archived = link(conn, "fact_a").0.unwrap();
+        let forgotten = link(conn, "fact_b").0.unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET deleted_at = 1 WHERE id = ?1",
+            [&archived],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO llm_wiki_events
+                (id, entity_id, event_type, summary, related_entry_id, created_at, forgotten_at)
+             VALUES ('ev_forg', 'ent', 'synthesized', 's', ?1, 1, 2)",
+            [&forgotten],
+        )
+        .unwrap();
+
+        let titles: Vec<Option<String>> =
+            rows(conn).into_iter().map(|r| r.incoming_title).collect();
+        assert_eq!(titles, [None, None]);
+    });
+}
+
+/// The remainders are body text: they stay in the log, not in the API reply.
+#[test]
+fn report_payload_carries_no_remainders() {
+    with_brain(|conn, _| {
+        conn.execute(
+            "INSERT INTO contradiction_log
+                (id, created_at, verdict, reason, detector, target_id)
+             VALUES ('c1', 1, 'no_target', ?1, 'synthesis', 'fact_x')",
+            [r#"target_gone {"target":"8080","incoming":"9090"}"#],
+        )
+        .unwrap();
+        let got = rows(conn);
+        assert_eq!(got[0].reason, "target_gone");
+        let reply = serde_json::to_string(&got).unwrap();
+        assert!(!reply.contains("8080"), "{reply}");
     });
 }
 

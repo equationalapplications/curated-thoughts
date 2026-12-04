@@ -606,8 +606,12 @@ leaves one token on each side and shares 4 of 5 tokens. It passes.
 
 **Where:** a new function `apply_supersession_deposit` in
 `src-tauri/src/librarian/supersession.rs`, called from
-`generate_summary_inner` (`src-tauri/src/librarian/mod.rs:296-303`)
-before the folder-mode dispatch.
+`generate_summary_inner` (`src-tauri/src/librarian/mod.rs`) after the
+`index` folder-mode return, the `chunks-only` tier gate and the per-note
+`wisdom: false` check, and before the `synthesize`/`summarize` choice.
+The extraction opt-outs therefore win: a deposit one of them suppresses
+records no outcome, so it reads `pending` for as long as the opt-out
+stands.
 
 1. When `source_path` sits under `SUPERSESSIONS_PREFIX`
    (`wisdom_deposit.rs:23`), the Librarian must run the applier and

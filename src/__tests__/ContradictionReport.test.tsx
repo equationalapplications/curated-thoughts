@@ -7,7 +7,6 @@ import { renderWithTheme } from "./test-utils";
 const base = {
   created_at: Date.now(),
   reason: "newer_replaces_older",
-  remainders: null,
   detector: "supersession_deposit",
   target_id: "fact_t",
   target_title: "Old port",
@@ -118,13 +117,33 @@ test("a successful read clears an earlier load error", async () => {
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
 
-test("older rows are reachable past the first page", async () => {
-  const page = Array.from({ length: 200 }, (_, i) => ({
+const fullPage = () =>
+  Array.from({ length: 200 }, (_, i) => ({
     ...ROWS[0],
     id: `clog_${i}`,
     created_at: 1000 - i,
     can_reverse: false,
   }));
+
+test("a failed older page keeps the rows already shown", async () => {
+  const page = fullPage();
+  vi.mocked(invoke).mockImplementation((_cmd: string, args?: unknown) => {
+    const { filter } = args as { filter: { before_id?: string } };
+    return filter.before_id
+      ? Promise.reject("db is busy")
+      : Promise.resolve(page);
+  });
+  renderWithTheme(<ContradictionReport />);
+  fireEvent.click(await screen.findByRole("button", { name: "Load older" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("db is busy");
+  expect(screen.getAllByText("Replaced")).toHaveLength(200);
+  expect(
+    screen.getByRole("button", { name: "Load older" }),
+  ).toBeInTheDocument();
+});
+
+test("older rows are reachable past the first page", async () => {
+  const page = fullPage();
   vi.mocked(invoke).mockImplementation((_cmd: string, args?: unknown) => {
     const { filter } = args as { filter: { before_id?: string } };
     return Promise.resolve(filter.before_id ? [ROWS[1]] : page);
@@ -133,8 +152,10 @@ test("older rows are reachable past the first page", async () => {
   fireEvent.click(await screen.findByRole("button", { name: "Load older" }));
   expect(await screen.findByText("Open conflict")).toBeInTheDocument();
   expect(invoke).toHaveBeenCalledWith("contradiction_report_cmd", {
-    filter: { before_ms: 801, before_id: "clog_199" },
+    filter: { limit: 200, before_ms: 801, before_id: "clog_199" },
   });
+  // The first page once, then only the older one.
+  expect(invoke).toHaveBeenCalledTimes(2);
   expect(
     screen.queryByRole("button", { name: "Load older" }),
   ).not.toBeInTheDocument();

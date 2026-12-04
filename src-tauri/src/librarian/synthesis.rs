@@ -5380,7 +5380,12 @@ mod tests {
         assert_eq!(rows[0].verdict, "retire");
         assert_eq!(rows[0].detector, "synthesis");
         assert_eq!(rows[0].reason, "newer_replaces_older");
-        assert!(rows[0].incoming_id.is_some() && rows[0].remainders.is_some());
+        assert!(rows[0].incoming_id.is_some(), "{rows:?}");
+        // Guardrail 1: the remainders are in the log row, not in the report.
+        let stored: String = conn
+            .query_row("SELECT reason FROM contradiction_log", [], |r| r.get(0))
+            .unwrap();
+        assert!(stored.starts_with("newer_replaces_older {"), "{stored}");
 
         let conn = run_w4_synthesis("librarian_inferred", w4_update(W4_FAR));
         let rows = log(&conn);
@@ -6403,7 +6408,6 @@ mod tests {
         );
     }
 
-    /// #346 W5 AC, through the production entry point: a `stated_at` file
     /// W5: the date is the one the synthesized version gave; an edit made
     /// while the model runs does not move it.
     #[test]
@@ -6477,6 +6481,7 @@ mod tests {
         );
     }
 
+    /// #346 W5 AC, through the production entry point: a `stated_at` file
     /// stores `valid_from` in ms on both the `fact_add` and the
     /// `fact_update` replacement; an undated file stores NULL.
     #[test]

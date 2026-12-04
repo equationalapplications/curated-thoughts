@@ -1379,12 +1379,13 @@ pub async fn dispatch_wisdom_pending(ctx: &ToolDispatchContext) -> Result<Value>
         if forms.iter().any(|k| ingested_keys.contains(k)) {
             continue;
         }
-        // #346: a supersession that ended without a fact is processed too. A
-        // routed one still waiting for a person stays listed.
+        // #346: a supersession that ended without a fact is processed too —
+        // any recorded outcome that no longer waits (a rejected proposal, a
+        // duplicate). A routed one still waiting for a person stays listed.
         if p.starts_with(SUPERSESSIONS_PREFIX)
             && crate::librarian::supersession::recorded_outcome(&conn, &forms)
                 .map_err(|e| anyhow!("pending query failed: {e}"))?
-                .is_some_and(|o| matches!(o.verdict.as_str(), "no_target" | "already_replaced"))
+                .is_some_and(|o| !o.pending)
         {
             continue;
         }
@@ -1892,6 +1893,27 @@ mod tests {
                 serde_json::json!({ "verdict": "route", "reason": "human_target" }),
                 "{s}"
             );
+        });
+    }
+
+    #[test]
+    fn wisdom_pending_drops_a_rejected_routed_supersession() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dir.path().to_owned();
+        let dir_for_env = dir.clone();
+        with_brain(&dir_for_env, || async move {
+            let ctx = wisdom_ctx(&dir);
+            applied_supersession_status(&ctx, &dir, "user_confirmed", "").await;
+            // Still waiting for a person: listed.
+            let waiting = dispatch_wisdom_pending(&ctx).await.unwrap();
+            assert_eq!(waiting["pending"].as_array().unwrap().len(), 1, "{waiting}");
+            let rejected = rusqlite::Connection::open(&ctx.db_path)
+                .unwrap()
+                .execute("UPDATE curated_proposals SET status = 'rejected'", [])
+                .unwrap();
+            assert_eq!(rejected, 1);
+            let pending = dispatch_wisdom_pending(&ctx).await.unwrap();
+            assert_eq!(pending["pending"], serde_json::json!([]), "{pending}");
         });
     }
 

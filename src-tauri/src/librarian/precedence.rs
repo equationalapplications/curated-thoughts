@@ -5,11 +5,11 @@
 //! The judge is pure: no config, no connection, no clock, no model. Reading
 //! the target row is [`load_target_snapshot`]'s job, outside the judge.
 
-use crate::db::commit::normalize_fact_body;
+use crate::db::commit::{integer_or_absent, normalize_fact_body};
 use crate::okf::types::OkfFrontmatterValue;
 use crate::prompt_drop::is_human_tier;
 use anyhow::Result;
-use rusqlite::{types::Value, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 
 /// Which detector wrote the candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,10 +194,6 @@ pub fn judge(candidate: &Candidate, target: Option<&TargetSnapshot>) -> Judgment
 pub fn load_target_snapshot(conn: &Connection, target_id: &str) -> Result<Option<TargetSnapshot>> {
     // Temporal columns are read untyped: a malformed value must not fail the
     // read (issue #413).
-    let int = |v: Value| match v {
-        Value::Integer(i) => Some(i),
-        _ => None,
-    };
     let row = conn
         .query_row(
             "SELECT source_type, deleted_at, superseded_by, superseded_at, valid_from,
@@ -210,9 +206,9 @@ pub fn load_target_snapshot(conn: &Connection, target_id: &str) -> Result<Option
                     deleted_at: r.get(1)?,
                     forgotten: false,
                     superseded_by: r.get(2)?,
-                    superseded_at: int(r.get(3)?),
+                    superseded_at: integer_or_absent(r, 3)?,
                     superseded_in_effect: false,
-                    valid_from: int(r.get(4)?),
+                    valid_from: integer_or_absent(r, 4)?,
                     created_at: r.get(5)?,
                     body: r.get(6)?,
                 })

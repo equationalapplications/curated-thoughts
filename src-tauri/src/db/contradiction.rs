@@ -62,8 +62,6 @@ pub struct ReportRow {
     pub created_at: i64,
     pub verdict: String,
     pub reason: String,
-    /// The normalized remainders of a near-verbatim whole conflict, as JSON.
-    pub remainders: Option<String>,
     pub detector: String,
     pub target_id: String,
     pub target_title: Option<String>,
@@ -78,13 +76,10 @@ pub struct ReportRow {
     pub can_retire_older: bool,
 }
 
-/// Split a stored reason into its code and the remainders (see
-/// [`stored_reason`]).
-fn split_reason(stored: &str) -> (String, Option<String>) {
-    match stored.split_once(' ') {
-        Some((code, rest)) => (code.to_string(), Some(rest.to_string())),
-        None => (stored.to_string(), None),
-    }
+/// The code of a stored reason, without the remainders (see
+/// [`stored_reason`]): they are body text and stay in the log.
+fn reason_code(stored: &str) -> &str {
+    stored.split_once(' ').map_or(stored, |(code, _)| code)
 }
 
 /// The `reason` column of a judge verdict: the code, then — for a near-verbatim
@@ -112,12 +107,15 @@ fn is_live(alias: &str) -> String {
 pub fn report(conn: &Connection, filter: &ReportFilter) -> Result<Vec<ReportRow>> {
     let live_target = is_live("t");
     let live_incoming = is_live("i");
-    // An archived or forgotten target lends no title.
+    // An archived or forgotten fact, target or incoming, lends no title.
     let target_forgotten_arm = crate::wisdom_match::entry_not_forgotten_arm_for(conn, "t")?;
+    let incoming_forgotten_arm = crate::wisdom_match::entry_not_forgotten_arm_for(conn, "i")?;
     let sql = format!(
         "SELECT c.id, c.created_at, c.verdict, c.reason, c.detector, c.target_id,
                 CASE WHEN t.deleted_at IS NULL{target_forgotten_arm} THEN t.title END,
-                c.incoming_id, i.title, c.proposal_id, p.status, c.source_path, c.reverses_id,
+                c.incoming_id,
+                CASE WHEN i.deleted_at IS NULL{incoming_forgotten_arm} THEN i.title END,
+                c.proposal_id, p.status, c.source_path, c.reverses_id,
                 c.verdict = 'retire' AND {live_incoming} AND t.superseded_by IS c.incoming_id
                   AND t.deleted_at IS NULL
                   AND NOT EXISTS (SELECT 1 FROM contradiction_log r
@@ -138,13 +136,11 @@ pub fn report(conn: &Connection, filter: &ReportFilter) -> Result<Vec<ReportRow>
     let mut stmt = conn.prepare(&sql)?;
     let binds = params![filter.since_ms, limit, filter.before_ms, filter.before_id];
     let rows = stmt.query_map(binds, |r| {
-        let (reason, remainders) = split_reason(&r.get::<_, String>(3)?);
         Ok(ReportRow {
             id: r.get(0)?,
             created_at: r.get(1)?,
             verdict: r.get(2)?,
-            reason,
-            remainders,
+            reason: reason_code(&r.get::<_, String>(3)?).to_string(),
             detector: r.get(4)?,
             target_id: r.get(5)?,
             target_title: r.get(6)?,
@@ -258,7 +254,8 @@ pub fn reverse(conn: &mut Connection, log_id: &str) -> Result<()> {
             SET valid_to = CASE WHEN typeof(prior_valid_to) = 'integer'
                                  AND prior_valid_to > ?2 THEN prior_valid_to END,
                 prior_valid_to = NULL, superseded_by = NULL, superseded_at = NULL,
-                updated_at = ?3
+                updated_at = CASE WHEN typeof(updated_at) = 'integer'
+                                   AND updated_at > ?3 THEN updated_at + 1 ELSE ?3 END
           WHERE id = ?1",
         params![row.target_id, target.statement_date, now],
     )?;

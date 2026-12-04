@@ -851,7 +851,6 @@ export interface ContradictionRow {
     | "already_replaced"
     | "reversed";
   reason: string;
-  remainders: string | null;
   detector: string;
   target_id: string;
   target_title: string | null;

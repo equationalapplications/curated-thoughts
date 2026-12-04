@@ -30,30 +30,36 @@ export function ContradictionReport() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [pages, setPages] = useState(1);
   const [more, setMore] = useState(false);
-  // What the person is looking at now, and the newest read of it: a reload
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  // What the person is looking at now, and the newest read of it: a read
   // that outlives its filter must neither use it nor overwrite the rows.
-  const view = useRef({ days, pages });
+  const view = useRef({ days, pages: 1 });
   const latest = useRef(0);
 
+  /** One page of the current filter, starting after `last`. */
+  const readPage = useCallback(async (last?: ContradictionRow) => {
+    const { days } = view.current;
+    const next = await contradictionReport({
+      limit: PAGE_SIZE,
+      ...(days === null ? {} : { since_ms: Date.now() - days * DAY_MS }),
+      ...(last && { before_ms: last.created_at, before_id: last.id }),
+    });
+    return Array.isArray(next) ? next : [];
+  }, []);
+
+  /** Re-read every page on screen: the filter or the log changed. */
   const refresh = useCallback(async () => {
     const request = ++latest.current;
-    const { days, pages } = view.current;
-    const filter =
-      days === null ? {} : { since_ms: Date.now() - days * DAY_MS };
+    const { pages } = view.current;
     try {
       let all: ContradictionRow[] = [];
-      let cursor: { before_ms?: number; before_id?: string } = {};
       let full = false;
       for (let page = 0; page < pages; page += 1) {
-        const next = await contradictionReport({ ...filter, ...cursor });
-        const batch = Array.isArray(next) ? next : [];
+        const batch = await readPage(all[all.length - 1]);
         all = all.concat(batch);
         full = batch.length === PAGE_SIZE;
         if (!full) break;
-        const last = batch[batch.length - 1];
-        cursor = { before_ms: last.created_at, before_id: last.id };
       }
       if (request !== latest.current) return;
       setRows(all);
@@ -61,16 +67,35 @@ export function ContradictionReport() {
       setLoadError(null);
     } catch (err) {
       if (request !== latest.current) return;
-      setRows([]);
-      setMore(false);
+      // Rows already shown stay; a first read that failed shows none.
+      setRows((shown) => shown ?? []);
       setLoadError(String(err));
     }
-  }, []);
+  }, [readPage]);
+
+  /** Append the next page; the pages already shown are not read again. */
+  async function loadOlder() {
+    const request = ++latest.current;
+    setLoadingOlder(true);
+    try {
+      const batch = await readPage(rows?.[rows.length - 1]);
+      if (request !== latest.current) return;
+      view.current.pages += 1;
+      setRows((shown) => (shown ?? []).concat(batch));
+      setMore(batch.length === PAGE_SIZE);
+      setLoadError(null);
+    } catch (err) {
+      if (request !== latest.current) return;
+      setLoadError(String(err));
+    } finally {
+      setLoadingOlder(false);
+    }
+  }
 
   useEffect(() => {
-    view.current = { days, pages };
+    view.current = { days, pages: 1 };
     void refresh();
-  }, [days, pages, refresh]);
+  }, [days, refresh]);
 
   async function act(command: (logId: string) => Promise<void>, logId: string) {
     setBusy(true);
@@ -93,7 +118,9 @@ export function ContradictionReport() {
           value={days ?? ""}
           onChange={(e) => {
             setDays(e.target.value ? Number(e.target.value) : null);
-            setPages(1);
+            // Another filter's rows must not stand in for this one's.
+            setRows(null);
+            setMore(false);
           }}
         >
           <option value="">all time</option>
@@ -163,7 +190,10 @@ export function ContradictionReport() {
       )}
 
       {more && (
-        <button disabled={busy} onClick={() => setPages((n) => n + 1)}>
+        <button
+          disabled={busy || loadingOlder}
+          onClick={() => void loadOlder()}
+        >
           Load older
         </button>
       )}
