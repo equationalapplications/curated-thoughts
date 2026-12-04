@@ -345,9 +345,11 @@ fn i1_writer_mirror_source_inventory_commit_rs() {
     // binding must sit immediately after the blob argument in the params!
     // block — a swapped embedding_blob/embed_scheme pair would otherwise
     // pass the presence checks above while `write_fact` diverges.
+    // Whitespace-normalized before matching: a CRLF checkout must not
+    // masquerade as a param-order drift (T4 M1).
+    let flat = window.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        window
-            .contains("embedding_blob,\n            crate::embed_scheme::WRITE_SCHEME,"),
+        flat.contains("embedding_blob, crate::embed_scheme::WRITE_SCHEME,"),
         "fact writer param order drifted: WRITE_SCHEME must follow embedding_blob"
     );
 }

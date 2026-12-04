@@ -3023,6 +3023,12 @@ static SCHEME_UNREADABLE_WARNED: std::sync::atomic::AtomicBool =
     // the outcome is also returned as a value on every open.
     std::sync::atomic::AtomicBool::new(false);
 
+static PROFILE_UNAVAILABLE_WARNED: std::sync::atomic::AtomicBool =
+    // Same once-per-process pattern: a malformed/unreadable embed-profile
+    // config would otherwise silently disable open-time activation with no
+    // operator signal (#414 T4 M5).
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Injectable core of open-time scheme activation (#414 §2). Reads no process
 /// state. Logs per spec §10 (unconditional `eprintln!`) and returns the
 /// outcome; callers must never fail an open on an `Err` here.
@@ -3041,6 +3047,13 @@ pub fn activate_scheme_on_open_with(
             if !SCHEME_UNREADABLE_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 eprintln!(
                     "[curated-thoughts] WARNING: stored embed scheme value is unreadable; open-time activation skipped (issue #414)"
+                );
+            }
+        }
+        Ok(OpenActivation::SkippedProfileUnavailable) => {
+            if !PROFILE_UNAVAILABLE_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "[curated-thoughts] WARNING: embed profile config unavailable; open-time activation skipped (issue #414)"
                 );
             }
         }
@@ -3179,6 +3192,29 @@ pub fn open_app_db(path: &Path, _config: Option<&Path>) -> Result<Connection> {
     migrate(&conn, None::<VaultRoots>, path.parent())?;
     Ok(conn)
 }
+/// Shared body of [`migrate_brain_db`] and [`migrate_and_activate_brain_db`]:
+/// open the brain read-write for the schema check, tolerating a held write
+/// lock. `None` = the reason is printed and the caller must return.
+fn open_rw_for_migration(db_path: &std::path::Path) -> Option<rusqlite::Connection> {
+    let opened =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE);
+    match opened {
+        Ok(conn) => {
+            // Tolerate the desktop app or librarian holding the write lock.
+            let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+            Some(conn)
+        }
+        Err(e) => {
+            eprintln!(
+                "curated-thoughts: schema check skipped, {} not writable ({e}); \
+                 reads work, writes may fail on a missing column",
+                db_path.display()
+            );
+            None
+        }
+    }
+}
+
 /// Best-effort schema bring-up for non-app hosts (MCP sidecar, `ct` wisdom
 /// commands): open the brain DB read-write, tolerate locks, migrate, and warn
 /// (not fail) on a read-only or contended database. Reads still work when this
@@ -3190,21 +3226,9 @@ pub fn migrate_brain_db(db_path: &std::path::Path) {
         // don't pre-empt it with a second, vaguer message.
         return;
     }
-    let opened =
-        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE);
-    let conn = match opened {
-        Ok(conn) => conn,
-        Err(e) => {
-            eprintln!(
-                "curated-thoughts: schema check skipped, {} not writable ({e}); \
-                 reads work, writes may fail on a missing column",
-                db_path.display()
-            );
-            return;
-        }
+    let Some(conn) = open_rw_for_migration(db_path) else {
+        return;
     };
-    // Tolerate the desktop app or librarian holding the write lock.
-    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     if let Err(e) = migrate_open_db(&conn, db_path.parent()) {
         eprintln!(
             "curated-thoughts: schema migration failed ({e}); \
@@ -3221,21 +3245,9 @@ pub fn migrate_and_activate_brain_db(db_path: &std::path::Path, config_path: &st
         // don't pre-empt it with a second, vaguer message.
         return;
     }
-    let opened =
-        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE);
-    let conn = match opened {
-        Ok(conn) => conn,
-        Err(e) => {
-            eprintln!(
-                "curated-thoughts: schema check skipped, {} not writable ({e}); \
-                 reads work, writes may fail on a missing column",
-                db_path.display()
-            );
-            return;
-        }
+    let Some(conn) = open_rw_for_migration(db_path) else {
+        return;
     };
-    // Tolerate the desktop app or librarian holding the write lock.
-    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     match migrate_open_db(&conn, db_path.parent()) {
         // Same read-write connection; failures are reported inside the helper.
         Ok(_) => {

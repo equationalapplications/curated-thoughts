@@ -142,8 +142,8 @@ scheme activated for them automatically (issue #414). Operator contract:
    the read scheme to `raw`. Hand SQL that only rewrites stamps is forbidden.
 5. **Facts missing after an upgrade.** Run `ct wisdom scheme status`, then
    `ct wisdom scheme sweep`, then a hooked command or
-   `ct wisdom scheme activate instr1` — the sweep refreshes calibration
-   data but does not change the read scheme (see item 6).
+   `ct wisdom scheme activate instr1` — the sweep re-embeds and re-stamps
+   the remaining rows but does not change the read scheme (see item 6).
 6. **Re-evaluation timing.** Activation is evaluated only when a host opens
    the brain. After a profile change or a completed sweep, restart the host
    or run a hooked command (`ct wisdom status` — NOT the admin `ct wisdom
