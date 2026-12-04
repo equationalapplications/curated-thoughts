@@ -1,0 +1,316 @@
+//! #346 W3 (#328): the Librarian applies supersession deposits.
+//!
+//! Drives the real ingest-side entry point, `librarian::generate_summary`,
+//! over a scratch brain whose config carries NO generation model.
+
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::{Path, PathBuf};
+use tauri_app_lib::chunker::{Chunk, ChunkStrategyTag};
+use tauri_app_lib::db::commit::librarian_source_ref_token;
+use tauri_app_lib::db::connection::open_app_db;
+use tauri_app_lib::db::queries::{insert_chunk, upsert_document};
+
+const TARGET: &str = "fact_target";
+const OLD: &str = "the deploy port is 8080";
+const NEW: &str = "the deploy port is 9090";
+
+struct Vault {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+fn vault() -> Vault {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("immutable-source-files/agents/supersessions")).unwrap();
+    Vault { _dir: dir, root }
+}
+
+/// A supersession file in the `render_supersession_file` shape. Returns the
+/// canonical absolute path, the `documents.path` key the kick stages.
+fn deposit(vault: &Vault, name: &str, token: &str, stamp: &str, body: &str) -> String {
+    let path = vault
+        .root
+        .join("immutable-source-files/agents/supersessions")
+        .join(name);
+    std::fs::write(
+        &path,
+        format!(
+            "# Supersession: Deploy port\n\n- supersedes: `{token}`\n\
+             - deposited_at: {stamp}\n- reason: the port moved\n\n# Deploy port\n\n{body}\n"
+        ),
+    )
+    .unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+/// Run `f` against a fresh brain pointed at `vault`, with one target fact.
+fn with_brain(vault: &Vault, source_type: &str, f: impl FnOnce(&mut Connection)) {
+    let brain = tempfile::TempDir::new().unwrap();
+    let brain_dir = brain.path().to_string_lossy().into_owned();
+    std::fs::write(
+        brain.path().join("config.json"),
+        serde_json::json!({ "vault_path": vault.root }).to_string(),
+    )
+    .unwrap();
+    temp_env::with_vars(
+        [
+            ("CURATED_BRAIN_DIR", Some(brain_dir.as_str())),
+            ("CURATED_BRAIN_CONFIG", None),
+            ("CURATED_BRAIN_DB", None),
+        ],
+        || {
+            let mut conn = open_app_db(&brain.path().join("brain.db"), None).unwrap();
+            conn.execute(
+                "INSERT INTO curated_entities (id, name, entity_type, summary, created_at, updated_at)
+                 VALUES ('ent', 'Deploy', 'concept', '', 1, 1)",
+                [],
+            )
+            .unwrap();
+            // Dated 2026-01-01.
+            conn.execute(
+                "INSERT INTO llm_wiki_entries
+                    (id, entity_id, title, body, tags, confidence, source_type, source_ref,
+                     created_at, updated_at)
+                 VALUES (?1, 'ent', ?2, ?2, '[]', 'inferred', ?3, ?4,
+                         1767225600000, 1767225600000)",
+                params![TARGET, OLD, source_type, librarian_source_ref_token(TARGET)],
+            )
+            .unwrap();
+            f(&mut conn);
+        },
+    );
+}
+
+/// The ingest side of one deposit: document + chunk rows, then the Librarian.
+fn ingest(conn: &mut Connection, path: &str) {
+    let content = std::fs::read_to_string(path).unwrap();
+    let existing: Option<i64> = conn
+        .query_row("SELECT id FROM documents WHERE path = ?1", [path], |r| {
+            r.get(0)
+        })
+        .optional()
+        .unwrap();
+    if existing.is_none() {
+        let doc_id = upsert_document(conn, path, "hash").unwrap();
+        let chunk = Chunk {
+            text: content,
+            start_line: 1,
+            end_line: 10,
+            symbol_name: None,
+            defined_symbol: None,
+            strategy: ChunkStrategyTag::Prose,
+        };
+        insert_chunk(conn, doc_id, &chunk, 0, "user_doc", "").unwrap();
+    }
+    tauri_app_lib::librarian::generate_summary(conn, path, "no-model", false).unwrap();
+}
+
+fn count(conn: &Connection, sql: &str) -> i64 {
+    conn.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+fn target_link(conn: &Connection) -> Option<String> {
+    conn.query_row(
+        "SELECT superseded_by FROM llm_wiki_entries WHERE id = ?1",
+        [TARGET],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// (status, reasoning) of every proposal.
+fn proposals(conn: &Connection) -> Vec<(String, String)> {
+    let mut stmt = conn
+        .prepare("SELECT status, COALESCE(reasoning, '') FROM curated_proposals")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
+fn live_bodies(conn: &Connection) -> Vec<String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT body FROM llm_wiki_entries
+              WHERE deleted_at IS NULL AND superseded_by IS NULL ORDER BY body",
+        )
+        .unwrap();
+    let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
+const LATER: &str = "2026-06-01T00:00:00Z";
+
+#[test]
+fn agent_target_is_retired_and_linked() {
+    let v = vault();
+    let path = deposit(&v, "s.md", &librarian_source_ref_token(TARGET), LATER, NEW);
+    with_brain(&v, "librarian_inferred", |conn| {
+        ingest(conn, &path);
+        let (new_id, body, valid_from): (String, String, i64) = conn
+            .query_row(
+                "SELECT id, body, valid_from FROM llm_wiki_entries WHERE id != ?1",
+                [TARGET],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(body, NEW);
+        assert_eq!(valid_from, 1_780_272_000_000, "the deposit's own date");
+        assert_eq!(target_link(conn), Some(new_id));
+        assert_eq!(live_bodies(conn), vec![NEW.to_string()]);
+        let got = proposals(conn);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "approved");
+        assert!(got[0].1.starts_with("retire/newer_replaces_older"), "{got:?}");
+        // The recall predicate every read surface shares hides the old fact.
+        assert_eq!(
+            count(
+                conn,
+                "SELECT COUNT(*) FROM llm_wiki_entries
+                  WHERE id = 'fact_target' AND (superseded_by IS NULL
+                        OR superseded_at > CAST(unixepoch() AS INTEGER) * 1000 + 1000)"
+            ),
+            0
+        );
+    });
+}
+
+#[test]
+fn human_target_routes_to_queue() {
+    for source_type in ["user_stated", "user_confirmed"] {
+        let v = vault();
+        let path = deposit(&v, "s.md", &librarian_source_ref_token(TARGET), LATER, NEW);
+        with_brain(&v, source_type, |conn| {
+            ingest(conn, &path);
+            assert_eq!(target_link(conn), None);
+            assert_eq!(live_bodies(conn), vec![OLD.to_string()]);
+            let got = proposals(conn);
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].0, "pending");
+            assert!(got[0].1.starts_with("route/human_target"), "{got:?}");
+            assert_eq!(
+                count(
+                    conn,
+                    "SELECT COUNT(*) FROM curated_proposal_items
+                      WHERE item_type = 'fact_update' AND target_id = 'fact_target'"
+                ),
+                1
+            );
+        });
+    }
+}
+
+/// DD3: an older-dated deposit against a newer target keeps both.
+#[test]
+fn older_deposit_keeps_both_as_target_newer() {
+    let v = vault();
+    let path = deposit(
+        &v,
+        "s.md",
+        &librarian_source_ref_token(TARGET),
+        "2025-06-01T00:00:00Z",
+        NEW,
+    );
+    with_brain(&v, "librarian_inferred", |conn| {
+        ingest(conn, &path);
+        assert_eq!(target_link(conn), None);
+        assert_eq!(live_bodies(conn), vec![OLD.to_string(), NEW.to_string()]);
+        let got = proposals(conn);
+        assert!(got[0].1.starts_with("keep_both/target_newer"), "{got:?}");
+    });
+}
+
+#[test]
+fn reingest_is_idempotent() {
+    for source_type in ["librarian_inferred", "user_confirmed"] {
+        let v = vault();
+        let path = deposit(&v, "s.md", &librarian_source_ref_token(TARGET), LATER, NEW);
+        with_brain(&v, source_type, |conn| {
+            ingest(conn, &path);
+            let facts = count(conn, "SELECT COUNT(*) FROM llm_wiki_entries");
+            let before = proposals(conn);
+            assert_eq!(before.len(), 1, "the first ingest applies");
+            ingest(conn, &path);
+            assert_eq!(count(conn, "SELECT COUNT(*) FROM llm_wiki_entries"), facts);
+            assert_eq!(proposals(conn), before);
+        });
+    }
+}
+
+/// A missing or already-replaced target writes nothing. The `target_gone`
+/// contradiction-log row itself arrives with W8's table.
+#[test]
+fn missing_target_logs_target_gone() {
+    let v = vault();
+    let path = deposit(&v, "s.md", &librarian_source_ref_token("fact_nobody"), LATER, NEW);
+    with_brain(&v, "librarian_inferred", |conn| {
+        let applied = {
+            ingest(conn, &path);
+            tauri_app_lib::librarian::supersession::apply_supersession_deposit(conn, &path)
+                .unwrap()
+                .expect("judged")
+        };
+        assert_eq!(applied.judgment.verdict.as_str(), "no_target");
+        assert_eq!(applied.judgment.reason.as_str(), "target_gone");
+        assert_eq!(applied.proposal_id, None);
+        assert!(proposals(conn).is_empty());
+        assert_eq!(count(conn, "SELECT COUNT(*) FROM llm_wiki_entries"), 1);
+    });
+}
+
+#[test]
+fn second_deposit_on_a_replaced_target_writes_nothing() {
+    let v = vault();
+    let token = librarian_source_ref_token(TARGET);
+    let first = deposit(&v, "a.md", &token, LATER, NEW);
+    let second = deposit(&v, "b.md", &token, LATER, "the deploy port is 7070");
+    with_brain(&v, "librarian_inferred", |conn| {
+        ingest(conn, &first);
+        let link = target_link(conn);
+        assert!(link.is_some());
+        ingest(conn, &second);
+        assert_eq!(target_link(conn), link);
+        assert_eq!(proposals(conn).len(), 1);
+        assert_eq!(count(conn, "SELECT COUNT(*) FROM llm_wiki_entries"), 2);
+    });
+}
+
+#[test]
+fn two_brains_one_vault_same_verdict() {
+    let v = vault();
+    let path = deposit(&v, "s.md", &librarian_source_ref_token(TARGET), LATER, NEW);
+    let mut shapes = Vec::new();
+    for _ in 0..2 {
+        with_brain(&v, "librarian_inferred", |conn| {
+            ingest(conn, &path);
+            let shape: (String, String, i64, bool) = conn
+                .query_row(
+                    "SELECT o.body, n.body, n.valid_from, o.superseded_by = n.id
+                       FROM llm_wiki_entries o
+                       JOIN llm_wiki_entries n ON n.id = o.superseded_by
+                      WHERE o.id = ?1",
+                    [TARGET],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            shapes.push((shape, proposals(conn)));
+        });
+    }
+    assert_eq!(shapes.len(), 2);
+    assert_eq!(shapes[0], shapes[1]);
+}
+
+#[test]
+fn apply_runs_without_generation_model() {
+    let v = vault();
+    let path = deposit(&v, "s.md", &librarian_source_ref_token(TARGET), LATER, NEW);
+    with_brain(&v, "librarian_inferred", |conn| {
+        // `ingest` unwraps `generate_summary`: with no `generation` block, a
+        // synthesis path would fail with "LLM provider not configured".
+        ingest(conn, &path);
+        assert!(Path::new(&path).exists());
+        assert!(target_link(conn).is_some());
+    });
+}

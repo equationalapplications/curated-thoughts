@@ -278,6 +278,7 @@ pub fn areas_rename(
                 r.get::<_, Option<i64>>(19)?,
                 r.get::<_, Option<String>>(20)?.as_deref(),
                 Some(new),
+                &crate::db::commit::FactTemporal::load(&tx, &id)?,
             );
             push_entries_outbox(
                 &tx,

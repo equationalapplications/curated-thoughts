@@ -446,6 +446,34 @@ fn normalize_epoch_ms_is_idempotent() {
     assert_eq!(normalize_epoch_ms(once), once);
 }
 
+/// #346 W5: `valid_from` is epoch MILLISECONDS — the source-date reader's
+/// value is above the seconds-vs-ms boundary and survives the column.
+#[test]
+fn source_given_valid_from_is_milliseconds() {
+    let date = tauri_app_lib::librarian::precedence::source_date_ms(
+        "---\nstated_at: 2026-01-05\n---\nbody\n",
+    )
+    .expect("stated_at parses");
+    assert_eq!(date, 1_767_571_200_000);
+    assert!(date >= SEC_VS_MS_THRESHOLD, "ms, not seconds: {date}");
+
+    let conn = open_in_memory().unwrap();
+    insert_entries_row(&conn, "f-vf", "librarian_inferred", None, None);
+    conn.execute(
+        "UPDATE llm_wiki_entries SET valid_from = ?1 WHERE id = 'f-vf'",
+        [date],
+    )
+    .unwrap();
+    let stored: i64 = conn
+        .query_row(
+            "SELECT valid_from FROM llm_wiki_entries WHERE id = 'f-vf'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, date);
+}
+
 fn read_all_deleted_at(conn: &Connection) -> std::collections::BTreeMap<String, Option<i64>> {
     let mut stmt = conn
         .prepare("SELECT id, deleted_at FROM llm_wiki_entries")

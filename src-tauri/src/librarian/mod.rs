@@ -3,6 +3,8 @@
 //! **`bulk_reindex`** (CLI) or the **`queue_full_reindex`** Tauri command (`force_rechunk: true`) before
 //! relying on refreshed summaries.
 
+pub mod precedence;
+pub mod supersession;
 mod synthesis;
 
 use crate::db::queries::get_document_by_path;
@@ -170,7 +172,9 @@ pub(crate) fn build_structural_context(conn: &Connection, source_chunks: &[Chunk
     section
 }
 
-pub(crate) fn get_folder_mode(conn: &Connection, source_path: &str) -> (String, bool) {
+/// The spellings `source_path` can be matched under: itself and, for an
+/// absolute key inside the configured vault, its vault-relative form.
+fn source_path_candidates(conn: &Connection, source_path: &str) -> Vec<String> {
     // B1 round 2: `documents.path` is the CANONICAL ABSOLUTE key in every
     // regime now, while V25's `folder_rules` rows are vault-relative — so an
     // absolute source path is FIRST relativized against the configured vault
@@ -208,6 +212,19 @@ pub(crate) fn get_folder_mode(conn: &Connection, source_path: &str) -> (String, 
             }
         }
     }
+    candidates
+}
+
+/// True when `source_path` sits in the supersession lane (#346 W3).
+fn is_supersession_deposit(conn: &Connection, source_path: &str) -> bool {
+    source_path_candidates(conn, source_path).iter().any(|c| {
+        c.replace('\\', "/")
+            .starts_with(crate::wisdom_deposit::SUPERSESSIONS_PREFIX)
+    })
+}
+
+pub(crate) fn get_folder_mode(conn: &Connection, source_path: &str) -> (String, bool) {
+    let candidates = source_path_candidates(conn, source_path);
     for candidate in &candidates {
         let mut p = std::path::Path::new(candidate);
         loop {
@@ -301,6 +318,13 @@ fn generate_summary_inner(
     force: bool,
     completer: Option<&dyn LlmCompleter>,
 ) -> Result<()> {
+    // #346 W3: a supersession deposit goes to the fixed rules, never to
+    // synthesis, ahead of every folder mode and needing no model.
+    if is_supersession_deposit(conn, source_path) {
+        supersession::apply_supersession_deposit(conn, source_path)?;
+        return Ok(());
+    }
+
     let (mode, auto_approve) = get_folder_mode(conn, source_path);
 
     if mode == "index" {

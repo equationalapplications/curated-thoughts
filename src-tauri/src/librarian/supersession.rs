@@ -1,0 +1,302 @@
+//! The Librarian applies supersession deposits (spec
+//! 2026-12-03-contradiction-precedence, W3; issue #328).
+//!
+//! This is a detector: it parses the deposit, names the target, and acts on
+//! whatever [`judge`] decides. It needs no generation model, and it runs only
+//! inside the ingest pipeline of the machine that ingests the file.
+//!
+//! An application that writes anything leaves a `curated_proposals` row with
+//! `model = PRECEDENCE_MODEL` sourced to the deposit document; that row is
+//! what makes a re-ingest a no-op and what `wisdom_deposit_status` reads.
+//! `no_target` and `already_replaced` write nothing, so they are re-judged
+//! on a re-ingest until the contradiction log (W8) records them.
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension};
+
+use super::precedence::{
+    judge, load_target_snapshot, source_date_ms, Candidate, Detector, Judgment, Verdict,
+};
+use super::synthesis::auto_approve_proposal;
+use crate::db::commit::{all_documents_attested, generate_llm_id, ms_now, SourceVanished};
+use crate::db::proposals::{
+    insert_proposal, NewProposal, NewProposalItem, NewProposalSource, ProposalKind,
+    ProposalSourceRole, StoredEvidenceChunk,
+};
+use crate::db::queries::get_document_by_path;
+
+/// `curated_proposals.model` of every proposal the fixed rules write.
+pub(crate) const PRECEDENCE_MODEL: &str = "precedence-rules";
+
+/// What one application did.
+#[derive(Debug, Clone)]
+pub struct AppliedSupersession {
+    pub judgment: Judgment,
+    /// `None` when the verdict writes nothing.
+    pub proposal_id: Option<String>,
+}
+
+/// The recorded application of a deposit, as `wisdom_deposit_status` reads it.
+pub(crate) struct RecordedOutcome {
+    /// The proposal still waits (for a person, or for a retried approval).
+    pub(crate) pending: bool,
+    pub(crate) verdict: String,
+    pub(crate) reason: String,
+}
+
+/// The fields of a file written by `render_supersession_file`.
+struct SupersessionFile {
+    target_token: String,
+    reason: String,
+    title: String,
+    body: String,
+}
+
+fn parse_supersession_file(content: &str) -> Option<SupersessionFile> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let (_, text) = crate::okf::frontmatter::parse_frontmatter(content);
+    let mut lines = text.lines().skip_while(|l| l.trim().is_empty());
+    lines.next()?.strip_prefix("# Supersession:")?;
+
+    let (mut target_token, mut reason) = (None, String::new());
+    let title = loop {
+        let line = lines.next()?;
+        if let Some(title) = line.strip_prefix("# ") {
+            break title.trim().to_string();
+        }
+        if let Some(v) = line.strip_prefix("- supersedes:") {
+            target_token = Some(v.trim().trim_matches('`').to_string());
+        } else if let Some(v) = line.strip_prefix("- reason:") {
+            reason = v.trim().to_string();
+        }
+    };
+    let body = lines.collect::<Vec<_>>().join("\n").trim().to_string();
+    let target_token =
+        target_token.filter(|t| crate::db::commit::is_librarian_source_ref_token(t))?;
+    (!body.is_empty()).then_some(SupersessionFile {
+        target_token,
+        reason,
+        title,
+        body,
+    })
+}
+
+/// Apply the supersession deposit at `source_path` (the `documents.path`
+/// key). `None` means nothing was judged: the file is not a supersession, or
+/// it was already applied.
+pub fn apply_supersession_deposit(
+    conn: &mut Connection,
+    source_path: &str,
+) -> Result<Option<AppliedSupersession>> {
+    let content = match std::fs::read_to_string(source_path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("read supersession deposit"),
+    };
+    let Some(file) = parse_supersession_file(&content) else {
+        tracing::warn!(source_path, "not a readable supersession file; not applied");
+        return Ok(None);
+    };
+    let Some(doc) = get_document_by_path(conn, source_path)? else {
+        return Ok(None);
+    };
+
+    // Idempotency: one application per deposit document.
+    let existing: Option<(String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT p.id, p.status, p.reasoning
+               FROM curated_proposals p
+               JOIN curated_proposal_sources s ON s.proposal_id = p.id
+              WHERE s.doc_id = ?1 AND p.model = ?2
+              LIMIT 1",
+            rusqlite::params![doc.id, PRECEDENCE_MODEL],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((proposal_id, status, reasoning)) = existing {
+        // An earlier automatic approval that failed is finished, not redone.
+        let (verdict, _) = split_reasoning(reasoning.as_deref().unwrap_or(""));
+        if status == "pending" && verdict != Verdict::Route.as_str() {
+            approve_by_rule(conn, &proposal_id)?;
+        }
+        return Ok(None);
+    }
+
+    // One token names one fact; a live row wins over an archived one.
+    let target: Option<(String, String)> = conn
+        .query_row(
+            "SELECT id, entity_id FROM llm_wiki_entries
+              WHERE source_ref = ?1
+              ORDER BY deleted_at IS NOT NULL
+              LIMIT 1",
+            [&file.target_token],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let snapshot = match &target {
+        Some((id, _)) => load_target_snapshot(conn, id)?,
+        None => None,
+    };
+    let source_date = source_date_ms(&content);
+    let candidate = Candidate {
+        detector: Detector::SupersessionDeposit,
+        // An unresolved target keeps the token as its only name.
+        target_id: target
+            .as_ref()
+            .map_or_else(|| file.target_token.clone(), |(id, _)| id.clone()),
+        incoming_title: file.title.clone(),
+        incoming_body: file.body.clone(),
+        incoming_date_ms: source_date.unwrap_or_else(ms_now),
+        incoming_human: all_documents_attested(conn, &[doc.id])?,
+        declared_whole: true,
+        source_path: source_path.to_string(),
+    };
+    let judgment = judge(&candidate, snapshot.as_ref());
+    log_judgment(&candidate, &judgment);
+
+    let nothing_written = Ok(Some(AppliedSupersession {
+        judgment: judgment.clone(),
+        proposal_id: None,
+    }));
+    let (item_type, target_id) = match judgment.verdict {
+        Verdict::NoTarget | Verdict::AlreadyReplaced => return nothing_written,
+        Verdict::Retire | Verdict::Route => ("fact_update", Some(candidate.target_id.clone())),
+        Verdict::KeepBoth => ("fact_add", None),
+    };
+    // Every verdict that writes was reached from a snapshot of `target`.
+    let (_, entity_id) = target.context("judged a target that did not resolve")?;
+    let entity_id = crate::db::entities::resolve_entity_id(conn, &entity_id)?;
+
+    let evidence = deposit_evidence(conn, doc.id)?;
+    if evidence.is_empty() {
+        tracing::warn!(source_path, "supersession deposit has no chunks; not applied");
+        return Ok(None);
+    }
+    let mut payload = serde_json::json!({
+        "body": candidate.incoming_body,
+        "tags": [],
+        "confidence": "inferred",
+    });
+    if let Some(date) = source_date {
+        payload["valid_from"] = serde_json::json!(date);
+    }
+    let proposal_id = generate_llm_id("prop_");
+    insert_proposal(
+        conn,
+        &NewProposal {
+            id: proposal_id.clone(),
+            kind: ProposalKind::UpdateEntity,
+            entity_id: Some(entity_id),
+            proposed_name: None,
+            proposed_type: None,
+            reasoning: Some(format!(
+                "{}/{}: {}",
+                judgment.verdict.as_str(),
+                judgment.reason.as_str(),
+                file.reason
+            )),
+            model: PRECEDENCE_MODEL.to_string(),
+        },
+        &[NewProposalItem {
+            id: generate_llm_id("item_"),
+            item_type: item_type.to_string(),
+            target_id,
+            payload,
+            evidence,
+        }],
+        &[NewProposalSource {
+            doc_id: doc.id,
+            role: ProposalSourceRole::Trigger,
+        }],
+    )?;
+    // A routed proposal waits for a person; the rest apply at once.
+    if judgment.verdict != Verdict::Route {
+        approve_by_rule(conn, &proposal_id)?;
+    }
+    Ok(Some(AppliedSupersession {
+        judgment,
+        proposal_id: Some(proposal_id),
+    }))
+}
+
+/// Owner guardrail 1: every judgment is logged with the two normalized
+/// remainders. The durable contradiction-log row (W8) is appended here.
+fn log_judgment(candidate: &Candidate, judgment: &Judgment) {
+    let (target_remainder, incoming_remainder) = judgment
+        .conflict
+        .as_ref()
+        .map(|c| (c.target_remainder.as_str(), c.incoming_remainder.as_str()))
+        .unwrap_or_default();
+    tracing::info!(
+        detector = ?candidate.detector,
+        verdict = judgment.verdict.as_str(),
+        reason = judgment.reason.as_str(),
+        target_id = %candidate.target_id,
+        source_path = %candidate.source_path,
+        target_remainder,
+        incoming_remainder,
+        "precedence judgment"
+    );
+}
+
+fn approve_by_rule(conn: &mut Connection, proposal_id: &str) -> Result<()> {
+    match auto_approve_proposal(conn, proposal_id) {
+        // D1: the deposit vanished mid-apply; the proposal stays pending.
+        Err(e) if e.downcast_ref::<SourceVanished>().is_some() => Ok(()),
+        other => other,
+    }
+}
+
+fn deposit_evidence(conn: &Connection, doc_id: i64) -> Result<Vec<StoredEvidenceChunk>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, content_hash, chunk_text, start_line, end_line
+           FROM chunks WHERE doc_id = ?1 ORDER BY position",
+    )?;
+    let rows = stmt.query_map([doc_id], |r| {
+        Ok(StoredEvidenceChunk {
+            chunk_id: Some(r.get(0)?),
+            content_hash: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            quote: r.get(2)?,
+            start_line: r.get(3)?,
+            end_line: r.get(4)?,
+            source_kind: None,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Split `"<verdict>/<reason>: <deposit reason>"`.
+fn split_reasoning(reasoning: &str) -> (&str, &str) {
+    let head = reasoning.split(':').next().unwrap_or("");
+    head.split_once('/').unwrap_or((head, ""))
+}
+
+/// The recorded application of the deposit stored under any of `doc_paths`.
+pub(crate) fn recorded_outcome(
+    conn: &Connection,
+    doc_paths: &[String],
+) -> Result<Option<RecordedOutcome>> {
+    for path in doc_paths {
+        let row: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT p.status, p.reasoning
+                   FROM curated_proposals p
+                   JOIN curated_proposal_sources s ON s.proposal_id = p.id
+                   JOIN documents d ON d.id = s.doc_id
+                  WHERE d.path = ?1 AND p.model = ?2
+                  LIMIT 1",
+                rusqlite::params![path, PRECEDENCE_MODEL],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((status, reasoning)) = row {
+            let (verdict, reason) = split_reasoning(reasoning.as_deref().unwrap_or(""));
+            return Ok(Some(RecordedOutcome {
+                pending: status == "pending",
+                verdict: verdict.to_string(),
+                reason: reason.to_string(),
+            }));
+        }
+    }
+    Ok(None)
+}

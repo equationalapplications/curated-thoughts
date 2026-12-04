@@ -734,6 +734,7 @@ fn reassert_entries(conn: &Connection, now_ms: i64) -> Result<()> {
             row.last_verified_at,
             row.last_verified_by.as_deref(),
             row.area.as_deref(),
+            &crate::db::commit::FactTemporal::load(conn, &row.id)?,
         );
         crate::db::commit::push_entries_outbox(
             conn,

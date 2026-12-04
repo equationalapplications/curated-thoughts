@@ -1455,7 +1455,7 @@ fn parse_json_only(raw: &str) -> Result<()> {
     Ok(())
 }
 
-fn auto_approve_proposal(conn: &mut Connection, proposal_id: &str) -> Result<()> {
+pub(super) fn auto_approve_proposal(conn: &mut Connection, proposal_id: &str) -> Result<()> {
     let detail =
         get_proposal_detail(conn, proposal_id)?.context("proposal missing after insert")?;
     let decisions: Vec<ItemDecision> = detail
@@ -1978,6 +1978,17 @@ pub(crate) fn run_synthesis_areas_with_completer(
         return Ok(());
     }
 
+    // #346 W5: the statement date the source file gives rides each new or
+    // replacement fact. Unreadable or undated reads as absent (NULL).
+    let source_date = std::fs::read_to_string(source_path)
+        .ok()
+        .and_then(|content| crate::librarian::precedence::source_date_ms(&content));
+    if let Some(date) = source_date {
+        for item in validated.iter_mut().flat_map(|b| b.items.iter_mut()) {
+            stamp_valid_from(item, date);
+        }
+    }
+
     for bundle in validated {
         // Test-only seam (Tier-1.5 rung-1 finding): arms a mid-loop delete
         // so the arbiter branch below can be exercised in situ — a
@@ -2215,6 +2226,14 @@ fn test_delete_before_approve_hook(_conn: &Connection, source_path: &str) -> Res
 /// them the arbiter leaves the proposal PENDING (with its issue-#211 D3
 /// deleted-source provenance) rather than auto-approved — deliberate:
 /// facts whose source vanished must not silently auto-commit.
+/// Put the statement date on the item types that write a fact (#346 W5).
+/// Commit binds `valid_from` verbatim — a dumb transport, like `area`.
+fn stamp_valid_from(item: &mut NewProposalItem, date_ms: i64) {
+    if matches!(item.item_type.as_str(), "fact_add" | "fact_update") {
+        item.payload["valid_from"] = serde_json::json!(date_ms);
+    }
+}
+
 fn write_proposal_bundle(
     conn: &mut Connection,
     _source_path: &str,
@@ -5889,6 +5908,90 @@ mod tests {
                     "the PRODUCTION kind derivation (generate_summary_inner) must \
                      bind okf_type from the real file bytes; got {okf:?} — a None \
                      passed at librarian/mod.rs:442 lands exactly here"
+                );
+            },
+        );
+    }
+
+    /// #346 W5 AC, through the production entry point: a `stated_at` file
+    /// stores `valid_from` in ms on both the `fact_add` and the
+    /// `fact_update` replacement; an undated file stores NULL.
+    #[test]
+    fn synthesis_stamps_the_source_date_as_valid_from() {
+        const JAN5: i64 = 1_767_571_200_000;
+        let brain_tmp = tempfile::TempDir::new().unwrap();
+        let brain = brain_tmp.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+            ],
+            || {
+                let run = |frontmatter: &str| -> Vec<Option<i64>> {
+                    let vault_tmp = tempfile::TempDir::new().unwrap();
+                    let note_path = vault_tmp.path().join("dated.md");
+                    std::fs::write(&note_path, format!("{frontmatter}Delta notes\n")).unwrap();
+                    let note = note_path.to_string_lossy().into_owned();
+                    let mut conn = open_in_memory().unwrap();
+                    conn.execute(
+                        "INSERT INTO folder_rules (folder_path, librarian_mode, auto_approve) \
+                         VALUES (?1, 'synthesize', 1)",
+                        params![vault_tmp.path().to_string_lossy()],
+                    )
+                    .unwrap();
+                    seed_doc_and_chunk(&conn, &note, "Delta notes");
+                    seed_entity_with_fact(&conn, "ent-delta", "Delta", "fact-d1");
+                    // Agent tier: the W2 backstop refuses an auto-approved
+                    // update of a human fact.
+                    conn.execute(
+                        "UPDATE llm_wiki_entries SET source_type = 'librarian_inferred' \
+                         WHERE id = 'fact-d1'",
+                        [],
+                    )
+                    .unwrap();
+                    let json = serde_json::json!({
+                        "proposals": [{
+                            "target": { "existing_id": "ent-delta" },
+                            "reasoning": "Because",
+                            "facts": [
+                                { "op": "add", "body": "A dated new fact.", "tags": [],
+                                  "evidence": ["C1"] },
+                                { "op": "update", "target_id": "fact-d1",
+                                  "body": "A dated replacement.", "tags": [],
+                                  "evidence": ["C1"] }
+                            ],
+                            "edges": [],
+                            "tasks": []
+                        }]
+                    })
+                    .to_string();
+                    let mock = MockCompleter::new(vec![json]);
+                    crate::librarian::generate_summary_with(
+                        &mut conn, &note, "test-model", false, &mock,
+                    )
+                    .unwrap();
+                    ["A dated new fact.", "A dated replacement."]
+                        .iter()
+                        .map(|body| {
+                            conn.query_row(
+                                "SELECT valid_from FROM llm_wiki_entries WHERE body = ?1",
+                                [body],
+                                |r| r.get(0),
+                            )
+                            .unwrap()
+                        })
+                        .collect()
+                };
+                assert_eq!(
+                    run("---\nstated_at: 2026-01-05\n---\n"),
+                    vec![Some(JAN5), Some(JAN5)]
+                );
+                let undated = run("");
+                assert_eq!(undated[0], None, "undated fact_add stores NULL");
+                assert!(
+                    undated[1].is_some_and(|v| v > JAN5),
+                    "an undated replacement takes the engine's supersede time"
                 );
             },
         );

@@ -1263,6 +1263,40 @@ fn evidence_json_with_hashes(
     .to_string())
 }
 
+/// The temporal columns a fact outbox payload carries (#346 W2): the
+/// receiver must see a row's statement date and supersession link, and a
+/// producer that re-publishes a retired row must not send the link as null.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FactTemporal {
+    pub(crate) valid_from: Option<i64>,
+    pub(crate) superseded_by: Option<String>,
+    pub(crate) superseded_at: Option<i64>,
+}
+
+impl FactTemporal {
+    /// Read the columns of `entry_id`. The integer columns are read untyped:
+    /// a malformed value publishes as null rather than failing the writer
+    /// (issue #413).
+    pub(crate) fn load(conn: &Connection, entry_id: &str) -> rusqlite::Result<Self> {
+        let int = |v: rusqlite::types::Value| match v {
+            rusqlite::types::Value::Integer(i) => Some(i),
+            _ => None,
+        };
+        conn.query_row(
+            "SELECT valid_from, superseded_by, superseded_at
+               FROM llm_wiki_entries WHERE id = ?1",
+            [entry_id],
+            |r| {
+                Ok(Self {
+                    valid_from: int(r.get(0)?),
+                    superseded_by: r.get(1)?,
+                    superseded_at: int(r.get(2)?),
+                })
+            },
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn wiki_fact_outbox_payload(
     id: &str,
@@ -1287,8 +1321,12 @@ pub(crate) fn wiki_fact_outbox_payload(
     last_verified_at: Option<i64>,
     last_verified_by: Option<&str>,
     area: Option<&str>,
+    temporal: &FactTemporal,
 ) -> serde_json::Value {
     serde_json::json!({
+        "valid_from": temporal.valid_from,
+        "superseded_by": temporal.superseded_by,
+        "superseded_at": temporal.superseded_at,
         "id": id,
         "entity_id": entity_id,
         "title": title,
@@ -1730,12 +1768,16 @@ fn commit_fact_add(
         .get("kind")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
+    // #346 W5: the source-given statement date, same dumb-transport posture;
+    // NULL when the source gave none (read as "since created_at").
+    let valid_from: Option<i64> = payload.get("valid_from").and_then(|v| v.as_i64());
     conn.execute(
         "INSERT INTO llm_wiki_entries (
             id, entity_id, title, body, tags, confidence, source_type,
             source_hash, source_ref, okf_type, created_at, updated_at, last_accessed_at,
-            access_count, deleted_at, embedding_blob, embed_scheme, embedding, tier, area
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?10, NULL, 0, NULL, ?11, ?12, NULL, ?13, ?14)",
+            access_count, deleted_at, embedding_blob, embed_scheme, embedding, tier, area,
+            valid_from
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?10, NULL, 0, NULL, ?11, ?12, NULL, ?13, ?14, ?15)",
         params![
             fact_id,
             ctx.entity_id,
@@ -1751,6 +1793,7 @@ fn commit_fact_add(
             crate::embed_scheme::WRITE_SCHEME,
             tier,
             area,
+            valid_from,
         ],
     )?;
 
@@ -1804,6 +1847,10 @@ fn commit_fact_add(
             // Task 7: the payload carries the SAME area the INSERT bound —
             // column and payload can never disagree.
             area,
+            &FactTemporal {
+                valid_from,
+                ..Default::default()
+            },
         ),
         ctx.now_ms,
     )?;
@@ -1944,11 +1991,32 @@ fn commit_fact_update(
     // blob actually lands (never blind-write the stamp over a blob we did
     // not write).
     //
-    // Shared shape for both UPDATE arms below: ?1..?5 common SET columns,
-    // ?6 the (possibly COALESCEd) embedding, ?7 the fact id, ?8 the
-    // survivor rekey, ?9 the embed-scheme stamp, ?10.. the cluster `IN`
-    // list. Positional binding keeps the numbered and anonymous placeholders
-    // aligned (the anonymous tail starts past the highest explicit number).
+    // #346 W2 (INTENT rule 4): a changed body never overwrites. It lands as
+    // a new row and the target is linked to it.
+    if body_changed {
+        return supersede_with_new_row(
+            conn,
+            ctx,
+            item,
+            payload,
+            fact_id,
+            NewRowContent {
+                title: &title,
+                body: &body,
+                tags: &tags,
+                confidence,
+                embedding_blob,
+                okf_type: existing_okf_type.as_deref(),
+                area: existing_area.as_deref(),
+            },
+        );
+    }
+
+    // Metadata-only update, in place. ?1..?5 common SET columns, ?6 the
+    // (possibly COALESCEd) embedding, ?7 the fact id, ?8 the survivor rekey,
+    // ?9 the embed-scheme stamp, ?10.. the cluster `IN` list. Positional
+    // binding keeps the numbered and anonymous placeholders aligned (the
+    // anonymous tail starts past the highest explicit number).
     let mut update_params: Vec<Box<dyn rusqlite::types::ToSql>> = vec![
         Box::new(title.clone()),
         Box::new(body.clone()),
@@ -1966,37 +2034,25 @@ fn commit_fact_update(
     let param_refs: Vec<&dyn rusqlite::types::ToSql> =
         update_params.iter().map(|p| p.as_ref()).collect();
 
-    if body_changed {
-        conn.execute(
-            &format!(
-                "UPDATE llm_wiki_entries
-                 SET title = ?1, body = ?2, tags = ?3, confidence = ?4, updated_at = ?5,
-                     embedding_blob = ?6, embed_scheme = ?9, entity_id = ?8
-                 WHERE id = ?7 AND entity_id IN ({cluster_placeholders})"
-            ),
-            param_refs.as_slice(),
-        )?;
-    } else {
-        // Body unchanged, so any stored vector still describes this text and
-        // must be preserved — but if the row is NULL (an earlier write-time
-        // embed failed and the sweep has not run yet) this is the moment to
-        // fill it: we already paid for the vector and it matches the body.
-        // COALESCE does both: overwrite when we have one, keep otherwise. The
-        // scheme stamp follows the blob: a fresh vector re-stamps, an
-        // untouched row keeps whatever scheme its surviving blob was written
-        // under (never blind-write the stamp over a blob we did not write).
-        conn.execute(
-            &format!(
-                "UPDATE llm_wiki_entries
-                 SET title = ?1, body = ?2, tags = ?3, confidence = ?4, updated_at = ?5,
-                     embedding_blob = COALESCE(?6, embedding_blob),
-                     embed_scheme = CASE WHEN ?6 IS NOT NULL THEN ?9 ELSE embed_scheme END,
-                     entity_id = ?8
-                 WHERE id = ?7 AND entity_id IN ({cluster_placeholders})"
-            ),
-            param_refs.as_slice(),
-        )?;
-    }
+    // Body unchanged, so any stored vector still describes this text and
+    // must be preserved — but if the row is NULL (an earlier write-time
+    // embed failed and the sweep has not run yet) this is the moment to
+    // fill it: we already paid for the vector and it matches the body.
+    // COALESCE does both: overwrite when we have one, keep otherwise. The
+    // scheme stamp follows the blob: a fresh vector re-stamps, an
+    // untouched row keeps whatever scheme its surviving blob was written
+    // under (never blind-write the stamp over a blob we did not write).
+    conn.execute(
+        &format!(
+            "UPDATE llm_wiki_entries
+             SET title = ?1, body = ?2, tags = ?3, confidence = ?4, updated_at = ?5,
+                 embedding_blob = COALESCE(?6, embedding_blob),
+                 embed_scheme = CASE WHEN ?6 IS NOT NULL THEN ?9 ELSE embed_scheme END,
+                 entity_id = ?8
+             WHERE id = ?7 AND entity_id IN ({cluster_placeholders})"
+        ),
+        param_refs.as_slice(),
+    )?;
 
     push_entries_outbox(
         conn,
@@ -2026,6 +2082,7 @@ fn commit_fact_update(
             existing_last_verified_at,
             existing_last_verified_by.as_deref(),
             existing_area.as_deref(),
+            &FactTemporal::load(conn, fact_id)?,
         ),
         ctx.now_ms,
     )?;
@@ -2034,6 +2091,112 @@ fn commit_fact_update(
         item_id: item.id.clone(),
         table: "entries".into(),
         record_id: fact_id.to_string(),
+    });
+    ctx.facts_updated += 1;
+    Ok(())
+}
+
+/// What the replacement row of a body-changing `fact_update` is made of.
+struct NewRowContent<'a> {
+    title: &'a str,
+    body: &'a str,
+    tags: &'a [String],
+    confidence: &'a str,
+    embedding_blob: Option<Vec<u8>>,
+    /// Carried from the target, like `area` and the stored tier.
+    okf_type: Option<&'a str>,
+    area: Option<&'a str>,
+}
+
+/// Keep-and-link (#346 W2): insert the replacement row and retire `old_id`,
+/// mirroring the column writes of the engine's `supersede` (core-llm-wiki
+/// 9.20.1 `dist/index.js` `supersedeInTx`, lines 9889-9915): the old row gets
+/// `valid_to`, `superseded_by`, `superseded_at` and `prior_valid_to`; the
+/// replacement gets `valid_from` when it has none. Never `deleted_at`.
+fn supersede_with_new_row(
+    conn: &Connection,
+    ctx: &mut CommitContext,
+    item: &LoadedItem,
+    payload: &serde_json::Value,
+    old_id: &str,
+    new: NewRowContent<'_>,
+) -> Result<()> {
+    let (tier, replaced_by): (Option<String>, Option<String>) = conn.query_row(
+        "SELECT tier, superseded_by FROM llm_wiki_entries WHERE id = ?1",
+        [old_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    // The engine's `already_superseded` refusal: a second link would orphan
+    // the first replacement.
+    if let Some(successor) = replaced_by {
+        bail!("fact_update target already replaced: {old_id} -> {successor}");
+    }
+
+    let new_id = generate_llm_id("fact_");
+    let source_ref = librarian_source_ref_token(&new_id);
+    let evidence_json = evidence_json_with_hashes(conn, &ctx.proposal_id, &item.evidence)?;
+    let valid_from = payload
+        .get("valid_from")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(ctx.now_ms);
+
+    conn.execute(
+        "INSERT INTO llm_wiki_entries (
+            id, entity_id, title, body, tags, confidence, source_type,
+            source_hash, source_ref, okf_type, created_at, updated_at, last_accessed_at,
+            access_count, deleted_at, embedding_blob, embed_scheme, embedding, tier, area,
+            valid_from
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?10, NULL, 0, NULL, ?11, ?12, NULL, ?13, ?14, ?15)",
+        params![
+            new_id,
+            ctx.entity_id,
+            new.title,
+            new.body,
+            serde_json::to_string(new.tags)?,
+            new.confidence,
+            ctx.source_type,
+            source_ref,
+            new.okf_type,
+            ctx.now_ms,
+            new.embedding_blob,
+            crate::embed_scheme::WRITE_SCHEME,
+            tier,
+            new.area,
+            valid_from,
+        ],
+    )?;
+    let unanchored = !evidence_has_live_chunk(conn, &evidence_json)?;
+    insert_librarian_evidence(
+        conn,
+        &new_id,
+        &ctx.proposal_id,
+        &evidence_json,
+        unanchored,
+        ctx.now_ms,
+    )?;
+
+    // `entity_id` rekeys a loser-keyed target to the survivor, so both ends
+    // of the link share one entity (the engine refuses a cross-entity link).
+    conn.execute(
+        "UPDATE llm_wiki_entries
+            SET prior_valid_to = valid_to, valid_to = ?1, superseded_by = ?2,
+                superseded_at = ?1, updated_at = ?1, entity_id = ?3
+          WHERE id = ?4",
+        params![ctx.now_ms, new_id, ctx.entity_id, old_id],
+    )?;
+
+    for (id, operation) in [
+        (new_id.as_str(), OutboxOperation::Insert),
+        (old_id, OutboxOperation::Update),
+    ] {
+        let row = crate::db::drafts::fact_row_outbox_payload(conn, id, &ctx.entity_id)?;
+        push_entries_outbox(conn, &ctx.entity_id, id, operation, row, ctx.now_ms)?;
+    }
+
+    ctx.committed.push(CommittedRef {
+        item_id: item.id.clone(),
+        table: "entries".into(),
+        record_id: new_id,
     });
     ctx.facts_updated += 1;
     Ok(())
@@ -2164,7 +2327,7 @@ enum FactAddOutcome {
 
 /// Normalize a fact body for exact-match dedupe: trim edges and collapse
 /// internal whitespace runs to single spaces.
-fn normalize_fact_body(body: &str) -> String {
+pub(crate) fn normalize_fact_body(body: &str) -> String {
     body.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -3017,14 +3180,31 @@ fn all_sources_attested(conn: &Connection, proposal_id: &str) -> Result<bool> {
         // Zero sources can never be human-tier (spec §7.5).
         return Ok(false);
     }
+    let doc_ids: Vec<i64> = conn
+        .prepare("SELECT doc_id FROM curated_proposal_sources WHERE proposal_id = ?1")?
+        .query_map([proposal_id], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    all_documents_attested(conn, &doc_ids)
+}
+
+/// The attestation predicate over a set of source documents, shared by
+/// [`all_sources_attested`] (a stored proposal) and the precedence
+/// detectors (#346 W1.1: `incoming_human`, before any proposal exists).
+/// An empty set is never attested.
+pub(crate) fn all_documents_attested(conn: &Connection, doc_ids: &[i64]) -> Result<bool> {
+    if doc_ids.is_empty() {
+        return Ok(false);
+    }
+    let placeholders = vec!["?"; doc_ids.len()].join(", ");
     let unattested: i64 = conn.query_row(
-        "SELECT COUNT(*)
-         FROM curated_proposal_sources s
-         JOIN documents d ON d.id = s.doc_id
-         LEFT JOIN stated_attestations a
-           ON a.document_path = d.path AND a.content_hash = d.hash
-         WHERE s.proposal_id = ?1 AND a.document_path IS NULL",
-        [proposal_id],
+        &format!(
+            "SELECT COUNT(*)
+             FROM documents d
+             LEFT JOIN stated_attestations a
+               ON a.document_path = d.path AND a.content_hash = d.hash
+             WHERE d.id IN ({placeholders}) AND a.document_path IS NULL"
+        ),
+        rusqlite::params_from_iter(doc_ids),
         |r| r.get(0),
     )?;
     Ok(unattested == 0)
@@ -3179,6 +3359,37 @@ pub fn resolve_proposal(
             return Err(anyhow::Error::new(SourceVanished {
                 proposal_id: proposal_id.to_string(),
             }));
+        }
+    }
+
+    // #346 W2 (INTENT rule 4, only humans overrule humans): off the app
+    // surface, an accepted `fact_update` against a human-tier fact refuses
+    // before any write. A tier read from the brain, not a settings read.
+    if !options.human_surface {
+        for item in &items {
+            let accepted = decisions_by_id
+                .get(item.id.as_str())
+                .is_some_and(|d| d.decision == ItemDecisionKind::Accept);
+            if !accepted || item.item_type != "fact_update" {
+                continue;
+            }
+            let Some(target_id) = item.target_id.as_deref() else {
+                continue;
+            };
+            let source_type: Option<String> = tx
+                .query_row(
+                    "SELECT source_type FROM llm_wiki_entries WHERE id = ?1",
+                    [target_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            if crate::prompt_drop::is_human_tier(source_type.as_deref()) {
+                bail!(
+                    "fact_update targets {target_id}, a human-tier fact: only a person can \
+                     accept this replacement, in the Curated Thoughts desktop app"
+                );
+            }
         }
     }
 
@@ -3832,6 +4043,7 @@ mod tests {
             "fact_a", "ent_a", "Title", "Body", &tags, "inferred",
             "librarian_inferred", None, "src", None, None, None, None, 100, 100,
             None, Some("stable"), None, None, None, None, Some("deploy"),
+            &FactTemporal::default(),
         );
         assert_eq!(payload["area"], serde_json::json!("deploy"));
 
@@ -3839,6 +4051,7 @@ mod tests {
             "fact_a", "ent_a", "Title", "Body", &tags, "inferred",
             "librarian_inferred", None, "src", None, None, None, None, 100, 100,
             None, Some("stable"), None, None, None, None, None,
+            &FactTemporal::default(),
         );
         assert!(
             payload.as_object().unwrap().contains_key("area") && payload["area"].is_null(),
@@ -4063,10 +4276,13 @@ mod tests {
         let payload = serde_json::json!({ "body": "A totally new body." });
         commit_fact_update(&conn, &mut ctx, &item, &payload).unwrap();
 
+        // #346 W2: the changed body lands on a new row that carries the kind.
+        let new_id = ctx.committed.last().unwrap().record_id.clone();
+        assert_ne!(new_id, "fact_uk");
         let okf: Option<String> = conn
             .query_row(
-                "SELECT okf_type FROM llm_wiki_entries WHERE id = 'fact_uk'",
-                [],
+                "SELECT okf_type FROM llm_wiki_entries WHERE id = ?1",
+                [&new_id],
                 |r| r.get::<_, Option<String>>(0),
             )
             .unwrap();
@@ -4095,20 +4311,347 @@ mod tests {
         let payload = serde_json::json!({ "body": "A totally new body." });
         commit_fact_update(&conn, &mut ctx, &item, &payload).unwrap();
 
-        let raw: String = conn
-            .query_row(
-                "SELECT payload FROM llm_wiki_outbox
-                 WHERE table_name = 'entries' AND record_id = 'fact_ua'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let payload: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let new_id = ctx.committed.last().unwrap().record_id.clone();
+        assert_eq!(area_of(&conn, &new_id).as_deref(), Some("deploy"));
+        let payload = outbox_row(&conn, &new_id).1;
         assert_eq!(
             payload["area"],
             serde_json::json!("deploy"),
             "fact_update payload must preserve the existing area, got: {payload}"
         );
+    }
+
+    // -- #346 W2 (keep-and-link) and W5 (statement dates) --
+
+    type LinkRow = (
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    );
+
+    /// (body, superseded_by, superseded_at, valid_from, valid_to, prior_valid_to)
+    fn link_row(conn: &Connection, id: &str) -> LinkRow {
+        conn.query_row(
+            "SELECT body, superseded_by, superseded_at, valid_from, valid_to, prior_valid_to
+               FROM llm_wiki_entries WHERE id = ?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap()
+    }
+
+    fn outbox_row(conn: &Connection, record_id: &str) -> (String, serde_json::Value) {
+        let (op, raw): (String, String) = conn
+            .query_row(
+                "SELECT operation, payload FROM llm_wiki_outbox
+                  WHERE table_name = 'entries' AND record_id = ?1",
+                [record_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        (op, serde_json::from_str(&raw).unwrap())
+    }
+
+    /// A seeded agent fact plus the new row a body-changing update links.
+    fn run_body_update(conn: &Connection, payload: serde_json::Value) -> String {
+        let mut ctx = test_ctx("ent-kl");
+        let item = test_item("item-kl", "fact_update", Some("fact_old"));
+        commit_fact_update(conn, &mut ctx, &item, &payload).unwrap();
+        ctx.committed.last().unwrap().record_id.clone()
+    }
+
+    fn seed_keep_link(conn: &Connection) {
+        seed_entity(conn, "ent-kl", "Existing", "Summary", 100);
+        seed_fact_row(conn, "fact_old", "ent-kl", "The original body.");
+        conn.execute(
+            "UPDATE llm_wiki_entries
+                SET okf_type = 'rule', area = 'deploy', tier = 'wisdom', valid_to = 999999999
+              WHERE id = 'fact_old'",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn fact_update_keeps_old_row_and_links_it() {
+        let conn = open_in_memory().unwrap();
+        seed_keep_link(&conn);
+        let new_id = run_body_update(
+            &conn,
+            serde_json::json!({ "body": "A totally new body.", "tags": ["t"] }),
+        );
+        assert_ne!(new_id, "fact_old", "a body change inserts a new row");
+
+        let old = link_row(&conn, "fact_old");
+        assert_eq!(old.0, "The original body.", "the old body is never overwritten");
+        assert_eq!(old.1.as_deref(), Some(new_id.as_str()));
+        assert_eq!(old.2, Some(200_000), "superseded_at = ctx.now_ms");
+        // Engine supersede mirror (core-llm-wiki 9.20.1 dist/index.js:9905-9914).
+        assert_eq!(old.4, Some(200_000), "valid_to ends the old interval");
+        assert_eq!(old.5, Some(999999999), "prior_valid_to keeps the scheduled end");
+        let deleted: Option<i64> = conn
+            .query_row(
+                "SELECT deleted_at FROM llm_wiki_entries WHERE id = 'fact_old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(deleted, None, "superseded never means deleted_at");
+
+        let new = link_row(&conn, &new_id);
+        assert_eq!(new.0, "A totally new body.");
+        assert_eq!((new.1, new.2, new.4, new.5), (None, None, None, None));
+        assert_eq!(new.3, Some(200_000), "engine fills a NULL replacement valid_from");
+        let carried: (String, String, String, String, String, String) = conn
+            .query_row(
+                "SELECT entity_id, okf_type, area, tier, source_type, source_ref
+                   FROM llm_wiki_entries WHERE id = ?1",
+                [&new_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            carried,
+            (
+                "ent-kl".to_string(),
+                "rule".to_string(),
+                "deploy".to_string(),
+                "wisdom".to_string(),
+                "librarian_inferred".to_string(),
+                librarian_source_ref_token(&new_id),
+            )
+        );
+        let evidence_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM librarian_evidence WHERE entry_id = ?1",
+                [&new_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(evidence_rows, 1);
+    }
+
+    #[test]
+    fn fact_update_metadata_only_stays_in_place() {
+        let conn = open_in_memory().unwrap();
+        seed_keep_link(&conn);
+        let id = run_body_update(
+            &conn,
+            serde_json::json!({ "body": "The original body.", "tags": ["new-tag"] }),
+        );
+        assert_eq!(id, "fact_old");
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM llm_wiki_entries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        let old = link_row(&conn, "fact_old");
+        assert_eq!((old.1, old.2), (None, None));
+    }
+
+    #[test]
+    fn fact_update_refuses_an_already_replaced_target() {
+        let conn = open_in_memory().unwrap();
+        seed_keep_link(&conn);
+        run_body_update(&conn, serde_json::json!({ "body": "Second body." }));
+        let mut ctx = test_ctx("ent-kl");
+        let item = test_item("item-kl2", "fact_update", Some("fact_old"));
+        let err = commit_fact_update(
+            &conn,
+            &mut ctx,
+            &item,
+            &serde_json::json!({ "body": "Third body." }),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("already replaced"), "got: {err}");
+    }
+
+    #[test]
+    fn fact_update_outbox_carries_supersession_fields() {
+        let conn = open_in_memory().unwrap();
+        seed_keep_link(&conn);
+        let new_id = run_body_update(
+            &conn,
+            serde_json::json!({ "body": "A totally new body.", "valid_from": 123 }),
+        );
+        let (op, new) = outbox_row(&conn, &new_id);
+        assert_eq!(op, "INSERT");
+        assert_eq!(new["valid_from"], serde_json::json!(123));
+        assert!(new["superseded_by"].is_null() && new["superseded_at"].is_null());
+        let (op, old) = outbox_row(&conn, "fact_old");
+        assert_eq!(op, "UPDATE");
+        assert_eq!(old["body"], serde_json::json!("The original body."));
+        assert_eq!(old["superseded_by"], serde_json::json!(new_id));
+        assert_eq!(old["superseded_at"], serde_json::json!(200_000));
+        assert!(old.as_object().unwrap().contains_key("valid_from"));
+    }
+
+    /// A pending one-item `fact_update` proposal against `fact_old`.
+    fn pending_update_proposal(conn: &Connection, target_source_type: &str) {
+        seed_keep_link(conn);
+        conn.execute(
+            "UPDATE llm_wiki_entries SET source_type = ?1 WHERE id = 'fact_old'",
+            [target_source_type],
+        )
+        .unwrap();
+        let doc_id = seed_document(conn, "notes.md");
+        seed_chunk(conn, doc_id);
+        insert_proposal(
+            conn,
+            &NewProposal {
+                id: "prop-kl".into(),
+                kind: ProposalKind::UpdateEntity,
+                entity_id: Some("ent-kl".into()),
+                proposed_name: None,
+                proposed_type: None,
+                reasoning: None,
+                model: "m".into(),
+            },
+            &[NewProposalItem {
+                id: "item-kl".into(),
+                item_type: "fact_update".into(),
+                target_id: Some("fact_old".into()),
+                payload: serde_json::json!({ "body": "A totally new body." }),
+                evidence: Vec::new(),
+            }],
+            &[NewProposalSource {
+                doc_id,
+                role: ProposalSourceRole::Trigger,
+            }],
+        )
+        .unwrap();
+    }
+
+    fn accept_pending_update(conn: &mut Connection, options: ResolveOptions) -> Result<CommitResult> {
+        resolve_proposal(
+            conn,
+            "prop-kl",
+            &[ItemDecision {
+                item_id: "item-kl".into(),
+                decision: ItemDecisionKind::Accept,
+                edited_payload: None,
+            }],
+            None,
+            options,
+        )
+    }
+
+    #[test]
+    fn fact_update_human_target_refused_off_app_surface() {
+        for source_type in ["user_stated", "user_confirmed"] {
+            for auto_approve in [false, true] {
+                let mut conn = open_in_memory().unwrap();
+                pending_update_proposal(&conn, source_type);
+                let err = accept_pending_update(
+                    &mut conn,
+                    ResolveOptions {
+                        auto_approve,
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err();
+                assert!(err.to_string().contains("app"), "names the app: {err}");
+                let status: String = conn
+                    .query_row(
+                        "SELECT status FROM curated_proposals WHERE id = 'prop-kl'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(status, "pending");
+                assert_eq!(link_row(&conn, "fact_old").1, None);
+                let rows: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM llm_wiki_entries", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(rows, 1, "refused before any write");
+            }
+        }
+    }
+
+    #[test]
+    fn fact_update_human_target_accepted_on_app_surface() {
+        let mut conn = open_in_memory().unwrap();
+        pending_update_proposal(&conn, "user_confirmed");
+        let result = accept_pending_update(
+            &mut conn,
+            ResolveOptions {
+                human_surface: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let new_id = &result.committed[0].record_id;
+        assert_eq!(link_row(&conn, "fact_old").1.as_deref(), Some(new_id.as_str()));
+        let source_type: String = conn
+            .query_row(
+                "SELECT source_type FROM llm_wiki_entries WHERE id = ?1",
+                [new_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(source_type, "user_confirmed");
+    }
+
+    fn valid_from_after_add(payload_valid_from: Option<i64>) -> Option<i64> {
+        let conn = open_in_memory().unwrap();
+        seed_entity(&conn, "ent-vf", "Test Entity", "summary", 100);
+        let doc_id = seed_document(&conn, "notes.md");
+        let chunk_id = seed_chunk(&conn, doc_id);
+        let mut item = fact_add_item(vec![StoredEvidenceChunk {
+            chunk_id: Some(chunk_id),
+            content_hash: String::new(),
+            quote: "evidence".into(),
+            start_line: Some(1),
+            end_line: Some(2),
+            source_kind: None,
+        }]);
+        if let Some(v) = payload_valid_from {
+            item.payload["valid_from"] = serde_json::json!(v);
+        }
+        let mut ctx = test_ctx("ent-vf");
+        let outcome = commit_fact_add(&conn, &mut ctx, &item, &item.payload).unwrap();
+        assert!(matches!(outcome, FactAddOutcome::Applied));
+        let id = ctx.committed.last().unwrap().record_id.clone();
+        let column = link_row(&conn, &id).3;
+        assert_eq!(
+            outbox_row(&conn, &id).1.get("valid_from"),
+            Some(&serde_json::json!(column)),
+            "column and payload agree"
+        );
+        column
+    }
+
+    #[test]
+    fn fact_add_binds_valid_from_from_payload() {
+        assert_eq!(
+            valid_from_after_add(Some(1_767_571_200_000)),
+            Some(1_767_571_200_000)
+        );
+    }
+
+    #[test]
+    fn fact_add_absent_valid_from_binds_null() {
+        assert_eq!(valid_from_after_add(None), None);
     }
 
     /// Test (c), spec §4 (write path): the fact_add INSERT stamps
@@ -4244,10 +4787,13 @@ mod tests {
         let item = test_item("item-1", "fact_update", Some("fact_su"));
         let payload = serde_json::json!({ "body": "A completely different body." });
         commit_fact_update(&conn, &mut ctx, &item, &payload).unwrap();
+        // #346 W2: the changed body is a new row; the old blob stays with the
+        // old text on the retired row.
+        let new_id = ctx.committed.last().unwrap().record_id.clone();
         let (blob, scheme): (Option<Vec<u8>>, String) = conn
             .query_row(
-                "SELECT embedding_blob, embed_scheme FROM llm_wiki_entries WHERE id = 'fact_su'",
-                [],
+                "SELECT embedding_blob, embed_scheme FROM llm_wiki_entries WHERE id = ?1",
+                [&new_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
@@ -4654,10 +5200,12 @@ mod tests {
         let payload = serde_json::json!({ "body": "A completely different body." });
         commit_fact_update(&conn, &mut ctx, &item, &payload).unwrap();
 
+        // #346 W2: the changed body is a new row.
+        let new_id = ctx.committed.last().unwrap().record_id.clone();
         let blob: Option<Vec<u8>> = conn
             .query_row(
-                "SELECT embedding_blob FROM llm_wiki_entries WHERE id = 'fact_a'",
-                [],
+                "SELECT embedding_blob FROM llm_wiki_entries WHERE id = ?1",
+                [&new_id],
                 |r| r.get(0),
             )
             .unwrap();
@@ -4701,7 +5249,19 @@ mod tests {
             entity_id, "ent-1",
             "a loser-keyed target is matched across the cluster and rekeyed"
         );
-        assert_eq!(body, "The rekeyed body.");
+        // #346 W2: the old row keeps its body and is retired; the new row
+        // carries the survivor.
+        assert_eq!(body, "The original body.");
+        let new_id = ctx.committed.last().unwrap().record_id.clone();
+        assert_eq!(link_row(&conn, "fact_a").1.as_deref(), Some(new_id.as_str()));
+        let (new_entity, new_body): (String, String) = conn
+            .query_row(
+                "SELECT entity_id, body FROM llm_wiki_entries WHERE id = ?1",
+                [&new_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((new_entity.as_str(), new_body.as_str()), ("ent-1", "The rekeyed body."));
     }
 
     /// Same rule for archive (review finding): a loser-keyed fact_archive
@@ -4776,17 +5336,18 @@ mod tests {
         let payload = serde_json::json!({ "body": new_body });
         commit_fact_update(&conn, &mut ctx, &item, &payload).unwrap();
 
+        let new_id = ctx.committed.last().unwrap().record_id.clone();
         let blob: Option<Vec<u8>> = conn
             .query_row(
-                "SELECT embedding_blob FROM llm_wiki_entries WHERE id = 'fact_a'",
-                [],
+                "SELECT embedding_blob FROM llm_wiki_entries WHERE id = ?1",
+                [&new_id],
                 |r| r.get(0),
             )
             .unwrap();
         assert_eq!(
             blob,
             Some(crate::wiki_graph::f32_vec_to_blob(&[0.5_f32; 8])),
-            "the fresh vector replaces the stale one"
+            "the fresh vector lands with the new body"
         );
     }
 
@@ -6172,14 +6733,19 @@ mod tests {
         .expect("fact_update must succeed when source_ref is NULL");
 
         assert_eq!(result.proposal_status, "approved");
-        let body: String = conn
+        // #346 W2: the edit is a new row (with its own token); the imported
+        // row is retired with its body intact.
+        let new_id = &result.committed[0].record_id;
+        let (body, token): (String, String) = conn
             .query_row(
-                "SELECT body FROM llm_wiki_entries WHERE id = 'fact-imported'",
-                [],
-                |r| r.get(0),
+                "SELECT body, source_ref FROM llm_wiki_entries WHERE id = ?1",
+                [new_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
         assert_eq!(body, "Edited body.");
+        assert_eq!(token, librarian_source_ref_token(new_id));
+        assert_eq!(link_row(&conn, "fact-imported").0, "Original body.");
         // The outbox UPDATE payload should carry the coalesced empty string
         // (not error) so downstream consumers can decode the row.
         let payload_source_ref: String = conn
