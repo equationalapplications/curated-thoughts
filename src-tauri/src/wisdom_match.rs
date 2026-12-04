@@ -2166,6 +2166,7 @@ fn resolve_head(
     now_ms: i64,
     temporal: &Temporal,
 ) -> Result<Option<String>> {
+    use rusqlite::types::ValueRef;
     let forgotten_arm = forgotten_entry_arm(temporal);
     let first: Option<Option<String>> = conn
         .query_row(
@@ -2194,23 +2195,27 @@ fn resolve_head(
         if !visited.insert(next.clone()) {
             return Ok(None); // cycle
         }
-        let row: Option<(Option<String>, bool, rusqlite::types::Value)> = conn
+        // `valid_to` is classified while borrowed: an owned conversion panics
+        // on TEXT that is not UTF-8. The inner `None` is a malformed value.
+        let row: Option<(Option<String>, bool, Option<bool>)> = conn
             .query_row(&sql, params![next], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                let unexpired = match r.get_ref(2)? {
+                    ValueRef::Null => Some(true),
+                    ValueRef::Integer(v) => Some(v > now_ms),
+                    ValueRef::Real(v) => Some(v > now_ms as f64),
+                    ValueRef::Text(_) | ValueRef::Blob(_) => None,
+                };
+                Ok((r.get(0)?, r.get(1)?, unexpired))
             })
             .optional()?;
-        let Some((superseded_by, deleted, valid_to)) = row else {
+        let Some((superseded_by, deleted, unexpired)) = row else {
             return Ok(None);
         };
         if deleted {
             return Ok(None);
         }
-        use rusqlite::types::Value;
-        let unexpired = match valid_to {
-            Value::Null => true,
-            Value::Integer(v) => v > now_ms,
-            Value::Real(v) => v > now_ms as f64,
-            Value::Text(_) | Value::Blob(_) => return Ok(None),
+        let Some(unexpired) = unexpired else {
+            return Ok(None);
         };
         match superseded_by {
             Some(n) => next = n,
@@ -3265,6 +3270,25 @@ mod tests {
         let exclude = strings(&["a1", "b1", "c1"]);
         let m = wisdom_match_with_floor(&conn, &Q, KEY, Scheme::Raw, None, 0, &exclude, NOW)
             .expect("a TEXT valid_to chain hop must not fail the call");
+        assert_eq!(ids(&m.corrections), vec!["c2"]);
+    }
+
+    /// Invalid UTF-8 in a TEXT `valid_to` is malformed, not a panic (#413).
+    #[test]
+    fn resolve_head_invalid_utf8_valid_to_ends_chain_without_panic() {
+        let conn = open_in_memory().unwrap();
+        for id in ["a1", "a2", "a3", "b1", "b2", "c1", "c2"] {
+            seed(&conn, id, "ent", &at(0.1));
+        }
+        supersede(&conn, "a1", "a2");
+        supersede(&conn, "a2", "a3");
+        supersede(&conn, "b1", "b2");
+        supersede(&conn, "c1", "c2");
+        set_temporal(&conn, "a2", "valid_to = CAST(x'80' AS TEXT)");
+        set_temporal(&conn, "b2", "valid_to = CAST(x'80' AS TEXT)");
+        let exclude = strings(&["a1", "b1", "c1"]);
+        let m = wisdom_match_with_floor(&conn, &Q, KEY, Scheme::Raw, None, 0, &exclude, NOW)
+            .expect("an invalid-UTF-8 valid_to hop must not fail the call");
         assert_eq!(ids(&m.corrections), vec!["c2"]);
     }
 

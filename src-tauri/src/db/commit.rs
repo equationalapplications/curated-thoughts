@@ -1311,7 +1311,9 @@ impl FactTemporal {
         Ok(out)
     }
 
-    fn from_row(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Self> {
+    /// The loaders' one decoding rule; `first` is the `valid_from` column,
+    /// followed by `superseded_by` and `superseded_at`.
+    pub(crate) fn from_row(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Self> {
         let int = |v: rusqlite::types::Value| match v {
             rusqlite::types::Value::Integer(i) => Some(i),
             _ => None,
@@ -1724,12 +1726,24 @@ fn commit_fact_add(
     // not blocking this PR. Filed in procedures/curated-thoughts-improvement-backlog.md.
     let existing_bodies: Vec<String> = {
         let cluster = crate::db::entities::cluster_ids(conn, &ctx.entity_id)?;
+        // A replaced or expired fact is no copy of what is being added. A
+        // forgotten one still is: forgetting must not invite it back.
+        let mut temporal = crate::wisdom_match::temporal_columns_shape_only(conn)?;
+        temporal.has_forgotten_at = false;
+        let arms = crate::wisdom_match::temporal_arms_sql(&temporal);
+        // The ids are positional, `:now` follows them.
+        let now_arm = arms.replace(":now", &format!("?{}", cluster.len() + 1));
         let mut stmt = conn.prepare(&format!(
-            "SELECT body FROM llm_wiki_entries
-             WHERE entity_id IN ({}) AND deleted_at IS NULL",
+            "SELECT e.body FROM llm_wiki_entries e
+             WHERE e.entity_id IN ({}) AND e.deleted_at IS NULL{now_arm}",
             crate::db::entities::in_placeholders(&cluster)
         ))?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(cluster.iter()), |r| {
+        let mut binds: Vec<rusqlite::types::Value> =
+            cluster.iter().map(|id| id.clone().into()).collect();
+        if temporal.needs_now() {
+            binds.push(ctx.now_ms.into());
+        }
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
             r.get::<_, String>(0)
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()?
@@ -2148,10 +2162,18 @@ pub(crate) fn link_superseded(
     new_id: &str,
     now_ms: i64,
 ) -> rusqlite::Result<()> {
+    // Retirement closes the interval, never extends it, and `updated_at` (the
+    // remote ordering token, which a rename may have pushed ahead of the
+    // clock) only moves forward. A malformed value in either is overwritten.
     conn.execute(
         "UPDATE llm_wiki_entries
-            SET prior_valid_to = valid_to, valid_to = ?1, superseded_by = ?2,
-                superseded_at = ?1, updated_at = ?1, entity_id = ?3
+            SET prior_valid_to = valid_to,
+                valid_to = CASE WHEN typeof(valid_to) IN ('integer','real')
+                                 AND valid_to < ?1 THEN valid_to ELSE ?1 END,
+                superseded_by = ?2, superseded_at = ?1,
+                updated_at = CASE WHEN typeof(updated_at) = 'integer'
+                                   AND updated_at > ?1 THEN updated_at + 1 ELSE ?1 END,
+                entity_id = ?3
           WHERE id = ?4",
         params![now_ms, new_id, entity_id, old_id],
     )?;
@@ -2171,13 +2193,18 @@ fn supersede_with_new_row(
     old_id: &str,
     new: NewRowContent<'_>,
 ) -> Result<()> {
+    // The judge's P2 rule: only a supersession IN EFFECT refuses. A scheduled
+    // one is overwritten by this correction.
     let (tier, replaced_by): (Option<String>, Option<String>) = conn.query_row(
-        "SELECT tier, superseded_by FROM llm_wiki_entries WHERE id = ?1",
-        [old_id],
+        &format!(
+            "SELECT e.tier, CASE WHEN {} THEN e.superseded_by END
+               FROM llm_wiki_entries e WHERE e.id = :id",
+            crate::wisdom_match::superseded_in_effect_sql()
+        ),
+        rusqlite::named_params! { ":id": old_id, ":now": ctx.now_ms },
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    // The engine's `already_superseded` refusal: a second link would orphan
-    // the first replacement.
+    // A second link would orphan the first replacement.
     if let Some(successor) = replaced_by {
         bail!("fact_update target already replaced: {old_id} -> {successor}");
     }
@@ -3281,6 +3308,26 @@ pub fn resolve_proposal(
     reject_reason: Option<&str>,
     options: ResolveOptions,
 ) -> Result<CommitResult> {
+    resolve_proposal_with(
+        conn,
+        proposal_id,
+        decisions,
+        reject_reason,
+        options,
+        |_, _| Ok(()),
+    )
+}
+
+/// [`resolve_proposal`] with a last write inside its transaction: `in_tx` sees
+/// the committed rows, and its error rolls the whole resolution back.
+pub(crate) fn resolve_proposal_with(
+    conn: &mut Connection,
+    proposal_id: &str,
+    decisions: &[ItemDecision],
+    reject_reason: Option<&str>,
+    options: ResolveOptions,
+    in_tx: impl FnOnce(&Connection, &[CommittedRef]) -> Result<()>,
+) -> Result<CommitResult> {
     let proposal = load_proposal(conn, proposal_id)?;
     if proposal.status != "pending" {
         bail!("proposal is not pending: {}", proposal.status);
@@ -3654,6 +3701,8 @@ pub fn resolve_proposal(
             &audit.operation,
         )?;
     }
+
+    in_tx(&tx, &ctx.committed)?;
 
     tx.commit()?;
 
@@ -4426,6 +4475,95 @@ mod tests {
             [],
         )
         .unwrap();
+    }
+
+    /// Retirement closes an interval, it never extends one.
+    #[test]
+    fn retiring_never_extends_an_expired_interval() {
+        let conn = open_in_memory().unwrap();
+        seed_keep_link(&conn);
+        conn.execute(
+            "UPDATE llm_wiki_entries SET valid_to = 100 WHERE id = 'fact_old'",
+            [],
+        )
+        .unwrap();
+        run_body_update(&conn, serde_json::json!({ "body": "A totally new body." }));
+        let old = link_row(&conn, "fact_old");
+        assert_eq!((old.2, old.4, old.5), (Some(200_000), Some(100), Some(100)));
+    }
+
+    #[test]
+    fn retiring_never_lowers_a_newer_ordering_token() {
+        let conn = open_in_memory().unwrap();
+        seed_keep_link(&conn);
+        conn.execute(
+            "UPDATE llm_wiki_entries SET updated_at = 900000 WHERE id = 'fact_old'",
+            [],
+        )
+        .unwrap();
+        run_body_update(&conn, serde_json::json!({ "body": "A totally new body." }));
+        let updated_at: i64 = conn
+            .query_row(
+                "SELECT updated_at FROM llm_wiki_entries WHERE id = 'fact_old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(updated_at, 900_001);
+    }
+
+    /// P2 is a supersession IN EFFECT: a scheduled one blocks neither the
+    /// judge nor the writer.
+    #[test]
+    fn a_future_dated_supersession_does_not_block_a_correction() {
+        use crate::librarian::precedence::{
+            judge, load_target_snapshot, Candidate, Detector, Verdict,
+        };
+        let conn = open_in_memory().unwrap();
+        seed_keep_link(&conn);
+        conn.execute(
+            "UPDATE llm_wiki_entries
+                SET superseded_by = 'fact_later', superseded_at = 4102444800000,
+                    source_type = 'librarian_inferred'
+              WHERE id = 'fact_old'",
+            [],
+        )
+        .unwrap();
+        let candidate = Candidate {
+            detector: Detector::Synthesis,
+            target_id: "fact_old".into(),
+            incoming_title: "t".into(),
+            incoming_body: "A totally new body.".into(),
+            incoming_date_ms: i64::MAX,
+            incoming_human: true,
+            declared_whole: false,
+            source_path: "/v/a.md".into(),
+        };
+        let target = load_target_snapshot(&conn, "fact_old").unwrap();
+        assert_eq!(judge(&candidate, target.as_ref()).verdict, Verdict::Retire);
+        let new_id = run_body_update(&conn, serde_json::json!({ "body": "A totally new body." }));
+        assert_eq!(link_row(&conn, "fact_old").1, Some(new_id));
+    }
+
+    /// A replaced fact does not suppress its own re-assertion; a live copy does.
+    #[test]
+    fn fact_add_duplicate_check_ignores_replaced_facts() {
+        let conn = open_in_memory().unwrap();
+        seed_keep_link(&conn);
+        run_body_update(&conn, serde_json::json!({ "body": "A totally new body." }));
+        let add = |body: &str| {
+            let mut ctx = test_ctx("ent-kl");
+            let item = test_item("item-add", "fact_add", None);
+            commit_fact_add(&conn, &mut ctx, &item, &serde_json::json!({ "body": body })).unwrap()
+        };
+        assert!(matches!(
+            add("A totally new body."),
+            FactAddOutcome::Duplicate
+        ));
+        assert!(!matches!(
+            add("The original body."),
+            FactAddOutcome::Duplicate
+        ));
     }
 
     #[test]
@@ -5486,8 +5624,8 @@ mod tests {
 
         let blob: Option<Vec<u8>> = conn
             .query_row(
-                "SELECT embedding_blob FROM llm_wiki_entries WHERE id = 'fact_a'",
-                [],
+                "SELECT embedding_blob FROM llm_wiki_entries WHERE id = ?1",
+                [&ctx.committed.last().unwrap().record_id],
                 |r| r.get(0),
             )
             .unwrap();

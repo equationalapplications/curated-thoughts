@@ -55,7 +55,12 @@ export function QueueMode({ onQueueChanged }: Props) {
       const [nextRows, nextDenied, nextSignatures] = await Promise.all([
         listQueue(),
         listDenied(),
-        listSignatures(),
+        // Settles on its own: its failure must not drop the other two lists,
+        // and stale corrections must not stay actionable.
+        listSignatures().catch((err: unknown) => {
+          setError(err instanceof Error ? err.message : String(err));
+          return [];
+        }),
       ]);
       setSignatures(Array.isArray(nextSignatures) ? nextSignatures : []);
       setRows(Array.isArray(nextRows) ? nextRows : []);
@@ -70,9 +75,11 @@ export function QueueMode({ onQueueChanged }: Props) {
     void refresh();
   }, [refresh]);
 
-  const afterAction = useCallback(() => {
+  // Callers hold `busy` until the refreshed lists are in, so an acted-on row
+  // cannot be submitted again. `refresh` never rejects.
+  const afterAction = useCallback(async () => {
     setChecked(() => new Set());
-    void refresh();
+    await refresh();
     onQueueChanged?.();
   }, [refresh, onQueueChanged]);
 
@@ -87,14 +94,14 @@ export function QueueMode({ onQueueChanged }: Props) {
         completed += 1;
       }
       setNotice(`${completed} confirmed`);
-      afterAction();
+      await afterAction();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       // Facts confirmed before the throw ARE confirmed in the ledger —
       // refresh so the list, checked set and rail badge converge instead of
       // offering already-confirmed rows (confirm is an idempotent UPDATE per
       // spec §4, so the state was never wrong, just stale).
-      afterAction();
+      await afterAction();
     } finally {
       setBusy(false);
     }
@@ -118,7 +125,7 @@ export function QueueMode({ onQueueChanged }: Props) {
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      afterAction();
+      await afterAction();
       setBusy(false);
     }
   }
@@ -132,7 +139,7 @@ export function QueueMode({ onQueueChanged }: Props) {
       const rel = await captureStatement(text);
       setCaptureText("");
       setNotice(`Captured to ${rel}`);
-      afterAction();
+      await afterAction();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -189,7 +196,8 @@ export function QueueMode({ onQueueChanged }: Props) {
         <section className="queue-signatures" aria-label="Your corrections">
           <h3>Your corrections ({signatures.length})</h3>
           <p className="queue-subtitle">
-            Corrections you gave an agent. Signing one protects it from being
+            Corrections waiting for a signature. Some you gave an agent; others
+            were applied automatically. Signing one protects it from being
             replaced by an agent later.
           </p>
           <ul className="queue-rows">

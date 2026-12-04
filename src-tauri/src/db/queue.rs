@@ -554,7 +554,9 @@ pub fn signature_list(conn: &Connection) -> anyhow::Result<Vec<SignatureRow>> {
                      WHERE le.entry_id = e.id AND p.reviewed_by IN (?1, ?2))",
         )?;
         let retirers = stmt.query_map(params![desktop, cli], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            // A kind that does not read as text is no listed kind.
+            let kind = r.get_ref(1)?.as_str().ok().map(str::to_string);
+            Ok((r.get::<_, String>(0)?, kind))
         })?;
         for retirer in retirers {
             let (id, kind) = retirer?;
@@ -565,7 +567,8 @@ pub fn signature_list(conn: &Connection) -> anyhow::Result<Vec<SignatureRow>> {
     }
 
     // `queue_rows` is the "live and agent tier (and not denied)" predicate.
-    let mut out: Vec<SignatureRow> = queue_rows(conn)
+    // Its failing form: a broken query must not read as nothing to sign.
+    let mut out: Vec<SignatureRow> = queue_rows_inner(conn)?
         .into_iter()
         .filter_map(|row| {
             let (speaker, source) = waiting.remove(&row.fact_id)?;
@@ -2141,7 +2144,27 @@ mod signature_list_tests {
                 .unwrap();
             }
             assert_eq!(fact_ids(&signature_list(conn).unwrap()), ["fact_auto"]);
+            // A kind that does not read as text is skipped, not fatal.
+            conn.execute(
+                "UPDATE llm_wiki_entries SET okf_type = x'00' WHERE id = 'fact_other_kind'",
+                [],
+            )
+            .unwrap();
+            assert_eq!(fact_ids(&signature_list(conn).unwrap()), ["fact_auto"]);
         });
+    }
+
+    /// A failed fact query is an error, not an empty list.
+    #[test]
+    fn signature_list_propagates_a_failed_fact_query() {
+        let conn = open_in_memory().unwrap();
+        seed_correction(&conn, "fact_mine", "precedence-rules", "/v/a.md", true);
+        conn.execute(
+            "UPDATE llm_wiki_entries SET title = x'00' WHERE id = 'fact_mine'",
+            [],
+        )
+        .unwrap();
+        assert!(signature_list(&conn).is_err());
     }
 }
 

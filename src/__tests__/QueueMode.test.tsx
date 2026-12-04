@@ -186,6 +186,51 @@ test("signing a routed correction approves its proposal as the person", async ()
   });
 });
 
+test("a failed signature request keeps the confirmation queue", async () => {
+  vi.mocked(invoke).mockImplementation((cmd: string) => {
+    if (cmd === "signature_list_cmd") return Promise.reject("signatures down");
+    return defaultInvoke(cmd);
+  });
+  renderWithTheme(<QueueMode />);
+  expect(await screen.findByText("The oldest fact body.")).toBeInTheDocument();
+  expect(screen.getByRole("alert")).toHaveTextContent("signatures down");
+  expect(screen.getByText(/documents\/old\.md/)).toBeInTheDocument();
+});
+
+test("Sign stays disabled until the list has refreshed", async () => {
+  let lists = 0;
+  let release: (rows: unknown) => void = () => {};
+  vi.mocked(invoke).mockImplementation((cmd: string) => {
+    if (cmd === "signature_list_cmd") {
+      lists += 1;
+      return lists === 1
+        ? Promise.resolve(SIGNATURES)
+        : new Promise((resolve) => (release = resolve));
+    }
+    return withSignatures(cmd);
+  });
+  renderWithTheme(<QueueMode />);
+  const button = await screen.findByRole("button", {
+    name: "Sign Deploy port",
+  });
+  fireEvent.click(button);
+  await waitFor(() => expect(lists).toBe(2));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(button).toBeDisabled();
+  release([]);
+  await waitFor(() =>
+    expect(screen.queryByText(/your corrections/i)).not.toBeInTheDocument(),
+  );
+});
+
+test("the corrections section does not attribute every row to the person", async () => {
+  vi.mocked(invoke).mockImplementation(withSignatures);
+  renderWithTheme(<QueueMode />);
+  expect(
+    await screen.findByText(/others were applied automatically/i),
+  ).toBeInTheDocument();
+});
+
 test("empty queue shows the queue-clear empty state", async () => {
   vi.mocked(invoke).mockImplementation((cmd: string) => {
     if (cmd === "queue_list_cmd") return Promise.resolve([]);

@@ -1379,6 +1379,15 @@ pub async fn dispatch_wisdom_pending(ctx: &ToolDispatchContext) -> Result<Value>
         if forms.iter().any(|k| ingested_keys.contains(k)) {
             continue;
         }
+        // #346: a supersession that ended without a fact is processed too. A
+        // routed one still waiting for a person stays listed.
+        if p.starts_with(SUPERSESSIONS_PREFIX)
+            && crate::librarian::supersession::recorded_outcome(&conn, &forms)
+                .map_err(|e| anyhow!("pending query failed: {e}"))?
+                .is_some_and(|o| matches!(o.verdict.as_str(), "no_target" | "already_replaced"))
+        {
+            continue;
+        }
         // mtime comes from the vault root only: with no configured
         // vault_dir the fallback must NOT stat vault-relative paths against
         // the process CWD (a sibling file there would answer with a real
@@ -1901,6 +1910,9 @@ mod tests {
                 serde_json::json!({ "verdict": verdict, "reason": reason }),
                 "{s}"
             );
+            // A terminal outcome is processed: never listed as pending.
+            let pending = dispatch_wisdom_pending(&ctx).await.unwrap();
+            assert_eq!(pending["pending"], serde_json::json!([]), "{pending}");
         });
     }
 
@@ -1933,20 +1945,10 @@ mod tests {
         let dir_for_env = dir.clone();
         with_brain(&dir_for_env, || async move {
             let ctx = wisdom_ctx(&dir);
-            let v = dispatch_wisdom_propose_supersession(
-                &ctx,
-                WisdomProposeSupersessionParams {
-                    target_source_ref: Some("librarian-abc123def456abc123def456abc12345".into()),
-                    target_fact_id: None,
-                    replacement_title: "t".into(),
-                    replacement_body: "b".into(),
-                    reason: "r".into(),
-                    attribution: None,
-                },
-            )
-            .await
-            .unwrap();
-            let rel = v["path"].as_str().unwrap().to_string();
+            // File and ledger seeded directly: no live kick competes.
+            let rel = format!("{SUPERSESSIONS_PREFIX}not-yet-applied.md");
+            std::fs::create_dir_all(dir.join(SUPERSESSIONS_PREFIX)).unwrap();
+            std::fs::write(dir.join(&rel), "b\n").unwrap();
             // Simulate a fully-drained kick (V25 folder rule: zero facts, so
             // only the ledger can carry this state).
             {

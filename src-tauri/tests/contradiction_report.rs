@@ -111,6 +111,35 @@ fn count(conn: &Connection, table: &str) -> i64 {
         .unwrap()
 }
 
+/// Older rows stay reachable, including those sharing a timestamp.
+#[test]
+fn report_pages_through_older_rows() {
+    with_brain(|conn, _| {
+        for (id, at) in [("c1", 1), ("c2", 2), ("c3", 2), ("c4", 3)] {
+            conn.execute(
+                "INSERT INTO contradiction_log
+                    (id, created_at, verdict, reason, detector, target_id)
+                 VALUES (?1, ?2, 'no_target', 'target_gone', 'synthesis', 'fact_x')",
+                params![id, at],
+            )
+            .unwrap();
+        }
+        let mut filter = ReportFilter {
+            limit: Some(2),
+            ..Default::default()
+        };
+        let mut seen = Vec::new();
+        loop {
+            let page = report(conn, &filter).unwrap();
+            let Some(last) = page.last() else { break };
+            filter.before_ms = Some(last.created_at);
+            filter.before_id = Some(last.id.clone());
+            seen.extend(page.into_iter().map(|r| r.id));
+        }
+        assert_eq!(seen, ["c4", "c3", "c2", "c1"]);
+    });
+}
+
 #[test]
 fn report_lists_every_verdict() {
     with_brain(|conn, root| {

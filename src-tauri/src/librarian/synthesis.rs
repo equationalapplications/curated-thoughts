@@ -5,8 +5,8 @@ use super::precedence::{
 };
 use super::supersession::log_judgment;
 use crate::db::commit::{
-    all_documents_attested, fact_title_from_body, ms_now, resolve_proposal, CommitResult,
-    ResolveOptions,
+    all_documents_attested, fact_title_from_body, ms_now, resolve_proposal_with, CommitResult,
+    CommittedRef, ResolveOptions,
 };
 use crate::db::proposals::{
     get_proposal_detail, insert_bundle_proposal, ItemDecision, ItemDecisionKind, NewProposal,
@@ -1467,6 +1467,15 @@ pub(super) fn auto_approve_proposal(
     conn: &mut Connection,
     proposal_id: &str,
 ) -> Result<CommitResult> {
+    auto_approve_proposal_with(conn, proposal_id, |_, _| Ok(()))
+}
+
+/// [`auto_approve_proposal`] with a last write inside the commit transaction.
+fn auto_approve_proposal_with(
+    conn: &mut Connection,
+    proposal_id: &str,
+    in_tx: impl FnOnce(&Connection, &[CommittedRef]) -> Result<()>,
+) -> Result<CommitResult> {
     let detail =
         get_proposal_detail(conn, proposal_id)?.context("proposal missing after insert")?;
     let decisions: Vec<ItemDecision> = detail
@@ -1485,7 +1494,7 @@ pub(super) fn auto_approve_proposal(
     let embed_profile =
         crate::retrieval::load_embed_profile(&crate::retrieval::resolve_brain_paths().config_path)
             .ok();
-    resolve_proposal(
+    resolve_proposal_with(
         conn,
         proposal_id,
         &decisions,
@@ -1499,6 +1508,7 @@ pub(super) fn auto_approve_proposal(
             deposit_default_tier: Some(crate::config::BrainConfig::deposit_default_tier_on_disk()),
             ..Default::default()
         },
+        in_tx,
     )
 }
 
@@ -1775,6 +1785,13 @@ pub(crate) fn run_synthesis_areas_with_completer(
             }
         }
     }
+    // #346 W5: the statement date the source file gives rides each new or
+    // replacement fact. Read BEFORE the model call, so an edit made while it
+    // runs cannot date statements it never saw. Unreadable or undated reads as
+    // absent (NULL).
+    let source_date = std::fs::read_to_string(source_path)
+        .ok()
+        .and_then(|content| crate::librarian::precedence::source_date_ms(&content));
     let AssembledContext { candidates, numbered, truncated, .. } =
         assemble_synthesis_context(conn, source_path, source_chunks, deposit_hub)?;
 
@@ -1988,11 +2005,6 @@ pub(crate) fn run_synthesis_areas_with_completer(
         return Ok(());
     }
 
-    // #346 W5: the statement date the source file gives rides each new or
-    // replacement fact. Unreadable or undated reads as absent (NULL).
-    let source_date = std::fs::read_to_string(source_path)
-        .ok()
-        .and_then(|content| crate::librarian::precedence::source_date_ms(&content));
     if let Some(date) = source_date {
         for item in validated.iter_mut().flat_map(|b| b.items.iter_mut()) {
             stamp_valid_from(item, date);
@@ -2310,6 +2322,7 @@ fn judge_auto_bundle(
         } else {
             if let Some(t) = snapshot.as_mut().filter(|_| retired.contains(&target_id)) {
                 t.superseded_by = Some(item.id.clone());
+                t.superseded_in_effect = true;
             }
             let body = item.payload["body"].as_str().unwrap_or_default();
             let candidate = Candidate {
@@ -2424,26 +2437,31 @@ fn write_proposal_bundle(
     test_delete_before_approve_hook(conn, source_path)?;
 
     if auto_approve {
-        // Every item routed means there is nothing to approve.
-        let approval = has_auto.then(|| auto_approve_proposal(conn, &proposal_id));
-        // Logged even when the approval failed: the verdict was reached.
-        let committed = approval.as_ref().and_then(|a| a.as_ref().ok());
-        for (candidate, judgment, item_id) in &judged.verdicts {
-            let holder = judged
-                .routed
-                .iter()
-                .find(|(_, item)| &item.id == item_id)
-                .map_or(&proposal_id, |(sibling, _)| &sibling.id);
-            let incoming = committed.and_then(|r| {
-                r.committed
+        let log_verdicts = |conn: &Connection, committed: &[CommittedRef]| -> Result<()> {
+            for (candidate, judgment, item_id) in &judged.verdicts {
+                let holder = judged
+                    .routed
+                    .iter()
+                    .find(|(_, item)| &item.id == item_id)
+                    .map_or(&proposal_id, |(sibling, _)| &sibling.id);
+                let incoming = committed
                     .iter()
                     .find(|c| &c.item_id == item_id && c.table == "entries")
-                    .map(|c| c.record_id.as_str())
-            });
-            log_judgment(conn, candidate, judgment, incoming, Some(holder))?;
-        }
-        if let Some(approval) = approval {
-            approval?;
+                    .map(|c| c.record_id.as_str());
+                log_judgment(conn, candidate, judgment, incoming, Some(holder))?;
+            }
+            Ok(())
+        };
+        // Every item routed means there is nothing to approve.
+        if !has_auto {
+            log_verdicts(conn, &[])?;
+        } else if let Err(e) =
+            // The report rows commit with the retirement, or neither does.
+            auto_approve_proposal_with(conn, &proposal_id, log_verdicts)
+        {
+            // Logged even when the approval failed: the verdict was reached.
+            log_verdicts(conn, &[])?;
+            return Err(e);
         }
     } else if let Some(entity_id) = bundle.proposal.entity_id.as_deref() {
         let label = bundle
@@ -5141,6 +5159,17 @@ mod tests {
     /// One auto-approved synthesis of `facts` against `fact-a1`, whose body
     /// is `W4_OLD` at `target_tier`.
     fn run_w4_synthesis(target_tier: &str, facts: serde_json::Value) -> Connection {
+        let (conn, result) = try_w4_synthesis(target_tier, facts, "");
+        result.unwrap();
+        conn
+    }
+
+    /// [`run_w4_synthesis`] with extra setup SQL, keeping the run's result.
+    fn try_w4_synthesis(
+        target_tier: &str,
+        facts: serde_json::Value,
+        setup_sql: &str,
+    ) -> (Connection, Result<()>) {
         let mut conn = open_in_memory().unwrap();
         let (doc_id, chunk_id) = seed_doc_and_chunk(&conn, W4_PATH, "Alpha deploy notes");
         seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
@@ -5169,9 +5198,10 @@ mod tests {
             tier: "user_doc".into(),
             path: W4_PATH.into(),
         }];
+        conn.execute_batch(setup_sql).unwrap();
         // Auto-approve resolves brain paths; redirect them (issue #178).
         let brain = tempfile::TempDir::new().unwrap();
-        temp_env::with_vars(
+        let result = temp_env::with_vars(
             [
                 (
                     "CURATED_BRAIN_DIR",
@@ -5193,10 +5223,9 @@ mod tests {
                     "test-model",
                     false,
                 )
-                .unwrap()
             },
         );
-        conn
+        (conn, result)
     }
 
     fn w4_update(body: &str) -> serde_json::Value {
@@ -5320,6 +5349,22 @@ mod tests {
         let conn = run_w4_synthesis("librarian_inferred", facts);
         assert!(w4_target(&conn).2.is_some(), "archived");
         assert_eq!(w4_items(&conn), vec![pair("fact_archive", "approved")]);
+    }
+
+    /// The retirement and its report row commit together: a refused log row
+    /// leaves no retirement behind.
+    #[test]
+    fn synthesis_retirement_rolls_back_when_its_log_row_fails() {
+        let (conn, _) = try_w4_synthesis(
+            "librarian_inferred",
+            w4_update(W4_NEAR),
+            "CREATE TRIGGER refuse_log BEFORE INSERT ON contradiction_log
+             WHEN NEW.incoming_id IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'log refused'); END;",
+        );
+        assert_eq!(w4_target(&conn), (W4_OLD.to_string(), None, None));
+        assert_eq!(w4_live_bodies(&conn), vec![W4_OLD.to_string()]);
+        assert_eq!(w4_items(&conn), vec![pair("fact_update", "pending")]);
     }
 
     /// W4.6 / W8: every synthesis verdict (and the routed archive) appends one
@@ -6359,6 +6404,79 @@ mod tests {
     }
 
     /// #346 W5 AC, through the production entry point: a `stated_at` file
+    /// W5: the date is the one the synthesized version gave; an edit made
+    /// while the model runs does not move it.
+    #[test]
+    fn synthesis_source_date_ignores_an_edit_made_during_the_model_call() {
+        const JAN5: i64 = 1_767_571_200_000;
+        struct EditingCompleter {
+            path: std::path::PathBuf,
+            json: String,
+        }
+        impl LlmCompleter for EditingCompleter {
+            fn complete(&self, _system: &str, _user: &str) -> Result<String> {
+                std::fs::write(&self.path, "---\nstated_at: 2026-03-01\n---\nDelta notes\n")?;
+                Ok(self.json.clone())
+            }
+        }
+        let brain_tmp = tempfile::TempDir::new().unwrap();
+        let brain = brain_tmp.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+            ],
+            || {
+                let vault_tmp = tempfile::TempDir::new().unwrap();
+                let note_path = vault_tmp.path().join("dated.md");
+                std::fs::write(&note_path, "---\nstated_at: 2026-01-05\n---\nDelta notes\n")
+                    .unwrap();
+                let note = note_path.to_string_lossy().into_owned();
+                let mut conn = open_in_memory().unwrap();
+                conn.execute(
+                    "INSERT INTO folder_rules (folder_path, librarian_mode, auto_approve) \
+                     VALUES (?1, 'synthesize', 1)",
+                    params![vault_tmp.path().to_string_lossy()],
+                )
+                .unwrap();
+                seed_doc_and_chunk(&conn, &note, "Delta notes");
+                seed_entity_with_fact(&conn, "ent-delta", "Delta", "fact-d1");
+                let json = serde_json::json!({
+                    "proposals": [{
+                        "target": { "existing_id": "ent-delta" },
+                        "reasoning": "Because",
+                        "facts": [{ "op": "add", "body": "A dated new fact.", "tags": [],
+                                    "evidence": ["C1"] }],
+                        "edges": [],
+                        "tasks": []
+                    }]
+                })
+                .to_string();
+                let completer = EditingCompleter {
+                    path: note_path.clone(),
+                    json,
+                };
+                crate::librarian::generate_summary_with(
+                    &mut conn,
+                    &note,
+                    "test-model",
+                    false,
+                    &completer,
+                )
+                .unwrap();
+                let valid_from: Option<i64> = conn
+                    .query_row(
+                        "SELECT valid_from FROM llm_wiki_entries WHERE body = 'A dated new fact.'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(valid_from, Some(JAN5));
+            },
+        );
+    }
+
     /// stores `valid_from` in ms on both the `fact_add` and the
     /// `fact_update` replacement; an undated file stores NULL.
     #[test]

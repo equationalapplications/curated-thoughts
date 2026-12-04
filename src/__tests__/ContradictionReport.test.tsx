@@ -88,6 +88,58 @@ test("a refused reversal is shown to the person", async () => {
   expect(await screen.findByRole("alert")).toHaveTextContent(/no longer live/);
 });
 
+const chooseFilter = (value: string) =>
+  fireEvent.change(screen.getByRole("combobox"), { target: { value } });
+
+test("a late answer for an earlier filter is ignored", async () => {
+  let release: (rows: unknown) => void = () => {};
+  vi.mocked(invoke).mockImplementation((_cmd: string, args?: unknown) => {
+    const { filter } = args as { filter: { since_ms?: number } };
+    return filter.since_ms === undefined
+      ? new Promise((resolve) => (release = resolve))
+      : Promise.resolve([]);
+  });
+  renderWithTheme(<ContradictionReport />);
+  chooseFilter("7");
+  expect(
+    await screen.findByText("No contradictions recorded."),
+  ).toBeInTheDocument();
+  release(ROWS);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(screen.queryByText("Replaced")).not.toBeInTheDocument();
+});
+
+test("a successful read clears an earlier load error", async () => {
+  vi.mocked(invoke).mockImplementationOnce(() => Promise.reject("db is busy"));
+  renderWithTheme(<ContradictionReport />);
+  expect(await screen.findByRole("alert")).toHaveTextContent("db is busy");
+  chooseFilter("30");
+  expect(await screen.findByText("Replaced")).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+test("older rows are reachable past the first page", async () => {
+  const page = Array.from({ length: 200 }, (_, i) => ({
+    ...ROWS[0],
+    id: `clog_${i}`,
+    created_at: 1000 - i,
+    can_reverse: false,
+  }));
+  vi.mocked(invoke).mockImplementation((_cmd: string, args?: unknown) => {
+    const { filter } = args as { filter: { before_id?: string } };
+    return Promise.resolve(filter.before_id ? [ROWS[1]] : page);
+  });
+  renderWithTheme(<ContradictionReport />);
+  fireEvent.click(await screen.findByRole("button", { name: "Load older" }));
+  expect(await screen.findByText("Open conflict")).toBeInTheDocument();
+  expect(invoke).toHaveBeenCalledWith("contradiction_report_cmd", {
+    filter: { before_ms: 801, before_id: "clog_199" },
+  });
+  expect(
+    screen.queryByRole("button", { name: "Load older" }),
+  ).not.toBeInTheDocument();
+});
+
 test("the report is a tab of the timeline area", async () => {
   renderWithTheme(<TimelineMode onNavigate={() => {}} />);
   fireEvent.click(screen.getByRole("tab", { name: "Contradictions" }));

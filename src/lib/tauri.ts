@@ -868,6 +868,10 @@ export interface ContradictionRow {
 export const contradictionReport = (filter?: {
   since_ms?: number;
   limit?: number;
+  /** Cursor: rows older than this one (`created_at` of the last row seen). */
+  before_ms?: number;
+  /** Its `id`, to keep rows that share that timestamp. */
+  before_id?: string;
 }): Promise<ContradictionRow[]> =>
   invoke("contradiction_report_cmd", { filter: filter ?? {} });
 

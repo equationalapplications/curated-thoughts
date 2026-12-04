@@ -43,6 +43,8 @@ pub struct TargetSnapshot {
     pub forgotten: bool,
     pub superseded_by: Option<String>,
     pub superseded_at: Option<i64>,
+    /// `superseded_by` is set and its date has come (or reads as none).
+    pub superseded_in_effect: bool,
     pub valid_from: Option<i64>,
     pub created_at: i64,
     pub body: String,
@@ -171,8 +173,8 @@ pub fn judge(candidate: &Candidate, target: Option<&TargetSnapshot>) -> Judgment
     );
     let whole = conflict.whole;
     let target_date = target.valid_from.unwrap_or(target.created_at);
-    let (verdict, reason) = if target.superseded_by.is_some() {
-        // P2. The engine's own rule: any link means already superseded.
+    let (verdict, reason) = if target.superseded_in_effect {
+        // P2. A scheduled supersession is not one yet.
         (Verdict::AlreadyReplaced, Reason::TargetReplaced)
     } else if is_human_tier(target.source_type.as_deref()) {
         (Verdict::Route, Reason::HumanTarget) // P3
@@ -209,6 +211,7 @@ pub fn load_target_snapshot(conn: &Connection, target_id: &str) -> Result<Option
                     forgotten: false,
                     superseded_by: r.get(2)?,
                     superseded_at: int(r.get(3)?),
+                    superseded_in_effect: false,
                     valid_from: int(r.get(4)?),
                     created_at: r.get(5)?,
                     body: r.get(6)?,
@@ -226,6 +229,16 @@ pub fn load_target_snapshot(conn: &Connection, target_id: &str) -> Result<Option
         |r| r.get(0),
     )?;
     snapshot.forgotten = !visible;
+    if snapshot.superseded_by.is_some() {
+        snapshot.superseded_in_effect = conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM llm_wiki_entries e WHERE e.id = :id AND {})",
+                crate::wisdom_match::superseded_in_effect_sql()
+            ),
+            rusqlite::named_params! { ":id": target_id, ":now": crate::wisdom_deposit::now_ms() },
+            |r| r.get(0),
+        )?;
+    }
     Ok(Some(snapshot))
 }
 
@@ -297,6 +310,7 @@ mod tests {
             forgotten: false,
             superseded_by: None,
             superseded_at: None,
+            superseded_in_effect: false,
             valid_from: Some(date),
             created_at: 1,
             body: OLD.into(),
@@ -325,6 +339,7 @@ mod tests {
         let mut t = target("user_confirmed", 100);
         t.superseded_by = Some("fact_n".into());
         t.superseded_at = Some(150);
+        t.superseded_in_effect = true;
         assert_eq!(
             decide(&c, Some(&t)),
             (V::AlreadyReplaced, R::TargetReplaced)

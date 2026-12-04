@@ -524,10 +524,10 @@ mod sync_batch_tests {
     }
 
     /// Sink that records every payload it receives.
-    struct CapturingSink(Arc<Mutex<Vec<String>>>);
+    struct CapturingSink(Arc<Mutex<Vec<serde_json::Value>>>);
     impl Sink for CapturingSink {
         async fn insert_event(&self, event: &OutboxEvent) -> anyhow::Result<()> {
-            self.0.lock().unwrap().push(format!("{}", event.payload));
+            self.0.lock().unwrap().push(event.payload.clone());
             Ok(())
         }
     }
@@ -564,15 +564,7 @@ mod sync_batch_tests {
             .unwrap();
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
-        let got: serde_json::Value = serde_json::from_str(
-            serde_json::from_str::<serde_json::Value>(&seen[0])
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string))
-                .as_deref()
-                .unwrap_or(&seen[0]),
-        )
-        .unwrap();
-        assert_eq!(got, payload);
+        assert_eq!(seen[0], payload);
     }
 
     #[tokio::test]

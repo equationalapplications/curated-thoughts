@@ -50,6 +50,10 @@ pub(crate) fn append(conn: &Connection, e: &LogEntry<'_>) -> Result<()> {
 pub struct ReportFilter {
     pub since_ms: Option<i64>,
     pub limit: Option<u32>,
+    /// Cursor: the `created_at` and `id` of the last row of the page before.
+    /// Without `before_id`, rows strictly older than `before_ms`.
+    pub before_ms: Option<i64>,
+    pub before_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -123,13 +127,17 @@ pub fn report(conn: &Connection, filter: &ReportFilter) -> Result<Vec<ReportRow>
            LEFT JOIN llm_wiki_entries t ON t.id = c.target_id
            LEFT JOIN llm_wiki_entries i ON i.id = c.incoming_id
            LEFT JOIN curated_proposals p ON p.id = c.proposal_id
-          WHERE ?1 IS NULL OR c.created_at >= ?1
+          WHERE (?1 IS NULL OR c.created_at >= ?1)
+            AND (?3 IS NULL OR c.created_at < ?3
+                 OR (c.created_at = ?3 AND c.rowid <
+                     (SELECT rowid FROM contradiction_log WHERE id = ?4)))
           ORDER BY c.created_at DESC, c.rowid DESC
           LIMIT ?2"
     );
     let limit = filter.limit.unwrap_or(200).min(1000);
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![filter.since_ms, limit], |r| {
+    let binds = params![filter.since_ms, limit, filter.before_ms, filter.before_id];
+    let rows = stmt.query_map(binds, |r| {
         let (reason, remainders) = split_reason(&r.get::<_, String>(3)?);
         Ok(ReportRow {
             id: r.get(0)?,

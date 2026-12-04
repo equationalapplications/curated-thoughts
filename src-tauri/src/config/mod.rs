@@ -1372,6 +1372,23 @@ pub struct ContradictionConfig {
     pub signature_kinds: Vec<String>,
 }
 
+/// The one parse of a present block, shared by both loaders. Only an object:
+/// serde would also read a struct positionally from an array.
+fn parse_contradiction(block: &serde_json::Value) -> Result<ContradictionConfig, String> {
+    if !block.is_object() {
+        return Err("not an object".to_string());
+    }
+    ContradictionConfig::deserialize(block).map_err(|e| e.to_string())
+}
+
+/// [`parse_contradiction`] for the strict load.
+fn contradiction_object<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ContradictionConfig, D::Error> {
+    let block = serde_json::Value::deserialize(deserializer)?;
+    parse_contradiction(&block).map_err(serde::de::Error::custom)
+}
+
 /// The contradiction block of the brain at `db_path`; resolved like
 /// [`confirmation_enabled_for_db`], so every process whose overrides agree
 /// reads the same file.
@@ -1423,7 +1440,13 @@ impl ContradictionConfig {
     fn fail_closed(block: Option<&serde_json::Value>) -> Self {
         let signature_kinds = block
             .and_then(|b| b.get("signature_kinds"))
-            .and_then(|k| serde_json::from_value(k.clone()).ok())
+            .and_then(|k| k.as_array())
+            .map(|kinds| {
+                kinds
+                    .iter()
+                    .filter_map(|k| k.as_str().map(str::to_string))
+                    .collect()
+            })
             .unwrap_or_default();
         Self {
             mode: ContradictionMode::FlagUnsigned,
@@ -1727,7 +1750,7 @@ pub struct BrainConfig {
     #[serde(default)]
     pub confirmations: ConfirmationsConfig,
     /// Signature-flag mode (#346 W7). Absent = `auto`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "contradiction_object")]
     pub contradiction: ContradictionConfig,
     /// Areas/org wisdom config (spec 2026-11-14-areas §3.3). `None` = the
     /// absent/unusable block → UNSCOPED delivery downstream (never a brain
@@ -2238,12 +2261,7 @@ impl BrainConfig {
         // Contradiction block (#346 W7): a present block that does not parse
         // fails CLOSED (DD10) and stays on disk verbatim through `write()`.
         if let Some(c) = obj.get("contradiction") {
-            let parsed = if c.is_object() {
-                serde_json::from_value::<ContradictionConfig>(c.clone()).map_err(|e| e.to_string())
-            } else {
-                Err("not an object".to_string())
-            };
-            match parsed {
+            match parse_contradiction(c) {
                 Ok(parsed) => report.config.contradiction = parsed,
                 Err(e) => {
                     report.config.contradiction = ContradictionConfig::fail_closed(Some(c));
@@ -3699,6 +3717,11 @@ mod tests {
                 r#"{"contradiction":{"mode":"auto","signature_kinds":"rule"}}"#,
                 &[],
             ),
+            (r#"{"contradiction":["auto",["decision"]]}"#, &[]),
+            (
+                r#"{"contradiction":{"mode":"auto","signature_kinds":["decision",7]}}"#,
+                &["decision"],
+            ),
             // A file that cannot be parsed at all has no readable block.
             ("{ broken", &[]),
             ("[]", &[]),
@@ -3717,6 +3740,18 @@ mod tests {
         let on_disk: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&paths.config_path).unwrap()).unwrap();
         assert_eq!(on_disk["contradiction"], serde_json::json!({"mode":"banana"}));
+
+        // An array is not a positional struct: the strict load refuses it too.
+        std::fs::write(&paths.config_path, r#"{"contradiction":["auto",["decision"]]}"#).unwrap();
+        let strict = BrainConfig::load(&paths).unwrap();
+        assert_eq!(strict.contradiction, closed(&[]));
+        strict.write(&paths).unwrap();
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&paths.config_path).unwrap()).unwrap();
+        assert_eq!(
+            on_disk["contradiction"],
+            serde_json::json!(["auto", ["decision"]])
+        );
     }
 
     #[test]
