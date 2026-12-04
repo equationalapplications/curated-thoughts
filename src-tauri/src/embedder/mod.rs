@@ -5,6 +5,7 @@ pub use ollama::{OllamaEmbedder, OLLAMA_TIMEOUT_SECS};
 use anyhow::{anyhow, Result};
 use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 static LOCAL_EMBEDDER: OnceLock<Mutex<Option<Embedder>>> = OnceLock::new();
@@ -18,6 +19,39 @@ pub fn get_or_init_local_embedder() -> Result<MutexGuard<'static, Option<Embedde
         *guard = Some(Embedder::new()?);
     }
     Ok(guard)
+}
+
+/// Stable embedding privacy-refusal message (#393 W3, DD3). It mirrors
+/// `inference::PRIVACY_REFUSAL_MSG` and is a stable contract: every surface
+/// that crosses a string boundary sends THIS string byte-identically, and
+/// `src/lib/tauri.ts` carries the same literal.
+pub const EMBED_PRIVACY_REFUSAL_MSG: &str = "privacy-mode-strict: external embedding is disabled";
+
+/// The typed embedding refusal (the `IngestRefused` shape). Only an explicit
+/// Strict decision produces it; a config read failure does not (T4 M2).
+#[derive(Debug)]
+pub struct EmbedPrivacyRefused;
+
+impl std::fmt::Display for EmbedPrivacyRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(EMBED_PRIVACY_REFUSAL_MSG)
+    }
+}
+
+impl std::error::Error for EmbedPrivacyRefused {}
+
+/// True when any link of the error chain is [`EmbedPrivacyRefused`] (callers
+/// add context on the way up, so a root-only check is not enough).
+pub fn is_embed_privacy_refusal(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<EmbedPrivacyRefused>().is_some()
+        || err
+            .chain()
+            .any(|link| link.downcast_ref::<EmbedPrivacyRefused>().is_some())
+}
+
+/// String-boundary predicate (Tauri `Err(String)`): exact match only.
+pub fn is_embed_privacy_refusal_msg(s: &str) -> bool {
+    s == EMBED_PRIVACY_REFUSAL_MSG
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
@@ -79,7 +113,10 @@ impl ExternalEmbedProfile {
 
     /// Batch texts into <=64-input requests so large vaults don't blow up
     /// provider payload limits; each batch is one HTTP call.
-    pub fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
+    ///
+    /// Private on purpose (#393 W2): the External arm of [`embed_batch`],
+    /// behind the privacy gate, is the only path to this HTTP client.
+    fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
         let api_key = self.resolved_api_key()?;
         let client = reqwest::blocking::Client::builder()
             .no_proxy()
@@ -237,10 +274,286 @@ pub fn embed_batch(profile: &EmbedProfile, texts: Vec<String>) -> Result<Vec<Vec
     match profile {
         EmbedProfile::Local { .. } => {
             let embedder = OllamaEmbedder::from_profile(profile)?;
+            // Host-aware (DD1 amended): a loopback Ollama is not networking,
+            // so it is exempt without even reading the config.
+            if !crate::privacy::is_loopback_url(embedder.base_url()) {
+                require_open_embedding_gate()?;
+            }
             embedder.embed(texts)
         }
+        // Never networks, so no privacy read (DD2). A future Cloud backend
+        // must join the gate in the same pull request.
         EmbedProfile::Cloud { .. } => Err(anyhow!("cloud embed not implemented")),
-        EmbedProfile::External { profile } => profile.embed(texts),
+        EmbedProfile::External { profile } => {
+            require_open_embedding_gate()?;
+            profile.embed(texts)
+        }
+    }
+}
+
+/// Tri-state embedding gate (#393 W2; T4 M2 splits the refusal cause).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmbedGate {
+    /// The mode allows outbound embedding.
+    GateOpen,
+    /// Explicit Strict, or no usable `privacy` block (Strict by
+    /// `effective_mode`). The only state that takes a gated branch.
+    Gated,
+    /// `config.json` could not be loaded. NOT a refusal: callers take their
+    /// existing failure path, because this read can fail spuriously.
+    ReadFailed,
+}
+
+/// The one mode read behind every embedding gate. Reads on every call and
+/// never caches.
+///
+/// NOTE: this reads the RAW configured mode, deliberately fail-closed.
+/// `resolve_privacy_state` can auto-upgrade an unchosen config to Connected
+/// (e.g. a pairing token), and it can hit the keyring and write config.json,
+/// so the two can transiently disagree — this gate errs toward blocking.
+/// Other gates (`inference/mod.rs`, `librarian/synthesis.rs`, `classifier`)
+/// resolve the same raw-config way; keep them aligned.
+pub(crate) fn external_embedding_allowed(paths: &crate::retrieval::BrainPaths) -> EmbedGate {
+    match crate::config::BrainConfig::load_lenient(paths) {
+        Ok(report) => {
+            let mode = crate::privacy::effective_mode(&report.config.privacy);
+            if crate::privacy::allows_external_embedding(mode) {
+                EmbedGate::GateOpen
+            } else {
+                EmbedGate::Gated
+            }
+        }
+        Err(_) => EmbedGate::ReadFailed,
+    }
+}
+
+/// What the settings panel and `--doctor` report (#393 W6.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbeddingGateStatus {
+    pub profile_kind: &'static str, // "local" | "cloud" | "external" | "unknown"
+    pub gated: bool,                // External profile AND the gate refuses
+    pub fastembed_gated: bool,      // Local profile, Strict, FastEmbed cache cold
+}
+
+/// The one status read behind both W6 warnings. On a config load error the
+/// profile is unreadable, so nothing is claimed ("unknown", not gated); the
+/// embedding gate itself still fails closed on that error.
+pub fn embedding_gate_status(paths: &crate::retrieval::BrainPaths) -> EmbeddingGateStatus {
+    let Ok(report) = crate::config::BrainConfig::load_lenient(paths) else {
+        return EmbeddingGateStatus {
+            profile_kind: "unknown",
+            gated: false,
+            fastembed_gated: false,
+        };
+    };
+    let profile = report.config.embed_profile.unwrap_or_default();
+    let profile_kind = match &profile {
+        EmbedProfile::Local { .. } => "local",
+        EmbedProfile::Cloud { .. } => "cloud",
+        EmbedProfile::External { .. } => "external",
+    };
+    // T4 M3: the warning must follow the ACTUAL gate, not the profile kind.
+    // A Local profile with a non-loopback OLLAMA_HOST is refused under
+    // Strict (DD1 amended) just like an External profile; only Cloud never
+    // networks (DD2). `embedding_gate_open_for` carries the loopback
+    // exemption so a loopback Local stays ungated here too.
+    let gate_open = embedding_gate_open_for(&profile, paths);
+    EmbeddingGateStatus {
+        profile_kind,
+        gated: profile_kind != "cloud" && !gate_open,
+        fastembed_gated: profile_kind == "local"
+            && external_embedding_allowed(paths) == EmbedGate::Gated
+            && fastembed_is_cold(paths),
+    }
+}
+
+// ── #393 W8.5: download refusal + the FastEmbed cache gate ──────────────
+
+/// Stable download privacy-refusal message (#393 W8.5, R5). Covers the
+/// llama-server and model-weight downloads and the FastEmbed model fetch.
+/// `src/lib/privacyRefusal.ts` carries the same literal.
+pub const DOWNLOAD_PRIVACY_REFUSAL_MSG: &str = "privacy-mode-strict: downloads are disabled";
+
+/// Prefix predicate: surfaces that append a hint keep matching.
+pub fn is_download_privacy_refusal(s: &str) -> bool {
+    s.starts_with(DOWNLOAD_PRIVACY_REFUSAL_MSG)
+}
+
+/// The typed download refusal.
+#[derive(Debug)]
+pub struct DownloadPrivacyRefused;
+
+impl std::fmt::Display for DownloadPrivacyRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(DOWNLOAD_PRIVACY_REFUSAL_MSG)
+    }
+}
+
+impl std::error::Error for DownloadPrivacyRefused {}
+
+/// True when any link of the error chain is [`DownloadPrivacyRefused`].
+pub fn is_download_privacy_refusal_err(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<DownloadPrivacyRefused>().is_some()
+        || err
+            .chain()
+            .any(|link| link.downcast_ref::<DownloadPrivacyRefused>().is_some())
+}
+
+/// The pinned FastEmbed cache, under the brain dir.
+pub const FASTEMBED_CACHE_DIR_NAME: &str = ".fastembed_cache";
+
+/// The pre-#393 cache: fastembed's default, relative to the working dir.
+const LEGACY_FASTEMBED_CACHE_DIR: &str = ".fastembed_cache";
+
+/// Where fastembed 4.9.1 looked BEFORE #393 pinned the brain-dir cache
+/// (`fastembed-4.9.1/src/common.rs:10-11`, `get_cache_dir`): the
+/// `FASTEMBED_CACHE_DIR` env var first, then a cwd-relative
+/// `.fastembed_cache`. Detection and migration must mirror this exactly —
+/// a user with the env var set has a warm model that a cwd-only lookup
+/// would miss (gate-review MAJOR 1).
+fn legacy_fastembed_cache_dir(cwd: &Path) -> PathBuf {
+    std::env::var("FASTEMBED_CACHE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| cwd.join(LEGACY_FASTEMBED_CACHE_DIR))
+}
+
+/// hf-hub's folder for `AllMiniLML6V2` (`Qdrant/all-MiniLM-L6-v2-onnx`).
+pub const FASTEMBED_MODEL_DIR: &str = "models--Qdrant--all-MiniLM-L6-v2-onnx";
+
+/// Every file `TextEmbedding::try_new` fetches for `AllMiniLML6V2`, pinned
+/// from fastembed 4.9.1: `model_file` (no `additional_files`) in
+/// `models/text_embedding.rs`, plus `load_tokenizer_hf_hub` in `common.rs`.
+/// "Warm" means all of them are cached. Re-pin on a fastembed upgrade.
+pub const FASTEMBED_REQUIRED_FILES: &[&str] = &[
+    "model.onnx",
+    "tokenizer.json",
+    "config.json",
+    "special_tokens_map.json",
+    "tokenizer_config.json",
+];
+
+/// Where `try_new` will actually look: fastembed lets `HF_HOME` override the
+/// cache dir it is given, so the verdict has to follow it.
+fn effective_fastembed_cache(pinned: &Path) -> PathBuf {
+    std::env::var("HF_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| pinned.to_path_buf())
+}
+
+/// The snapshot hash when every required file is present, resolved exactly as
+/// hf-hub's cache lookup does it (`refs/main` is not trimmed).
+fn warm_snapshot(cache: &Path) -> Option<String> {
+    let model = cache.join(FASTEMBED_MODEL_DIR);
+    let hash = std::fs::read_to_string(model.join("refs").join("main")).ok()?;
+    let snapshot = model.join("snapshots").join(&hash);
+    FASTEMBED_REQUIRED_FILES
+        .iter()
+        .all(|file| snapshot.join(file).exists())
+        .then_some(hash)
+}
+
+/// Cold in the pinned cache AND with nothing migratable. Read-only (the
+/// status surfaces must not move files).
+fn fastembed_is_cold(paths: &crate::retrieval::BrainPaths) -> bool {
+    let pinned = paths.brain_dir.join(FASTEMBED_CACHE_DIR_NAME);
+    warm_snapshot(&effective_fastembed_cache(&pinned)).is_none()
+        && warm_snapshot(&legacy_fastembed_cache_dir(
+            &std::env::current_dir().unwrap_or_default(),
+        ))
+        .is_none()
+}
+
+/// Move a warm legacy model cache to `cache`. Local filesystem only.
+fn migrate_legacy_fastembed_cache(legacy: &Path, cache: &Path, hash: &str) -> std::io::Result<()> {
+    let from = legacy.join(FASTEMBED_MODEL_DIR);
+    let to = cache.join(FASTEMBED_MODEL_DIR);
+    std::fs::create_dir_all(cache)?;
+    // The usual case used to be a rename (same filesystem). T4 m3 +
+    // CodeRabbit: the legacy dir may be a USER-CHOSEN shared cache
+    // (`FASTEMBED_CACHE_DIR`), so never consume it — always COPY and leave
+    // the source in place.
+    let snapshot = Path::new("snapshots").join(hash);
+    std::fs::create_dir_all(to.join(&snapshot))?;
+    for file in FASTEMBED_REQUIRED_FILES {
+        let target = to.join(&snapshot).join(file);
+        // Never write THROUGH an existing (possibly dangling) symlink.
+        if target.symlink_metadata().is_ok() {
+            std::fs::remove_file(&target)?;
+        }
+        std::fs::copy(from.join(&snapshot).join(file), &target)?;
+    }
+    std::fs::create_dir_all(to.join("refs"))?;
+    std::fs::write(to.join("refs").join("main"), hash)?;
+    // Source deliberately KEPT (T4 m3 + CodeRabbit: never consume a
+    // user-chosen shared cache).
+    Ok(())
+}
+
+/// Run BEFORE `TextEmbedding::try_new`. Migrates a legacy cache, then lets a
+/// warm cache through in every mode (loading it is offline). A cold cache
+/// means `try_new` would fetch from the model hub, so it needs a mode that
+/// allows downloads. Returns the pinned cache dir to load with.
+pub fn prepare_fastembed_cache(
+    paths: &crate::retrieval::BrainPaths,
+    legacy: &Path,
+) -> Result<PathBuf> {
+    let pinned = paths.brain_dir.join(FASTEMBED_CACHE_DIR_NAME);
+    let cache = effective_fastembed_cache(&pinned);
+    if warm_snapshot(&cache).is_some() {
+        return Ok(pinned);
+    }
+    // Never "migrate" a directory onto itself (cwd == brain dir).
+    let same = matches!(
+        (legacy.canonicalize(), cache.canonicalize()),
+        (Ok(a), Ok(b)) if a == b
+    );
+    // T4 c2 nit 1 (CodeRabbit round 2): when `HF_HOME` overrides the cache,
+    // `cache` IS a user-chosen shared directory — migrating model files
+    // into it would be a side effect on someone else's cache. Skip.
+    let hf_home_override = std::env::var("HF_HOME").is_ok();
+    if let Some(hash) = warm_snapshot(legacy).filter(|_| !same && !hf_home_override) {
+        if let Err(e) = migrate_legacy_fastembed_cache(legacy, &cache, &hash) {
+            eprintln!("[embedder] could not migrate the legacy model cache: {e}");
+        }
+        if warm_snapshot(&cache).is_some() {
+            return Ok(pinned);
+        }
+    }
+    match crate::privacy::raw_configured_mode(paths) {
+        Some(crate::privacy::PrivacyMode::Strict) => {
+            Err(anyhow::Error::new(DownloadPrivacyRefused))
+        }
+        Some(_) => Ok(pinned),
+        None => Err(anyhow!(
+            "could not read the privacy mode from config.json; the model was not downloaded"
+        )),
+    }
+}
+
+/// Whether an embed under `profile` would get past the gate: a loopback Local
+/// profile always does; everything else needs an open gate.
+pub(crate) fn embedding_gate_open_for(
+    profile: &EmbedProfile,
+    paths: &crate::retrieval::BrainPaths,
+) -> bool {
+    if let Ok(local) = OllamaEmbedder::from_profile(profile) {
+        if crate::privacy::is_loopback_url(local.base_url()) {
+            return true;
+        }
+    }
+    external_embedding_allowed(paths) == EmbedGate::GateOpen
+}
+
+/// Process-level entry of the gate for [`embed_batch`].
+fn require_open_embedding_gate() -> Result<()> {
+    match external_embedding_allowed(&crate::retrieval::resolve_brain_paths()) {
+        EmbedGate::GateOpen => Ok(()),
+        EmbedGate::Gated => Err(anyhow::Error::new(EmbedPrivacyRefused)),
+        // The load error is not chained: a serde message can quote config
+        // values, and config.json holds API keys.
+        EmbedGate::ReadFailed => Err(anyhow!(
+            "could not read the privacy mode from config.json; no embedding request was sent"
+        )),
     }
 }
 
@@ -257,9 +570,17 @@ pub struct Embedder {
 }
 
 impl Embedder {
+    /// The single FastEmbed constructor, so the #393 W8.5 gate lives here:
+    /// it covers the desktop app and the `tools/` fixture generators alike.
     pub fn new() -> Result<Self> {
+        let cache_dir = prepare_fastembed_cache(
+            &crate::retrieval::resolve_brain_paths(),
+            &legacy_fastembed_cache_dir(&std::env::current_dir().unwrap_or_default()),
+        )?;
         let model = TextEmbedding::try_new(
-            InitOptions::new(EmbeddingModel::AllMiniLML6V2).with_show_download_progress(false),
+            InitOptions::new(EmbeddingModel::AllMiniLML6V2)
+                .with_cache_dir(cache_dir)
+                .with_show_download_progress(false),
         )?;
         Ok(Embedder { model })
     }
@@ -276,6 +597,34 @@ impl Embedder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_fastembed_cache_dir_mirrors_fastembed_get_cache_dir() {
+        // Gate-review MAJOR 1: the pre-#393 cache location follows
+        // fastembed's `get_cache_dir` — `FASTEMBED_CACHE_DIR` first, then a
+        // cwd-relative `.fastembed_cache`. Detection/migration must see a
+        // warm model regardless of which process cwd it runs from.
+        let tmp = tempfile::TempDir::new().unwrap();
+        temp_env::with_vars(
+            [("FASTEMBED_CACHE_DIR", Some(tmp.path().as_os_str()))],
+            || {
+                // The env var REPLACES the cache dir outright (no
+                // `.fastembed_cache` component appended).
+                assert_eq!(
+                    legacy_fastembed_cache_dir(Path::new("/whatever/cwd")),
+                    tmp.path(),
+                    "env var wins, verbatim"
+                );
+            },
+        );
+        temp_env::with_vars([("FASTEMBED_CACHE_DIR", None::<&str>)], || {
+            assert_eq!(
+                legacy_fastembed_cache_dir(Path::new("/whatever/cwd")),
+                Path::new("/whatever/cwd").join(".fastembed_cache"),
+                "cwd fallback when unset"
+            );
+        });
+    }
 
     #[test]
     fn embed_cloud_errors() {
@@ -300,19 +649,37 @@ mod tests {
         //
         // Same stub hazard as `embed_cloud_errors` above: CURATED_EMBED_STUB
         // short-circuits `embed_batch` before the profile is consulted.
-        temp_env::with_vars([("CURATED_EMBED_STUB", None::<&str>)], || {
-            let p = EmbedProfile::External {
-                profile: ExternalEmbedProfile {
-                    base_url: "https://openrouter.ai/api/v1".to_string(),
-                    model: "openai/text-embedding-3-small".to_string(),
-                    api_key: None,
-                },
-            };
-            match std::env::var("OPENROUTER_API_KEY") {
-                Ok(k) if !k.trim().is_empty() => {} // env-provided: fine
-                _ => assert!(embed_batch(&p, vec!["a".into()]).is_err()),
-            }
-        });
+        // #393: the External arm now reads the privacy mode, so the test
+        // needs a temp brain in an ALLOWING mode to keep pinning the
+        // missing-key error.
+        let brain = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            brain.path().join("config.json"),
+            r#"{"privacy":{"mode":"connected","chosen":true}}"#,
+        )
+        .unwrap();
+        let dir = brain.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_EMBED_STUB", None),
+                ("CURATED_BRAIN_DIR", Some(dir.as_str())),
+                ("CURATED_BRAIN_CONFIG", None),
+                ("CURATED_BRAIN_DB", None),
+            ],
+            || {
+                let p = EmbedProfile::External {
+                    profile: ExternalEmbedProfile {
+                        base_url: "https://openrouter.ai/api/v1".to_string(),
+                        model: "openai/text-embedding-3-small".to_string(),
+                        api_key: None,
+                    },
+                };
+                match std::env::var("OPENROUTER_API_KEY") {
+                    Ok(k) if !k.trim().is_empty() => {} // env-provided: fine
+                    _ => assert!(embed_batch(&p, vec!["a".into()]).is_err()),
+                }
+            },
+        );
     }
 
     #[test]
@@ -343,5 +710,229 @@ mod tests {
         };
         let err = p.embed(vec!["a".into()]).unwrap_err().to_string();
         assert!(err.contains("/v1/embeddings"), "got: {err}");
+    }
+
+    // ── #393 W3: the typed refusal ───────────────────────────────────────
+
+    #[test]
+    fn embed_refusal_display_is_the_pinned_literal() {
+        // AC3.1 + AC3.4 (Rust half; `src/__tests__/embedPrivacyRefusal.test.ts`
+        // pins the frontend copy to the same literal).
+        assert_eq!(
+            EMBED_PRIVACY_REFUSAL_MSG,
+            "privacy-mode-strict: external embedding is disabled"
+        );
+        assert_eq!(EmbedPrivacyRefused.to_string(), EMBED_PRIVACY_REFUSAL_MSG);
+    }
+
+    #[test]
+    fn embed_refusal_predicate_walks_the_chain() {
+        // AC3.2
+        use anyhow::Context;
+        let bare = anyhow::Error::new(EmbedPrivacyRefused);
+        assert!(is_embed_privacy_refusal(&bare));
+        let wrapped: Result<()> = Err(anyhow::Error::new(EmbedPrivacyRefused));
+        let wrapped = wrapped
+            .context("failed to embed query")
+            .context("outer")
+            .unwrap_err();
+        assert!(is_embed_privacy_refusal(&wrapped));
+        assert!(!is_embed_privacy_refusal(&anyhow!(
+            "cloud embed not implemented"
+        )));
+        assert!(!is_embed_privacy_refusal(&anyhow::Error::new(
+            crate::pipeline::IngestRefused
+        )));
+    }
+
+    #[test]
+    fn embed_refusal_msg_predicate_is_exact() {
+        // AC3.3
+        assert!(is_embed_privacy_refusal_msg(EMBED_PRIVACY_REFUSAL_MSG));
+        assert!(!is_embed_privacy_refusal_msg("provider-not-ready"));
+        assert!(!is_embed_privacy_refusal_msg(""));
+    }
+
+    // ── #393 W2: the chokepoint gate ─────────────────────────────────────
+
+    const STRICT: &str = r#"{"privacy":{"mode":"strict","chosen":true}}"#;
+    const EPHEMERAL: &str = r#"{"privacy":{"mode":"ephemeral","chosen":true}}"#;
+    const CONNECTED: &str = r#"{"privacy":{"mode":"connected","chosen":true}}"#;
+
+    /// Temp brain holding `config`, env pointed at it, stub unset (the
+    /// production way to set the mode; there is no override variable).
+    fn with_brain(config: &str, extra: &[(&str, Option<&str>)], f: impl FnOnce()) {
+        let brain = tempfile::TempDir::new().unwrap();
+        std::fs::write(brain.path().join("config.json"), config).unwrap();
+        let dir = brain.path().to_string_lossy().into_owned();
+        let mut vars: Vec<(&str, Option<&str>)> = vec![
+            ("CURATED_BRAIN_DIR", Some(dir.as_str())),
+            ("CURATED_BRAIN_CONFIG", None),
+            ("CURATED_BRAIN_DB", None),
+            ("CURATED_EMBED_STUB", None),
+            ("CURATED_EMBED_COUNT_FILE", None),
+        ];
+        for (k, v) in extra {
+            vars.retain(|(name, _)| name != k);
+            vars.push((k, *v));
+        }
+        temp_env::with_vars(vars, f);
+    }
+
+    fn listener() -> (std::net::TcpListener, String) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let base = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        (l, base)
+    }
+
+    fn assert_no_connection(l: &std::net::TcpListener) {
+        match l.accept() {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("expected zero connections, got {other:?}"),
+        }
+    }
+
+    /// Run `call` while a helper thread accepts and immediately closes every
+    /// connection, so an allowed request never waits out the 120s timeout.
+    /// Returns the call's result and the number of accepted connections.
+    fn counting_connections<T>(l: std::net::TcpListener, call: impl FnOnce() -> T) -> (T, usize) {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let helper = std::thread::spawn(move || {
+            let mut accepted = 0usize;
+            loop {
+                match l.accept() {
+                    Ok(_) => accepted += 1,
+                    Err(_) if stop_thread.load(std::sync::atomic::Ordering::SeqCst) => break,
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                }
+            }
+            accepted
+        });
+        let out = call();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        (out, helper.join().unwrap())
+    }
+
+    fn external(base: &str) -> EmbedProfile {
+        EmbedProfile::External {
+            profile: ExternalEmbedProfile {
+                base_url: base.to_string(),
+                model: "m".to_string(),
+                api_key: Some("k".into()),
+            },
+        }
+    }
+
+    fn local() -> EmbedProfile {
+        EmbedProfile::Local {
+            model: "m".to_string(),
+        }
+    }
+
+    #[test]
+    fn strict_external_is_refused_without_a_connection() {
+        // AC2.1
+        let (l, base) = listener();
+        with_brain(STRICT, &[], || {
+            let err = embed_batch(&external(&base), vec!["a".into()]).unwrap_err();
+            assert!(is_embed_privacy_refusal(&err), "got: {err:#}");
+            assert_no_connection(&l);
+        });
+    }
+
+    #[test]
+    fn connected_and_ephemeral_external_reach_the_endpoint() {
+        // AC2.2 + AC2.3
+        for config in [CONNECTED, EPHEMERAL] {
+            let (l, base) = listener();
+            with_brain(config, &[], || {
+                let (out, accepted) =
+                    counting_connections(l, || embed_batch(&external(&base), vec!["a".into()]));
+                assert!(!is_embed_privacy_refusal(&out.unwrap_err()), "{config}");
+                assert!(accepted >= 1, "{config}: no connection arrived");
+            });
+        }
+    }
+
+    #[test]
+    fn strict_local_loopback_host_is_exempt() {
+        // AC2.4 (loopback half)
+        let (l, base) = listener();
+        with_brain(STRICT, &[("OLLAMA_HOST", Some(base.as_str()))], || {
+            let (out, accepted) =
+                counting_connections(l, || embed_batch(&local(), vec!["a".into()]));
+            assert!(!is_embed_privacy_refusal(&out.unwrap_err()));
+            assert!(accepted >= 1, "loopback Ollama must still be called");
+        });
+    }
+
+    #[test]
+    fn strict_local_non_loopback_host_is_refused() {
+        // AC2.4 (non-loopback half). `0.0.0.0` is outside the loopback
+        // definition yet reaches a listener on this machine, so the
+        // zero-connection assertion is observable without a real remote.
+        let l = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let base = format!("http://0.0.0.0:{}", l.local_addr().unwrap().port());
+        with_brain(STRICT, &[("OLLAMA_HOST", Some(base.as_str()))], || {
+            let err = embed_batch(&local(), vec!["a".into()]).unwrap_err();
+            assert!(is_embed_privacy_refusal(&err), "got: {err:#}");
+            assert_no_connection(&l);
+        });
+    }
+
+    #[test]
+    fn strict_stub_short_circuits_before_the_gate() {
+        // AC2.5
+        let (l, base) = listener();
+        with_brain(STRICT, &[("CURATED_EMBED_STUB", Some("constant8"))], || {
+            let out = embed_batch(&external(&base), vec!["a".into()]).unwrap();
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].len(), 8);
+            assert_no_connection(&l);
+        });
+    }
+
+    #[test]
+    fn corrupt_config_is_a_failure_not_a_refusal() {
+        // AC2.6 (ReadFailed half; T4 M2)
+        let (l, base) = listener();
+        with_brain("{ not json", &[], || {
+            let err = embed_batch(&external(&base), vec!["a".into()]).unwrap_err();
+            assert!(!is_embed_privacy_refusal(&err), "got: {err:#}");
+            assert!(err.to_string().contains("privacy mode"), "got: {err:#}");
+            assert_no_connection(&l);
+        });
+    }
+
+    #[test]
+    fn missing_privacy_block_is_gated() {
+        // AC2.6 (missing-block half)
+        let (l, base) = listener();
+        with_brain("{}", &[], || {
+            let err = embed_batch(&external(&base), vec!["a".into()]).unwrap_err();
+            assert!(is_embed_privacy_refusal(&err), "got: {err:#}");
+            assert_no_connection(&l);
+        });
+    }
+
+    #[test]
+    fn refused_calls_still_write_one_count_line_each() {
+        // AC2.7
+        let dir = tempfile::TempDir::new().unwrap();
+        let count = dir.path().join("count");
+        let count_str = count.to_string_lossy().into_owned();
+        let (_l, base) = listener();
+        with_brain(
+            STRICT,
+            &[("CURATED_EMBED_COUNT_FILE", Some(count_str.as_str()))],
+            || {
+                assert!(embed_batch(&external(&base), vec!["a".into()]).is_err());
+                assert!(embed_batch(&external(&base), vec!["a".into(), "b".into()]).is_err());
+                assert_eq!(std::fs::read_to_string(&count).unwrap(), "1\n2\n");
+            },
+        );
     }
 }

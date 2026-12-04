@@ -156,7 +156,7 @@ pub fn run_recall_at_k(
     );
     seed_sentence_chunks(&app, &fixtures);
 
-    let embedder = tauri_app_lib::embedder::Embedder::new().expect("embedder");
+    let embedder = super::bench_embedder(app.tmp.path());
     let total = fixtures.queries.len();
     let mut hits = 0usize;
 

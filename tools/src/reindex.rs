@@ -25,7 +25,7 @@ use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, TransactionBehavior};
 
 use crate::write;
-use tauri_app_lib::embedder::{embed_batch, EmbedProfile};
+use tauri_app_lib::embedder::{embed_batch, is_embed_privacy_refusal, EmbedProfile};
 use tauri_app_lib::retrieval;
 use tauri_app_lib::two_stage;
 use tauri_app_lib::wisdom_match::gate_model_key;
@@ -250,6 +250,23 @@ pub fn repair_embed_key_stale() -> Result<i32> {
         // not per-embed.
         let vectors = match embed_batch(&profile, texts) {
             Ok(v) => v,
+            // #393 W4.4: policy, not failure. Every later doc would be
+            // refused the same way, so stop here; `embed_key` stays NULL.
+            // The error chain is never printed (see the arm below).
+            Err(e) if is_embed_privacy_refusal(&e) => {
+                eprintln!(
+                    "[{}/{}] skip (strict privacy blocks non-loopback and external embedding): {}",
+                    i + 1,
+                    docs.len(),
+                    doc.path
+                );
+                skipped += 1;
+                println!(
+                    "repair-embed-key: stopped by strict privacy; {} remaining candidate(s) not attempted.",
+                    docs.len() - i - 1
+                );
+                break;
+            }
             Err(_) => {
                 // Skip semantics (Task 9 §8(c) shape): one informational
                 // line, the pass continues. `IngestRefused` can never reach
@@ -318,16 +335,22 @@ pub fn repair_embed_key_stale() -> Result<i32> {
         for ((chunk_id, _), vec) in pre.iter().zip(vectors.iter()) {
             let bytes: Vec<u8> = vec.iter().flat_map(|f| f.to_le_bytes()).collect();
             // rows_affected guard (review fix round): every pre-read chunk
-            // must have its embeddings row updated EXACTLY once — a 0 here
-            // would silently no-op while the doc still got stamped repaired.
-            // Roll back and skip (consistent with skip semantics).
+            // must end with EXACTLY one embeddings row. A 0-row UPDATE (a
+            // chunk a gated ingest left bare, #393 E7) inserts it; more than
+            // one rolls back and skips (consistent with skip semantics).
             let updated = tx
                 .execute(
                     "UPDATE embeddings SET vector = ?1 WHERE chunk_id = ?2",
                     rusqlite::params![bytes, chunk_id],
                 )
                 .with_context(|| format!("update embedding for chunk {chunk_id}"))?;
-            if updated != 1 {
+            if updated == 0 {
+                tx.execute(
+                    "INSERT INTO embeddings (chunk_id, vector) VALUES (?1, ?2)",
+                    rusqlite::params![chunk_id, bytes],
+                )
+                .with_context(|| format!("insert embedding for chunk {chunk_id}"))?;
+            } else if updated > 1 {
                 tx.rollback().ok();
                 eprintln!(
                     "[{}/{}] skip (embeddings UPDATE hit {} rows for chunk {chunk_id}, expected 1): {}",

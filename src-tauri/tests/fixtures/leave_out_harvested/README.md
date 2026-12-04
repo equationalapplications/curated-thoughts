@@ -57,10 +57,15 @@ other key:
 
 ## Label rules (the loader enforces each one)
 
+The rule numbers below are local to this file. They do not follow the
+numbering of spec §5.3.
+
 1. Each label has a `class` of `keep` or `leave_out`.
 2. Each label has 1 to 4 key phrases. The phrases are distinct after
    normalization (case and whitespace).
-3. Each key phrase is a substring of `doc.md` after normalization.
+3. Each key phrase is a substring of `doc.md` after normalization,
+   and of the head of `doc.md` that reaches the model (the synthesis
+   window; see "Key phrases must sit inside the synthesis window").
 4. A fixture has at least one `leave_out` label.
 5. No keep phrase contains a leave-out phrase, and no leave-out phrase
    contains a keep phrase, after normalization.
@@ -76,6 +81,9 @@ other key:
 12. Only `hv_NNN/` directories and this `README.md` sit in this directory.
     Any other directory (for example `HV_001/`) or file (for example a
     stray pack) fails the load.
+13. `labels.json` rejects unknown keys at load, at the top level and inside
+    each label. Only `labels`, `id`, `class` and `key_phrases` may appear.
+    The failure names the fixture, the file and the key.
 
 A privacy lint also runs on every fixture:
 
@@ -133,17 +141,19 @@ is strictly human-labeled.
 9. Open a promotion PR. The owner reviews the full diff of `doc.md` and
    `labels.json` before merge.
 
-**Keep target passages inside the synthesis window.** Synthesis gives the
-model a 4000-character context (`truncate_context`,
-`src-tauri/src/librarian/synthesis.rs`); the window also holds a candidates
-header and a `[label] ` prefix per chunk on top of the document text, so
-only roughly the first ~3800 characters of `doc.md` make it in. Phrase
-matching scores the whole `doc.md`, but passages past that window are never
-seen by the model during a replayed gate run. When trimming and scrubbing
-`doc.md`, keep the text your key phrases target — the rejected restatement
-and the keep anchors — inside that head of the file. Tracked as a
-gate-fidelity question in tracking issue
-equationalapplications/curated-thoughts#422 (a repository issue, not a PR).
+**Key phrases must sit inside the synthesis window (enforced).**
+Synthesis gives the model only the first 4000 characters of its
+assembled context (`truncate_context`,
+`src-tauri/src/librarian/synthesis.rs`). Prompt text before the
+document also uses that window, so less than 4000 characters of
+`doc.md` reach the model. The loader computes that head with the same
+assembly code that the replay uses. It refuses a fixture whose key
+phrase sits past the head, or is cut by the window edge, with
+"key phrase … truncated out of synthesis window". It refuses a phrase
+absent from `doc.md` with "key phrase … missing from doc.md". On the
+first message, move the target passage toward the top of `doc.md`, or
+trim the text before it. The rule applies to keep and leave-out
+labels. Issue equationalapplications/curated-thoughts#422.
 
 The pack never moves into the repository. Only the three scrubbed files do.
 
@@ -176,12 +186,15 @@ The pack never moves into the repository. Only the three scrubbed files do.
 - a `DIR` whose not-yet-existing tail holds a `..` component;
 - a `DIR` with any `.git` entry (directory or file) on the walk from its
   nearest existing ancestor to the filesystem root, symlinks resolved;
-- a `DIR` inside the configured vault root.
+- a `DIR` inside the configured vault root;
+- a `DIR` inside the `CURATED_VAULT_ROOT` vault root, which `ct watch` reads.
+  An empty or unset variable adds no root. A relative value is refused.
 
 The guard also refuses, fail closed:
 
-- when the nearest existing ancestor of `DIR`, or the configured vault root,
-  cannot be resolved to a canonical path (it vanished, or a symlink loops);
+- when the nearest existing ancestor of `DIR`, the configured vault root or
+  the `CURATED_VAULT_ROOT` root cannot be resolved to a canonical path (it
+  vanished, or a symlink loops);
 - when the config file cannot be read. A missing config file is fine: step 5
   then has nothing to check.
 

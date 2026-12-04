@@ -24,7 +24,9 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::json;
-use tauri_app_lib::embedder::{embed_one, EmbedProfile};
+use tauri_app_lib::embedder::{
+    embed_one, is_embed_privacy_refusal, EmbedPrivacyRefused, EmbedProfile,
+};
 use tauri_app_lib::retrieval::{self};
 use tauri_app_lib::search::{bytes_to_f32, cosine_similarity};
 
@@ -450,32 +452,36 @@ pub fn resolve_symbol(conn: &Connection, symbol: &str) -> Result<Option<(i64, St
 // subcommands.
 // ---------------------------------------------------------------------------
 
-/// Resolve brain, load the embed profile, embed + rank via recall_chunks and
-/// dedupe. Always hands back the read-only connection (even with zero chunks)
-/// so `recall_cmd`'s wiki leg can reuse it and still run when the chunk leg is
-/// empty. The caller must have rejected a blank query.
-fn run_query_conn(
-    query: &str,
-    k: usize,
-    ast_only: bool,
-) -> Result<(rusqlite::Connection, Vec<ScoredChunk>)> {
+/// Resolve the brain read-only and load its embed profile.
+fn open_query_brain() -> Result<(rusqlite::Connection, EmbedProfile)> {
     let brain = resolve()?;
     let conn = open_ro(&brain)?;
     let config_path = brain.paths.config_path.clone();
     let profile = retrieval::load_embed_profile(&config_path)
         .context("loading embed profile from vault config.json — point CURATED_BRAIN_DIR at the folder containing config.json and brain.db")?;
-    let chunks = dedup_chunks(recall_chunks(
-        &conn,
-        &profile,
+    Ok((conn, profile))
+}
+
+/// Embed + rank via recall_chunks and dedupe. The caller must have rejected a
+/// blank query.
+fn chunk_leg(
+    conn: &Connection,
+    profile: &EmbedProfile,
+    query: &str,
+    k: usize,
+    ast_only: bool,
+) -> Result<Vec<ScoredChunk>> {
+    Ok(dedup_chunks(recall_chunks(
+        conn,
+        profile,
         query,
         clamp_limit(k),
         ast_only,
-    )?);
-    Ok((conn, chunks))
+    )?))
 }
 
-/// Shared plumbing for search/code: [`run_query_conn`] plus the exit-2
-/// short-circuits.
+/// Shared plumbing for search/code: the chunk leg plus the exit-2
+/// short-circuits. A Strict refusal is an error (exit 1), never "no results".
 ///
 /// Returns `Some((conn, chunks))` when there is at least one ranked chunk to
 /// render; `None` for both the empty-query short-circuit and the no-results
@@ -488,7 +494,17 @@ fn run_query(
     if query.trim().is_empty() {
         return Ok(None);
     }
-    let (conn, chunks) = run_query_conn(query, k, ast_only)?;
+    let (conn, profile) = open_query_brain()?;
+    let chunks = match chunk_leg(&conn, &profile, query, k, ast_only) {
+        Err(e) if is_embed_privacy_refusal(&e) => {
+            eprintln!(
+                "hint: Strict privacy mode blocks non-loopback and external embedding endpoints; switch to a local (on-device) embed profile, point a local Ollama profile at a loopback host, or choose Ephemeral or Connected."
+            );
+            // Bare: drop the "failed to embed query" context.
+            return Err(EmbedPrivacyRefused.into());
+        }
+        chunks => chunks?,
+    };
     Ok(if chunks.is_empty() {
         None
     } else {
@@ -510,20 +526,40 @@ pub fn code_cmd(query: &str, k: usize, json_mode: bool) -> Result<i32> {
 /// Both legs always run. Exit 0 when EITHER has hits (`results` is `[]` when
 /// only wiki hits exist); exit 2 only when BOTH are empty. A blank query exits
 /// 2 before anything runs.
+///
+/// Under a Strict refusal (#393 W5.3) the chunk leg is skipped and marked:
+/// exit 0 with wiki hits, otherwise the bare refusal (exit 1, never 2).
 pub fn recall_cmd(query: &str, k: usize, json_mode: bool) -> Result<i32> {
     if query.trim().is_empty() {
         return Ok(EXIT_NO_RESULTS);
     }
-    let (conn, chunks) = run_query_conn(query, k, false)?;
+    let (conn, profile) = open_query_brain()?;
+    let (chunks, privacy_blocked) = match chunk_leg(&conn, &profile, query, k, false) {
+        Err(e) if is_embed_privacy_refusal(&e) => {
+            eprintln!(
+                "privacy-blocked: semantic chunk search skipped (strict privacy blocks non-loopback and external embedding)"
+            );
+            (Vec::new(), true)
+        }
+        chunks => (chunks?, false),
+    };
     let wiki = rank_wiki_entries(&conn, query, 5)?;
     if chunks.is_empty() && wiki.is_empty() {
+        if privacy_blocked {
+            return Err(EmbedPrivacyRefused.into());
+        }
         return Ok(EXIT_NO_RESULTS);
     }
     if json_mode {
-        print_json(&json!({
+        let mut out = json!({
             "results": chunks,
             "wiki": wiki,
-        }));
+        });
+        // Only when blocked: unblocked output stays byte-identical.
+        if privacy_blocked {
+            out["privacy_blocked"] = json!(true);
+        }
+        print_json(&out);
     } else {
         for c in &chunks {
             println!(
@@ -1276,14 +1312,21 @@ pub fn wisdom_match_cmd(
             )?;
             if pre.projected_cell == 4 {
                 // THE attempt: RawAndSchemed embeds (spec rev-3 I-3).
-                let raw_vec =
-                    embed_one(&profile, text.to_string()).context("failed to embed query")?;
-                let schemed_vec = match read_scheme {
-                    tauri_app_lib::embed_scheme::Scheme::Raw => raw_vec.clone(),
-                    tauri_app_lib::embed_scheme::Scheme::Instr1 => {
-                        embed_one(&profile, query_text.clone()).context("failed to embed query")?
-                    }
-                };
+                let (raw_vec, schemed_vec) =
+                    match embed_raw_and_schemed(&profile, text, &query_text, read_scheme) {
+                        Err(e) if is_embed_privacy_refusal(&e) => {
+                            return Ok(finish_privacy_blocked(
+                                vault_root.as_deref(),
+                                conn,
+                                text,
+                                json_mode,
+                                started,
+                                &brain.paths.db_path,
+                                target_kind,
+                            ));
+                        }
+                        vectors => vectors?,
+                    };
                 let run = wm::wisdom_match_two_stage_with_v1(
                     &conn,
                     &raw_vec,
@@ -1362,19 +1405,21 @@ pub fn wisdom_match_cmd(
         WisdomStageMode::Auto => false,
     };
     let two_stage_active = two_stage_requested && !kill;
-    let (raw_vec, schemed_vec) = if !two_stage_active {
-        // ---- The v1 path: embed only when entries can actually be
-        // produced (uncalibrated gate, --max 0, empty text never need the
-        // embedding backend).
-        (
-            Vec::new(),
-            if text.trim().is_empty() || max == 0 || wm::gate_floor(&scheme_key).is_none() {
+    // Every planned message-path embed runs inside this closure, so one match
+    // below catches a Strict refusal from any arm (#393 W5.4).
+    let embed_planned = || -> Result<(Vec<f32>, Vec<f32>)> {
+        let skip_for_no_query = text.trim().is_empty() || max == 0;
+        if !two_stage_active {
+            // ---- The v1 path: embed only when entries can actually be
+            // produced (uncalibrated gate, --max 0, empty text never need
+            // the embedding backend).
+            let schemed = if skip_for_no_query || wm::gate_floor(&scheme_key).is_none() {
                 Vec::new()
             } else {
                 embed_one(&profile, query_text).context("failed to embed query")?
-            },
-        )
-    } else {
+            };
+            return Ok((Vec::new(), schemed));
+        }
         // ---- Two-stage requested (§3 embed-skip, §4, §6 coverage-first):
         // the PUB precheck runs FIRST — floor resolution AND the §6 coverage
         // probe BEFORE any embed (fix-round Important #1).
@@ -1385,30 +1430,33 @@ pub fn wisdom_match_cmd(
             now_ms,
             wm::QueryKind::Message,
         )?;
-        let skip_for_no_query = text.trim().is_empty() || max == 0;
         if skip_for_no_query {
-            (Vec::new(), Vec::new())
-        } else {
-            match pre.embed_plan {
-                wm::TwoStageEmbedPlan::None => (Vec::new(), Vec::new()),
-                wm::TwoStageEmbedPlan::SchemedOnly => (
-                    Vec::new(),
-                    embed_one(&profile, query_text).context("failed to embed query")?,
-                ),
-                wm::TwoStageEmbedPlan::RawAndSchemed => {
-                    let raw =
-                        embed_one(&profile, text.to_string()).context("failed to embed query")?;
-                    let schemed = match read_scheme {
-                        tauri_app_lib::embed_scheme::Scheme::Raw => raw.clone(),
-                        tauri_app_lib::embed_scheme::Scheme::Instr1 => {
-                            embed_one(&profile, query_text.clone())
-                                .context("failed to embed query")?
-                        }
-                    };
-                    (raw, schemed)
-                }
-            }
+            return Ok((Vec::new(), Vec::new()));
         }
+        Ok(match pre.embed_plan {
+            wm::TwoStageEmbedPlan::None => (Vec::new(), Vec::new()),
+            wm::TwoStageEmbedPlan::SchemedOnly => (
+                Vec::new(),
+                embed_one(&profile, query_text).context("failed to embed query")?,
+            ),
+            wm::TwoStageEmbedPlan::RawAndSchemed => {
+                embed_raw_and_schemed(&profile, text, &query_text, read_scheme)?
+            }
+        })
+    };
+    let (raw_vec, schemed_vec) = match embed_planned() {
+        Err(e) if is_embed_privacy_refusal(&e) => {
+            return Ok(finish_privacy_blocked(
+                vault_root.as_deref(),
+                conn,
+                text,
+                json_mode,
+                started,
+                &brain.paths.db_path,
+                target_kind,
+            ));
+        }
+        vectors => vectors?,
     };
     let (message_result, _) = run_message_path(
         &conn,
@@ -1433,6 +1481,58 @@ pub fn wisdom_match_cmd(
         target_kind,
     );
     Ok(0)
+}
+
+/// The two-stage `RawAndSchemed` embed pair. Under the raw scheme the schemed
+/// vector is the raw one, so only one embed runs.
+fn embed_raw_and_schemed(
+    profile: &EmbedProfile,
+    text: &str,
+    query_text: &str,
+    read_scheme: tauri_app_lib::embed_scheme::Scheme,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let raw = embed_one(profile, text.to_string()).context("failed to embed query")?;
+    let schemed = match read_scheme {
+        tauri_app_lib::embed_scheme::Scheme::Raw => raw.clone(),
+        tauri_app_lib::embed_scheme::Scheme::Instr1 => {
+            embed_one(profile, query_text.to_string()).context("failed to embed query")?
+        }
+    };
+    Ok((raw, schemed))
+}
+
+/// DD4 (#393 W5.4): a Strict-refused embed makes `wisdom match` abstain. No
+/// entries, so the shared tail writes no `prompt_drop` match file and logs
+/// the delivery like an uncalibrated abstention. Returns the exit code.
+fn finish_privacy_blocked(
+    vault_root: Option<&std::path::Path>,
+    conn: Connection,
+    query: &str,
+    json_mode: bool,
+    started: std::time::Instant,
+    db_path: &std::path::Path,
+    target_kind: &str,
+) -> i32 {
+    let result = wm::WisdomMatch {
+        schema: wm::SCHEMA_VERSION,
+        gate: wm::GATE_PRIVACY_BLOCKED.to_string(),
+        entries: Vec::new(),
+        corrections: Vec::new(),
+    };
+    eprintln!(
+        "privacy-blocked: wisdom match abstained (strict privacy blocks non-loopback and external embedding)"
+    );
+    print_wisdom_match(&result, json_mode);
+    finish_match_delivery(
+        vault_root,
+        conn,
+        query,
+        &result,
+        started,
+        db_path,
+        target_kind,
+    );
+    0
 }
 
 /// The shared tail of every `wisdom_match_cmd` exit, in the order the spec

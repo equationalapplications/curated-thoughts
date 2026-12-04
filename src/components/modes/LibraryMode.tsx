@@ -25,7 +25,8 @@ export function LibraryMode({
   anchorChunkId = null,
   onPickFile,
 }: Props) {
-  const { query, setQuery, results, searching } = useSearch(vaultPath);
+  const { query, setQuery, results, searching, privacyBlocked } =
+    useSearch(vaultPath);
   const files = useVaultFiles(vaultPath);
   const docFiles = files.filter((f) => f.tier === "user_doc");
   // Search results can span tiers; trust the path, not the mode.
@@ -92,7 +93,17 @@ export function LibraryMode({
               )}
             </div>
             {query ? (
-              <SearchResults results={results} onSelect={onDocSelect} />
+              privacyBlocked ? (
+                <p className="settings-hint" role="status">
+                  Search is unavailable. Strict privacy mode blocks
+                  non-loopback and external embedding endpoints. To search,
+                  switch to a local (on-device) embed profile, point a local
+                  Ollama profile at a loopback host, or change the privacy
+                  mode in Settings.
+                </p>
+              ) : (
+                <SearchResults results={results} onSelect={onDocSelect} />
+              )
             ) : (
               <FolderTree
                 files={docFiles}

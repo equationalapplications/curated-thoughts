@@ -41,6 +41,10 @@ fn await_sidecar_ready_impl(
 ) -> Result<()> {
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(1))
+        // Loopback health probe: never via a proxy (#393 W8, T4 M1) and
+        // never redirected off-machine (T4/CodeRabbit).
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let url = format!("http://127.0.0.1:{}/health", sidecar.port);
     let start = std::time::Instant::now();

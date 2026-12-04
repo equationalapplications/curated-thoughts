@@ -6,7 +6,7 @@ use std::fs;
 use tauri_app_lib::chunker::{Chunk, ChunkStrategyTag};
 use tauri_app_lib::embedder::embed_one;
 use tauri_app_lib::retrieval::{
-    self, AppDb, insert_chunk, insert_embedding, mark_document_indexed, upsert_document,
+    self, insert_chunk, insert_embedding, mark_document_indexed, upsert_document, AppDb,
 };
 
 pub const AGED_DOC_REL: &str = "records/aged.md";

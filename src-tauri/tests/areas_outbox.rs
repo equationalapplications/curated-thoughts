@@ -209,21 +209,33 @@ fn sync_batch_round_trip_delivers_area_payload_to_sink() {
         batch_size: 100,
         ..OutboxConfig::default()
     };
-    let full = tokio::runtime::Runtime::new()
-        .unwrap()
-        .block_on(worker.sync_batch(&sink, &config))
-        .unwrap();
-    assert!(!full, "one event must not fill the batch");
+    // The W8.4 per-event gated bail reads the resolved brain: isolate this
+    // test from the machine's real brain (issue-#178 live-write guard) AND
+    // record an explicit non-Strict mode — a brain with no chosen mode
+    // defaults to Strict, under which the bail correctly stops all pushes.
+    tauri_app_lib::privacy::write_privacy_mode(
+        tmp.path(),
+        tauri_app_lib::privacy::PrivacyMode::Connected,
+        true,
+    )
+    .unwrap();
+    temp_env::with_vars([("CURATED_BRAIN_DIR", Some(tmp.path().as_os_str()))], || {
+        let full = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(worker.sync_batch(&sink, &config))
+            .unwrap();
+        assert!(!full, "one event must not fill the batch");
 
-    let received = sink.0.lock().unwrap();
-    assert_eq!(received.len(), 1, "sink must receive exactly one event");
-    assert_eq!(
-        received[0]["area"],
-        serde_json::json!("deploy"),
-        "sink payload must carry the area unchanged, got: {}",
-        received[0]
-    );
-    assert_eq!(received[0]["id"], serde_json::json!(record_id));
+        let received = sink.0.lock().unwrap();
+        assert_eq!(received.len(), 1, "sink must receive exactly one event");
+        assert_eq!(
+            received[0]["area"],
+            serde_json::json!("deploy"),
+            "sink payload must carry the area unchanged, got: {}",
+            received[0]
+        );
+        assert_eq!(received[0]["id"], serde_json::json!(record_id));
+    });
 }
 
 /// Bundle fixture mirroring `bundle_apply.rs mod tests::sample_fact`.

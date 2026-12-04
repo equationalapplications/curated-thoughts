@@ -1,6 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
+/**
+ * Mirror of Rust `embedder::EMBED_PRIVACY_REFUSAL_MSG` (#393). String
+ * boundaries match on it exactly; both copies are pinned by tests.
+ */
+export const EMBED_PRIVACY_REFUSAL_MSG =
+  "privacy-mode-strict: external embedding is disabled";
+
 export interface OllamaStatus {
   installed: boolean;
   running: boolean;
@@ -179,6 +186,22 @@ export interface SearchResult {
 
 export const searchVault = (query: string, limit = 10): Promise<SearchResult[]> =>
   invoke("search_vault", { query, limit });
+
+/** Mirror of the Rust `get_embedding_privacy_status` return (#393 W6). */
+export interface EmbeddingPrivacyStatus {
+  profile_kind: "local" | "cloud" | "external" | "unknown";
+  /** True when the CURRENT embed profile is refused by the privacy mode
+   *  (External profiles, and Local profiles whose OLLAMA_HOST is not
+   *  loopback — T4 c2 m4). */
+  gated: boolean;
+  /** Local profile, Strict, and the local vector model is not cached. */
+  fastembed_gated: boolean;
+  unembedded_chunks: number;
+  unembedded_entries: number;
+}
+
+export const getEmbeddingPrivacyStatus = (): Promise<EmbeddingPrivacyStatus> =>
+  invoke("get_embedding_privacy_status");
 
 export const getRelatedChunks = (docPath: string, limit = 5): Promise<SearchResult[]> =>
   invoke("get_related_chunks", { docPath, limit });

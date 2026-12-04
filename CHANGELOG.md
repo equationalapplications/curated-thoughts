@@ -1,3 +1,46 @@
+## [3.28.1](https://github.com/equationalapplications/curated-thoughts/compare/v3.28.0...v3.28.1) (2026-12-04)
+
+### Bug Fixes
+
+* **#393:** align the hint pin with the reworded mcp hint text + skip FastEmbed migration under HF_HOME ([64e71df](https://github.com/equationalapplications/curated-thoughts/commit/64e71dfebc11c8b652040b05de0ef0b979b3a7d0)), closes [#393](https://github.com/equationalapplications/curated-thoughts/issues/393)
+* **#393:** CodeRabbit round-3 folds + guard-free resolver for the per-attempt gate ([597b9ca](https://github.com/equationalapplications/curated-thoughts/commit/597b9caf7b10d9e415bb6bc19dacd29d278c6f4b)), closes [#393](https://github.com/equationalapplications/curated-thoughts/issues/393)
+* **#393:** T4 cycle-1 fixes (Fable) + CodeRabbit majors ([8a9c0f3](https://github.com/equationalapplications/curated-thoughts/commit/8a9c0f35a6867989a41dfb647f9b5161b5e355ce))
+* **#393:** T4 cycles 2-3 fixes (Fable) + CodeRabbit rounds 1-2 ([bb252fc](https://github.com/equationalapplications/curated-thoughts/commit/bb252fcf11c71206a1f013473922bf944a29225e))
+* **#393:** use the pinned OLD_SENTENCE constant in the W7 absence assertion ([bb37a72](https://github.com/equationalapplications/curated-thoughts/commit/bb37a72114d5e2f3a4fb2ed9995b0ba43921df47)), closes [#393](https://github.com/equationalapplications/curated-thoughts/issues/393)
+
+## [3.28.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.27.0...v3.28.0) (2026-12-03)
+
+### Features
+
+* **synthesis-tests:** [#422](https://github.com/equationalapplications/curated-thoughts/issues/422) enforce truncation-aligned key-phrase validation in both leave-out loaders ([1cc6ad3](https://github.com/equationalapplications/curated-thoughts/commit/1cc6ad3c91de31a359d25b1ddfd6de18b5db286d))
+
+### Bug Fixes
+
+* **synthesis-tests:** [#422](https://github.com/equationalapplications/curated-thoughts/issues/422) §3.4 cost fallback — shared connection per load_fixtures window check + parity pin ([c6842f7](https://github.com/equationalapplications/curated-thoughts/commit/c6842f7b14c6322bf0f627b353fd665e26f50de9))
+
+## [3.27.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.26.1...v3.27.0) (2026-12-03)
+
+### Features
+
+* **#363:** per-call privacy gate on generate_text (external-only, raw-config fail-closed) ([8d7dee2](https://github.com/equationalapplications/curated-thoughts/commit/8d7dee26457cdacfe7b4876c05ceece1d122d869)), closes [#363](https://github.com/equationalapplications/curated-thoughts/issues/363)
+* **#363:** refuse External provider build under strict privacy (fail-closed, headless seam) ([0940c5f](https://github.com/equationalapplications/curated-thoughts/commit/0940c5f24dab9ddc51a8baa7a7dcb7f8c096d1e7)), closes [#363](https://github.com/equationalapplications/curated-thoughts/issues/363)
+* **#363:** set_privacy_mode transitions InferenceState (sidecar-safe, silent eviction) ([2f32647](https://github.com/equationalapplications/curated-thoughts/commit/2f326477bb8ff07f6bc61cd397260a019a9cf5a4)), closes [#363](https://github.com/equationalapplications/curated-thoughts/issues/363)
+
+### Bug Fixes
+
+* **#363:** gate calls call_refused on the same lock snapshot (clippy dead-code; plan interface) ([b55dd84](https://github.com/equationalapplications/curated-thoughts/commit/b55dd84168bb3b52c948333022f5a4960494e412)), closes [#363](https://github.com/equationalapplications/curated-thoughts/issues/363)
+
+## [3.26.1](https://github.com/equationalapplications/curated-thoughts/compare/v3.26.0...v3.26.1) (2026-12-02)
+
+### Bug Fixes
+
+* **harvest:** env vault-root refusals name CURATED_VAULT_ROOT; doc sync ([6cb4bf0](https://github.com/equationalapplications/curated-thoughts/commit/6cb4bf03ead52bce012ead4533600f3d30b1834e)), closes [#420](https://github.com/equationalapplications/curated-thoughts/issues/420)
+* **harvest:** guard step 5 also refuses --out inside CURATED_VAULT_ROOT ([56f937d](https://github.com/equationalapplications/curated-thoughts/commit/56f937df0ac1679ba8960c843f9a3247403ad73f)), closes [#420](https://github.com/equationalapplications/curated-thoughts/issues/420)
+* **harvest:** refuse relative env vault roots; correct stale watch error string ([02738e8](https://github.com/equationalapplications/curated-thoughts/commit/02738e8ba0bed75d9338b237dcc9137a44b3811e)), closes [#420](https://github.com/equationalapplications/curated-thoughts/issues/420) [#9](https://github.com/equationalapplications/curated-thoughts/issues/9)
+* **harvest:** T4 Fable cycle-1 fold — all six minors from the Tier-4 full pass ([c0934f5](https://github.com/equationalapplications/curated-thoughts/commit/c0934f5198197f0ce5c56b125ddbccb93a93884a)), closes [#414](https://github.com/equationalapplications/curated-thoughts/issues/414)
+* **synthesis:** read CT_GATE_GENERATION_JSON under the temp_env lock ([#425](https://github.com/equationalapplications/curated-thoughts/issues/425)) ([28bc82c](https://github.com/equationalapplications/curated-thoughts/commit/28bc82ca1c6686ac1118b034ce4ad07387e9dc7a)), closes [#418](https://github.com/equationalapplications/curated-thoughts/issues/418)
+* **synthesis:** reject unknown keys in harvested labels.json ([9405c24](https://github.com/equationalapplications/curated-thoughts/commit/9405c24eeb609fcd5c6c69d1a12358d7cb996fa8)), closes [#420](https://github.com/equationalapplications/curated-thoughts/issues/420)
+
 ## [3.26.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.25.0...v3.26.0) (2026-12-02)
 
 ### Features

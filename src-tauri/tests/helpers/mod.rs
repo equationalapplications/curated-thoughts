@@ -99,3 +99,55 @@ pub fn grant_connected_privacy(brain_dir: &std::path::Path) {
     cfg["privacy"] = serde_json::json!({ "mode": "connected", "chosen": true });
     std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
 }
+
+// ── #393 W10.3 shared privacy helpers ───────────────────────────────────
+
+/// W10.3.1 — the deduped `allow_external_generation` (was duplicated in
+/// `provider_rollback.rs` and `panel_api_key.rs`).
+#[allow(dead_code)]
+pub fn allow_external_generation(brain_path: &std::path::Path) {
+    tauri_app_lib::privacy::write_privacy_mode(
+        brain_path,
+        tauri_app_lib::privacy::PrivacyMode::Ephemeral,
+        true,
+    )
+    .expect("privacy mode");
+}
+
+/// W10.3.3 — write ANY privacy mode (chosen) into a brain dir. The
+/// `strict_no_egress` battery flips modes with this.
+#[allow(dead_code)]
+pub fn write_privacy_mode(brain_path: &std::path::Path, mode: tauri_app_lib::privacy::PrivacyMode) {
+    tauri_app_lib::privacy::write_privacy_mode(brain_path, mode, true).expect("privacy mode");
+}
+
+/// #393 W8.5 — the real FastEmbed model for the slow benches. `Embedder::new`
+/// now reads the privacy mode and a brain dir, so give it an allowing temp
+/// brain. `HF_HOME` keeps the cache where it was (the manifest dir), so the
+/// legacy-cache migration never moves it into a temp directory.
+#[allow(dead_code)]
+pub fn bench_embedder(brain: &std::path::Path) -> tauri_app_lib::embedder::Embedder {
+    write_privacy_mode(brain, tauri_app_lib::privacy::PrivacyMode::Ephemeral);
+    let cache = std::env::var_os("HF_HOME").unwrap_or_else(|| {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(".fastembed_cache")
+            .into_os_string()
+    });
+    temp_env::with_vars(
+        [
+            ("CURATED_BRAIN_DIR", Some(brain.as_os_str())),
+            ("CURATED_BRAIN_CONFIG", None),
+            ("CURATED_BRAIN_DB", None),
+            ("HF_HOME", Some(cache.as_os_str())),
+        ],
+        || tauri_app_lib::embedder::Embedder::new().expect("embedder"),
+    )
+}
+
+/// W10.3.3 — a fresh Strict brain (moved from `provider_privacy_gates.rs`).
+#[allow(dead_code)]
+pub fn strict_brain() -> TempDir {
+    let tmp = TempDir::new().expect("tempdir");
+    write_privacy_mode(tmp.path(), tauri_app_lib::privacy::PrivacyMode::Strict);
+    tmp
+}

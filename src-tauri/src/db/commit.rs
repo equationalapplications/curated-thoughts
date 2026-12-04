@@ -2976,6 +2976,11 @@ pub(crate) fn precompute_entry_embeddings(
                     );
                 }
             }
+            Err(e) if crate::embedder::is_embed_privacy_refusal(&e) => {
+                eprintln!(
+                    "commit: entry embedding gated (strict privacy), leaving NULL for the sweep"
+                );
+            }
             Err(e) => {
                 eprintln!(
                     "commit: entry embedding failed for {} items, leaving NULL for the sweep: {e}",
@@ -7976,6 +7981,91 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(blob_len, Some(32), "constant8 gives 8 dims -> 32 bytes");
+        });
+    }
+
+    #[test]
+    fn strict_gated_fact_add_commits_null_blob_and_the_sweep_fills_it_later() {
+        // #393 AC4.8
+        let brain = tempfile::TempDir::new().unwrap();
+        let config = brain.path().join("config.json");
+        std::fs::write(&config, r#"{"privacy":{"mode":"strict","chosen":true}}"#).unwrap();
+        let dir = brain.path().to_string_lossy().into_owned();
+        let profile = EmbedProfile::External {
+            profile: crate::embedder::ExternalEmbedProfile {
+                base_url: "http://127.0.0.1:1".into(),
+                model: "m".into(),
+                api_key: Some("k".into()),
+            },
+        };
+        let env = [
+            ("CURATED_BRAIN_DIR", Some(dir.as_str())),
+            ("CURATED_BRAIN_CONFIG", None),
+            ("CURATED_BRAIN_DB", None),
+        ];
+        let mut conn = open_in_memory().unwrap();
+        let blob_state = |conn: &Connection| -> (i64, Option<Vec<u8>>) {
+            conn.query_row(
+                "SELECT COUNT(*), MAX(embedding_blob) FROM llm_wiki_entries
+                  WHERE entity_id = 'ent-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+
+        temp_env::with_vars(env, || {
+            temp_env::with_vars([("CURATED_EMBED_STUB", None::<&str>)], || {
+                let doc_id = seed_document(&conn, "/vault/documents/a.pdf");
+                let chunk_id = seed_chunk(&conn, doc_id);
+                seed_entity(&conn, "ent-1", "Existing", "Summary", 100);
+                insert_test_proposal(
+                    &conn,
+                    "prop-embed-gated",
+                    ProposalKind::UpdateEntity,
+                    Some("ent-1"),
+                    vec![NewProposalItem {
+                        id: "fact-1".into(),
+                        item_type: "fact_add".into(),
+                        target_id: None,
+                        payload: serde_json::json!({ "body": "Committed while gated." }),
+                        evidence: vec![StoredEvidenceChunk {
+                            chunk_id: Some(chunk_id),
+                            content_hash: String::new(),
+                            quote: "x".into(),
+                            start_line: Some(1),
+                            end_line: Some(1),
+                            source_kind: None,
+                        }],
+                    }],
+                    doc_id,
+                );
+                resolve_proposal(
+                    &mut conn,
+                    "prop-embed-gated",
+                    &[ItemDecision {
+                        item_id: "fact-1".into(),
+                        decision: ItemDecisionKind::Accept,
+                        edited_payload: None,
+                    }],
+                    None,
+                    ResolveOptions {
+                        auto_approve: false,
+                        embed_profile: Some(profile.clone()),
+                        ..Default::default()
+                    },
+                )
+                .expect("a gated embed never destroys the curation");
+                assert_eq!(blob_state(&conn), (1, None));
+            });
+
+            std::fs::write(&config, r#"{"privacy":{"mode":"connected","chosen":true}}"#).unwrap();
+            temp_env::with_vars([("CURATED_EMBED_STUB", Some("constant8"))], || {
+                let report =
+                    crate::embed_sweep::sweep_null_embeddings(&conn, &profile, 10).unwrap();
+                assert!(!report.privacy_gated);
+                assert!(blob_state(&conn).1.is_some(), "the sweep filled the blob");
+            });
         });
     }
 

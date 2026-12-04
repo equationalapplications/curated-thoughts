@@ -66,7 +66,10 @@ impl Sink for PgSink {
     }
 }
 
-#[cfg(test)]
+// T4 c3 m6: `any(test, feature)` keeps the helper available to the
+// plain `cargo test` unit tests below while the crate-root re-export
+// stays test-utils-gated for integration tests.
+#[cfg(any(test, feature = "test-utils"))]
 pub fn dummy_outbox_handle() -> OutboxWorkerHandle {
     OutboxWorkerHandle {
         config: crate::outbox::OutboxConfig::default(),
@@ -127,10 +130,17 @@ impl OutboxWorkerHandle {
     }
 }
 
+/// The single chokepoint of all four spawn paths (#393 W8.4): app startup,
+/// `switch_vault`, the `start_outbox_worker` command, and the standalone MCP
+/// binary. Returns `None` under Strict without spawning a task, so nothing is
+/// emitted. A worker spawned before a flip is stopped by the per-poll check.
 pub fn spawn_postgres_worker(
     config: crate::outbox::OutboxConfig,
     app_handle: Option<tauri::AppHandle>,
-) -> OutboxWorkerHandle {
+) -> Option<OutboxWorkerHandle> {
+    if crate::outbox::gated_by_strict() {
+        return None;
+    }
     let cancel = Arc::new(AtomicBool::new(false));
     let finished = Arc::new(AtomicBool::new(false));
     let finished_for_task = finished.clone();
@@ -157,6 +167,12 @@ pub fn spawn_postgres_worker(
             loop {
                 if cancel_for_run.load(Ordering::SeqCst) {
                     break;
+                }
+                // #393 W8.4: under Strict, idle without opening a connection.
+                // Re-checked every 250ms so a flip back (or a stop) is prompt.
+                if !crate::outbox::network_allowed() {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    continue;
                 }
                 // Bound each attempt so stop_outbox_worker / switch_vault are not
                 // forced to wait through a full TCP timeout on a slow endpoint.
@@ -239,12 +255,12 @@ pub fn spawn_postgres_worker(
         finished_for_task.store(true, Ordering::SeqCst);
     });
 
-    OutboxWorkerHandle {
+    Some(OutboxWorkerHandle {
         config: config_state,
         cancel,
         handle,
         finished,
-    }
+    })
 }
 
 #[cfg(test)]

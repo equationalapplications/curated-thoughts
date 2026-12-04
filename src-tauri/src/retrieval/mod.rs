@@ -31,6 +31,26 @@ pub struct BrainPaths {
 ///
 /// DB: `CURATED_BRAIN_DB` if set, else `{brain_dir}/brain.db`.
 pub fn resolve_brain_paths() -> BrainPaths {
+    let paths = resolve_brain_paths_raw();
+
+    // Test-build guard (issue #178): a test that resolves the LIVE
+    // `~/.brain` and writes through it rewrites the user's real
+    // config.json — this fired twice in production (2026-09-03/04). In
+    // test builds, make that resolution a loud, named failure instead.
+    // Tests redirect via CURATED_BRAIN_DIR / CURATED_BRAIN_CONFIG /
+    // CURATED_BRAIN_DB under temp_env::with_vars; tests that exist
+    // specifically to pin the default resolution set CT_ALLOW_LIVE_BRAIN=1.
+    #[cfg(any(test, feature = "test-utils"))]
+    guard_against_live_brain(&paths);
+
+    paths
+}
+
+/// The same env resolution as `resolve_brain_paths`, without the
+/// test-build live-brain guard. Read-only callers that must work inside
+/// arbitrary tests (e.g. per-attempt privacy checks reached from other
+/// crates' tests) use this; production behavior is identical.
+pub fn resolve_brain_paths_raw() -> BrainPaths {
     let brain_dir = std::env::var_os("CURATED_BRAIN_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -55,23 +75,11 @@ pub fn resolve_brain_paths() -> BrainPaths {
         brain_dir.join("config.json")
     };
 
-    let paths = BrainPaths {
+    BrainPaths {
         brain_dir,
         config_path,
         db_path,
-    };
-
-    // Test-build guard (issue #178): a test that resolves the LIVE
-    // `~/.brain` and writes through it rewrites the user's real
-    // config.json — this fired twice in production (2026-09-03/04). In
-    // test builds, make that resolution a loud, named failure instead.
-    // Tests redirect via CURATED_BRAIN_DIR / CURATED_BRAIN_CONFIG /
-    // CURATED_BRAIN_DB under temp_env::with_vars; tests that exist
-    // specifically to pin the default resolution set CT_ALLOW_LIVE_BRAIN=1.
-    #[cfg(any(test, feature = "test-utils"))]
-    guard_against_live_brain(&paths);
-
-    paths
+    }
 }
 
 /// See `resolve_brain_paths` — test-build-only guard, no production code
@@ -188,7 +196,12 @@ pub fn related_chunks_facade(
 pub fn mcp_error_hint(err: &anyhow::Error) -> String {
     let base = format!("{err:#}");
     let lowered = base.to_lowercase();
-    let hint = if lowered.contains("brain.db not found")
+    let hint = if lowered.contains(crate::embedder::EMBED_PRIVACY_REFUSAL_MSG) {
+        // #393 W3: first, so no connectivity arm can claim a policy refusal.
+        // T4 M3: the fix must not assume an External profile — a Local
+        // profile with a non-loopback OLLAMA_HOST is refused too.
+        Some("Strict privacy mode blocks non-loopback and external embedding endpoints. Switch to a local (on-device) embed profile, point a local Ollama profile at a loopback host, or choose Ephemeral or Connected mode.")
+    } else if lowered.contains("brain.db not found")
         || lowered.contains("curated_brain_dir")
         || lowered.contains("curated_brain_db")
     {
@@ -220,6 +233,25 @@ pub fn mcp_error_hint(err: &anyhow::Error) -> String {
 mod hint_tests {
     use super::*;
     use anyhow::anyhow;
+
+    #[test]
+    fn hints_embed_privacy_refusal() {
+        // #393 AC3.5: the Strict hint, even under added context that would
+        // otherwise match the generic network arm.
+        let err = anyhow::Error::new(crate::embedder::EmbedPrivacyRefused)
+            .context("error sending request for url");
+        let out = mcp_error_hint(&err);
+        assert!(
+            out.contains(
+                "Strict privacy mode blocks non-loopback and external embedding endpoints",
+            ),
+            "got: {out}"
+        );
+        assert!(!out.contains("check reachability"), "got: {out}");
+        let bare = mcp_error_hint(&anyhow::Error::new(crate::embedder::EmbedPrivacyRefused));
+        assert!(bare.starts_with(crate::embedder::EMBED_PRIVACY_REFUSAL_MSG));
+        assert!(bare.contains("\n\nHint: Strict privacy mode"), "got: {bare}");
+    }
 
     #[test]
     fn hints_missing_db() {

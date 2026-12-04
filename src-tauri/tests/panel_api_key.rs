@@ -15,13 +15,11 @@ use tauri_app_lib::inference::config::{
 use tauri_app_lib::inference::{
     update_provider_with_brain_path, GenerationProvider, InferenceState,
 };
-use tauri_app_lib::privacy::{self, PrivacyMode};
 use tauri_app_lib::retrieval::BrainPaths;
 use tempfile::TempDir;
 
-fn allow_external_generation(brain_path: &std::path::Path) {
-    privacy::write_privacy_mode(brain_path, PrivacyMode::Ephemeral, true).expect("privacy mode");
-}
+mod helpers;
+use helpers::allow_external_generation;
 
 #[test]
 fn write_config_preserves_existing_api_key_when_new_value_is_null() {

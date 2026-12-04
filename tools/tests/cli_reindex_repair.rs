@@ -321,6 +321,87 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+/// External embed profile at a closed loopback port, under `mode`.
+fn write_external_config(path: &std::path::Path, secret: &str, mode: &str) {
+    std::fs::write(
+        path,
+        serde_json::json!({
+            "embed_profile": {
+                "type": "external",
+                "base_url": "http://127.0.0.1:9",
+                "model": "fake-model",
+                "api_key": secret,
+            },
+            "privacy": { "mode": mode, "chosen": true },
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+/// #393 AC4.7: under Strict the pass prints the gated skip line, exits 0,
+/// leaks nothing, and leaves `embed_key` NULL.
+#[test]
+fn strict_gated_repair_skips_without_failing_or_leaking() {
+    with_seeded_brain(|| {
+        wire_doc_into_candidate_set();
+        let secret = "sk-ct393-fake-secret-0123456789abcdef";
+        let paths = retrieval::resolve_brain_paths();
+        write_external_config(&paths.config_path, secret, "strict");
+
+        let out = run_ct_with_env(
+            &["reindex", "repair-embed-key", "--stale"],
+            [("CURATED_EMBED_STUB", "")],
+        );
+        assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        let combined = format!("{}{}", stdout(&out), stderr(&out));
+        assert!(
+            combined.contains("skip (strict privacy blocks non-loopback and external embedding)"),
+            "output: {combined}"
+        );
+        assert!(
+            combined.contains("0 remaining candidate(s) not attempted"),
+            "output: {combined}"
+        );
+        assert!(!combined.contains("skip (embed error"), "output: {combined}");
+        assert!(!combined.contains(secret), "output: {combined}");
+        assert_eq!(embed_key(&brain_db()), None);
+    });
+}
+
+/// #393 AC4.6: a doc a gated ingest left with no embeddings rows is repaired
+/// (rows inserted), not skipped, once embedding is allowed.
+#[test]
+fn repair_inserts_missing_embeddings_rows_left_by_a_gated_ingest() {
+    with_seeded_brain(|| {
+        wire_doc_into_candidate_set();
+        let paths = retrieval::resolve_brain_paths();
+        write_external_config(&paths.config_path, "k", "connected");
+        let ids = {
+            let conn = brain_db();
+            conn.execute("DELETE FROM embeddings", []).unwrap();
+            chunk_ids(&conn)
+        };
+        assert!(!ids.is_empty());
+
+        let out = run_ct_with_env(
+            &["reindex", "repair-embed-key", "--stale"],
+            [("CURATED_EMBED_STUB", "constant8")],
+        );
+        assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+        assert!(
+            stdout(&out).contains("1 repaired, 0 skipped"),
+            "stdout={} stderr={}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let conn = brain_db();
+        let repaired: Vec<i64> = vectors(&conn).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(repaired, ids, "exactly one row per chunk");
+        assert!(embed_key(&conn).is_some());
+    });
+}
+
 /// pr283-review finding 1 (CodeQL cleartext-logging): the embed-error skip
 /// line must NEVER print the raw embedder error — the error is tainted by
 /// `resolved_api_key()` through the request path. The repair runs with an
@@ -333,19 +414,9 @@ fn embed_error_skip_line_never_prints_secret_material() {
         wire_doc_into_candidate_set();
         let secret = "sk-pr283-fake-secret-0123456789abcdef";
         let paths = retrieval::resolve_brain_paths();
-        std::fs::write(
-            &paths.config_path,
-            serde_json::json!({
-                "embed_profile": {
-                    "type": "external",
-                    "base_url": "http://127.0.0.1:9",
-                    "model": "fake-model",
-                    "api_key": secret,
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
+        // Connected, so the embed is attempted and this still pins the
+        // FAILURE path (#393; the Strict sibling is below).
+        write_external_config(&paths.config_path, secret, "connected");
 
         // Stub OFF so the real (external) profile runs and the embed fails
         // fast on the closed loopback port.

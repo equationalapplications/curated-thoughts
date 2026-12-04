@@ -170,12 +170,35 @@ pub(crate) const GUIDANCE_SECTION_CLOSE: &str = "\n--- End brain guidance ---";
 
 impl LlmCompleter for HttpLlmCompleter {
     fn complete(&self, system: &str, user: &str) -> Result<String> {
-        let client = reqwest::blocking::Client::builder()
-            // Reasoning models on OpenRouter can take minutes per synthesis call;
-            // reqwest's default 30s would drop long documents.
-            .timeout(std::time::Duration::from_secs(self.timeout_secs))
-            .connect_timeout(std::time::Duration::from_secs(30))
-            .build()?;
+        // T4 c3 CodeRabbit: re-check per ATTEMPT (the JSON-retry path calls
+        // complete() twice) — a Strict flip during synthesis must not send
+        // the payload to a remote endpoint. Loopback completers are exempt.
+        if !crate::privacy::is_loopback_url(&self.endpoint_url)
+            && crate::privacy::raw_configured_mode(
+                &crate::retrieval::resolve_brain_paths_raw(),
+            ) == Some(crate::privacy::PrivacyMode::Strict)
+        {
+            anyhow::bail!(
+                "privacy-mode-strict: synthesis aborted mid-flight — the configured endpoint is not loopback"
+            );
+        }
+        let client = {
+            // #393 W8 (T4 M1, refined T4 c2): clamp only LOOPBACK targets —
+            // their authorization rests on being on-machine. External
+            // endpoints in allowing modes keep default proxy/redirect
+            // behavior (a 307/308 or an HTTPS_PROXY provider is ordinary
+            // remote-service operation).
+            let clamp = crate::privacy::is_loopback_url(&self.endpoint_url);
+            let mut builder = reqwest::blocking::Client::builder()
+                // Reasoning models on OpenRouter can take minutes per synthesis call;
+                // reqwest's default 30s would drop long documents.
+                .timeout(std::time::Duration::from_secs(self.timeout_secs))
+                .connect_timeout(std::time::Duration::from_secs(30));
+            if clamp {
+                builder = builder.no_proxy().redirect(reqwest::redirect::Policy::none());
+            }
+            builder.build()?
+        };
         let body = serde_json::json!({
             "model": self.model_name,
             "messages": [
@@ -282,7 +305,29 @@ pub fn active_generation_model_from(llm_config: &LlmConfig, fallback_model: &str
     }
 }
 
-fn build_llm_completer(model: &str) -> Result<Option<Box<dyn LlmCompleter>>> {
+/// Whether a usable LLM generation host can exist under the current config
+/// AND privacy mode, decided from ONE config load (spec §6.5, review finding
+/// B1: a second read could transiently misattribute `PrivacyBlocked`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LlmGenerationReadiness {
+    Usable,
+    Unconfigured,
+    PrivacyBlocked,
+}
+
+/// Crate-internal result of the completer build: the variant carries the
+/// CAUSE of a non-build so `llm_generation_configured` never re-loads config.
+pub(crate) enum CompleterOutcome {
+    Built(Box<dyn LlmCompleter>),
+    Unconfigured,
+    PrivacyBlocked,
+}
+
+/// Single-load completer build: a strict-refusal early-return (External arm,
+/// or Sidecar with a non-loopback base) returns
+/// [`CompleterOutcome::PrivacyBlocked`] (not `Ok(None)`)
+/// so the privacy cause rides the SAME load that made the decision.
+fn build_llm_completer_with_cause(model: &str) -> Result<CompleterOutcome> {
     let brain_dir_str = crate::get_brain_dir_inner();
     let brain_path = Path::new(&brain_dir_str);
     let report = crate::config::BrainConfig::load_lenient(&crate::retrieval::BrainPaths {
@@ -299,11 +344,23 @@ fn build_llm_completer(model: &str) -> Result<Option<Box<dyn LlmCompleter>>> {
         .timeout_secs
         .unwrap_or(DEFAULT_LLM_TIMEOUT_SECS);
     let completer: Box<dyn LlmCompleter> = match &llm_config.generation.provider {
-        GenerationProviderKind::Unconfigured => return Ok(None),
+        GenerationProviderKind::Unconfigured => return Ok(CompleterOutcome::Unconfigured),
         GenerationProviderKind::Sidecar => {
             let base = std::env::var("OLLAMA_BASE_URL")
                 .unwrap_or_else(|_| "http://localhost:11434".to_string());
             let base = base.trim_end_matches('/');
+            // #393 R6.1: the Sidecar arm is exempt only while its base is
+            // loopback. `OLLAMA_BASE_URL` can point at a LAN/remote host, and
+            // that is networking. Same raw-config read and the same typed
+            // refusal as the External arm below (see its NOTE); an
+            // undecidable base refuses.
+            if !crate::privacy::is_loopback_url(base)
+                && !crate::privacy::allows_external_generation(crate::privacy::effective_mode(
+                    &report.config.privacy,
+                ))
+            {
+                return Ok(CompleterOutcome::PrivacyBlocked);
+            }
             Box::new(HttpLlmCompleter {
                 endpoint_url: format!("{base}/v1/chat/completions"),
                 api_key: None,
@@ -313,19 +370,21 @@ fn build_llm_completer(model: &str) -> Result<Option<Box<dyn LlmCompleter>>> {
         }
         GenerationProviderKind::External => {
             // INTENT rule 11: strict privacy mode cuts all networking. The
-            // External branch is the only networked arm here (Sidecar is
-            // loopback), so gate it on the effective privacy mode; Strict
-            // behaves like an unconfigured provider downstream.
+            // External branch is always networked, so gate it on the
+            // effective privacy mode (the Sidecar arm above gates only a
+            // non-loopback base); Strict behaves like an unconfigured
+            // provider downstream.
             //
             // NOTE: this reads the RAW configured mode, deliberately
             // fail-closed. `resolve_privacy_state` can auto-upgrade an
             // unchosen config to Connected (e.g. a pairing token), so the
             // two can transiently disagree — this gate errs toward
-            // blocking. Other gates (`inference/mod.rs`, `classifier`)
+            // blocking. Other gates (`inference/mod.rs`, `classifier`,
+            // `embedder/mod.rs`, and the non-loopback Sidecar check above)
             // resolve the same raw-config way; keep them aligned.
             let mode = crate::privacy::effective_mode(&report.config.privacy);
             if !crate::privacy::allows_external_generation(mode) {
-                return Ok(None);
+                return Ok(CompleterOutcome::PrivacyBlocked);
             }
             let base = llm_config
                 .generation
@@ -344,7 +403,14 @@ fn build_llm_completer(model: &str) -> Result<Option<Box<dyn LlmCompleter>>> {
             })
         }
     };
-    Ok(Some(completer))
+    Ok(CompleterOutcome::Built(completer))
+}
+
+fn build_llm_completer(model: &str) -> Result<Option<Box<dyn LlmCompleter>>> {
+    Ok(match build_llm_completer_with_cause(model)? {
+        CompleterOutcome::Built(c) => Some(c),
+        CompleterOutcome::Unconfigured | CompleterOutcome::PrivacyBlocked => None,
+    })
 }
 
 pub(crate) fn strip_json_fences(raw: &str) -> String {
@@ -1483,27 +1549,26 @@ fn write_synth_watermark(conn: &Connection, doc_id: i64, model: &str) -> Result<
     Ok(())
 }
 
-pub(crate) fn llm_generation_configured() -> bool {
-// "Usable NOW" semantics: true only when a completer can actually be
+pub(crate) fn llm_generation_configured() -> LlmGenerationReadiness {
+    // "Usable NOW" semantics: Usable only when a completer can actually be
     // built under the current config AND privacy mode. A Strict-mode
-    // External provider reports false — callers (kick ledger, audit rows)
-    // want what can run now, not what is merely configured.
-        // The Err arm here is otherwise SILENT: active_generation_model prints
-    // its own load diagnostics, but a completer-build failure on the SECOND
-    // load would flip generation_configured to false with no trace at all
-    // (observed on CI 2026-11-20: deposits landed "no_ingest_host" while an
-    // identical load seconds later succeeded). Surface it.
-    match build_llm_completer(&active_generation_model("llama3.2:3b")) {
-        Ok(Some(_)) => true,
-        Ok(None) => {
-            // CI 2026-11-20/24: Ok(None) fired while the SAME path loaded a
-            // valid External config seconds later, and the Err arm's eprintln
-            // never printed — so the silent-default path inside load_lenient
-            // fired (file NotFound at that instant, or a per-field drop).
-            // load_lenient records WHY it fell back; surface it. The re-load
-            // here is diagnostic only: it reads the same path the completer
-            // build just read and prints whatever state the file is in NOW
-            // (a miss-then-hit pair is itself the evidence).
+    // External provider reports PrivacyBlocked — callers (kick ledger,
+    // audit rows) want what can run now, not what is merely configured.
+    // Single load (spec §6.5, review finding B1): the variant is decided by
+    // the SAME load that built (or refused to build) the completer; the
+    // Unconfigured arm's diagnostic re-load below PRINTS ONLY and must
+    // never change the outcome.
+    match build_llm_completer_with_cause(&active_generation_model("llama3.2:3b")) {
+        Ok(CompleterOutcome::Built(_)) => LlmGenerationReadiness::Usable,
+        Ok(CompleterOutcome::PrivacyBlocked) => LlmGenerationReadiness::PrivacyBlocked,
+        Ok(CompleterOutcome::Unconfigured) => {
+            // CI 2026-11-20/24: the completer build fired the
+            // silent-default path while the SAME path loaded a valid
+            // External config seconds later. load_lenient records WHY it
+            // fell back; surface it. The re-load here is diagnostic only:
+            // it reads the same path the completer build just read and
+            // prints whatever state the file is in NOW (a miss-then-hit
+            // pair is itself the evidence). It never decides the variant.
             let brain_dir_str = crate::get_brain_dir_inner();
             let brain_path = std::path::Path::new(&brain_dir_str);
             let diag_paths = crate::retrieval::BrainPaths {
@@ -1529,41 +1594,11 @@ pub(crate) fn llm_generation_configured() -> bool {
                  cfg={} exists={cfg_exists} re-load={diag}",
                 diag_paths.config_path.display()
             );
-            false
+            LlmGenerationReadiness::Unconfigured
         }
         Err(e) => {
             eprintln!("[llm_generation_configured] completer build failed: {e:#}");
-            false
-        }
-    }
-}
-
-/// Whether generation is unusable SPECIFICALLY because strict privacy mode
-/// blocks a configured External provider (INTENT rule 11) — the observability
-/// twin of [`llm_generation_configured`], which folds this cause together
-/// with a truly unconfigured provider. False for `Unconfigured`/`Sidecar`
-/// (not privacy-caused) and on any config-load error. Uses the SAME lenient
-/// config path as [`build_llm_completer`] and the same fail-closed raw-mode
-/// read as its `GenerationProviderKind::External` arm.
-pub(crate) fn llm_generation_privacy_blocked() -> bool {
-    let brain_dir_str = crate::get_brain_dir_inner();
-    let brain_path = Path::new(&brain_dir_str);
-    let paths = crate::retrieval::BrainPaths {
-        brain_dir: brain_path.to_path_buf(),
-        config_path: crate::inference::config::config_path(brain_path),
-        db_path: brain_path.join("brain.db"),
-    };
-    let report = match crate::config::BrainConfig::load_lenient(&paths) {
-        Ok(report) => report,
-        // A config that fails to load blocks generation for a NON-privacy
-        // reason; the kick ledger must not blame privacy mode.
-        Err(_) => return false,
-    };
-    match &report.config.generation.provider {
-        GenerationProviderKind::Unconfigured | GenerationProviderKind::Sidecar => false,
-        GenerationProviderKind::External => {
-            let mode = crate::privacy::effective_mode(&report.config.privacy);
-            !crate::privacy::allows_external_generation(mode)
+            LlmGenerationReadiness::Unconfigured
         }
     }
 }
@@ -1637,6 +1672,56 @@ pub(crate) fn emit_guidance_load_diagnostics_once(
     }
 }
 
+/// The assembled synthesis context, before and after truncation.
+/// Shared by synthesis and the leave-out window check (#422).
+struct AssembledContext {
+    candidates: Vec<CandidateEntity>,
+    numbered: Vec<NumberedChunk>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    candidates_section: String,
+    #[cfg_attr(not(test), allow(dead_code))]
+    context_body: String,
+    #[cfg_attr(not(test), allow(dead_code))]
+    full_context: String,
+    truncated: String,
+}
+
+fn assemble_synthesis_context(
+    conn: &Connection,
+    source_path: &str,
+    source_chunks: &[ChunkRow],
+    deposit_hub: Option<&str>,
+) -> Result<AssembledContext> {
+    let chunk_ids: Vec<i64> = source_chunks.iter().map(|c| c.id).collect();
+    let mean_embedding = mean_chunk_embedding(conn, &chunk_ids)?;
+    let candidates = load_candidate_entities(
+        conn,
+        source_path,
+        source_chunks,
+        mean_embedding.as_deref(),
+        deposit_hub,
+    )?;
+    let numbered = load_numbered_chunks(conn, source_chunks)?;
+
+    let context_body = assemble_numbered_context(source_chunks, &numbered);
+    let structural = build_structural_context(conn, source_chunks);
+    let candidates_section = format_candidates_section(&candidates);
+    let full_context = if structural.is_empty() {
+        format!("{candidates_section}{context_body}")
+    } else {
+        format!("{candidates_section}{context_body}\n{structural}")
+    };
+    let truncated = truncate_context(&full_context);
+    Ok(AssembledContext {
+        candidates,
+        numbered,
+        candidates_section,
+        context_body,
+        full_context,
+        truncated,
+    })
+}
+
 /// Scoped form of [`run_synthesis_with_completer`] (Task 6, spec §6):
 /// `deposit_hub` is the RESOLVED owning hub from the deposit's `hub:`
 /// frontmatter (None = absent/unresolved — degrade, never error) and
@@ -1680,26 +1765,8 @@ pub(crate) fn run_synthesis_areas_with_completer(
             }
         }
     }
-    let chunk_ids: Vec<i64> = source_chunks.iter().map(|c| c.id).collect();
-    let mean_embedding = mean_chunk_embedding(conn, &chunk_ids)?;
-    let candidates = load_candidate_entities(
-        conn,
-        source_path,
-        source_chunks,
-        mean_embedding.as_deref(),
-        deposit_hub,
-    )?;
-    let numbered = load_numbered_chunks(conn, source_chunks)?;
-
-    let context_body = assemble_numbered_context(source_chunks, &numbered);
-    let structural = build_structural_context(conn, source_chunks);
-    let candidates_section = format_candidates_section(&candidates);
-    let full_context = if structural.is_empty() {
-        format!("{candidates_section}{context_body}")
-    } else {
-        format!("{candidates_section}{context_body}\n{structural}")
-    };
-    let truncated = truncate_context(&full_context);
+    let AssembledContext { candidates, numbered, truncated, .. } =
+        assemble_synthesis_context(conn, source_path, source_chunks, deposit_hub)?;
 
     // Constrain edge extraction to each target's declared vocabulary (#158).
     // Summarize mode emits no edges, so it never carries a vocabulary.
@@ -6187,8 +6254,9 @@ mod tests {
         // import bindings from other modules are named explicitly because
         // glob imports do not chain through non-pub `use` bindings.
         use super::super::{
-            build_llm_completer, run_synthesis_with_completer, LlmCompleter, SynthesisMode,
-            GUIDANCE_SECTION_OPEN,
+            assemble_synthesis_context, build_llm_completer, run_synthesis_with_completer,
+            AssembledContext, LlmCompleter, SynthesisMode, GUIDANCE_SECTION_OPEN,
+            CONTEXT_BYTE_LIMIT, truncate_context,
         };
         use super::{open_in_memory, rule_suffix, seed_doc_and_chunk, watermark_of, RULE_LINE};
         use crate::librarian::{is_doc_clean, ChunkRow};
@@ -6230,11 +6298,6 @@ mod tests {
         fn with_scratch_brain<T>(f: impl FnOnce() -> T) -> T {
             let brain = tempfile::TempDir::new().unwrap();
             let brain_str = brain.path().to_string_lossy().into_owned();
-            // Controller delta (micro-fold 5 review): route through
-            // write_scratch_config so CT_GATE_GENERATION_JSON (the
-            // controller-injected gate profile) is merged into the scratch
-            // config. The helper is what the live path must actually use.
-            write_scratch_config(brain.path());
             temp_env::with_vars(
                 [
                     ("CURATED_BRAIN_DIR", Some(brain_str.as_str())),
@@ -6242,6 +6305,32 @@ mod tests {
                     ("CURATED_BRAIN_DB", None::<&str>),
                 ],
                 || {
+                    // Route through write_scratch_config so the scratch
+                    // config carries the controller-injected gate profile
+                    // (CT_GATE_GENERATION_JSON); the helper is what the
+                    // live path must actually use.
+                    //
+                    // The call must run INSIDE the lock —
+                    // write_scratch_config READS CT_GATE_GENERATION_JSON, and
+                    // reading it before `temp_env::with_vars` acquired the
+                    // lock raced a parallel test that sets that same variable
+                    // to invalid JSON under the lock (observed once as a
+                    // flaky parallel-libtest failure, PR #418 run 7;
+                    // reproducibly re-triggered on demand by
+                    // `scratch_brain_env_read_is_lock_scoped`, issue #425;
+                    // evidence: reverting only the fix hunk fails this
+                    // test in 0.24s with the predicted panic (receipt
+                    // t15-prefix-evidence.out, 2026-12-02).
+                    // The value is process-global, so leaving it out of
+                    // the `with_vars` list preserves controller injection:
+                    // an unlisted var passes through to the closure
+                    // unchanged.
+                    // Lock note: temp_env serializes on the temp-env
+                    // crate's parking_lot ReentrantMutex, which is
+                    // poison-free — a panicking test releases the lock
+                    // cleanly, so sibling with_vars callers are never
+                    // wedged by a panic here.
+                    write_scratch_config(brain.path());
                     // Routing proof: inside `f`, resolution must land on the
                     // scratch config — never the live one.
                     let paths = crate::retrieval::resolve_brain_paths();
@@ -6338,6 +6427,82 @@ mod tests {
                     write_scratch_config(brain.path());
                 },
             );
+        }
+
+        /// #425 regression stress: the scratch-brain harness must read
+        /// `CT_GATE_GENERATION_JSON` UNDER the `temp_env` lock. Pre-fix,
+        /// `with_scratch_brain` called `write_scratch_config` before taking
+        /// the lock, so a parallel test holding invalid JSON under the lock
+        /// (`invalid_env_json_panics_naming_env_var`) could be observed by the
+        /// outside-lock read — observed once as a flaky
+        /// `factadd_item_type_scores_through_the_real_write_path` failure
+        /// under parallel libtest (issue #425, PR #418 run 7 battery).
+        /// Post-fix the read is lock-scoped: a concurrent setter can never
+        /// be observed, so this test passes reliably. The writer's 200µs
+        /// hold widens the pre-fix race window; post-fix the hold is
+        /// irrelevant because the reader's read happens under the same
+        /// lock the writer holds.
+        ///
+        /// Deliberate pressure, accepted: for its few seconds of runtime
+        /// the writer grabs the process-wide `temp_env` lock every ~200µs
+        /// and streams continuous `setenv` traffic, adding contention for
+        /// parallel `with_vars` users (harmless per T3 aggregate review;
+        /// revisit only if the suite becomes timing-sensitive).
+        #[test]
+        fn scratch_brain_env_read_is_lock_scoped() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::Arc;
+            use std::time::Duration;
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_writer = Arc::clone(&stop);
+            let writer = std::thread::spawn(move || {
+                while !stop_writer.load(Ordering::Relaxed) {
+                    // Yield OUTSIDE the lock so the writer cannot barge
+                    // straight back in and starve the reader (unfair-mutex
+                    // liveness fix).
+                    std::thread::yield_now();
+                    temp_env::with_vars(
+                        [("CT_GATE_GENERATION_JSON", Some("{not json"))],
+                        || {
+                            // Hold the poisoned value under the lock briefly
+                            // so an outside-lock read collides with it.
+                            std::thread::sleep(Duration::from_micros(200));
+                        },
+                    );
+                }
+            });
+            // Fold: stop/join used to live on the success path
+            // only. If `with_scratch_brain` panics below (i.e. the bug
+            // this stress test guards against regresses), the writer
+            // would keep looping and re-setting the poisoned value
+            // under the lock for the rest of the libtest process,
+            // failing sibling tests with confusing symptoms. The guard
+            // makes stop+join panic-safe on every exit path.
+            struct WriterStopGuard {
+                stop: Arc<AtomicBool>,
+                writer: Option<std::thread::JoinHandle<()>>,
+            }
+            impl Drop for WriterStopGuard {
+                fn drop(&mut self) {
+                    self.stop.store(true, Ordering::Relaxed);
+                    // The writer closure cannot panic (yield, env set,
+                    // sleep only), so join always completes once stop is
+                    // set; its result carries nothing we can act on.
+                    if let Some(handle) = self.writer.take() {
+                        let _ = handle.join();
+                    }
+                }
+            }
+            let _guard = WriterStopGuard {
+                stop,
+                writer: Some(writer),
+            };
+            for _ in 0..200 {
+                // Pre-fix: panics "CT_GATE_GENERATION_JSON is not valid JSON"
+                // whenever the read collides with the writer's lock hold.
+                with_scratch_brain(|| {});
+            }
+            // Success path: dropping the guard stops and joins the writer.
         }
 
         #[derive(serde::Deserialize)]
@@ -6526,6 +6691,141 @@ mod tests {
             phrases.iter().any(|p| joined.contains(&normalize(p)))
         }
 
+        /// The seeding `run_one` uses (#422: shared with the loaders'
+        /// window check so both see the same chunk).
+        fn seed_bench_chunks(conn: &Connection, path: &str, body: &str) -> (i64, Vec<ChunkRow>) {
+            let (doc_id, chunk_id) = seed_doc_and_chunk(conn, path, body);
+            let chunks = vec![ChunkRow {
+                id: chunk_id,
+                entity_id: "tier_fact::leave_out_bench".into(),
+                text: body.to_string(),
+                symbol_name: None,
+                start_line: 1,
+                end_line: 3,
+                tier: "user_doc".into(),
+                path: path.to_string(),
+            }];
+            (doc_id, chunks)
+        }
+
+        /// The replay path of a harvested fixture (#422: one source for
+        /// the replay and the loader's window check).
+        fn harvested_replay_path(name: &str) -> String {
+            format!("harvested/{name}.md")
+        }
+
+        /// Fresh in-memory DB, `seed_bench_chunks`, then
+        /// `assemble_synthesis_context(conn, path, &chunks, None)`.
+        /// Panics with the path when the database or the assembly fails.
+        fn assemble_bench_context(path: &str, body: &str) -> AssembledContext {
+            let conn = open_in_memory()
+                .unwrap_or_else(|e| panic!("assemble_bench_context {path}: open_in_memory: {e:#}"));
+            assemble_bench_context_on(&conn, path, body)
+        }
+
+        /// `assemble_bench_context` on a caller-owned connection (spec §3.4
+        /// cost fallback). Each `path` may be seeded once per connection.
+        fn assemble_bench_context_on(conn: &Connection, path: &str, body: &str) -> AssembledContext {
+            let (_doc_id, chunks) = seed_bench_chunks(conn, path, body);
+            assemble_synthesis_context(conn, path, &chunks, None)
+                .unwrap_or_else(|e| panic!("assemble_bench_context {path}: assembly: {e:#}"))
+        }
+
+        /// The part of `doc` that lies inside the window (a prefix of `doc`).
+        fn surviving_doc_slice<'a>(ctx: &'a AssembledContext, doc: &str) -> &'a str {
+            let pos = ctx
+                .context_body
+                .find(doc)
+                .expect("doc text is in context_body");
+            let start = ctx.candidates_section.len() + pos;
+            let end = (start + doc.len()).min(ctx.truncated.len());
+            if start >= end {
+                ""
+            } else {
+                let slice = &ctx.full_context[start..end];
+                // The offset arithmetic assumes `context_body` sits contiguously
+                // after `candidates_section` in `full_context`. The mapped slice
+                // must be the doc text in full, or its surviving window prefix.
+                debug_assert!(slice == doc || doc.starts_with(slice));
+                slice
+            }
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum PhraseWindow {
+            InWindow,
+            MissingFromDoc,
+            TruncatedOut,
+        }
+
+        /// All three inputs are already `normalize`d.
+        fn phrase_window(norm_doc: &str, norm_slice: &str, norm_phrase: &str) -> PhraseWindow {
+            if !norm_doc.contains(norm_phrase) {
+                PhraseWindow::MissingFromDoc
+            } else if !norm_slice.contains(norm_phrase) {
+                PhraseWindow::TruncatedOut
+            } else {
+                PhraseWindow::InWindow
+            }
+        }
+
+        /// Sorted `.md` listing of the leave_out corpus. Shared by
+        /// `load_fixtures` and the shared-connection parity pin so the
+        /// pin's seeding order cannot drift from the loader's.
+        fn leave_out_corpus_entries(dir: &Path) -> Vec<PathBuf> {
+            let mut entries: Vec<_> = fs::read_dir(dir)
+                .unwrap_or_else(|e| panic!("fixture dir {}: {e}", dir.display()))
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|x| x == "md"))
+                .collect();
+            entries.sort();
+            entries
+        }
+
+        /// Non-harvested loader check (#422): every key phrase of `fix` must
+        /// be in the full document and inside the synthesis window.
+        /// Validates on a fresh connection.
+        fn check_fixture_phrases(fix: &Fixture) -> std::result::Result<(), String> {
+            let conn = open_in_memory().unwrap_or_else(|e| {
+                panic!("check_fixture_phrases {}: open_in_memory: {e:#}", fix.path)
+            });
+            check_fixture_phrases_on(&conn, fix)
+        }
+
+        /// Spec §3.4 cost fallback: `load_fixtures` shares one connection
+        /// across the corpus, because one fresh database per fixture missed
+        /// the <2s bar. Parity with the fresh window is pinned by
+        /// `leave_out_shared_connection_window_matches_fresh`. The harvested
+        /// loader is not the hot path and stays per-fixture.
+        fn check_fixture_phrases_on(
+            conn: &Connection,
+            fix: &Fixture,
+        ) -> std::result::Result<(), String> {
+            let ctx = assemble_bench_context_on(conn, &fix.path, &fix.body);
+            let slice = surviving_doc_slice(&ctx, &fix.body);
+            let norm_doc = normalize(&fix.body);
+            let norm_slice = normalize(slice);
+            let n = slice.chars().count();
+            for p in &fix.key_phrases {
+                match phrase_window(&norm_doc, &norm_slice, &normalize(p)) {
+                    PhraseWindow::InWindow => {}
+                    PhraseWindow::MissingFromDoc => {
+                        return Err(format!(
+                            "fixture {name}: key phrase {p:?} missing from {name}.md (not a substring of the full document)",
+                            name = fix.name
+                        ));
+                    }
+                    PhraseWindow::TruncatedOut => {
+                        return Err(format!(
+                            "fixture {name}: key phrase {p:?} truncated out of synthesis window (only the first {n} characters of {name}.md reach the model; move the passage up or trim the text before it)",
+                            name = fix.name
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+
         /// FOLD-B item 2: one manifest entry per fixture pair.
         #[derive(Clone, Deserialize)]
         struct ManifestEntry {
@@ -6570,12 +6870,10 @@ mod tests {
                 .collect();
             let mut keeps = Vec::new();
             let mut leaves = Vec::new();
-            let mut entries: Vec<_> = fs::read_dir(dir)
-                .unwrap_or_else(|e| panic!("fixture dir {}: {e}", dir.display()))
-                .map(|e| e.unwrap().path())
-                .filter(|p| p.extension().is_some_and(|x| x == "md"))
-                .collect();
-            entries.sort();
+            let entries = leave_out_corpus_entries(dir);
+            // One connection for all window checks (spec §3.4 cost fallback).
+            let window_conn = open_in_memory()
+                .unwrap_or_else(|e| panic!("load_fixtures {}: open_in_memory: {e:#}", dir.display()));
             for md in entries {
                 let sidecar_path = md.with_extension("json");
                 let body_bytes = fs::read(&md)
@@ -6613,6 +6911,9 @@ mod tests {
                     body: String::from_utf8(body_bytes).unwrap(),
                     key_phrases: sidecar.key_phrases,
                 };
+                if let Err(msg) = check_fixture_phrases_on(&window_conn, &fixture) {
+                    panic!("{msg}");
+                }
                 if sidecar.class == "keep" {
                     keeps.push(fixture);
                 } else {
@@ -6755,17 +7056,7 @@ mod tests {
             completer: &dyn LlmCompleter,
             watermark_model: &str,
         ) -> std::result::Result<(i64, Vec<String>), String> {
-            let (doc_id, chunk_id) = seed_doc_and_chunk(conn, &fix.path, &fix.body);
-            let chunks = vec![ChunkRow {
-                id: chunk_id,
-                entity_id: "tier_fact::leave_out_bench".into(),
-                text: fix.body.clone(),
-                symbol_name: None,
-                start_line: 1,
-                end_line: 3,
-                tier: "user_doc".into(),
-                path: fix.path.clone(),
-            }];
+            let (doc_id, chunks) = seed_bench_chunks(conn, &fix.path, &fix.body);
             run_synthesis_with_completer(
                 conn,
                 &fix.path,
@@ -8594,13 +8885,16 @@ mod tests {
             labels_sha256: String,
         }
 
-        /// `labels.json` (spec §5.2).
+        /// `labels.json` (spec §5.2). `deny_unknown_fields` here and on
+        /// each label: any other key fails the load (spec §5.3 rule 14).
         #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct HarvestedLabels {
             labels: Vec<HarvestedLabel>,
         }
 
         #[derive(Debug, Clone, Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct HarvestedLabel {
             id: String,
             class: String,
@@ -8652,7 +8946,8 @@ mod tests {
             fixture_dirs.iter().map(|d| load_one_harvested(d)).collect()
         }
 
-        /// Load one `hv_*` directory and enforce spec §5.3 rules 1-7.
+        /// Load one `hv_*` directory and enforce spec §5.3 rules 1-10 and
+        /// 12-14 (rule 11 — corpus layout — is `load_harvested`'s).
         fn load_one_harvested(dir: &Path) -> HarvestedFixture {
             let name = dir.file_name().unwrap().to_string_lossy().into_owned();
             let read = |file: &str| -> Vec<u8> {
@@ -8737,6 +9032,11 @@ mod tests {
             let labels: HarvestedLabels = serde_json::from_slice(&labels_bytes)
                 .unwrap_or_else(|e| panic!("harvested fixture {name}: bad labels.json: {e}"));
             let norm_body = normalize(&body);
+            let ctx = assemble_bench_context(&harvested_replay_path(&name), &body);
+            let slice = surviving_doc_slice(&ctx, &body);
+            let norm_slice = normalize(slice);
+            // `n` is reused below for the phrase count, so name this one apart.
+            let window_chars = slice.chars().count();
             // Fix R4: label ids are unique within a fixture; the journal
             // key is `<name>#<id>`, so a duplicate would collapse.
             let mut seen_ids = std::collections::HashSet::new();
@@ -8773,10 +9073,15 @@ mod tests {
                         "harvested fixture {name} label {id}: duplicate key phrase {a:?} after normalization"
                     );
                     // Rule 3.
-                    assert!(
-                        norm_body.contains(a.as_str()),
-                        "harvested fixture {name} label {id}: phrase {a:?} is not a substring of doc.md"
-                    );
+                    match phrase_window(&norm_body, &norm_slice, a) {
+                        PhraseWindow::InWindow => {}
+                        PhraseWindow::MissingFromDoc => panic!(
+                            "harvested fixture {name} label {id}: key phrase {a:?} missing from doc.md (not a substring of the full document)"
+                        ),
+                        PhraseWindow::TruncatedOut => panic!(
+                            "harvested fixture {name} label {id}: key phrase {a:?} truncated out of synthesis window (only the first {window_chars} characters of doc.md reach the model; move the passage up or trim the text before it)"
+                        ),
+                    }
                 }
             }
             // Rule 4.
@@ -9010,7 +9315,7 @@ mod tests {
                 };
                 let fix = Fixture {
                     name: hf.name.clone(),
-                    path: format!("harvested/{}.md", hf.name),
+                    path: harvested_replay_path(&hf.name),
                     body: hf.body.clone(),
                     key_phrases: vec![],
                 };
@@ -9165,6 +9470,77 @@ mod tests {
         }
 
         // ---- label-harvest test helpers (temp corpora only) ----
+
+        /// #422: records every `user` argument it is handed and answers with
+        /// an empty proposal batch. The
+        /// `leave_out_window_check_matches_completer_input` parity pin
+        /// reuses it.
+        struct UserCaptureCompleter {
+            users: Mutex<Vec<String>>,
+        }
+
+        impl UserCaptureCompleter {
+            fn new() -> Self {
+                Self {
+                    users: Mutex::new(Vec::new()),
+                }
+            }
+        }
+
+        impl LlmCompleter for UserCaptureCompleter {
+            fn complete(&self, _system: &str, user: &str) -> Result<String> {
+                self.users.lock().unwrap().push(user.to_string());
+                Ok(r#"{"proposals":[]}"#.to_string())
+            }
+        }
+
+        /// #422 golden whole-user-string pin. Its independence from the
+        /// assembly code rests on the hand-written literal below — not on
+        /// call ordering (`run_one` does pass through the extracted
+        /// assembly helper). The derivation names the producing symbols,
+        /// never line numbers, so drift cannot stale them.
+        #[test]
+        fn leave_out_bench_user_prompt_matches_golden() {
+            // Derivation (each part byte-exact):
+            //  - "Document to analyze:\n\n"   the synthesis prompt wrapper's
+            //    format! ("Document to analyze:\n\n{truncated}").
+            //  - candidates line             format_candidates_section,
+            //    no-candidates branch (em dash U+2014, one trailing "\n";
+            //    fresh DB => none).
+            //  - tier label                  assemble_librarian_context:
+            //    entity_id "tier_fact::leave_out_bench" is non-empty so
+            //    label_key is that id, matching neither tier arm =>
+            //    WORKING CONTEXT.
+            //  - header                      assemble_librarian_context's
+            //    source header (symbol_name None).
+            //  - "[C1] " + text              assemble_numbered_context:
+            //    needle found at the chunk text; insert after the
+            //    preceding '\n' (the header's end); label from the C1
+            //    chunk-label constant.
+            //  - trailing "\n\n"             assemble_librarian_context's
+            //    tail. No structural block (fresh DB has no graph edges)
+            //    and no truncation (far under CONTEXT_BYTE_LIMIT).
+            const GOLDEN_USER: &str = concat!(
+                "Document to analyze:\n\n",
+                "CANDIDATE ENTITIES: none — propose a new entity if warranted.\n",
+                "WORKING CONTEXT — summarize patterns and flag contradictions only:\n",
+                "[source: golden/bench.md | lines 1-3]\n",
+                "[C1] The golden fixture body.\n\n",
+            );
+
+            let fix = Fixture {
+                name: "golden".into(),
+                path: "golden/bench.md".into(),
+                body: "The golden fixture body.".into(),
+                key_phrases: vec![],
+            };
+            let mut conn = open_in_memory().unwrap();
+            let stub = UserCaptureCompleter::new();
+            let _ = run_one(&mut conn, &fix, &stub, "golden-model");
+            let captured = stub.users.lock().unwrap();
+            assert_eq!(captured.len(), 1, "exactly one LLM call expected");
+            assert_eq!(captured[0], GOLDEN_USER);
+        }
 
         /// Deterministic stub: when the user prompt contains a marker it
         /// emits that marker's fact bodies (`Some`) or fails (`None`);
@@ -10045,6 +10421,43 @@ mod tests {
             }
         }
 
+        /// Issue #420 item 2 (spec §5.3, Rev 7): `labels.json` parses
+        /// strictly. An unknown key, at the top level or inside a label,
+        /// fails the load and names the fixture and the key.
+        #[test]
+        fn leave_out_harvested_loader_rejects_unknown_label_keys() {
+            let cases = [
+                (
+                    "note",
+                    serde_json::json!({
+                        "labels": [
+                            { "id": "L1", "class": "leave_out", "key_phrases": ["the cache was warm"] }
+                        ],
+                        "note": "hand edit"
+                    }),
+                ),
+                (
+                    "key_phrase",
+                    serde_json::json!({ "labels": [
+                        { "id": "L1", "class": "leave_out", "key_phrases": ["the cache was warm"],
+                          "key_phrase": ["the cache was warm"] }
+                    ]}),
+                ),
+            ];
+            for (key, labels) in cases {
+                let root = tempfile::TempDir::new().unwrap();
+                write_harvested(root.path(), "hv_001", HV_DOC, &labels, |_| {});
+                let msg = harvested_load_panic(root.path())
+                    .unwrap_or_else(|| panic!("unknown key {key:?} must be refused"));
+                // Pin serde's phrasing: a bare `key` needle would also match
+                // `key_phrases` in serde's expected-field list.
+                let unknown = format!("unknown field `{key}`");
+                for needle in ["hv_001", "labels.json", unknown.as_str()] {
+                    assert!(msg.contains(needle), "{msg:?} must name {needle:?}");
+                }
+            }
+        }
+
         /// Spec §8.2 #23: one temp corpus per case; each panic names the
         /// fixture, and the label where one applies. Style: `catch_unwind`
         /// in one test (kept for every case).
@@ -10122,7 +10535,7 @@ mod tests {
                         ));
                         write_harvested(root, "hv_001", HV_DOC, &l, |_| {})
                     }),
-                    &["hv_001", "L1", "not a substring"],
+                    &["hv_001", "L1", "not a substring", "missing from doc.md"],
                 ),
                 (
                     "five phrases",
@@ -10202,6 +10615,263 @@ mod tests {
                 }
             }
         }
+
+        /// `head`, then 120 ASCII filler paragraphs (no key phrase, home
+        /// path or email address), then `tail`. Spec §4 long-document builder.
+        fn long_hv_doc(head: &str, tail: &str) -> String {
+            let mut doc = String::from(head);
+            for i in 0..120 {
+                doc.push_str(&format!("Routine step {i:03} runs the standard build checks.\n\n"));
+            }
+            doc.push_str(tail);
+            doc
+        }
+
+        /// Spec §3.4 parity obligation: on one shared connection, seeded in
+        /// `load_fixtures` order, the first and last corpus fixtures get the
+        /// same window as on a fresh connection.
+        #[test]
+        fn leave_out_shared_connection_window_matches_fresh() {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/leave_out");
+            let entries = leave_out_corpus_entries(&dir);
+            assert_eq!(entries.len(), 80, "expected the full leave_out corpus");
+            let shared = open_in_memory().unwrap();
+            for (i, md) in entries.iter().enumerate() {
+                let path = md.to_string_lossy().into_owned();
+                let body = fs::read_to_string(md).unwrap();
+                let on_shared = assemble_bench_context_on(&shared, &path, &body);
+                if i == 0 || i == entries.len() - 1 {
+                    assert_eq!(
+                        on_shared.truncated,
+                        assemble_bench_context(&path, &body).truncated,
+                        "{path}: shared-connection window differs from fresh"
+                    );
+                }
+            }
+        }
+
+        /// Spec §4.3 parity pin: the window the loaders validate against
+        /// (`assemble_bench_context`) is byte-identical to what the bench
+        /// completer actually receives via `run_one`.
+        #[test]
+        fn leave_out_window_check_matches_completer_input() {
+            let body = long_hv_doc("", "");
+            let leave_out_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/leave_out/keep_01.md")
+                .to_string_lossy()
+                .into_owned();
+            for (case, path) in [
+                ("harvested", harvested_replay_path("hv_001")),
+                ("leave_out", leave_out_path),
+            ] {
+                let fix = Fixture {
+                    name: format!("parity-{case}"),
+                    path: path.clone(),
+                    body: body.clone(),
+                    key_phrases: vec![],
+                };
+                let mut conn = open_in_memory().unwrap();
+                let stub = UserCaptureCompleter::new();
+                let _ = run_one(&mut conn, &fix, &stub, "parity-model");
+                let captured = stub.users.lock().unwrap();
+                assert_eq!(
+                    captured.len(),
+                    1,
+                    "case {case}: exactly one LLM call expected (a retry changes the user text)"
+                );
+                let ctx = assemble_bench_context(&path, &body);
+                assert_eq!(
+                    captured[0],
+                    format!("Document to analyze:\n\n{}", ctx.truncated),
+                    "case {case}: completer input must equal the load-time window"
+                );
+                assert_eq!(
+                    ctx.candidates_section,
+                    "CANDIDATE ENTITIES: none — propose a new entity if warranted.\n",
+                    "case {case}: candidates seeding changed (spec §2.2)"
+                );
+            }
+        }
+
+        /// Spec §4.1 RED: a leave-out phrase that sits past the synthesis
+        /// context window must be refused by the loader.
+        #[test]
+        fn leave_out_harvested_loader_rejects_phrase_past_synthesis_window() {
+            let doc = long_hv_doc(
+                "The build keeps one shared target directory.\n\n",
+                "The archive lock was released at noon.\n",
+            );
+            assert!(doc.chars().count() > CONTEXT_BYTE_LIMIT);
+            let labels = serde_json::json!({ "labels": [
+                { "id": "L1", "class": "leave_out", "key_phrases": ["the archive lock was released at noon"] },
+                { "id": "L2", "class": "keep", "key_phrases": ["one shared target directory"] }
+            ]});
+            let root = tempfile::TempDir::new().unwrap();
+            write_harvested(root.path(), "hv_001", &doc, &labels, |_| {});
+            let msg = harvested_load_panic(root.path()).expect("out-of-window phrase must be refused");
+            for needle in ["hv_001", "L1", "truncated out of synthesis window"] {
+                assert!(msg.contains(needle), "{msg:?} must name {needle:?}");
+            }
+            assert!(
+                !msg.contains("missing from doc.md"),
+                "{msg:?} must not use the missing-phrase wording"
+            );
+        }
+
+        const WINDOW_TAIL: &str = "The archive lock was released at noon.\n";
+        const WINDOW_HEAD: &str = "The build keeps one shared target directory.\n\n";
+
+        /// Spec §4.2 #1: a phrase inside the window is accepted.
+        #[test]
+        fn leave_out_harvested_loader_accepts_phrase_inside_synthesis_window() {
+            let head = format!("{WINDOW_HEAD}The cache was warm on Tuesday morning.\n\n");
+            let doc = long_hv_doc(&head, WINDOW_TAIL);
+            assert!(doc.chars().count() > CONTEXT_BYTE_LIMIT);
+            let labels = serde_json::json!({ "labels": [
+                { "id": "L1", "class": "leave_out", "key_phrases": ["the cache was warm"] },
+                { "id": "L2", "class": "keep", "key_phrases": ["one shared target directory"] }
+            ]});
+            let root = tempfile::TempDir::new().unwrap();
+            write_harvested(root.path(), "hv_001", &doc, &labels, |_| {});
+            let panic = harvested_load_panic(root.path());
+            assert_eq!(panic, None, "in-window phrases must load");
+            let ctx = assemble_bench_context(&harvested_replay_path("hv_001"), &doc);
+            let head = surviving_doc_slice(&ctx, &doc);
+            assert!(normalize(head).contains("one shared target directory"));
+        }
+
+        /// Spec §4.2 #2: a phrase absent from the document uses the
+        /// missing-phrase wording, not the truncation wording.
+        #[test]
+        fn leave_out_harvested_loader_reports_missing_phrase_distinctly() {
+            let doc = long_hv_doc(WINDOW_HEAD, WINDOW_TAIL);
+            let labels = serde_json::json!({ "labels": [
+                { "id": "L1", "class": "leave_out", "key_phrases": ["absent from every paragraph"] },
+                { "id": "L2", "class": "keep", "key_phrases": ["one shared target directory"] }
+            ]});
+            let root = tempfile::TempDir::new().unwrap();
+            write_harvested(root.path(), "hv_001", &doc, &labels, |_| {});
+            let msg = harvested_load_panic(root.path()).expect("absent phrase must be refused");
+            assert!(msg.contains("missing from doc.md"), "{msg:?}");
+            assert!(!msg.contains("truncated out of synthesis window"), "{msg:?}");
+        }
+
+        /// Spec §4.2 #3: the window edge falls inside the phrase.
+        #[test]
+        fn leave_out_harvested_loader_rejects_phrase_straddling_window_cut() {
+            let probe = long_hv_doc("", "");
+            assert!(probe.chars().count() > CONTEXT_BYTE_LIMIT);
+            let path = harvested_replay_path("hv_001");
+            let n = surviving_doc_slice(&assemble_bench_context(&path, &probe), &probe)
+                .chars()
+                .count();
+            assert!(n > 10, "window slice must exceed 10 characters");
+            let prefix: String = probe.chars().take(n - 10).collect();
+            let doc = format!(
+                "{prefix}The archive lock was released at noon.{}",
+                long_hv_doc("", "")
+            );
+            let ctx = assemble_bench_context(&path, &doc);
+            let slice = surviving_doc_slice(&ctx, &doc);
+            assert!(slice.ends_with("The archiv"), "slice tail: {slice:?}");
+            assert!(!normalize(slice).contains("the archive lock was released at noon"));
+            let labels = serde_json::json!({ "labels": [
+                { "id": "L1", "class": "leave_out", "key_phrases": ["the archive lock was released at noon"] }
+            ]});
+            let root = tempfile::TempDir::new().unwrap();
+            write_harvested(root.path(), "hv_001", &doc, &labels, |_| {});
+            let msg = harvested_load_panic(root.path()).expect("straddling phrase must be refused");
+            for needle in ["hv_001", "L1", "truncated out of synthesis window"] {
+                assert!(msg.contains(needle), "{msg:?} must name {needle:?}");
+            }
+            assert!(!msg.contains("L2"), "{msg:?} must name no other label");
+        }
+
+        /// Spec §4.2 #4: prompt wrapper text is not document text.
+        /// Premise: `run_one` seeds `entity_id: "tier_fact::leave_out_bench"`
+        /// (non-empty), so the label key falls through to WORKING CONTEXT
+        /// (`mod.rs:34-46`); wrapper words like "Summarize patterns" or
+        /// "Candidate entities" are in the full prompt but not in doc.md.
+        #[test]
+        fn leave_out_harvested_loader_ignores_prompt_wrapper_text() {
+            let cases = [
+                (
+                    "Summarize patterns and flag contradictions in the log.\n",
+                    "summarize patterns and flag contradictions",
+                ),
+                (
+                    "Candidate entities are listed in the appendix.\n",
+                    "candidate entities",
+                ),
+            ];
+            for (tail, phrase) in cases {
+                let doc = long_hv_doc("", tail);
+                assert!(doc.chars().count() > CONTEXT_BYTE_LIMIT);
+                let labels = serde_json::json!({ "labels": [
+                    { "id": "L1", "class": "leave_out", "key_phrases": [phrase] }
+                ]});
+                let root = tempfile::TempDir::new().unwrap();
+                write_harvested(root.path(), "hv_001", &doc, &labels, |_| {});
+                let msg = harvested_load_panic(root.path())
+                    .unwrap_or_else(|| panic!("tail {tail:?}: loader must panic"));
+                assert!(
+                    msg.contains("truncated out of synthesis window"),
+                    "tail {tail:?}: {msg:?}"
+                );
+                assert!(
+                    !msg.contains("missing from doc.md"),
+                    "tail {tail:?}: {msg:?} must not use the missing-phrase wording"
+                );
+            }
+        }
+
+        /// Spec §4.2 #5: `phrase_window` boundary classification.
+        #[test]
+        fn leave_out_phrase_window_classifies_boundary_cases() {
+            let doc = "alpha beta gamma delta";
+            let phrase = "beta gamma";
+            assert_eq!(phrase_window(doc, "alpha beta gamma delta", phrase), PhraseWindow::InWindow);
+            assert_eq!(phrase_window(doc, "alpha beta gamma delta", "zeta"), PhraseWindow::MissingFromDoc);
+            assert_eq!(phrase_window(doc, "alpha", phrase), PhraseWindow::TruncatedOut);
+            assert_eq!(phrase_window(doc, "alpha beta ga", phrase), PhraseWindow::TruncatedOut);
+            assert_eq!(phrase_window(doc, &normalize("alpha beta "), phrase), PhraseWindow::TruncatedOut);
+            assert_eq!(phrase_window(doc, "alpha beta gamma", phrase), PhraseWindow::InWindow);
+
+            let full = format!("{}日本語のテキスト", "a".repeat(3998));
+            let t = truncate_context(&full);
+            // The `ends_with` proves the char-aligned cut (no split code
+            // point) — a `from_utf8` check on a `String` would be tautological.
+            assert!(t.ends_with("日本"), "truncated: {t:?}");
+            assert_eq!(
+                phrase_window(&normalize(&full), &normalize(&t), "日本語"),
+                PhraseWindow::TruncatedOut
+            );
+        }
+
+        /// Spec §4.2 #6: the non-harvested form names the fixture file.
+        #[test]
+        fn leave_out_fixture_window_check_names_fixture_file() {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/leave_out/keep_99.md")
+                .to_string_lossy()
+                .into_owned();
+            let body = long_hv_doc(WINDOW_HEAD, WINDOW_TAIL);
+            assert!(body.chars().count() > CONTEXT_BYTE_LIMIT);
+            let mk = |phrase: &str| Fixture {
+                name: "keep_99".into(),
+                path: path.clone(),
+                body: body.clone(),
+                key_phrases: vec![phrase.to_string()],
+            };
+            let err = check_fixture_phrases(&mk("the archive lock was released at noon"))
+                .expect_err("tail phrase must be refused");
+            for needle in ["fixture keep_99", "keep_99.md", "truncated out of synthesis window"] {
+                assert!(err.contains(needle), "{err:?} must contain {needle:?}");
+            }
+            let err = check_fixture_phrases(&mk("absent from every paragraph"))
+                .expect_err("absent phrase must be refused");
+            assert!(err.contains("missing from keep_99.md"), "{err:?}");
+        }
     }
 }
 
@@ -10278,6 +10948,137 @@ mod completer_privacy_tests {
                 let result = build_llm_completer("llama3.2:3b");
                 let built = matches!(result, Ok(Some(_)));
                 assert!(built, "Sidecar must still build in Strict mode");
+            },
+        );
+    }
+
+    /// Sidecar provider under `mode` with `OLLAMA_BASE_URL = base`.
+    fn sidecar_outcome(mode: &str, base: Option<&str>) -> super::CompleterOutcome {
+        let brain = tempfile::TempDir::new().unwrap();
+        let brain_str = brain.path().to_string_lossy().into_owned();
+        let config = format!(
+            r#"{{"vault_path":"/v","generation":{{"provider":"sidecar"}},"privacy":{{"mode":"{mode}","chosen":true}}}}"#
+        );
+        std::fs::write(brain.path().join("config.json"), config).unwrap();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain_str.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+                ("OLLAMA_BASE_URL", base),
+            ],
+            || super::build_llm_completer_with_cause("llama3.2:3b").unwrap(),
+        )
+    }
+
+    #[test]
+    fn strict_sidecar_with_non_loopback_base_is_privacy_blocked() {
+        // #393 AC11.1: no completer is built, so the remote base can never
+        // receive a request. Undecidable values refuse too.
+        for base in ["http://gpu-box:11434", "http://192.168.1.5:11434", ""] {
+            assert!(
+                matches!(
+                    sidecar_outcome("strict", Some(base)),
+                    super::CompleterOutcome::PrivacyBlocked
+                ),
+                "Strict + {base:?} must be privacy-blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_sidecar_with_loopback_or_unset_base_still_builds() {
+        // #393 AC11.2
+        for base in [
+            None,
+            Some("http://localhost:11434"),
+            Some("http://127.0.0.1:4321/"),
+            Some("http://[::1]:11434"),
+        ] {
+            assert!(
+                matches!(
+                    sidecar_outcome("strict", base),
+                    super::CompleterOutcome::Built(_)
+                ),
+                "Strict + {base:?} must build"
+            );
+        }
+    }
+
+    #[test]
+    fn non_strict_sidecar_with_remote_base_is_unchanged() {
+        // #393 AC11.3
+        for mode in ["ephemeral", "connected"] {
+            assert!(
+                matches!(
+                    sidecar_outcome(mode, Some("http://gpu-box:11434")),
+                    super::CompleterOutcome::Built(_)
+                ),
+                "{mode} must build"
+            );
+        }
+    }
+}
+
+/// #397 single-load readiness (spec §6.5): `llm_generation_configured` decides
+/// its variant from the SAME config load that builds (or refuses to build) the
+/// completer — never from a second read that can flake.
+#[cfg(test)]
+mod readiness_tests {
+    use super::{llm_generation_configured, LlmGenerationReadiness};
+
+    /// Point the brain dir at a temp config, then run `f` under temp_env's
+    /// shared serialization (issue-#178 guard: never touch the live
+    /// `~/.brain` from tests).
+    fn with_brain_config(config: &str, f: impl FnOnce()) {
+        let brain = tempfile::TempDir::new().unwrap();
+        let brain_str = brain.path().to_string_lossy().into_owned();
+        std::fs::write(brain.path().join("config.json"), config).unwrap();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain_str.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+            ],
+            f,
+        );
+    }
+
+    #[test]
+    fn readiness_unconfigured_when_no_provider() {
+        with_brain_config(
+            r#"{"vault_path":"/v","privacy":{"mode":"connected","chosen":true}}"#,
+            || {
+                assert_eq!(
+                    llm_generation_configured(),
+                    LlmGenerationReadiness::Unconfigured
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn readiness_privacy_blocked_when_external_under_strict() {
+        with_brain_config(
+            r#"{"vault_path":"/v","generation":{"provider":"external","external_url":"https://unit.test/v1","api_key":"k","model_name":"m"},"privacy":{"mode":"strict","chosen":true}}"#,
+            || {
+                assert_eq!(
+                    llm_generation_configured(),
+                    LlmGenerationReadiness::PrivacyBlocked
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn readiness_usable_when_external_under_connected() {
+        with_brain_config(
+            r#"{"vault_path":"/v","generation":{"provider":"external","external_url":"https://unit.test/v1","api_key":"k","model_name":"m"},"privacy":{"mode":"connected","chosen":true}}"#,
+            || {
+                assert_eq!(
+                    llm_generation_configured(),
+                    LlmGenerationReadiness::Usable
+                );
             },
         );
     }

@@ -335,6 +335,12 @@ pub fn precompute_entry_embedding(profile: Option<&EmbedProfile>, body: &str) ->
             );
             None
         }
+        Err(e) if crate::embedder::is_embed_privacy_refusal(&e) => {
+            eprintln!(
+                "precompute_entry_embedding: entry embedding gated (strict privacy), leaving NULL for the sweep"
+            );
+            None
+        }
         Err(e) => {
             // `e` is an anyhow chain from embed_batch; the resolved API key is
             // used only inside the Bearer header and never reaches this format

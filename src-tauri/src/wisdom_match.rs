@@ -31,6 +31,9 @@ use crate::wiki_graph::tier_weight;
 pub const SCHEMA_VERSION: u32 = 1;
 /// `gate` value when the embed model has no calibrated floor.
 pub const GATE_UNCALIBRATED: &str = "uncalibrated";
+/// `gate` value when Strict privacy mode refused a planned query embed
+/// (#393 DD4): the match abstains.
+pub const GATE_PRIVACY_BLOCKED: &str = "privacy_blocked";
 /// Two-stage stdout/stdin gate-label prefix (issue #271 §5): the active
 /// two-stage gate prints `semantic-v2-two-stage:{key}` where `{key}` is the
 /// scheme-suffixed floor key (`floor_key_for(gate_model_key, scheme)`).
@@ -280,7 +283,9 @@ pub fn gate_model_key_for_scheme(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WisdomFloorState {
     Calibrated,
-    Uncalibrated { gate_key: String },
+    Uncalibrated {
+        gate_key: String,
+    },
     /// Fail-closed: the brain's scheme state could not be resolved (unknown
     /// stored `wisdom_active_scheme` value or unreadable table). Recall
     /// refuses in this state, so it must never report `Calibrated`; the
@@ -3293,7 +3298,10 @@ mod tests {
                 api_key: None,
             },
         };
-        assert_eq!(wisdom_floor_state(&ext, None, &conn), WisdomFloorState::Calibrated);
+        assert_eq!(
+            wisdom_floor_state(&ext, None, &conn),
+            WisdomFloorState::Calibrated
+        );
     }
 
     #[test]
@@ -3418,15 +3426,12 @@ mod tests {
         )
         .unwrap();
         let exclude: Vec<String> = vec![];
-        let raw = wisdom_match_with_floor(
-            &conn, &Q, KEY, Scheme::Raw, Some(0.1), 5, &exclude, NOW,
-        )
-        .unwrap();
+        let raw = wisdom_match_with_floor(&conn, &Q, KEY, Scheme::Raw, Some(0.1), 5, &exclude, NOW)
+            .unwrap();
         assert_eq!(ids(&raw.entries), vec!["raw_row"]);
-        let instr = wisdom_match_with_floor(
-            &conn, &Q, KEY, Scheme::Instr1, Some(0.1), 5, &exclude, NOW,
-        )
-        .unwrap();
+        let instr =
+            wisdom_match_with_floor(&conn, &Q, KEY, Scheme::Instr1, Some(0.1), 5, &exclude, NOW)
+                .unwrap();
         assert_eq!(ids(&instr.entries), vec!["instr_row"]);
     }
 
