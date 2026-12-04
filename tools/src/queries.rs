@@ -498,7 +498,7 @@ fn run_query(
     let chunks = match chunk_leg(&conn, &profile, query, k, ast_only) {
         Err(e) if is_embed_privacy_refusal(&e) => {
             eprintln!(
-                "hint: Strict privacy mode blocks the external embedder; use a local embed profile or choose Ephemeral or Connected."
+                "hint: Strict privacy mode blocks non-loopback embedding endpoints; point the embed profile at a loopback host (the built-in local model qualifies) or choose Ephemeral or Connected."
             );
             // Bare: drop the "failed to embed query" context.
             return Err(EmbedPrivacyRefused.into());

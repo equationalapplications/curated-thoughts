@@ -271,6 +271,78 @@ fn rows3_4_generation_build_and_call_refuse_without_connecting() {
     assert_eq!(trap.accepted(), 0);
 }
 
+/// T4 M1 — proxy env must never route the loopback generation IPC. The
+/// loopback-exempt clients (synthesis completer, `generate_text_inner`,
+/// sidecar health, Ollama pull) now pin `.no_proxy()` like the embedder
+/// clients; without it, `HTTP_PROXY`/`ALL_PROXY` would carry even
+/// loopback-bound requests (and their prompts) to a proxy host. Proof:
+/// an Ephemeral brain (generation allowed) with the provider pointed at a
+/// REAL loopback server and both proxy vars pointed at the trap — the call
+/// succeeds via loopback and the trap sees zero connections.
+#[test]
+fn proxy_env_never_routes_loopback_generation() {
+    let tmp = TempDir::new().expect("tempdir");
+    write_privacy_mode(tmp.path(), PrivacyMode::Ephemeral);
+    let trap = Trap::new();
+    let state = InferenceState(Mutex::new(GenerationProvider::External {
+        base_url: String::new(), // replaced below once the mock is bound
+        api_key: Some("sk-test".into()),
+        model_name: "m".into(),
+    }));
+
+    let mock = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+    let mock_url = format!("http://127.0.0.1:{}", mock.local_addr().unwrap().port());
+    {
+        let mut guard = state.0.lock().unwrap();
+        if let GenerationProvider::External { base_url, .. } = &mut *guard {
+            *base_url = mock_url.clone();
+        }
+    }
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = mock.accept().expect("accept loopback call");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let mut buf = [0u8; 4096];
+        let _ = std::io::Read::read(&mut stream, &mut buf);
+        let body = serde_json::json!({
+            "choices": [{ "message": { "content": "loopback-ok" } }]
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        std::io::Write::write_all(&mut stream, resp.as_bytes()).expect("write response");
+    });
+
+    in_brain(
+        tmp.path(),
+        &[
+            ("HTTP_PROXY", Some(trap.url())),
+            ("HTTPS_PROXY", Some(trap.url())),
+            ("ALL_PROXY", Some(trap.url())),
+        ],
+        || {
+            let out = tauri::async_runtime::block_on(inference::generate_text_inner(
+                "s".into(),
+                "u".into(),
+                &state,
+                tmp.path(),
+            ))
+            .expect("loopback generation must succeed directly, not via a proxy");
+            assert_eq!(out, "loopback-ok");
+        },
+    );
+    server.join().expect("mock server thread");
+    assert_eq!(
+        trap.accepted(),
+        0,
+        "the proxy trap must see zero connections"
+    );
+}
+
 #[test]
 fn row5_strict_transition_evicts_an_external_provider() {
     let brain = strict_brain();
@@ -627,10 +699,11 @@ fn row15_warm_means_every_required_file() {
     });
 }
 
-/// W8.5 (a) — a legacy cwd-relative cache is moved into the pinned location
-/// before the verdict, so an upgrade does not turn a warm cache cold.
+/// W8.5 (a) — a legacy cwd-relative cache is COPIED into the pinned
+/// location before the verdict (T4 m3 + CodeRabbit: never consume a
+/// possibly-shared cache), so an upgrade does not turn a warm cache cold.
 #[test]
-fn row15_legacy_cache_is_moved_into_the_pinned_location() {
+fn row15_legacy_cache_is_copied_into_the_pinned_location() {
     let brain = strict_brain();
     in_brain(brain.path(), &[], || {
         let paths = tauri_app_lib::retrieval::resolve_brain_paths();
@@ -641,7 +714,8 @@ fn row15_legacy_cache_is_moved_into_the_pinned_location() {
             "a migratable legacy cache is not reported as gated"
         );
         embedder::prepare_fastembed_cache(&paths, legacy).expect("warm after migration");
-        assert!(!legacy.join(embedder::FASTEMBED_MODEL_DIR).exists());
+        // Copy, not move: the legacy cache stays for other brains/processes.
+        assert!(legacy.join(embedder::FASTEMBED_MODEL_DIR).exists());
         assert!(pinned(brain.path())
             .join(embedder::FASTEMBED_MODEL_DIR)
             .join("snapshots/abc/model.onnx")

@@ -143,7 +143,12 @@ where
 {
     use std::io::{BufRead, BufReader};
 
-    let client = reqwest::blocking::Client::new();
+    let client = reqwest::blocking::Client::builder()
+        // Loopback daemon IPC: never via a proxy (#393 W8, T4 M1) and never
+        // redirected off-machine (T4/CodeRabbit).
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
     let resp = client
         .post("http://localhost:11434/api/pull")
         .json(&serde_json::json!({ "name": model_id }))

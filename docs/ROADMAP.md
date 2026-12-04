@@ -120,11 +120,13 @@ and today outbound embedding calls and call-time text generation still
 break that. Rules 1 and 9 (agents never write facts directly; agents
 only add files to their deposit folder) are safety rules too.
 
-**Gate:** #363 items 1–4 and #397 can start now. The embedding cut (#393)
+**Gate:** #363 items 1–4 shipped in PR #434, and #397 can start now. The
+embedding cut (#393)
 shipped in PR #437; the Strict-card copy flipped in it (D5, amended
 2026-12-01), atomically with that final networking cut, and the pull
 request carries the no-egress check — `src-tauri/tests/strict_no_egress.rs`,
-a test audit showing nothing networks under Strict, keyed to INTENT
+a test audit showing no REMOTE networking under Strict (loopback sites
+are exempt per the survey table), keyed to INTENT
 rule 11's "cuts all networking", with #393 plus #363 items 1–4 as the
 known set. #396 is ruled a bug: the deposit ledger advances on
 successful synthesis (D11); the ledger change touches ingest records, so

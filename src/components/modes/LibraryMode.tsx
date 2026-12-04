@@ -95,9 +95,10 @@ export function LibraryMode({
             {query ? (
               privacyBlocked ? (
                 <p className="settings-hint" role="status">
-                  Search is unavailable. Strict privacy mode blocks the
-                  external embedding service. To search, choose a local
-                  embedding model or change the privacy mode in Settings.
+                  Search is unavailable. Strict privacy mode blocks
+                  non-loopback embedding endpoints. To search, point the
+                  embed profile at a loopback host (the built-in local model
+                  qualifies) or change the privacy mode in Settings.
                 </p>
               ) : (
                 <SearchResults results={results} onSelect={onDocSelect} />

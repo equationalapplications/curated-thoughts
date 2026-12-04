@@ -346,14 +346,21 @@ pub fn embedding_gate_status(paths: &crate::retrieval::BrainPaths) -> EmbeddingG
             fastembed_gated: false,
         };
     };
-    let profile_kind = match report.config.embed_profile.unwrap_or_default() {
+    let profile = report.config.embed_profile.unwrap_or_default();
+    let profile_kind = match &profile {
         EmbedProfile::Local { .. } => "local",
         EmbedProfile::Cloud { .. } => "cloud",
         EmbedProfile::External { .. } => "external",
     };
+    // T4 M3: the warning must follow the ACTUAL gate, not the profile kind.
+    // A Local profile with a non-loopback OLLAMA_HOST is refused under
+    // Strict (DD1 amended) just like an External profile; only Cloud never
+    // networks (DD2). `embedding_gate_open_for` carries the loopback
+    // exemption so a loopback Local stays ungated here too.
+    let gate_open = embedding_gate_open_for(&profile, paths);
     EmbeddingGateStatus {
         profile_kind,
-        gated: profile_kind == "external" && external_embedding_allowed(paths) == EmbedGate::Gated,
+        gated: profile_kind != "cloud" && !gate_open,
         fastembed_gated: profile_kind == "local"
             && external_embedding_allowed(paths) == EmbedGate::Gated
             && fastembed_is_cold(paths),
@@ -461,13 +468,10 @@ fn migrate_legacy_fastembed_cache(legacy: &Path, cache: &Path, hash: &str) -> st
     let from = legacy.join(FASTEMBED_MODEL_DIR);
     let to = cache.join(FASTEMBED_MODEL_DIR);
     std::fs::create_dir_all(cache)?;
-    // The usual case: same filesystem, nothing at the destination.
-    if !to.exists() && std::fs::rename(&from, &to).is_ok() {
-        return Ok(());
-    }
-    // Cross-device, or a partial destination: copy what loading needs
-    // (following hf-hub's blob symlinks), then drop the source. `refs/main`
-    // is written last, so an interrupted copy stays cold and is retried.
+    // The usual case used to be a rename (same filesystem). T4 m3 +
+    // CodeRabbit: the legacy dir may be a USER-CHOSEN shared cache
+    // (`FASTEMBED_CACHE_DIR`), so never consume it — always COPY and leave
+    // the source in place.
     let snapshot = Path::new("snapshots").join(hash);
     std::fs::create_dir_all(to.join(&snapshot))?;
     for file in FASTEMBED_REQUIRED_FILES {
@@ -480,7 +484,9 @@ fn migrate_legacy_fastembed_cache(legacy: &Path, cache: &Path, hash: &str) -> st
     }
     std::fs::create_dir_all(to.join("refs"))?;
     std::fs::write(to.join("refs").join("main"), hash)?;
-    std::fs::remove_dir_all(&from)
+    // Source deliberately KEPT (T4 m3 + CodeRabbit: never consume a
+    // user-chosen shared cache).
+    Ok(())
 }
 
 /// Run BEFORE `TextEmbedding::try_new`. Migrates a legacy cache, then lets a

@@ -526,6 +526,9 @@ fn probe_endpoint_for(stage: Stage, cfg: &SupervisorConfig) -> bool {
 
     let client = match reqwest::blocking::Client::builder()
         .no_proxy()
+        // Loopback probe: redirects must never take it off-machine
+        // (#393 W8, T4/CodeRabbit).
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()
     {

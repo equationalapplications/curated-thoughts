@@ -226,7 +226,7 @@ pub fn run_doctor_to(out: &mut dyn Write) -> Result<u32> {
     if gate.gated {
         writeln!(
             out,
-            "WARNING: strict privacy mode blocks the external embedder — semantic search and wisdom match run degraded."
+            "WARNING: strict privacy mode blocks non-loopback embedding endpoints — semantic search and wisdom match run degraded."
         )?;
         // The counts line needs a readable brain.db; without one it is left out.
         let counts = crate::retrieval::open_brain_readonly(&paths.db_path).and_then(|conn| {

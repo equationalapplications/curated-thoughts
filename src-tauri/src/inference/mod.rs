@@ -148,6 +148,15 @@ fn install_rebuilt_provider(
     state: &InferenceState,
     built: GenerationProvider,
 ) -> PrivacyTransitionOutcome {
+    // T4 m4: re-check the mode under the phase-3 lock. A Strict flip during
+    // the unlocked phase 2 must not end with an External provider installed.
+    // (The per-call `call_refused` gate already prevents egress; this closes
+    // the state/UI inconsistency.)
+    if crate::privacy::raw_configured_mode(&crate::retrieval::resolve_brain_paths())
+        == Some(crate::privacy::PrivacyMode::Strict)
+    {
+        return PrivacyTransitionOutcome::Untouched;
+    }
     let mut guard = state.0.lock().unwrap();
     if !matches!(*guard, GenerationProvider::Unconfigured) {
         return PrivacyTransitionOutcome::Untouched;
@@ -178,36 +187,48 @@ mod privacy_transition_tests {
 
     #[test]
     fn install_declines_when_a_sidecar_won_the_window() {
-        let state = trivial_sidecar_state();
-        let built = GenerationProvider::External {
-            base_url: "https://api.example.com/v1".into(),
-            api_key: None,
-            model_name: "m".into(),
-        };
-        let outcome = install_rebuilt_provider(&state, built);
-        assert!(matches!(outcome, PrivacyTransitionOutcome::Untouched));
-        // The "never touch a Sidecar" rule: the built provider is dropped,
-        // the Sidecar stays installed.
-        assert!(matches!(
-            *state.0.lock().unwrap(),
-            GenerationProvider::Sidecar { .. }
-        ));
+        // The phase-3 re-check reads the resolved brain: isolate from the
+        // machine's real (Strict) brain so Connected is what it sees.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg = serde_json::json!({ "privacy": { "mode": "connected", "chosen": true } });
+        std::fs::write(tmp.path().join("config.json"), cfg.to_string()).unwrap();
+        temp_env::with_vars([("CURATED_BRAIN_DIR", Some(tmp.path().as_os_str()))], || {
+            let state = trivial_sidecar_state();
+            let built = GenerationProvider::External {
+                base_url: "https://api.example.com/v1".into(),
+                api_key: None,
+                model_name: "m".into(),
+            };
+            let outcome = install_rebuilt_provider(&state, built);
+            assert!(matches!(outcome, PrivacyTransitionOutcome::Untouched));
+            // The "never touch a Sidecar" rule: the built provider is dropped,
+            // the Sidecar stays installed.
+            assert!(matches!(
+                *state.0.lock().unwrap(),
+                GenerationProvider::Sidecar { .. }
+            ));
+        });
     }
 
     #[test]
     fn install_rebuilds_an_still_unconfigured_state() {
-        let state = InferenceState(Mutex::new(GenerationProvider::Unconfigured));
-        let built = GenerationProvider::External {
-            base_url: "https://api.example.com/v1".into(),
-            api_key: None,
-            model_name: "m".into(),
-        };
-        let outcome = install_rebuilt_provider(&state, built);
-        assert!(matches!(outcome, PrivacyTransitionOutcome::Rebuilt));
-        assert!(matches!(
-            *state.0.lock().unwrap(),
-            GenerationProvider::External { .. }
-        ));
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg = serde_json::json!({ "privacy": { "mode": "connected", "chosen": true } });
+        std::fs::write(tmp.path().join("config.json"), cfg.to_string()).unwrap();
+        temp_env::with_vars([("CURATED_BRAIN_DIR", Some(tmp.path().as_os_str()))], || {
+            let state = InferenceState(Mutex::new(GenerationProvider::Unconfigured));
+            let built = GenerationProvider::External {
+                base_url: "https://api.example.com/v1".into(),
+                api_key: None,
+                model_name: "m".into(),
+            };
+            let outcome = install_rebuilt_provider(&state, built);
+            assert!(matches!(outcome, PrivacyTransitionOutcome::Rebuilt));
+            assert!(matches!(
+                *state.0.lock().unwrap(),
+                GenerationProvider::External { .. }
+            ));
+        });
     }
 }
 
@@ -355,7 +376,15 @@ pub async fn generate_text_inner(
                     },
                 ],
             };
-            let client = reqwest::Client::new();
+            // #393 W8 (T4 M1): generation under Strict targets the loopback
+            // Sidecar only; env/system proxies must never route it (INTENT
+            // rule 11 — same discipline as the embedder clients). Redirects
+            // must not take it off-machine either.
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| e.to_string())?;
             let mut req = client.post(&url).json(&payload);
             if let Some(key) = api_key {
                 req = req.header("Authorization", format!("Bearer {key}"));

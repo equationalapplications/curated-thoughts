@@ -175,6 +175,12 @@ impl LlmCompleter for HttpLlmCompleter {
             // reqwest's default 30s would drop long documents.
             .timeout(std::time::Duration::from_secs(self.timeout_secs))
             .connect_timeout(std::time::Duration::from_secs(30))
+            // #393 W8 (T4 M1): this client only ever talks to the loopback
+            // Sidecar; env/system proxies must never route it (INTENT
+            // rule 11 — the same discipline the embedder clients use). A
+            // redirect must not take it off-machine either.
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let body = serde_json::json!({
             "model": self.model_name,

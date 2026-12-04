@@ -343,7 +343,7 @@ fn doctor_corrupt_brain_db_prints_scheme_unreadable_warning() {
 
 // ── #393 W6.3 — Strict blocks the external embedder (AC6.1–AC6.4) ────────
 
-const GATED_WARNING: &str = "WARNING: strict privacy mode blocks the external embedder — semantic search and wisdom match run degraded.";
+const GATED_WARNING: &str = "WARNING: strict privacy mode blocks non-loopback embedding endpoints — semantic search and wisdom match run degraded.";
 const GATED_REMEDIATION: &str = "Remediation: set a local embed_profile, or choose Ephemeral or Connected mode; then run Maintenance → Re-embed or `ct reindex repair-embed-key --stale`.";
 const EXTERNAL_PROFILE: &str = r#"{"type":"external","model":"qwen/qwen3-embedding-4b","base_url":"http://127.0.0.1:9","api_key":"sk-test-secret-embed-42"}"#;
 

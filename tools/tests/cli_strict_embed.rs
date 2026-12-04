@@ -12,7 +12,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Output, Stdio};
 
 const REFUSAL: &str = "privacy-mode-strict: external embedding is disabled";
-const HINT: &str = "hint: Strict privacy mode blocks the external embedder; use a local embed profile or choose Ephemeral or Connected.";
+const HINT: &str = "hint: Strict privacy mode blocks non-loopback embedding endpoints; point the embed profile at a loopback host (the built-in local model qualifies) or choose Ephemeral or Connected.";
 const RECALL_BLOCKED: &str =
     "privacy-blocked: semantic chunk search skipped (strict privacy blocks the external embedder)";
 

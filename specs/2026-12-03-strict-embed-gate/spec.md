@@ -457,7 +457,7 @@ developer tools.
 
 | Profile | Strict | Ephemeral / Connected |
 |---------|--------|-----------------------|
-| Local | Ollama call, unchanged (DD1) | unchanged |
+| Local | Ollama call, host-gated (DD1 amended: non-loopback refused, loopback exempt — §11) | unchanged |
 | Cloud | `cloud embed not implemented`, unchanged (DD2) | unchanged |
 | External | embedding refusal, no socket | unchanged |
 | any + `CURATED_EMBED_STUB` | stub vectors, no socket | stub vectors |
@@ -851,9 +851,12 @@ search is pure as well.
 2. `src/components/modes/LibraryMode.tsx` (the `useSearch` consumer,
    `src/hooks/useSearch.ts:3-5`): when `privacyBlocked` is true, show a
    notice with `role="status"` in place of the empty-results view. The
-   notice text: "Search is unavailable. Strict privacy mode blocks the
-   external embedding service. To search, choose a local embedding
-   model or change the privacy mode in Settings."
+   notice text (updated in-PR, T4 M3: the fix must not assume an External
+   profile — a Local profile with a non-loopback OLLAMA_HOST is refused
+   too): "Search is unavailable. Strict privacy mode blocks
+   non-loopback embedding endpoints. To search, point the embed profile
+   at a loopback host (the built-in local model qualifies) or change the
+   privacy mode in Settings."
 3. The notice must not render for a genuine zero-result search.
 
 #### W5.3 `ct recall` (mixed)
@@ -952,9 +955,15 @@ a `&BrainPaths`; the no-argument form that `embed_batch` calls passes
 ```rust
 pub struct EmbeddingGateStatus {
     pub profile_kind: &'static str, // "local" | "cloud" | "external" | "unknown"
-    pub gated: bool,                // External profile AND the gate refuses
+    pub gated: bool,                // the gate refuses the CURRENT profile
+    pub fastembed_gated: bool,      // Local profile, Strict, FastEmbed cache cold
 }
 ```
+
+(In-PR update, T4 M3 + W8.5: `fastembed_gated` added; `gated` follows the
+actual gate for the current profile — a Local profile with a non-loopback
+OLLAMA_HOST is refused under Strict (DD1 amended) exactly like External;
+only Cloud never networks (DD2).)
 
 The profile comes from `report.config.embed_profile`, with
 `EmbedProfile::default()` (Local) when absent — the same default the
@@ -1268,6 +1277,16 @@ in the list with a note.
    returns false (the T3 cycle-4 concern — a dead worker never reports
    "configured"). This is the state R4 means by "keeping pending outbox
    rows intact".
+   (In-PR refinement, T4/CodeRabbit round: a worker started via
+   `start_outbox_worker` with an EXPLICIT `database_url` parameter while
+   `DATABASE_URL` is unset is live yet this formula answers false,
+   disabling frontend queuing for a supported configuration. Refined:
+   under Strict `env_configured`; outside Strict a LIVE handle answers
+   true (explicit-URL workers included) and a finished or missing handle
+   answers false. Combined with the §11 non-goal (no live start on a
+   flip away), leaving Strict sets queuing OFF until restart — the
+   W8.4-item-3/AC8.6 conflict the predecessor flagged is resolved the
+   §11 way; live-start remains an owner amendment if wanted.)
 4. **The live stop-on-flip does not reuse an emitting stop path (T3
    cycle 3, nit).** The flip's stop cancels the handle directly (take
    the guard, `handle.stop()`) WITHOUT the `outbox-worker-stopped`
@@ -1503,7 +1522,13 @@ imports and matches in `src-tauri/tests/provider_privacy_gates.rs`
 `set_privacy_mode_inner` (`lib.rs:5387`) and `SetPrivacyModeResult`
 (`lib.rs:5378`) are `pub` only for the seam test. Make them
 `pub(crate)`, and re-export them under `#[cfg(feature = "test-utils")]`
-with the pattern at `lib.rs:69-76`. Apply the same rule in
+with the pattern at `lib.rs:69-76`. (In-PR adaptation note, T4 m7: that
+exact pattern does not compile — `pub use` cannot re-export a
+`pub(crate)` item, E0364/E0365 — so the items stay `pub` per the
+existing `PipelineJob` pattern at `lib.rs:69-76`, with the crate-root
+re-exports gated under `test-utils` where the item is not otherwise
+publicly reachable. Recorded here because the adaptation is load-bearing.)
+Apply the same rule in
 `inference/mod.rs` to `apply_privacy_transition`,
 `PrivacyTransitionOutcome`, and `generate_text_inner`: `pub(crate)`
 items with a `test-utils` re-export. The CI `Clippy (tools)` step

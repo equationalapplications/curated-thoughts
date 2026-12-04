@@ -190,7 +190,9 @@ pub fn mcp_error_hint(err: &anyhow::Error) -> String {
     let lowered = base.to_lowercase();
     let hint = if lowered.contains(crate::embedder::EMBED_PRIVACY_REFUSAL_MSG) {
         // #393 W3: first, so no connectivity arm can claim a policy refusal.
-        Some("Strict privacy mode blocks the external embedder. Switch to a local embed profile, or choose Ephemeral or Connected mode.")
+        // T4 M3: the fix must not assume an External profile — a Local
+        // profile with a non-loopback OLLAMA_HOST is refused too.
+        Some("Strict privacy mode blocks non-loopback embedding endpoints. Point the embed profile at a loopback host (the built-in local model qualifies), or choose Ephemeral or Connected mode.")
     } else if lowered.contains("brain.db not found")
         || lowered.contains("curated_brain_dir")
         || lowered.contains("curated_brain_db")
@@ -232,7 +234,7 @@ mod hint_tests {
             .context("error sending request for url");
         let out = mcp_error_hint(&err);
         assert!(
-            out.contains("Strict privacy mode blocks the external embedder"),
+            out.contains("Strict privacy mode blocks non-loopback embedding endpoints"),
             "got: {out}"
         );
         assert!(!out.contains("check reachability"), "got: {out}");

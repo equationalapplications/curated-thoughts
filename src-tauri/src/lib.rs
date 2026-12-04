@@ -76,18 +76,17 @@ pub use pipeline::{PipelineJob, PipelineWorker};
 // #393 W10.4: test-utils-gated re-export conveniences for the integration
 // tests (the W8 battery). SPEC ADAPTATION: the spec's `pub(crate)` +
 // `pub use` pattern does not compile (E0364/E0365 — a `pub use` cannot
-// re-export a `pub(crate)` item), so the items stay `pub` (as lib.rs's
-// existing PipelineJob pattern at line ~69 does) and only the crate-root
-// re-exports are feature-gated. Same-module items (set_privacy_mode_inner,
-// SetPrivacyModeResult) need no re-export; OutboxWorkerState moved to
-// `outbox` and is re-exported here under the feature.
+// re-export a `pub(crate)` item), so the items stay `pub` (as the
+// PipelineJob pattern above does) and only the crate-root re-exports are
+// feature-gated. Same-module items (set_privacy_mode_inner,
+// SetPrivacyModeResult) need no re-export.
 #[cfg(feature = "test-utils")]
 pub use inference::{apply_privacy_transition, PrivacyTransitionOutcome};
+#[cfg(feature = "test-utils")]
+pub use outbox::postgres::dummy_outbox_handle;
 // OutboxWorkerState is `pub` in the public `outbox` module (reachable as
 // `tauri_app_lib::outbox::OutboxWorkerState` regardless), so this re-export
 // is unconditional — gating it would only change the convenience path.
-#[cfg(feature = "test-utils")]
-pub use outbox::postgres::dummy_outbox_handle;
 pub use outbox::OutboxWorkerState;
 use rusqlite::types::Value as SqlVal;
 use rusqlite::OptionalExtension;
@@ -5445,15 +5444,23 @@ async fn stop_outbox_worker(
 /// network worker is gated but writes still queue as pending rows. Outside
 /// Strict a finished or missing worker answers false.
 pub fn outbox_is_configured_inner(state: &OutboxWorkerState) -> bool {
-    if configured_database_url().is_none() {
-        return false;
+    // T4/CodeRabbit formula refinement (W8.4 item 3): under Strict the
+    // frontend queues while a restart would find the configuration (the
+    // env URL). Outside Strict the frontend queues to a LIVE worker —
+    // including one started via `start_outbox_worker` with an EXPLICIT
+    // database URL while `DATABASE_URL` is unset — and a finished or
+    // missing worker answers false (a restart without env would not
+    // respawn it).
+    let handle_live = state
+        .0
+        .lock()
+        .map(|guard| matches!(&*guard, Some(handle) if !handle.is_finished()))
+        .unwrap_or(false);
+    if outbox::gated_by_strict() {
+        configured_database_url().is_some()
+    } else {
+        handle_live
     }
-    outbox::gated_by_strict()
-        || state
-            .0
-            .lock()
-            .map(|guard| matches!(&*guard, Some(handle) if !handle.is_finished()))
-            .unwrap_or(false)
 }
 
 #[tauri::command]
@@ -5542,31 +5549,15 @@ pub async fn set_privacy_mode_inner<R: tauri::Runtime>(
         if let Some(handle) = handle {
             handle.stop().await;
         }
-    } else if configured_database_url().is_some() {
-        // #393 W8.4 (gate-review MAJOR 2): leaving Strict must bring the
-        // worker back live — pending rows "are processed when the worker
-        // next runs in a non-Strict mode" (spec W8.4 item 2), and without
-        // a respawn that only happened at the next app start, stranding
-        // the rows queued during Strict (the M1 failure shape). No
-        // AppHandle is passed: this inner is runtime-generic, so the
-        // spawn emits no `outbox-worker-started` — the frontend refreshes
-        // via the `privacy-mode-changed` emit below and
-        // `outbox_is_configured` (mode==Strict OR live handle).
-        let already_live = {
-            let guard = outbox_state.0.lock().unwrap();
-            guard.as_ref().is_some_and(|h| !h.is_finished())
-        };
-        if !already_live {
-            let config = OutboxConfig {
-                sqlite_path: brain_dir.join("brain.db"),
-                db_url: configured_database_url().expect("checked above"),
-                ..OutboxConfig::default()
-            };
-            if let Some(handle) = crate::outbox::postgres::spawn_postgres_worker(config, None) {
-                *outbox_state.0.lock().unwrap() = Some(handle);
-            }
-        }
     }
+    // NOTE (#393 spec §11 non-goal): there is deliberately NO live start of
+    // the worker on a flip AWAY from Strict — R4 rules only the live stop;
+    // the worker starts when the app next starts. Pending rows stay in
+    // SQLite untouched and `outbox_is_configured` reads false until then
+    // (spec W8.4 item 3's formula: env_configured AND (Strict OR live
+    // handle)). The T4 review (2026-12-03) confirmed the §11 reading after
+    // an earlier controller fix respawned here; live-start is an owner
+    // spec amendment if wanted, not a mid-fold choice.
     // Mode is now persisted to disk — transition the inference provider.
     let outcome =
         crate::inference::apply_privacy_transition(inference, privacy_state.mode, &brain_dir);

@@ -170,20 +170,30 @@ fn privacy_transition_rebuilds_external_when_leaving_refusing_mode() {
     // On-disk generation = External with a valid URL, and the mode on
     // disk must ALREADY be the NEW mode (Connected) — the precondition
     // mirrors production, where set_privacy_mode_config persists before
-    // the helper runs.
+    // the helper runs. The phase-3 re-check reads the resolved brain, so
+    // the resolution must point at THIS tmp brain.
     privacy::write_privacy_mode(tmp.path(), PrivacyMode::Connected, true).expect("privacy mode");
     write_external_generation(tmp.path());
     let state = InferenceState(Mutex::new(GenerationProvider::Unconfigured));
-    let outcome = tauri_app_lib::inference::apply_privacy_transition(
-        &state,
-        PrivacyMode::Connected,
-        tmp.path(),
+    temp_env::with_vars(
+        [
+            ("CURATED_BRAIN_DIR", Some(tmp.path().as_os_str())),
+            ("CURATED_BRAIN_CONFIG", None),
+            ("CURATED_BRAIN_DB", None),
+        ],
+        || {
+            let outcome = tauri_app_lib::inference::apply_privacy_transition(
+                &state,
+                PrivacyMode::Connected,
+                tmp.path(),
+            );
+            assert!(matches!(
+                *state.0.lock().unwrap(),
+                GenerationProvider::External { .. }
+            ));
+            assert!(matches!(outcome, PrivacyTransitionOutcome::Rebuilt));
+        },
     );
-    assert!(matches!(
-        *state.0.lock().unwrap(),
-        GenerationProvider::External { .. }
-    ));
-    assert!(matches!(outcome, PrivacyTransitionOutcome::Rebuilt));
 }
 
 #[test]
@@ -593,13 +603,15 @@ fn set_privacy_mode_strict_stops_the_outbox_worker_and_keeps_pending_rows() {
     assert_eq!(rows(&sqlite), before, "pending rows survive unchanged");
 }
 
-/// #393 W8.4 (gate-review MAJOR 2) — flipping BACK to a non-Strict mode
-/// respawns a live worker when `DATABASE_URL` is configured: rows queued
-/// during Strict "are processed when the worker next runs in a non-Strict
-/// mode" (spec W8.4 item 2) — not at the next app start.
+/// #393 W8.4 (T4 gate-review MAJOR 2, spec §11 non-goal) — flipping BACK
+/// to a non-Strict mode does NOT live-start the worker: R4 rules only the
+/// live stop; the worker starts when the app next starts. The rows queued
+/// during Strict stay pending (never dropped, never failed) and
+/// `outbox_is_configured` reads false until that restart. Live-start is an
+/// owner spec amendment if ever wanted — this test pins the §11 behavior.
 #[cfg(feature = "test-utils")]
 #[test]
-fn set_privacy_mode_respawns_the_outbox_worker_when_leaving_strict() {
+fn set_privacy_mode_does_not_live_start_the_outbox_worker_when_leaving_strict() {
     use std::sync::Mutex;
     use tauri_app_lib::cloud_bridge::pairing::PairingTokenStore;
     use tauri_app_lib::inference::GenerationProvider;
@@ -633,8 +645,8 @@ fn set_privacy_mode_respawns_the_outbox_worker_when_leaving_strict() {
             ("CURATED_BRAIN_DIR", Some(tmp.path().as_os_str())),
             ("CURATED_BRAIN_CONFIG", None),
             ("CURATED_BRAIN_DB", None),
-            // Closed port: the respawned worker stays alive in its retry
-            // loop, which is exactly what the liveness assertions need.
+            // DATABASE_URL configured: even with the env present, the flip
+            // away from Strict must NOT spawn (spec §11 non-goal).
             (
                 "DATABASE_URL",
                 Some(std::ffi::OsStr::new("postgres://u:***@127.0.0.1:9/db")),
@@ -643,7 +655,6 @@ fn set_privacy_mode_respawns_the_outbox_worker_when_leaving_strict() {
         || {
             let app = tauri_app_lib::make_test_app(tmp.path());
 
-            // Leaving Strict respawns the worker (None -> Some(live)).
             tauri::async_runtime::block_on(set_privacy_mode_inner(
                 "connected".to_string(),
                 tmp.path(),
@@ -660,17 +671,15 @@ fn set_privacy_mode_respawns_the_outbox_worker_when_leaving_strict() {
                 let guard = outbox.0.lock().unwrap();
                 guard.as_ref().map(|h| !h.is_finished())
             };
-            assert_eq!(live, Some(true), "respawned worker is live");
-            assert!(
-                outbox_is_configured_inner(&outbox),
-                "outbox_is_configured reads true again after leaving Strict"
+            assert_eq!(
+                live,
+                None,
+                "no live worker spawned on a flip away from Strict (spec §11)"
             );
-
-            // Cleanup: stop the retrying worker before the env vars drop.
-            let h = outbox.0.lock().unwrap().take();
-            if let Some(h) = h {
-                tauri::async_runtime::block_on(h.stop());
-            }
+            assert!(
+                !outbox_is_configured_inner(&outbox),
+                "no handle and not Strict -> configured reads false; restart required"
+            );
         },
     );
 }

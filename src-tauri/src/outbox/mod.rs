@@ -270,6 +270,13 @@ impl OutboxWorker {
             if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
                 break;
             }
+            // #393 W8.4 (CodeRabbit, T4 round): a mode flip to Strict
+            // mid-batch must stop pushes immediately. The standalone MCP
+            // worker has no cancellable handle, so this per-event check is
+            // its only live stop; remaining rows stay pending.
+            if crate::outbox::gated_by_strict() {
+                break;
+            }
             let id = event.id.clone();
             let insert_result = match tokio::time::timeout(
                 std::time::Duration::from_secs(10),
@@ -429,6 +436,32 @@ mod sync_batch_tests {
             .unwrap()
     }
 
+    /// The W8.4 per-event gated bail (CodeRabbit round) reads the resolved
+    /// brain, which without isolation is the machine's real (Strict) brain
+    /// — every push would `break`. Point `CURATED_BRAIN_DIR` at a connected
+    /// temp brain for the duration of each sync test. Drop-based (NOT
+    /// `temp_env::with_vars` + `block_on`): the tokio test runtime already
+    /// owns this thread, so nesting a runtime is a panic; manual env
+    /// mutation is safe because the gate suite runs serially.
+    struct ConnectedBrainEnv(#[allow(dead_code)] tempfile::TempDir);
+
+    impl ConnectedBrainEnv {
+        fn new() -> Self {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let cfg =
+                serde_json::json!({ "privacy": { "mode": "connected", "chosen": true } });
+            std::fs::write(tmp.path().join("config.json"), cfg.to_string()).unwrap();
+            std::env::set_var("CURATED_BRAIN_DIR", tmp.path());
+            ConnectedBrainEnv(tmp)
+        }
+    }
+
+    impl Drop for ConnectedBrainEnv {
+        fn drop(&mut self) {
+            std::env::remove_var("CURATED_BRAIN_DIR");
+        }
+    }
+
     /// Sink that succeeds for all events and records call count.
     struct CountingSink(Arc<AtomicUsize>);
     impl Sink for CountingSink {
@@ -455,6 +488,7 @@ mod sync_batch_tests {
 
     #[tokio::test]
     async fn sync_batch_processes_all_events_and_acks() {
+        let _brain_env = ConnectedBrainEnv::new();
         let (_f, conn) = setup_outbox_db();
         insert_raw(&conn, "a", 1000);
         insert_raw(&conn, "b", 2000);
@@ -471,6 +505,8 @@ mod sync_batch_tests {
             .unwrap();
         assert_eq!(counter.load(Ordering::SeqCst), 2);
         assert_eq!(count_remaining(&worker.conn), 0);
+
+
     }
 
     #[tokio::test]
@@ -500,6 +536,7 @@ mod sync_batch_tests {
 
     #[tokio::test]
     async fn halt_policy_stops_on_first_failure_and_acks_prior() {
+        let _brain_env = ConnectedBrainEnv::new();
         let (_f, conn) = setup_outbox_db();
         insert_raw(&conn, "a", 1000);
         insert_raw(&conn, "b", 2000);
@@ -528,10 +565,13 @@ mod sync_batch_tests {
         );
         // "a" was acked, "b" and "c" remain
         assert_eq!(count_remaining(&worker.conn), 2);
+
+
     }
 
     #[tokio::test]
     async fn skip_policy_continues_after_failure() {
+        let _brain_env = ConnectedBrainEnv::new();
         let (_f, conn) = setup_outbox_db();
         insert_raw(&conn, "a", 1000);
         insert_raw(&conn, "b", 2000);
@@ -560,10 +600,13 @@ mod sync_batch_tests {
             0,
             "all events are acknowledged including skipped ones"
         );
+
+
     }
 
     #[tokio::test]
     async fn skip_policy_reports_error_for_failed_insert() {
+        let _brain_env = ConnectedBrainEnv::new();
         let (_f, conn) = setup_outbox_db();
         insert_raw(&conn, "a", 1000);
         insert_raw(&conn, "b", 2000);
@@ -592,10 +635,13 @@ mod sync_batch_tests {
             0,
             "skipped events are acknowledged"
         );
+
+
     }
 
     #[tokio::test]
     async fn backlog_drain_triggered_when_full_batch_consumed() {
+        let _brain_env = ConnectedBrainEnv::new();
         let (_f, conn) = setup_outbox_db();
         for i in 0..3 {
             insert_raw(&conn, &format!("id{i}"), i as i64 * 1000);
@@ -612,6 +658,8 @@ mod sync_batch_tests {
             .await
             .unwrap();
         assert!(drained, "should signal backlog drain when batch was full");
+
+
     }
 }
 

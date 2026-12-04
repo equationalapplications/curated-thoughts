@@ -21,6 +21,9 @@ fn shared_client() -> Result<reqwest::blocking::Client, String> {
     }
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
+        // Loopback exemption covers THIS endpoint only — a redirect must
+        // never take the request off-machine (#393 W8, T4/CodeRabbit).
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(OLLAMA_TIMEOUT_SECS))
         .build()
         .map_err(|e| format!("{e:#}"))?; // full anyhow-style chain, not just top-level msg
