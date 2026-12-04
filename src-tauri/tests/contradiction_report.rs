@@ -7,6 +7,7 @@ use tauri_app_lib::chunker::{Chunk, ChunkStrategyTag};
 use tauri_app_lib::db::commit::librarian_source_ref_token;
 use tauri_app_lib::db::connection::open_app_db;
 use tauri_app_lib::db::contradiction::{report, retire_older, reverse, ReportFilter, ReportRow};
+use tauri_app_lib::db::events::{list_events, TimelineFilter};
 use tauri_app_lib::db::queries::{insert_chunk, upsert_document};
 
 const EARLIER: &str = "2025-01-01T00:00:00Z";
@@ -260,6 +261,51 @@ fn report_writes_no_wiki_events() {
         retire_older(conn, &kept.id).unwrap();
         rows(conn);
         assert_eq!(count(conn, "llm_wiki_events"), events);
+    });
+}
+
+/// An archived or forgotten target lends its title to neither the report nor
+/// the timeline.
+#[test]
+fn gone_targets_lend_no_title() {
+    with_brain(|conn, root| {
+        target(conn, "fact_arch", "librarian_inferred");
+        target(conn, "fact_forg", "librarian_inferred");
+        deposit(conn, root, "one", "fact_arch", LATER);
+        deposit(conn, root, "two", "fact_forg", LATER);
+        conn.execute(
+            "UPDATE llm_wiki_entries SET title = 'SECRET ' || id
+              WHERE id IN ('fact_arch', 'fact_forg')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET deleted_at = 1 WHERE id = 'fact_arch'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO llm_wiki_events
+                (id, entity_id, event_type, summary, related_entry_id, created_at, forgotten_at)
+             VALUES ('ev_forg', 'ent', 'synthesized', 's', 'fact_forg', 1, 2)",
+            [],
+        )
+        .unwrap();
+
+        let titles: Vec<Option<String>> = rows(conn).into_iter().map(|r| r.target_title).collect();
+        assert_eq!(titles, [None, None]);
+
+        let timeline = list_events(conn, &TimelineFilter::default()).unwrap();
+        let summaries: Vec<&str> = timeline
+            .iter()
+            .filter(|e| e.raw_type == "contradiction")
+            .map(|e| e.summary.as_str())
+            .collect();
+        assert_eq!(summaries.len(), 2);
+        assert!(
+            summaries.iter().all(|s| !s.contains("SECRET")),
+            "{summaries:?}"
+        );
     });
 }
 

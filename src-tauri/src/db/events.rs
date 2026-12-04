@@ -67,6 +67,9 @@ pub fn list_events(conn: &Connection, filter: &TimelineFilter) -> Result<Vec<Tim
         ""
     };
 
+    // An archived or forgotten contradiction target lends no title.
+    let target_forgotten_arm = crate::wisdom_match::entry_not_forgotten_arm_for(conn, "t")?;
+
     let sql = format!(
         r#"
         SELECT * FROM (
@@ -138,7 +141,9 @@ pub fn list_events(conn: &Connection, filter: &TimelineFilter) -> Result<Vec<Tim
             SELECT
                 'contradiction_' || c.id,
                 'other',
-                'Contradiction ' || c.verdict || ' on *' || COALESCE(t.title, c.target_id) || '*',
+                'Contradiction ' || c.verdict || ' on *' || COALESCE(
+                    CASE WHEN t.deleted_at IS NULL{target_forgotten_arm} THEN t.title END,
+                    c.target_id) || '*',
                 t.entity_id,
                 ce.name,
                 c.source_path,

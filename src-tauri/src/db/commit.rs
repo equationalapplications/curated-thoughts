@@ -1278,22 +1278,49 @@ impl FactTemporal {
     /// a malformed value publishes as null rather than failing the writer
     /// (issue #413).
     pub(crate) fn load(conn: &Connection, entry_id: &str) -> rusqlite::Result<Self> {
-        let int = |v: rusqlite::types::Value| match v {
-            rusqlite::types::Value::Integer(i) => Some(i),
-            _ => None,
-        };
         conn.query_row(
             "SELECT valid_from, superseded_by, superseded_at
                FROM llm_wiki_entries WHERE id = ?1",
             [entry_id],
-            |r| {
-                Ok(Self {
-                    valid_from: int(r.get(0)?),
-                    superseded_by: r.get(1)?,
-                    superseded_at: int(r.get(2)?),
-                })
-            },
+            |r| Self::from_row(r, 0),
         )
+    }
+
+    /// [`Self::load`] for a bulk producer: one query per batch of ids, not one
+    /// per row. An id with no row has no key.
+    pub(crate) fn load_many(
+        conn: &Connection,
+        entry_ids: &[String],
+    ) -> rusqlite::Result<std::collections::HashMap<String, Self>> {
+        let mut out = std::collections::HashMap::with_capacity(entry_ids.len());
+        // Under SQLite's bound-variable limit.
+        for batch in entry_ids.chunks(500) {
+            let placeholders = vec!["?"; batch.len()].join(",");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT valid_from, superseded_by, superseded_at, id
+                   FROM llm_wiki_entries WHERE id IN ({placeholders})"
+            ))?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(batch), |r| {
+                Ok((r.get::<_, String>(3)?, Self::from_row(r, 0)?))
+            })?;
+            for row in rows {
+                let (id, temporal) = row?;
+                out.insert(id, temporal);
+            }
+        }
+        Ok(out)
+    }
+
+    fn from_row(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Self> {
+        let int = |v: rusqlite::types::Value| match v {
+            rusqlite::types::Value::Integer(i) => Some(i),
+            _ => None,
+        };
+        Ok(Self {
+            valid_from: int(r.get(first)?),
+            superseded_by: r.get(first + 1)?,
+            superseded_at: int(r.get(first + 2)?),
+        })
     }
 }
 
@@ -3378,14 +3405,15 @@ pub fn resolve_proposal(
     }
 
     // #346 W2 (INTENT rule 4, only humans overrule humans): off the app
-    // surface, an accepted `fact_update` against a human-tier fact refuses
-    // before any write. A tier read from the brain, not a settings read.
+    // surface, an accepted `fact_update` or `fact_archive` against a
+    // human-tier fact refuses before any write. A tier read from the brain,
+    // not a settings read.
     if !options.human_surface {
         for item in &items {
             let accepted = decisions_by_id
                 .get(item.id.as_str())
                 .is_some_and(|d| d.decision == ItemDecisionKind::Accept);
-            if !accepted || item.item_type != "fact_update" {
+            if !accepted || !matches!(item.item_type.as_str(), "fact_update" | "fact_archive") {
                 continue;
             }
             let Some(target_id) = item.target_id.as_deref() else {
@@ -3401,8 +3429,9 @@ pub fn resolve_proposal(
                 .flatten();
             if crate::prompt_drop::is_human_tier(source_type.as_deref()) {
                 bail!(
-                    "fact_update targets {target_id}, a human-tier fact: only a person can \
-                     accept this replacement, in the Curated Thoughts desktop app"
+                    "{} targets {target_id}, a human-tier fact: only a person can \
+                     accept this change, in the Curated Thoughts desktop app",
+                    item.item_type
                 );
             }
         }
@@ -4601,6 +4630,67 @@ mod tests {
                 assert_eq!(rows, 1, "refused before any write");
             }
         }
+    }
+
+    /// The archive twin of the refusal above: a routed `fact_archive` against
+    /// a human-tier fact is a person's decision too.
+    #[test]
+    fn fact_archive_human_target_refused_off_app_surface() {
+        for source_type in ["user_stated", "user_confirmed"] {
+            for auto_approve in [false, true] {
+                let mut conn = open_in_memory().unwrap();
+                pending_archive_proposal(&conn, source_type);
+                let err = accept_pending_update(
+                    &mut conn,
+                    ResolveOptions {
+                        auto_approve,
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err();
+                assert!(err.to_string().contains("app"), "names the app: {err}");
+                let status: String = conn
+                    .query_row(
+                        "SELECT status FROM curated_proposals WHERE id = 'prop-kl'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(status, "pending");
+                assert_eq!(archived_at(&conn), None, "refused before any write");
+            }
+
+            let mut conn = open_in_memory().unwrap();
+            pending_archive_proposal(&conn, source_type);
+            accept_pending_update(
+                &mut conn,
+                ResolveOptions {
+                    human_surface: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(archived_at(&conn).is_some(), "the app surface still archives");
+        }
+    }
+
+    /// [`pending_update_proposal`] with its one item turned into an archive.
+    fn pending_archive_proposal(conn: &Connection, target_source_type: &str) {
+        pending_update_proposal(conn, target_source_type);
+        conn.execute(
+            "UPDATE curated_proposal_items SET item_type = 'fact_archive' WHERE id = 'item-kl'",
+            [],
+        )
+        .unwrap();
+    }
+
+    fn archived_at(conn: &Connection) -> Option<i64> {
+        conn.query_row(
+            "SELECT deleted_at FROM llm_wiki_entries WHERE id = 'fact_old'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
     }
 
     #[test]

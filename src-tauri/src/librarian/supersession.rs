@@ -207,9 +207,18 @@ pub fn apply_supersession_deposit(
         tracing::warn!(source_path, "supersession deposit has no chunks; not applied");
         return Ok(None);
     }
+    // A deposit file carries no tags, so the replacement keeps the target's.
+    let tags: Option<String> = conn.query_row(
+        "SELECT tags FROM llm_wiki_entries WHERE id = ?1",
+        [&candidate.target_id],
+        |r| r.get(0),
+    )?;
+    let tags: Vec<String> = tags
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
     let mut payload = serde_json::json!({
         "body": candidate.incoming_body,
-        "tags": [],
+        "tags": tags,
         "confidence": "inferred",
     });
     if let Some(date) = source_date {
@@ -245,18 +254,24 @@ pub fn apply_supersession_deposit(
         }],
     )?;
     // A routed proposal waits for a person; the rest apply at once.
-    let committed = if judgment.verdict != Verdict::Route {
-        approve_by_rule(conn, &proposal_id)?
+    let approval = if judgment.verdict != Verdict::Route {
+        approve_by_rule(conn, &proposal_id)
     } else {
-        None
+        Ok(None)
     };
+    // The verdict is logged even when its approval failed.
     log_judgment(
         conn,
         &candidate,
         &judgment,
-        committed.as_ref().and_then(sole_fact),
+        approval
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .and_then(sole_fact),
         Some(&proposal_id),
     )?;
+    approval?;
     Ok(Some(AppliedSupersession {
         judgment,
         proposal_id: Some(proposal_id),
@@ -300,14 +315,12 @@ pub(super) fn log_judgment(
     } else {
         code.to_string()
     };
+    // No body text in the process log: the remainders live in `reason` only.
     tracing::info!(
         detector = ?candidate.detector,
         verdict = judgment.verdict.as_str(),
-        reason = judgment.reason.as_str(),
+        reason = code,
         target_id = %candidate.target_id,
-        source_path = %candidate.source_path,
-        target_remainder,
-        incoming_remainder,
         "precedence judgment"
     );
     contradiction::append(
@@ -381,6 +394,27 @@ pub(crate) fn recorded_outcome(
                 pending: status == "pending",
                 verdict: verdict.to_string(),
                 reason: reason.to_string(),
+            }));
+        }
+        // `no_target` and `already_replaced` write no proposal: their log row
+        // is the record.
+        let logged: Option<(String, String)> = conn
+            .query_row(
+                "SELECT verdict, reason FROM contradiction_log
+                  WHERE source_path = ?1 AND detector = ?2
+                  ORDER BY created_at DESC, rowid DESC
+                  LIMIT 1",
+                rusqlite::params![path, detector_name(Detector::SupersessionDeposit)],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((verdict, reason)) = logged {
+            // The stored reason may carry the remainders after its code.
+            let code = reason.split(' ').next().unwrap_or_default().to_string();
+            return Ok(Some(RecordedOutcome {
+                pending: false,
+                verdict,
+                reason: code,
             }));
         }
     }

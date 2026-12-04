@@ -709,6 +709,9 @@ fn reassert_entries(conn: &Connection, now_ms: i64) -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
 
+    let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+    let temporals = crate::db::commit::FactTemporal::load_many(conn, &ids)?;
+
     for row in rows {
         let tags: Vec<String> = serde_json::from_str(&row.tags).unwrap_or_default();
         let payload = crate::db::commit::wiki_fact_outbox_payload(
@@ -734,7 +737,9 @@ fn reassert_entries(conn: &Connection, now_ms: i64) -> Result<()> {
             row.last_verified_at,
             row.last_verified_by.as_deref(),
             row.area.as_deref(),
-            &crate::db::commit::FactTemporal::load(conn, &row.id)?,
+            temporals
+                .get(&row.id)
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?,
         );
         crate::db::commit::push_entries_outbox(
             conn,

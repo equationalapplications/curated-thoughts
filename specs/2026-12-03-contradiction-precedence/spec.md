@@ -843,7 +843,9 @@ proposal that waits for a person needs no judge: the person decides.
    So the desktop app, the MCP sidecar, and a `ct` child process spawned
    by an agent hook read the same file when their
    `CURATED_BRAIN_CONFIG` and `CURATED_BRAIN_DB` overrides agree. A
-   degraded block reads `auto` (DD10).
+   malformed or corrupt block fails closed to `flag_unsigned`, with a
+   diagnostic; the absent block reads `auto` (DD10 as overridden by the
+   owner).
 3. **Flag.** `WisdomItem` gains `#[serde(skip_serializing_if =
    "Option::is_none")] pub awaits_signature: Option<bool>`. The value is
    `Some(true)` only when the mode is `flag_unsigned`, the item's `kind`
@@ -873,7 +875,7 @@ proposal that waits for a person needs no judge: the person decides.
 
 - `config/mod.rs` tests: `contradiction_block_absent_is_auto`,
   `contradiction_block_round_trips_through_write`,
-  `contradiction_block_degraded_reads_auto`.
+  `contradiction_block_degraded_fails_closed_to_flag_unsigned`.
 - `src-tauri/tests/config_leniency.rs` and `config_write.rs`: one case
   each for the new block.
 - `tool_dispatch.rs`: the byte pin comment names `awaits_signature` as
@@ -1134,7 +1136,6 @@ No existing battery covers `ct wisdom propose-supersession` end to end
 - New: `src-tauri/src/librarian/precedence.rs`,
   `src-tauri/src/librarian/supersession.rs`,
   `src-tauri/src/db/migrations/0003_contradiction_log.sql`,
-  `src-tauri/src/contradiction_api.rs` (Tauri commands),
   `src-tauri/tests/supersession_apply.rs`,
   `src-tauri/tests/contradiction_report.rs`,
   `tools/tests/ct_supersession_apply.rs`,
@@ -1144,7 +1145,10 @@ No existing battery covers `ct wisdom propose-supersession` end to end
   `src-tauri/src/librarian/synthesis.rs`, `src-tauri/src/db/commit.rs`,
   `src-tauri/src/db/proposals.rs`, `src-tauri/src/db/queue.rs`,
   `src-tauri/src/db/events.rs`, `src-tauri/src/db/connection.rs` (one
-  `include_str!` line), `src-tauri/src/wisdom_deposit.rs`,
+  inline `include_str!` line for the DDL, no `schema.rs` constant),
+  `src-tauri/src/db/contradiction.rs` (log, report, reversal),
+  `src-tauri/src/timeline_api.rs` (Tauri commands),
+  `src-tauri/src/wisdom_deposit.rs`,
   `src-tauri/src/wisdom_match.rs`, `src-tauri/src/config/mod.rs`,
   `src-tauri/src/queue_api.rs`, `src-tauri/src/lib.rs` (command
   registration), `src-tauri/src/tool_dispatch.rs` (pin comment),

@@ -46,13 +46,20 @@ fn deposit(vault: &Vault, name: &str, token: &str, stamp: &str, body: &str) -> S
 
 /// Run `f` against a fresh brain pointed at `vault`, with one target fact.
 fn with_brain(vault: &Vault, source_type: &str, f: impl FnOnce(&mut Connection)) {
+    with_brain_config(vault, source_type, serde_json::json!({}), f);
+}
+
+/// [`with_brain`] with extra top-level config keys.
+fn with_brain_config(
+    vault: &Vault,
+    source_type: &str,
+    mut config: serde_json::Value,
+    f: impl FnOnce(&mut Connection),
+) {
+    config["vault_path"] = serde_json::json!(vault.root);
     let brain = tempfile::TempDir::new().unwrap();
     let brain_dir = brain.path().to_string_lossy().into_owned();
-    std::fs::write(
-        brain.path().join("config.json"),
-        serde_json::json!({ "vault_path": vault.root }).to_string(),
-    )
-    .unwrap();
+    std::fs::write(brain.path().join("config.json"), config.to_string()).unwrap();
     temp_env::with_vars(
         [
             ("CURATED_BRAIN_DIR", Some(brain_dir.as_str())),
@@ -84,6 +91,12 @@ fn with_brain(vault: &Vault, source_type: &str, f: impl FnOnce(&mut Connection))
 
 /// The ingest side of one deposit: document + chunk rows, then the Librarian.
 fn ingest(conn: &mut Connection, path: &str) {
+    stage(conn, path);
+    tauri_app_lib::librarian::generate_summary(conn, path, "no-model", false).unwrap();
+}
+
+/// The document + chunk rows alone.
+fn stage(conn: &mut Connection, path: &str) {
     let content = std::fs::read_to_string(path).unwrap();
     let existing: Option<i64> = conn
         .query_row("SELECT id FROM documents WHERE path = ?1", [path], |r| {
@@ -103,7 +116,6 @@ fn ingest(conn: &mut Connection, path: &str) {
         };
         insert_chunk(conn, doc_id, &chunk, 0, "user_doc", "").unwrap();
     }
-    tauri_app_lib::librarian::generate_summary(conn, path, "no-model", false).unwrap();
 }
 
 fn count(conn: &Connection, sql: &str) -> i64 {
@@ -310,6 +322,85 @@ fn two_brains_one_vault_same_verdict() {
     }
     assert_eq!(shapes.len(), 2);
     assert_eq!(shapes[0], shapes[1]);
+}
+
+/// Owner guardrail 1: a reached verdict is logged even when approving it fails.
+#[test]
+fn failed_approval_still_logs_the_verdict() {
+    let v = vault();
+    let path = deposit(&v, "s.md", &librarian_source_ref_token(TARGET), LATER, NEW);
+    with_brain(&v, "librarian_inferred", |conn| {
+        stage(conn, &path);
+        conn.execute_batch(
+            "CREATE TRIGGER refuse_new_fact BEFORE INSERT ON llm_wiki_entries
+             BEGIN SELECT RAISE(ABORT, 'refused by test'); END",
+        )
+        .unwrap();
+        let applied =
+            tauri_app_lib::librarian::supersession::apply_supersession_deposit(conn, &path);
+        assert!(applied.is_err(), "the approval failure still surfaces");
+        assert_eq!(target_link(conn), None);
+        assert_eq!(
+            log_rows(conn),
+            [("retire".to_string(), "newer_replaces_older".to_string())]
+        );
+    });
+}
+
+/// W3: the applier preempts the `summarize` rule only — the F4 tiers and the
+/// per-note `wisdom: false` override still win. The `summarize` side is
+/// `agent_target_is_retired_and_linked`.
+#[test]
+fn extraction_opt_outs_do_not_apply_supersessions() {
+    let nothing_applied = |conn: &mut Connection, case: &str| {
+        assert_eq!(target_link(conn), None, "{case}");
+        assert!(proposals(conn).is_empty(), "{case}");
+        assert!(log_rows(conn).is_empty(), "{case}");
+    };
+    for tier in ["chunks-only", "none"] {
+        let v = vault();
+        let path = deposit(&v, "s.md", &librarian_source_ref_token(TARGET), LATER, NEW);
+        let config = serde_json::json!({
+            "ingest": { "folder_tiers": { "immutable-source-files": tier } }
+        });
+        with_brain_config(&v, "librarian_inferred", config, |conn| {
+            ingest(conn, &path);
+            nothing_applied(conn, tier);
+        });
+    }
+
+    let v = vault();
+    let path = deposit(&v, "s.md", &librarian_source_ref_token(TARGET), LATER, NEW);
+    let body = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("---\nwisdom: false\n---\n{body}")).unwrap();
+    with_brain(&v, "librarian_inferred", |conn| {
+        ingest(conn, &path);
+        nothing_applied(conn, "wisdom: false");
+    });
+}
+
+/// A deposit carries no tags of its own; the replacement keeps the target's.
+#[test]
+fn replacement_inherits_target_tags() {
+    let v = vault();
+    let path = deposit(&v, "s.md", &librarian_source_ref_token(TARGET), LATER, NEW);
+    with_brain(&v, "librarian_inferred", |conn| {
+        conn.execute(
+            r#"UPDATE llm_wiki_entries SET tags = '["ops","net"]' WHERE id = ?1"#,
+            [TARGET],
+        )
+        .unwrap();
+        ingest(conn, &path);
+        let tags: String = conn
+            .query_row(
+                "SELECT tags FROM llm_wiki_entries WHERE id != ?1",
+                [TARGET],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let tags: Vec<String> = serde_json::from_str(&tags).unwrap();
+        assert_eq!(tags, ["ops", "net"]);
+    });
 }
 
 #[test]

@@ -108,8 +108,11 @@ fn is_live(alias: &str) -> String {
 pub fn report(conn: &Connection, filter: &ReportFilter) -> Result<Vec<ReportRow>> {
     let live_target = is_live("t");
     let live_incoming = is_live("i");
+    // An archived or forgotten target lends no title.
+    let target_forgotten_arm = crate::wisdom_match::entry_not_forgotten_arm_for(conn, "t")?;
     let sql = format!(
-        "SELECT c.id, c.created_at, c.verdict, c.reason, c.detector, c.target_id, t.title,
+        "SELECT c.id, c.created_at, c.verdict, c.reason, c.detector, c.target_id,
+                CASE WHEN t.deleted_at IS NULL{target_forgotten_arm} THEN t.title END,
                 c.incoming_id, i.title, c.proposal_id, p.status, c.source_path, c.reverses_id,
                 c.verdict = 'retire' AND {live_incoming} AND t.superseded_by IS c.incoming_id
                   AND t.deleted_at IS NULL

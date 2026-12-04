@@ -318,13 +318,6 @@ fn generate_summary_inner(
     force: bool,
     completer: Option<&dyn LlmCompleter>,
 ) -> Result<()> {
-    // #346 W3: a supersession deposit goes to the fixed rules, never to
-    // synthesis, ahead of every folder mode and needing no model.
-    if is_supersession_deposit(conn, source_path) {
-        supersession::apply_supersession_deposit(conn, source_path)?;
-        return Ok(());
-    }
-
     let (mode, auto_approve) = get_folder_mode(conn, source_path);
 
     if mode == "index" {
@@ -351,6 +344,14 @@ fn generate_summary_inner(
         if note_declares_no_wisdom(content) {
             return Ok(());
         }
+    }
+
+    // #346 W3: a supersession deposit goes to the fixed rules, never to
+    // synthesis, and needs no model. It preempts the `summarize` folder rule
+    // only: the extraction opt-outs above still win.
+    if is_supersession_deposit(conn, source_path) {
+        supersession::apply_supersession_deposit(conn, source_path)?;
+        return Ok(());
     }
 
     let synthesis_mode = match mode.as_str() {

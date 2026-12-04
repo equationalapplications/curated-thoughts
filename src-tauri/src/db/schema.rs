@@ -484,10 +484,6 @@ CREATE INDEX IF NOT EXISTS idx_curated_proposal_deleted_sources_hash
     ON curated_proposal_deleted_sources(doc_hash);
 ";
 
-/// #346 W8.1 contradiction log. Unlike its neighbours it carries NO
-/// `schema_version` stamp: it is the ungated, idempotent `0003` DDL.
-pub const MIGRATION_V27: &str = include_str!("migrations/0003_contradiction_log.sql");
-
 /// V26 — ontology node-type gate wave-1 tables (spec
 /// `2026-10-03-ontology-node-type-gate-and-heal-design.md` §2.9.1/§3).
 ///

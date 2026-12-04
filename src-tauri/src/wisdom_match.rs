@@ -595,7 +595,7 @@ pub fn wisdom_match(
 ) -> Result<WisdomMatch> {
     let temporal = temporal_columns(conn, None)?;
     match_with_resolved_floor(
-        conn, query_vec, gate_key, max, exclude, now_ms, temporal, None,
+        conn, query_vec, gate_key, max, exclude, now_ms, temporal, None, None,
     )
 }
 
@@ -618,7 +618,7 @@ pub fn wisdom_match_in_scheme(
 ) -> Result<WisdomMatch> {
     let temporal = temporal_columns(conn, Some(scheme))?;
     match_with_resolved_floor(
-        conn, query_vec, gate_key, max, exclude, now_ms, temporal, bindings,
+        conn, query_vec, gate_key, max, exclude, now_ms, temporal, bindings, None,
     )
 }
 
@@ -636,13 +636,23 @@ fn match_with_resolved_floor(
     now_ms: i64,
     temporal: Temporal,
     bindings: Option<&BandBindings>,
+    contradiction: Option<&ContradictionConfig>,
 ) -> Result<WisdomMatch> {
     let floor = match temporal.scheme {
         Some(scheme) => gate_floor(&floor_key_for(gate_key, scheme)),
         None => gate_floor(gate_key),
     };
     wisdom_match_impl(
-        conn, query_vec, gate_key, floor, max, exclude, now_ms, temporal, bindings,
+        conn,
+        query_vec,
+        gate_key,
+        floor,
+        max,
+        exclude,
+        now_ms,
+        temporal,
+        bindings,
+        contradiction,
     )
 }
 
@@ -668,7 +678,7 @@ pub fn wisdom_match_with_floor(
     // see it unchanged): this funnel passes NO bindings — UNSCOPED callers
     // never enter the band predicate.
     wisdom_match_impl(
-        conn, query_vec, gate_key, floor, max, exclude, now_ms, temporal, None,
+        conn, query_vec, gate_key, floor, max, exclude, now_ms, temporal, None, None,
     )
 }
 
@@ -686,10 +696,17 @@ fn wisdom_match_impl(
     now_ms: i64,
     temporal: Temporal,
     bindings: Option<&BandBindings>,
+    contradiction: Option<&ContradictionConfig>,
 ) -> Result<WisdomMatch> {
     let max = max.min(MAX_ENTRIES);
+    // Read once per match call, for both producers, so a degraded block
+    // reports itself once.
+    let contradiction = match contradiction {
+        Some(config) => config.clone(),
+        None => contradiction_config_for_db(conn.path()),
+    };
     let corrections = if temporal.has_superseded_by {
-        find_corrections(conn, exclude, now_ms, &temporal)?
+        find_corrections(conn, exclude, now_ms, &temporal, &contradiction)?
     } else {
         Vec::new()
     };
@@ -713,6 +730,7 @@ fn wisdom_match_impl(
                 None,
                 None,
                 bindings,
+                &contradiction,
             )?
         }
         _ => Vec::new(),
@@ -1119,6 +1137,7 @@ fn gated_entries(
     id_filter: Option<&[String]>,
     provenance_filter: Option<&[&str]>,
     bindings: Option<&BandBindings>,
+    contradiction: &ContradictionConfig,
 ) -> Result<Vec<WisdomItem>> {
     // THE shared eligibility predicate (spec §3.2) — the same fragment
     // `eligible_entry_ids` (and Task 3's stage-1 SQL) consumes, so the v1
@@ -1226,7 +1245,6 @@ fn gated_entries(
     };
 
     let dim = query_vec.len();
-    let contradiction = contradiction_config_for_db(conn.path());
     let mut scored: Vec<(f32, WisdomItem)> = Vec::new();
     // Band-membership sets, built once per call (§17 gate-5 m3: the band is
     // the bound group the row's entity_id falls in). Corrections are NOT
@@ -1297,7 +1315,7 @@ fn gated_entries(
         let weighted = raw * tier_weight(&entity_id);
         let kind = kind_for(okf_type.as_deref());
         let awaits_signature =
-            awaits_signature(&contradiction, kind.as_deref(), source_type.as_deref());
+            awaits_signature(contradiction, kind.as_deref(), source_type.as_deref());
         scored.push((
             weighted,
             WisdomItem {
@@ -1443,6 +1461,42 @@ pub fn two_stage_entries(
     profile_key: &str,
     kind: QueryKind,
     bindings: Option<&BandBindings>,
+) -> Result<TwoStageResult> {
+    two_stage_entries_with(
+        conn,
+        query_vec_raw,
+        query_vec_schemed,
+        scheme,
+        v1_floor,
+        two_stage_floor,
+        max,
+        exclude,
+        corrections_absent_ids,
+        now_ms,
+        profile_key,
+        kind,
+        bindings,
+        &contradiction_config_for_db(conn.path()),
+    )
+}
+
+/// [`two_stage_entries`] with the contradiction block already read.
+#[allow(clippy::too_many_arguments)]
+fn two_stage_entries_with(
+    conn: &Connection,
+    query_vec_raw: &[f32],
+    query_vec_schemed: &[f32],
+    scheme: Scheme,
+    v1_floor: Option<f32>,
+    two_stage_floor: Option<f32>,
+    max: usize,
+    exclude: &HashSet<String>,
+    corrections_absent_ids: &HashSet<String>,
+    now_ms: i64,
+    profile_key: &str,
+    kind: QueryKind,
+    bindings: Option<&BandBindings>,
+    contradiction: &ContradictionConfig,
 ) -> Result<TwoStageResult> {
     let max = max.min(MAX_ENTRIES);
     let k = two_stage_k(profile_key);
@@ -1599,6 +1653,7 @@ pub fn two_stage_entries(
                 Some(&restricted),
                 provenance_filter,
                 bindings,
+                contradiction,
             )?;
             let best = scored
                 .iter()
@@ -1644,6 +1699,7 @@ pub fn two_stage_entries(
                         Some(&ids),
                         provenance_filter,
                         bindings,
+                        contradiction,
                     )?;
                     (scored, Some(best_member.score))
                 }
@@ -1669,6 +1725,7 @@ pub fn two_stage_entries(
             Some(&complement),
             provenance_filter,
             bindings,
+            contradiction,
         )?;
         // Counts complement rows ABOVE the v1 floor BEFORE the final
         // truncate(max) — i.e. the raw merge yield, not the shipped count.
@@ -1972,13 +2029,15 @@ pub fn wisdom_match_two_stage_with_v1(
     // a pre-V24 table — with a non-empty exclude that would be a SQL error
     // BEFORE the v1 fallback could engage. On the degraded shape resolve
     // NOTHING; the fallback path behaves exactly as before the reorder.
-    let corrections = if temporal_columns(conn, Some(scheme))?.has_superseded_by {
-        find_corrections_public(conn, exclude, now_ms, scheme)?
+    let contradiction = contradiction_config_for_db(conn.path());
+    let temporal = temporal_columns(conn, Some(scheme))?;
+    let corrections = if temporal.has_superseded_by {
+        find_corrections(conn, exclude, now_ms, &temporal, &contradiction)?
     } else {
         Vec::new()
     };
     let correction_heads: HashSet<String> = corrections.iter().map(|c| c.id.clone()).collect();
-    let (ts_entries, outcome) = two_stage_entries(
+    let (ts_entries, outcome) = two_stage_entries_with(
         conn,
         query_vec_raw,
         query_vec_schemed,
@@ -1992,6 +2051,7 @@ pub fn wisdom_match_two_stage_with_v1(
         profile_key,
         kind,
         bindings,
+        &contradiction,
     )?;
     let ran = outcome.rule.is_some();
     debug_assert!(
@@ -2009,15 +2069,18 @@ pub fn wisdom_match_two_stage_with_v1(
         // `None` arm (`:374`), `gated_entries` is NEVER entered inside the
         // activity attempt — no v1 scan, no per-row stderr warnings. The
         // activity caller DISCARDS this result and re-runs the message path.
-        let v1_result = wisdom_match_in_scheme(
+        // `wisdom_match_in_scheme`'s own steps, reusing this call's read of
+        // the contradiction block.
+        let v1_result = match_with_resolved_floor(
             conn,
             query_vec_schemed,
             &v1_key,
-            scheme,
             max,
             exclude,
             now_ms,
+            temporal,
             bindings,
+            Some(&contradiction),
         )?;
         return Ok(TwoStageRun {
             result: v1_result,
@@ -2054,7 +2117,8 @@ pub fn find_corrections_public(
     scheme: Scheme,
 ) -> Result<Vec<WisdomItem>> {
     let temporal = temporal_columns(conn, Some(scheme))?;
-    find_corrections(conn, exclude, now_ms, &temporal)
+    let contradiction = contradiction_config_for_db(conn.path());
+    find_corrections(conn, exclude, now_ms, &temporal, &contradiction)
 }
 
 fn find_corrections(
@@ -2062,9 +2126,9 @@ fn find_corrections(
     exclude: &[String],
     now_ms: i64,
     temporal: &Temporal,
+    contradiction: &ContradictionConfig,
 ) -> Result<Vec<WisdomItem>> {
     let exclude_set: HashSet<&str> = exclude.iter().map(String::as_str).collect();
-    let contradiction = contradiction_config_for_db(conn.path());
     let mut seen: HashSet<&str> = HashSet::new();
     let mut out: Vec<WisdomItem> = Vec::new();
     let mut by_head: HashMap<String, usize> = HashMap::new();
@@ -2082,7 +2146,7 @@ fn find_corrections(
             out[i].supersedes.push(old.clone());
             continue;
         }
-        let Some(mut item) = load_item(conn, &head, temporal, &contradiction)? else {
+        let Some(mut item) = load_item(conn, &head, temporal, contradiction)? else {
             continue;
         };
         item.supersedes.push(old.clone());
@@ -2780,6 +2844,7 @@ mod tests {
             None,
             None,
             Some(&b),
+            &ContradictionConfig::default(),
         )
         .unwrap();
         assert_eq!(
@@ -2813,6 +2878,7 @@ mod tests {
             None,
             None,
             Some(&b),
+            &ContradictionConfig::default(),
         )
         .unwrap();
         let by_id: std::collections::HashMap<String, &WisdomItem> =
@@ -2869,6 +2935,7 @@ mod tests {
             None,
             None,
             Some(&b),
+            &ContradictionConfig::default(),
         )
         .expect("SCOPED on a pre-V30 shape must degrade, never error");
         assert_eq!(gated.len(), 1, "the whole-repo fact must be returned");
@@ -2900,6 +2967,7 @@ mod tests {
             None,
             None,
             Some(&b),
+            &ContradictionConfig::default(),
         )
         .unwrap();
         assert_eq!(
@@ -2929,6 +2997,7 @@ mod tests {
             None,
             None,
             Some(&b),
+            &ContradictionConfig::default(),
         )
         .unwrap();
         let mut ids: Vec<&str> = gated.iter().map(|e| e.id.as_str()).collect();
@@ -3959,6 +4028,7 @@ mod tests {
             None,
             None,
             None,
+            &ContradictionConfig::default(),
         )
         .unwrap();
         let gated_ids: HashSet<String> = gated.iter().map(|e| e.id.clone()).collect();
@@ -4011,6 +4081,7 @@ mod tests {
             None,
             None,
             None,
+            &ContradictionConfig::default(),
         )
         .unwrap();
         assert_eq!(

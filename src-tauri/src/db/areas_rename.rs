@@ -248,6 +248,7 @@ pub fn areas_rename(
             .chain(ids.iter().map(String::as_str))
             .collect();
         let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+        let temporals = crate::db::commit::FactTemporal::load_many(&tx, &ids)?;
         // Re-SELECT iterating the SAME renamed set (§12.2): the payload is
         // the FULL row (`reassert_entries`, restore_sync.rs, is the shape
         // precedent), carrying area = new.
@@ -278,7 +279,9 @@ pub fn areas_rename(
                 r.get::<_, Option<i64>>(19)?,
                 r.get::<_, Option<String>>(20)?.as_deref(),
                 Some(new),
-                &crate::db::commit::FactTemporal::load(&tx, &id)?,
+                temporals
+                    .get(&id)
+                    .ok_or(rusqlite::Error::QueryReturnedNoRows)?,
             );
             push_entries_outbox(
                 &tx,
