@@ -1,3 +1,13 @@
+## [3.28.1](https://github.com/equationalapplications/curated-thoughts/compare/v3.28.0...v3.28.1) (2026-12-04)
+
+### Bug Fixes
+
+* **#393:** align the hint pin with the reworded mcp hint text + skip FastEmbed migration under HF_HOME ([64e71df](https://github.com/equationalapplications/curated-thoughts/commit/64e71dfebc11c8b652040b05de0ef0b979b3a7d0)), closes [#393](https://github.com/equationalapplications/curated-thoughts/issues/393)
+* **#393:** CodeRabbit round-3 folds + guard-free resolver for the per-attempt gate ([597b9ca](https://github.com/equationalapplications/curated-thoughts/commit/597b9caf7b10d9e415bb6bc19dacd29d278c6f4b)), closes [#393](https://github.com/equationalapplications/curated-thoughts/issues/393)
+* **#393:** T4 cycle-1 fixes (Fable) + CodeRabbit majors ([8a9c0f3](https://github.com/equationalapplications/curated-thoughts/commit/8a9c0f35a6867989a41dfb647f9b5161b5e355ce))
+* **#393:** T4 cycles 2-3 fixes (Fable) + CodeRabbit rounds 1-2 ([bb252fc](https://github.com/equationalapplications/curated-thoughts/commit/bb252fcf11c71206a1f013473922bf944a29225e))
+* **#393:** use the pinned OLD_SENTENCE constant in the W7 absence assertion ([bb37a72](https://github.com/equationalapplications/curated-thoughts/commit/bb37a72114d5e2f3a4fb2ed9995b0ba43921df47)), closes [#393](https://github.com/equationalapplications/curated-thoughts/issues/393)
+
 ## [3.28.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.27.0...v3.28.0) (2026-12-03)
 
 ### Features
