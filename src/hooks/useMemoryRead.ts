@@ -44,6 +44,9 @@ export function useMemoryRead(vaultPath: string) {
   vaultPathRef.current = vaultPath;
 
   useEffect(() => {
+    // Invalidate any in-flight request from the previous vault path
+    // (CodeRabbit c2: the stale-check alone leaves a window).
+    latestRequestId.current += 1;
     setQuery("");
     setResults([]);
     setSearching(false);

@@ -170,6 +170,18 @@ pub(crate) const GUIDANCE_SECTION_CLOSE: &str = "\n--- End brain guidance ---";
 
 impl LlmCompleter for HttpLlmCompleter {
     fn complete(&self, system: &str, user: &str) -> Result<String> {
+        // T4 c3 CodeRabbit: re-check per ATTEMPT (the JSON-retry path calls
+        // complete() twice) — a Strict flip during synthesis must not send
+        // the payload to a remote endpoint. Loopback completers are exempt.
+        if !crate::privacy::is_loopback_url(&self.endpoint_url)
+            && crate::privacy::raw_configured_mode(
+                &crate::retrieval::resolve_brain_paths_raw(),
+            ) == Some(crate::privacy::PrivacyMode::Strict)
+        {
+            anyhow::bail!(
+                "privacy-mode-strict: synthesis aborted mid-flight — the configured endpoint is not loopback"
+            );
+        }
         let client = {
             // #393 W8 (T4 M1, refined T4 c2): clamp only LOOPBACK targets —
             // their authorization rests on being on-machine. External

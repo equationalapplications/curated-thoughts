@@ -791,6 +791,7 @@ fn row15_warm_cache_initializes_and_embeds_offline_under_strict() {
 
 const NETWORK_SYMBOLS: &[&str] = &[
     "reqwest::",
+    "Client::new",
     "connect_async",
     "PgPoolOptions",
     "sqlx::",
@@ -809,22 +810,22 @@ const NETWORK_SYMBOLS: &[&str] = &[
 /// gate and a battery case, and only then pin it here. Update a count only
 /// in the same commit as the audited change.
 const AUDITED_OCCURRENCES: &[(&str, usize)] = &[
-    ("src-tauri/src/cloud_bridge/mod.rs", 13),      // row 8
-    ("src-tauri/src/embedder/mod.rs", 6),           // rows 1, 15
-    ("src-tauri/src/embedder/ollama.rs", 8),        // row 9
-    ("src-tauri/src/inference/classifier.rs", 1),   // row 7
-    ("src-tauri/src/inference/mod.rs", 4),          // rows 3–5, 14
-    ("src-tauri/src/inference/sidecar.rs", 2),      // row 11 (loopback)
-    ("src-tauri/src/lib.rs", 4),                    // row 13 spawn sites
-    ("src-tauri/src/librarian/synthesis.rs", 2),    // row 6
-    ("src-tauri/src/outbox/postgres.rs", 13),       // row 13
-    ("src-tauri/src/pipeline/watchdog/mod.rs", 2),  // rows 2, 10
-    ("src-tauri/src/privacy/enforce.rs", 1),        // URL PARSING only (reqwest::Url)
-    ("src-tauri/src/setup/ollama.rs", 5),           // row 12 (loopback)
-    ("src-tauri/src/tool_dispatch.rs", 1),          // doc COMMENT only; egress is row 1
-    ("tools/src/bin/curated_thoughts_mcp.rs", 1),   // row 13 (MCP binary spawn)
-    ("tools/src/bin/embed_bench_fixture.rs", 1),    // row 15 (Embedder::new)
-    ("tools/src/bin/embed_scifact.rs", 1),          // row 15 (Embedder::new)
+    ("src-tauri/src/cloud_bridge/mod.rs", 13),
+    ("src-tauri/src/embedder/mod.rs", 6),
+    ("src-tauri/src/embedder/ollama.rs", 8),
+    ("src-tauri/src/inference/classifier.rs", 1),
+    ("src-tauri/src/inference/mod.rs", 6),
+    ("src-tauri/src/inference/sidecar.rs", 2),
+    ("src-tauri/src/lib.rs", 4),
+    ("src-tauri/src/librarian/synthesis.rs", 2),
+    ("src-tauri/src/outbox/postgres.rs", 13),
+    ("src-tauri/src/pipeline/watchdog/mod.rs", 2),
+    ("src-tauri/src/privacy/enforce.rs", 1),
+    ("src-tauri/src/setup/ollama.rs", 5),
+    ("src-tauri/src/tool_dispatch.rs", 1),
+    ("tools/src/bin/curated_thoughts_mcp.rs", 1),
+    ("tools/src/bin/embed_bench_fixture.rs", 1),
+    ("tools/src/bin/embed_scifact.rs", 1),
 ];
 
 fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {

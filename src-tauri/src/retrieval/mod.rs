@@ -31,6 +31,26 @@ pub struct BrainPaths {
 ///
 /// DB: `CURATED_BRAIN_DB` if set, else `{brain_dir}/brain.db`.
 pub fn resolve_brain_paths() -> BrainPaths {
+    let paths = resolve_brain_paths_raw();
+
+    // Test-build guard (issue #178): a test that resolves the LIVE
+    // `~/.brain` and writes through it rewrites the user's real
+    // config.json — this fired twice in production (2026-09-03/04). In
+    // test builds, make that resolution a loud, named failure instead.
+    // Tests redirect via CURATED_BRAIN_DIR / CURATED_BRAIN_CONFIG /
+    // CURATED_BRAIN_DB under temp_env::with_vars; tests that exist
+    // specifically to pin the default resolution set CT_ALLOW_LIVE_BRAIN=1.
+    #[cfg(any(test, feature = "test-utils"))]
+    guard_against_live_brain(&paths);
+
+    paths
+}
+
+/// The same env resolution as `resolve_brain_paths`, without the
+/// test-build live-brain guard. Read-only callers that must work inside
+/// arbitrary tests (e.g. per-attempt privacy checks reached from other
+/// crates' tests) use this; production behavior is identical.
+pub fn resolve_brain_paths_raw() -> BrainPaths {
     let brain_dir = std::env::var_os("CURATED_BRAIN_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -55,23 +75,11 @@ pub fn resolve_brain_paths() -> BrainPaths {
         brain_dir.join("config.json")
     };
 
-    let paths = BrainPaths {
+    BrainPaths {
         brain_dir,
         config_path,
         db_path,
-    };
-
-    // Test-build guard (issue #178): a test that resolves the LIVE
-    // `~/.brain` and writes through it rewrites the user's real
-    // config.json — this fired twice in production (2026-09-03/04). In
-    // test builds, make that resolution a loud, named failure instead.
-    // Tests redirect via CURATED_BRAIN_DIR / CURATED_BRAIN_CONFIG /
-    // CURATED_BRAIN_DB under temp_env::with_vars; tests that exist
-    // specifically to pin the default resolution set CT_ALLOW_LIVE_BRAIN=1.
-    #[cfg(any(test, feature = "test-utils"))]
-    guard_against_live_brain(&paths);
-
-    paths
+    }
 }
 
 /// See `resolve_brain_paths` — test-build-only guard, no production code
