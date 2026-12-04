@@ -187,6 +187,11 @@ pub(crate) struct CommitContext {
     source_type: &'static str,
     now_secs: i64,
     now_ms: i64,
+    /// Read once the write transaction is open. `now_ms` predates the
+    /// embedding wait, so duplicate eligibility is judged against this.
+    /// Eligibility checks only — timestamps (created_at, valid_from,
+    /// outbox times) keep `now_ms`.
+    write_now_ms: i64,
     committed: Vec<CommittedRef>,
     conflicts: Vec<String>,
     dropped_edges: Vec<String>,
@@ -1753,7 +1758,7 @@ fn retired_copy_of_same_source(
     ))?;
     let mut binds: Vec<rusqlite::types::Value> =
         cluster.iter().map(|id| id.clone().into()).collect();
-    binds.push(ctx.now_ms.into());
+    binds.push(ctx.write_now_ms.into());
     let mut rows = stmt.query(rusqlite::params_from_iter(binds))?;
     while let Some(row) = rows.next()? {
         if normalize_fact_body(&row.get::<_, String>(0)?) == normalized
@@ -1818,7 +1823,7 @@ fn commit_fact_add(
         let mut binds: Vec<rusqlite::types::Value> =
             cluster.iter().map(|id| id.clone().into()).collect();
         if temporal.needs_now() {
-            binds.push(ctx.now_ms.into());
+            binds.push(ctx.write_now_ms.into());
         }
         let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
             r.get::<_, String>(0)
@@ -2310,7 +2315,7 @@ fn supersede_with_new_row(
         ),
         // Read here, inside the write: `ctx.now_ms` predates the embedding
         // wait, and a supersession may have taken effect since.
-        rusqlite::named_params! { ":id": old_id, ":now": ms_now() },
+        rusqlite::named_params! { ":id": old_id, ":now": ctx.write_now_ms },
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
     let scheduled = |(superseded_by, superseded_at)| ReplacedSchedule {
@@ -2807,6 +2812,7 @@ impl CommitContext {
             source_type: "purge_probe",
             now_secs: 0,
             now_ms: 0,
+            write_now_ms: 0,
             committed: Vec::new(),
             conflicts: Vec::new(),
             dropped_edges: Vec::new(),
@@ -3637,6 +3643,7 @@ pub(crate) fn resolve_proposal_with(
         source_type,
         now_secs,
         now_ms,
+        write_now_ms: ms_now(),
         committed: Vec::new(),
         conflicts: Vec::new(),
         dropped_edges: Vec::new(),
@@ -4102,6 +4109,7 @@ mod tests {
             source_type: "librarian_inferred",
             now_secs: 200,
             now_ms: 200_000,
+            write_now_ms: ms_now(),
             committed: Vec::new(),
             conflicts: Vec::new(),
             dropped_edges: Vec::new(),
@@ -4767,6 +4775,56 @@ mod tests {
             add("The original body."),
             FactAddOutcome::Duplicate
         ));
+    }
+
+    /// `ctx.now_ms` predates the embedding wait: a copy that expired during
+    /// it suppresses nothing, and one retired during it is judged as retired.
+    #[test]
+    fn duplicate_checks_read_the_clock_at_the_write() {
+        let conn = open_in_memory().unwrap();
+        seed_entity(&conn, "ent-kl", "Existing", "Summary", 100);
+        let doc_id = upsert_document(&conn, "a.md", "v1").unwrap();
+        let chunk_id = seed_chunk(&conn, doc_id);
+        let add = |doc_hash: &str| {
+            let mut item = fact_add_item_with_body(
+                "The port is 8080.",
+                vec![StoredEvidenceChunk {
+                    chunk_id: Some(chunk_id),
+                    content_hash: String::new(),
+                    quote: "evidence".into(),
+                    start_line: Some(1),
+                    end_line: Some(2),
+                    source_kind: None,
+                }],
+            );
+            item.payload["source_docs"] =
+                serde_json::json!([{ "doc_id": doc_id, "doc_hash": doc_hash }]);
+            // `test_ctx` stamps `now_ms` at 200_000, long before the write.
+            let mut ctx = test_ctx("ent-kl");
+            commit_fact_add(&conn, &mut ctx, &item, &item.payload).unwrap()
+        };
+        assert!(matches!(add("v1"), FactAddOutcome::Applied));
+
+        // Retired after `now_ms`, before the write: a retired copy from
+        // ANOTHER source suppresses nothing. Under the old clock the row
+        // still counted as live, so this step failed before the fix.
+        conn.execute(
+            "UPDATE llm_wiki_entries SET superseded_by = 'fact_next', superseded_at = 300000",
+            [],
+        )
+        .unwrap();
+        assert!(!matches!(add("v2"), FactAddOutcome::Duplicate));
+
+        // Expired after `now_ms`, before the write: a different source, so
+        // only the clock arm is exercised (the D2 expiry reading is an
+        // owner-ruling item).
+        conn.execute(
+            "UPDATE llm_wiki_entries
+                SET superseded_by = NULL, superseded_at = NULL, valid_to = 300000",
+            [],
+        )
+        .unwrap();
+        assert!(!matches!(add("v3"), FactAddOutcome::Duplicate));
     }
 
     /// D2: a retired copy suppresses a re-statement only from the same

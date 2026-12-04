@@ -2,9 +2,13 @@
 
 **Date:** 2026-12-03
 **Status:** Implemented — W1-W10 landed in this PR (4 phases, RED-first);
-controller six-leg gate GREEN on the post-#432-rebase head 2026-12-04
-(lib 2247/0/2 serial, integration 0 fail, tools full, clippy -D warnings
-both manifests, tsc --noEmit, vitest 656/0/1). Spec gate PASSED 2026-12-03
+controller gate GREEN on the final review-cycle tree 2026-12-04 (lib
+2271/0/2 serial, integration 0 fail, tools full, clippy -D warnings
+both manifests, tsc --noEmit, vitest). NOTE: the review cycle changed
+commit-path behavior after the phase gates — duplicate eligibility and
+scheduled-supersession capture are judged against `write_now_ms`, read
+when the write transaction opens (see the rulings header below).
+Spec gate PASSED 2026-12-03
 (msg 1578061398964043871): OQ1–OQ7 approved at recommended defaults; DD
 defaults approved EXCEPT DD10, overridden fail-closed (see §5.3).
 Owner guardrails 1–3 of that message are pinned in W1.3, W6.3/W2, W10.
@@ -21,7 +25,11 @@ Owner merge-gate rulings (2026-12-04):
   evidence JSON). The hash is the one read at extraction time and carried on
   the item payload, never the one on disk at commit. Live copies suppress as
   before. A retired row whose evidence records no `source_docs`, or an
-  incoming item that carries none, suppresses nothing.
+  incoming item that carries none, suppresses nothing. Matching criterion
+  for a SOURCE-LESS retired row: it has no `source_docs`, so it can match no
+  incoming document and suppresses nothing; the retired row is never
+  restored to current status automatically (enforced by `commit_fact_add`
+  always minting a new `fact_` id).
 - **D3** (msg 1578462202308993221): intentional divergence from the embedded
   engine's scheduled-supersession guard (INTENT rule 12): the writer refuses
   only a supersession in effect; a scheduled link may be overwritten, and its
