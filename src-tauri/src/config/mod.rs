@@ -2151,9 +2151,11 @@ impl BrainConfig {
                 // case (impossible by construction) or vault_path (already
                 // pre-validated) — propagate just in case.
                 let mut report = BrainConfig::load_lenient(paths)?;
-                report.config.raw_generation = raw_gen;
-                report.config.raw_embedding = raw_emb;
-                report.config.raw_privacy = raw_priv;
+                // Only a block that did not parse stays raw: a raw value
+                // overrides the typed one at `write()`.
+                report.config.raw_generation = raw_gen.filter(|_| report.generation_missing);
+                report.config.raw_embedding = raw_emb.filter(|_| report.embedding_missing);
+                report.config.raw_privacy = raw_priv.filter(|_| report.privacy_missing);
                 report.config.preserved_keys = preserved_keys;
                 Ok(report.config)
             }
@@ -3694,6 +3696,34 @@ mod tests {
         .unwrap();
         assert_eq!(contradiction_config_at(&paths.config_path), wanted);
         assert_eq!(BrainConfig::load(&paths).unwrap().contradiction, wanted);
+    }
+
+    /// A broken contradiction block is the only block kept raw: typed changes
+    /// to the valid blocks still reach disk.
+    #[test]
+    fn broken_contradiction_block_leaves_valid_blocks_typed() {
+        for broken in ["null", r#""auto""#] {
+            let brain = tempfile::TempDir::new().unwrap();
+            let paths = BrainPaths {
+                brain_dir: brain.path().to_path_buf(),
+                config_path: brain.path().join("config.json"),
+                db_path: brain.path().join("brain.db"),
+            };
+            BrainConfig::default().write(&paths).unwrap();
+            let read = || -> serde_json::Value {
+                serde_json::from_str(&std::fs::read_to_string(&paths.config_path).unwrap()).unwrap()
+            };
+            let mut json = read();
+            json["contradiction"] = serde_json::from_str(broken).unwrap();
+            std::fs::write(&paths.config_path, json.to_string()).unwrap();
+
+            let cfg = BrainConfig::load(&paths).unwrap();
+            assert!(cfg.raw_generation.is_none(), "{broken}");
+            assert!(cfg.raw_embedding.is_none(), "{broken}");
+            assert!(cfg.raw_privacy.is_none(), "{broken}");
+            cfg.write(&paths).unwrap();
+            assert_eq!(read()["contradiction"], json["contradiction"]);
+        }
     }
 
     /// DD10 as overridden by the owner: anything but an absent block that does

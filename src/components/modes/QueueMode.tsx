@@ -49,26 +49,29 @@ export function QueueMode({ onQueueChanged }: Props) {
   const [notice, setNotice] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
+    // Applied on its own: neither side's failure may drop the other's result,
+    // and stale corrections must not stay actionable.
+    const signaturesApplied = listSignatures()
+      .catch((err: unknown) => {
+        setError(err instanceof Error ? err.message : String(err));
+        return [];
+      })
+      .then((next) => setSignatures(Array.isArray(next) ? next : []));
     try {
       // Null-safe: a backend that fails to answer leaves the queue empty
       // rather than crashing the screen.
-      const [nextRows, nextDenied, nextSignatures] = await Promise.all([
+      const [nextRows, nextDenied] = await Promise.all([
         listQueue(),
         listDenied(),
-        // Settles on its own: its failure must not drop the other two lists,
-        // and stale corrections must not stay actionable.
-        listSignatures().catch((err: unknown) => {
-          setError(err instanceof Error ? err.message : String(err));
-          return [];
-        }),
       ]);
-      setSignatures(Array.isArray(nextSignatures) ? nextSignatures : []);
       setRows(Array.isArray(nextRows) ? nextRows : []);
       setDenied(Array.isArray(nextDenied) ? nextDenied : []);
     } catch (err) {
       setRows([]);
       setError(err instanceof Error ? err.message : String(err));
     }
+    // Callers stay `busy` until this list is in too.
+    await signaturesApplied;
   }, []);
 
   useEffect(() => {

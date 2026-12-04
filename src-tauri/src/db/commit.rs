@@ -1299,11 +1299,12 @@ fn evidence_json_with_hashes(
 pub(crate) struct FactTemporal {
     pub(crate) valid_from: Option<i64>,
     pub(crate) superseded_by: Option<String>,
-    pub(crate) superseded_at: Option<i64>,
+    /// A number, not `i64`: a fractional REAL publishes as stored.
+    pub(crate) superseded_at: Option<serde_json::Number>,
 }
 
 impl FactTemporal {
-    /// Read the columns of `entry_id`. The integer columns are read untyped:
+    /// Read the columns of `entry_id`. The numeric columns are read untyped:
     /// a malformed value publishes as null rather than failing the writer
     /// (issue #413).
     pub(crate) fn load(conn: &Connection, entry_id: &str) -> rusqlite::Result<Self> {
@@ -1346,7 +1347,11 @@ impl FactTemporal {
         Ok(Self {
             valid_from: integer_or_absent(r, first)?,
             superseded_by: r.get(first + 1)?,
-            superseded_at: integer_or_absent(r, first + 2)?,
+            superseded_at: match r.get_ref(first + 2)? {
+                rusqlite::types::ValueRef::Integer(i) => Some(i.into()),
+                rusqlite::types::ValueRef::Real(f) => serde_json::Number::from_f64(f),
+                _ => None,
+            },
         })
     }
 }
@@ -2305,7 +2310,9 @@ fn supersede_with_new_row(
                FROM llm_wiki_entries e WHERE e.id = :id",
             crate::wisdom_match::superseded_in_effect_sql()
         ),
-        rusqlite::named_params! { ":id": old_id, ":now": ctx.now_ms },
+        // Read here, inside the write: `ctx.now_ms` predates the embedding
+        // wait, and a supersession may have taken effect since.
+        rusqlite::named_params! { ":id": old_id, ":now": ms_now() },
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
     let scheduled = |(superseded_by, superseded_at)| ReplacedSchedule {
@@ -4657,6 +4664,47 @@ mod tests {
         assert_eq!(judge(&candidate, target.as_ref()).verdict, Verdict::Retire);
         let new_id = run_body_update(&conn, serde_json::json!({ "body": "A totally new body." }));
         assert_eq!(link_row(&conn, "fact_old").1, Some(new_id));
+    }
+
+    /// The guard reads the clock inside the write: a supersession that took
+    /// effect after `ctx.now_ms` was captured still refuses.
+    #[test]
+    fn a_supersession_in_effect_since_the_context_clock_refuses() {
+        let conn = open_in_memory().unwrap();
+        seed_keep_link(&conn);
+        // Later than the context's 200_000, long past on the wall clock.
+        conn.execute(
+            "UPDATE llm_wiki_entries
+                SET superseded_by = 'fact_later', superseded_at = 300000
+              WHERE id = 'fact_old'",
+            [],
+        )
+        .unwrap();
+        let error = commit_fact_update(
+            &conn,
+            &mut test_ctx("ent-kl"),
+            &test_item("item-kl", "fact_update", Some("fact_old")),
+            &serde_json::json!({ "body": "A totally new body." }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("already replaced"), "{error}");
+    }
+
+    #[test]
+    fn a_fractional_superseded_at_survives_into_the_payload() {
+        let conn = open_in_memory().unwrap();
+        seed_keep_link(&conn);
+        conn.execute(
+            "UPDATE llm_wiki_entries SET superseded_at = 1500.5 WHERE id = 'fact_old'",
+            [],
+        )
+        .unwrap();
+        let temporal = FactTemporal::load(&conn, "fact_old").unwrap();
+        assert_eq!(
+            serde_json::json!(temporal.superseded_at),
+            serde_json::json!(1500.5)
+        );
     }
 
     /// A temporal column holding invalid UTF-8 or a BLOB reads as absent.

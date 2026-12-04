@@ -197,6 +197,26 @@ test("a failed signature request keeps the confirmation queue", async () => {
   expect(screen.getByText(/documents\/old\.md/)).toBeInTheDocument();
 });
 
+test("an emptied signature list applies even when the denied list fails", async () => {
+  let refreshed = false;
+  vi.mocked(invoke).mockImplementation((cmd: string, args?: unknown) => {
+    if (cmd === "signature_list_cmd")
+      return Promise.resolve(refreshed ? [] : SIGNATURES);
+    if (cmd === "queue_denied_cmd" && refreshed)
+      return Promise.reject("denied down");
+    if (cmd === "queue_confirm_cmd") refreshed = true;
+    return withSignatures(cmd, args);
+  });
+  renderWithTheme(<QueueMode />);
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Sign Deploy port" }),
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent("denied down");
+  await waitFor(() =>
+    expect(screen.queryByText(/your corrections/i)).not.toBeInTheDocument(),
+  );
+});
+
 test("Sign stays disabled until the list has refreshed", async () => {
   let lists = 0;
   let release: (rows: unknown) => void = () => {};

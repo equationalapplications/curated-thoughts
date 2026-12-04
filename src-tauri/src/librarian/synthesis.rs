@@ -2336,6 +2336,19 @@ fn judge_auto_bundle(
                 source_path: source_path.to_string(),
             };
             let judgment = judge(&candidate, snapshot.as_ref());
+            // An identical normalized body is no conflict, even where the
+            // source alone would retire: the dedupe takes it as an add.
+            let restated = judgment.verdict == Verdict::Retire
+                && snapshot.as_ref().is_some_and(|t| {
+                    crate::db::commit::normalize_fact_body(&t.body)
+                        == crate::db::commit::normalize_fact_body(body)
+                });
+            if restated {
+                item.item_type = "fact_add".into();
+                item.target_id = None;
+                judged.auto.push(item);
+                continue;
+            }
             judged
                 .verdicts
                 .push((candidate, judgment.clone(), item.id.clone()));
@@ -2444,9 +2457,12 @@ fn write_proposal_bundle(
                     .iter()
                     .find(|(_, item)| &item.id == item_id)
                     .map_or(&proposal_id, |(sibling, _)| &sibling.id);
-                let incoming = committed
-                    .iter()
-                    .find(|c| &c.item_id == item_id && c.table == "entries");
+                // An in-place write of the target replaced nothing.
+                let incoming = committed.iter().find(|c| {
+                    &c.item_id == item_id
+                        && c.table == "entries"
+                        && c.record_id != candidate.target_id
+                });
                 log_judgment(conn, candidate, judgment, incoming, Some(holder))?;
             }
             Ok(())
@@ -2459,7 +2475,13 @@ fn write_proposal_bundle(
             auto_approve_proposal_with(conn, &proposal_id, log_verdicts)
         {
             // Logged even when the approval failed: the verdict was reached.
-            log_verdicts(conn, &[])?;
+            // A failure to log it must not hide why the approval failed.
+            if let Err(log_error) = log_verdicts(conn, &[]) {
+                tracing::warn!(
+                    error = %format!("{log_error:#}"),
+                    "verdict log failed after a failed approval"
+                );
+            }
             return Err(e);
         }
     } else if let Some(entity_id) = bundle.proposal.entity_id.as_deref() {
@@ -5354,16 +5376,65 @@ mod tests {
     /// leaves no retirement behind.
     #[test]
     fn synthesis_retirement_rolls_back_when_its_log_row_fails() {
-        let (conn, _) = try_w4_synthesis(
+        let (conn, result) = try_w4_synthesis(
             "librarian_inferred",
             w4_update(W4_NEAR),
             "CREATE TRIGGER refuse_log BEFORE INSERT ON contradiction_log
              WHEN NEW.incoming_id IS NOT NULL
              BEGIN SELECT RAISE(ABORT, 'log refused'); END;",
         );
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("log refused"), "{error}");
         assert_eq!(w4_target(&conn), (W4_OLD.to_string(), None, None));
         assert_eq!(w4_live_bodies(&conn), vec![W4_OLD.to_string()]);
         assert_eq!(w4_items(&conn), vec![pair("fact_update", "pending")]);
+    }
+
+    /// A failed fallback log never replaces the approval's own error.
+    #[test]
+    fn synthesis_approval_error_survives_a_failed_fallback_log() {
+        let (_, result) = try_w4_synthesis(
+            "librarian_inferred",
+            w4_update(W4_NEAR),
+            "CREATE TRIGGER refuse_log BEFORE INSERT ON contradiction_log
+             WHEN NEW.incoming_id IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'log refused'); END;
+             CREATE TRIGGER refuse_fallback BEFORE INSERT ON contradiction_log
+             WHEN NEW.incoming_id IS NULL
+             BEGIN SELECT RAISE(ABORT, 'fallback refused'); END;",
+        );
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("log refused"), "{error}");
+    }
+
+    /// An identical normalized body is a duplicate, not a retirement, even
+    /// from an attested source (which retires any real change).
+    #[test]
+    fn attested_identical_update_dedupes_instead_of_retiring() {
+        let attest = "INSERT INTO stated_attestations
+               (document_path, content_hash, attested_by, attested_at)
+             VALUES ('/vault/immutable-source-files/alpha-w4.md', 'hash',
+                     'human:test', '2026-10-21T00:00:00Z');";
+        let log = |conn: &Connection| {
+            crate::db::contradiction::report(conn, &Default::default()).unwrap()
+        };
+        for body in [W4_OLD.to_string(), W4_OLD.replace(' ', "  ")] {
+            let (conn, result) = try_w4_synthesis("librarian_inferred", w4_update(&body), attest);
+            result.unwrap();
+            assert_eq!(w4_target(&conn), (W4_OLD.to_string(), None, None));
+            assert_eq!(w4_live_bodies(&conn), vec![W4_OLD.to_string()]);
+            let rows = log(&conn);
+            assert!(rows.is_empty(), "{body:?}: {rows:?}");
+        }
+        // A genuine change still retires and names its replacement.
+        let (conn, result) = try_w4_synthesis("librarian_inferred", w4_update(W4_FAR), attest);
+        result.unwrap();
+        let rows = log(&conn);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].verdict, "retire");
+        let replacement = w4_target(&conn).1;
+        assert!(replacement.is_some(), "retired and linked");
+        assert_eq!(rows[0].incoming_id, replacement);
     }
 
     /// W4.6 / W8: every synthesis verdict (and the routed archive) appends one
