@@ -1,10 +1,17 @@
 # Spec: The Librarian applies replacements by fixed rules — #346, #328, #413
 
 **Date:** 2026-12-03
-**Status:** Reviewed — owner spec gate PASSED 2026-12-03 (msg
-1578061398964043871): OQ1–OQ7 approved at recommended defaults; DD
+**Status:** Implemented — W1-W10 landed in this PR (4 phases, RED-first);
+controller six-leg gate GREEN on the post-#432-rebase head 2026-12-04
+(lib 2247/0/2 serial, integration 0 fail, tools full, clippy -D warnings
+both manifests, tsc --noEmit, vitest 656/0/1). Spec gate PASSED 2026-12-03
+(msg 1578061398964043871): OQ1–OQ7 approved at recommended defaults; DD
 defaults approved EXCEPT DD10, overridden fail-closed (see §5.3).
 Owner guardrails 1–3 of that message are pinned in W1.3, W6.3/W2, W10.
+Errata folded at implementation: §W7 body "degraded reads auto" superseded
+by the DD10 owner override; undated replacement rows carry
+`valid_from = supersession time` (engine-follower, INTENT rule 4 — near-
+equivalent under COALESCE(valid_from, created_at)).
 **Issues:** #346 (closes), #328 (closes), #413 (closes).
 **Roadmap:** Step 7, "The Librarian applies replacements by fixed rules"
 (`docs/ROADMAP.md:224-238`). #413 moved into this lane from Step 4 by
