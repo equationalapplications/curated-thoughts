@@ -845,6 +845,7 @@ operator does nothing.
 | `src-tauri/src/lib.rs` (tests module) | Tests I2, I3 and I10 ONLY here (r5-m3). | `switch_reopen_paths` is `pub(crate)` (`lib.rs:2157`), so I2 and I3 do not compile from `src-tauri/tests/`. I10 drives the stub swap. |
 | `tools/tests/ct_wisdom_scheme.rs` | Test I5. The doctor leg calls `tauri_app_lib::doctor::run_doctor` (`src-tauri/src/lib.rs:7` `pub mod doctor`; `doctor/mod.rs:17` `pub fn run_doctor`), which the tools tests can reach (r5-m3). | The CLI read-only and admin paths must leave a flip-eligible brain at `raw`. |
 | `tools/tests/ct_wisdom_match.rs` and the other audited `tools/tests/**` files | Fixture fixes from the M2 audit below (r5-M2). | Their fixtures open empty brains through hooked hosts with the stub set. |
+| `src-tauri/tests/mcp_integration.rs` | `seed_wiki_fixture` stamps its seeded wiki rows `embed_scheme = 'instr1'` (fallout addendum, 2026-12-03, CI run 46922763435). | Primary deterministic fallout mode in a file the M2 audit missed: the test opens a fresh brain with the stub set through a hooked host (`AppDb::open_with_config`), but self-skips without `CURATED_MCP_INTEGRATION_TESTS=1` + `--features mcp-server`, so the audit (scoped to `tools/tests/**`) never saw it execute. Stub is scheme-independent (`stub:constant8:instr1` floor = `stub:constant8` floor), so cosine scores are unchanged by the stamp. |
 | `docs/config-reference.md` | Rewrite the section at `:120-130` (§10). | Operator contract after the fix. |
 
 Files that must NOT change: `db/queries.rs` (`clear_vault_tables` and its
@@ -902,6 +903,32 @@ Forbidden reflex: weakening or bypassing open-time activation in production
 code to make a test pass. A clean serial run is not sufficient evidence that
 the audit is complete. The implementer runs the full `src-tauri` and `tools`
 suites serially (AGENTS.md cargo rules) after the audit.
+
+**Fallout addendum (2026-12-03, CI run 46922763435): audit gap —
+env-gated test files.** The M2 audit's named-file list scoped to
+`tools/tests/**` and missed `src-tauri/tests/mcp_integration.rs`, even though
+the audit recipe's own grep (`grep -rn 'open_with_config(' src-tauri tools`)
+covered the `src-tauri` crate. The miss was possible because the file
+**silently self-skips** without `CURATED_MCP_INTEGRATION_TESTS=1` and
+`--features mcp-server`: the local gates ran `--features test-utils` only,
+so the red never appeared locally and the audit had no runtime evidence to
+reason from. The CI failure (`mcp_lists_wiki_tools_and_returns_json`,
+`assertion failed: search_hits.iter().any(|h| h.id == "seed-a")` at
+`mcp_integration.rs:283`, exit 101, deterministic on rust-ubuntu and
+rust-macos) was the primary deterministic fallout mode exactly as written
+above: fresh brain + `CURATED_EMBED_STUB=constant8` through a hooked host →
+flip to `instr1` → fixture rows seeded with the V27 column default `'raw'`
+become invisible to `wiki_search` → the seed-a assert fails. Fix class is
+the sanctioned "a test that only needs a working brain asserts the `instr1`
+outcome that production now gives": the fixture stamps the rows (see the
+Files-touched row). The onto/traverse legs after that assert had never
+executed in CI (search panicked first); the full serial gate with the CI
+recipe (`CURATED_MCP_INTEGRATION_TESTS=1 cargo test --features
+test-utils,mcp-server -- --test-threads=1`, 2026-12-03) covers the whole
+body green. Audit-recipe amendment for future work: env-gated test files
+must be enumerated and either executed with their gates on or statically
+audited — a grep hit alone does not close the audit when the file never
+runs locally.
 
 ## Rejected alternatives
 
