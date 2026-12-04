@@ -859,14 +859,18 @@ pub(crate) fn entry_eligibility_where(t: &Temporal) -> String {
 /// EXCLUDED from live when supersession is in effect. Single source for
 /// BOTH the arm ([`temporal_arms_sql`]) and the tools-sidecar's non-live
 /// label guard (via [`superseded_in_effect_sql`]) — the #378 copy-drift
-/// class is closed by derivation, never a hand-typed twin.
-pub const SUPERSEDED_ARM_CLAUSE: &str = "e.superseded_by IS NULL OR e.superseded_at > :now";
+/// class is closed by derivation, never a hand-typed twin. The `typeof` guard
+/// (#413) keeps a TEXT or BLOB `superseded_at`, which SQLite orders above any
+/// number, from reading as a future supersession.
+pub const SUPERSEDED_ARM_CLAUSE: &str = "e.superseded_by IS NULL OR \
+     (typeof(e.superseded_at) IN ('integer','real') AND e.superseded_at > :now)";
 
 /// The non-live `superseded` label guard, DERIVED from the shared
 /// [`SUPERSEDED_ARM_CLAUSE`] (tier-4 fold MINOR-2): negate each disjunct —
-/// `IS NULL` → `IS NOT NULL`, `>` → `<=` — plus the documented NULL rule
-/// (a NULL `superseded_at` counts as supersession already in effect, so
-/// its disjunct gains an `IS NULL` OR-arm). Under SQL 3VL this is exactly
+/// `IS NULL` → `IS NOT NULL`, and the `(typeof AND >)` group → `NOT IN` OR
+/// `<=` — plus the documented NULL rule (a NULL `superseded_at` counts as
+/// supersession already in effect, so the negated group gains an `IS NULL`
+/// OR-arm). Under SQL 3VL this is exactly
 /// "fails the arm ⇒ labeled superseded": a row excluded from live by the
 /// superseded arm always satisfies this guard, so the label split can
 /// never drift from the arm text.
@@ -875,12 +879,22 @@ pub fn superseded_in_effect_sql() -> String {
         .split(" OR ")
         .map(|disjunct| {
             if let Some(col) = disjunct.strip_suffix(" IS NULL") {
-                format!("{col} IS NOT NULL")
-            } else if let Some(col) = disjunct.strip_suffix(" > :now") {
-                format!("({col} IS NULL OR {col} <= :now)")
-            } else {
-                unreachable!("SUPERSEDED_ARM_CLAUSE disjunct shape changed: {disjunct}");
+                return format!("{col} IS NOT NULL");
             }
+            // `(typeof(col) IN (...) AND col > :now)`
+            let group = disjunct
+                .strip_prefix('(')
+                .and_then(|d| d.strip_suffix(')'))
+                .and_then(|d| d.split_once(" AND "))
+                .and_then(|(class, cmp)| {
+                    let col = cmp.strip_suffix(" > :now")?;
+                    let (probe, classes) = class.split_once(" IN ")?;
+                    (probe == format!("typeof({col})")).then_some((col, probe, classes))
+                });
+            let Some((col, probe, classes)) = group else {
+                unreachable!("SUPERSEDED_ARM_CLAUSE disjunct shape changed: {disjunct}");
+            };
+            format!("({col} IS NULL OR {probe} NOT IN {classes} OR {col} <= :now)")
         })
         .collect::<Vec<_>>()
         .join(" AND ")
@@ -897,7 +911,10 @@ pub(crate) fn temporal_arms_sql(t: &Temporal) -> String {
         sql.push_str(&format!(" AND ({SUPERSEDED_ARM_CLAUSE})"));
     }
     if t.has_valid_to {
-        sql.push_str(" AND (e.valid_to IS NULL OR e.valid_to > :now)");
+        sql.push_str(
+            " AND (e.valid_to IS NULL OR \
+             (typeof(e.valid_to) IN ('integer','real') AND e.valid_to > :now))",
+        );
     }
     if t.has_forgotten_at {
         sql.push_str(&forgotten_entry_arm(t));
@@ -2077,7 +2094,8 @@ fn find_corrections(
 
 /// Live head of `start`'s `superseded_by` chain, or None when `start` is
 /// missing or not superseded, the chain hits a deleted or expired row, a
-/// cycle, or more than `MAX_CHAIN_DEPTH` hops.
+/// cycle, or more than `MAX_CHAIN_DEPTH` hops. A non-numeric `valid_to` on any
+/// hop reads as expired (#413); a numeric one is compared on the head only.
 fn resolve_head(
     conn: &Connection,
     start: &str,
@@ -2112,7 +2130,7 @@ fn resolve_head(
         if !visited.insert(next.clone()) {
             return Ok(None); // cycle
         }
-        let row: Option<(Option<String>, bool, Option<i64>)> = conn
+        let row: Option<(Option<String>, bool, rusqlite::types::Value)> = conn
             .query_row(&sql, params![next], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
@@ -2123,12 +2141,16 @@ fn resolve_head(
         if deleted {
             return Ok(None);
         }
+        use rusqlite::types::Value;
+        let unexpired = match valid_to {
+            Value::Null => true,
+            Value::Integer(v) => v > now_ms,
+            Value::Real(v) => v > now_ms as f64,
+            Value::Text(_) | Value::Blob(_) => return Ok(None),
+        };
         match superseded_by {
             Some(n) => next = n,
-            None => {
-                let live = valid_to.is_none_or(|v| v > now_ms);
-                return Ok(live.then_some(next));
-            }
+            None => return Ok(unexpired.then_some(next)),
         }
     }
     Ok(None) // depth exceeded
@@ -5059,19 +5081,20 @@ mod tests {
     }
 
     /// Goldens captured from the UNMODIFIED function before the
-    /// `temporal_arms_sql` refactor (recall-eligibility Task 1).
+    /// `temporal_arms_sql` refactor (recall-eligibility Task 1); the superseded
+    /// and valid_to arms were re-pinned with the #413 `typeof` guards.
     const PINNED_ELIGIBILITY_WHERE: &[(&str, &str)] = &[
         (
             "all",
-            "e.deleted_at IS NULL AND e.title IS NOT NULL AND e.body IS NOT NULL AND e.embedding_blob IS NOT NULL AND (e.superseded_by IS NULL OR e.superseded_at > :now) AND (e.valid_to IS NULL OR e.valid_to > :now) AND (e.source_type = 'user_stated' OR e.id = e.entity_id OR e.id GLOB 'tier_*' OR e.entity_id GLOB 'tier_*' OR NOT EXISTS (SELECT 1 FROM llm_wiki_events fe WHERE fe.related_entry_id = e.id AND fe.forgotten_at IS NOT NULL) OR EXISTS (SELECT 1 FROM llm_wiki_events le WHERE le.related_entry_id = e.id AND le.forgotten_at IS NULL))",
+            "e.deleted_at IS NULL AND e.title IS NOT NULL AND e.body IS NOT NULL AND e.embedding_blob IS NOT NULL AND (e.superseded_by IS NULL OR (typeof(e.superseded_at) IN ('integer','real') AND e.superseded_at > :now)) AND (e.valid_to IS NULL OR (typeof(e.valid_to) IN ('integer','real') AND e.valid_to > :now)) AND (e.source_type = 'user_stated' OR e.id = e.entity_id OR e.id GLOB 'tier_*' OR e.entity_id GLOB 'tier_*' OR NOT EXISTS (SELECT 1 FROM llm_wiki_events fe WHERE fe.related_entry_id = e.id AND fe.forgotten_at IS NOT NULL) OR EXISTS (SELECT 1 FROM llm_wiki_events le WHERE le.related_entry_id = e.id AND le.forgotten_at IS NULL))",
         ),
         (
             "no_superseded",
-            "e.deleted_at IS NULL AND e.title IS NOT NULL AND e.body IS NOT NULL AND e.embedding_blob IS NOT NULL AND (e.valid_to IS NULL OR e.valid_to > :now) AND (e.source_type = 'user_stated' OR e.id = e.entity_id OR e.id GLOB 'tier_*' OR e.entity_id GLOB 'tier_*' OR NOT EXISTS (SELECT 1 FROM llm_wiki_events fe WHERE fe.related_entry_id = e.id AND fe.forgotten_at IS NOT NULL) OR EXISTS (SELECT 1 FROM llm_wiki_events le WHERE le.related_entry_id = e.id AND le.forgotten_at IS NULL))",
+            "e.deleted_at IS NULL AND e.title IS NOT NULL AND e.body IS NOT NULL AND e.embedding_blob IS NOT NULL AND (e.valid_to IS NULL OR (typeof(e.valid_to) IN ('integer','real') AND e.valid_to > :now)) AND (e.source_type = 'user_stated' OR e.id = e.entity_id OR e.id GLOB 'tier_*' OR e.entity_id GLOB 'tier_*' OR NOT EXISTS (SELECT 1 FROM llm_wiki_events fe WHERE fe.related_entry_id = e.id AND fe.forgotten_at IS NOT NULL) OR EXISTS (SELECT 1 FROM llm_wiki_events le WHERE le.related_entry_id = e.id AND le.forgotten_at IS NULL))",
         ),
         (
             "no_valid_to",
-            "e.deleted_at IS NULL AND e.title IS NOT NULL AND e.body IS NOT NULL AND e.embedding_blob IS NOT NULL AND (e.superseded_by IS NULL OR e.superseded_at > :now) AND (e.source_type = 'user_stated' OR e.id = e.entity_id OR e.id GLOB 'tier_*' OR e.entity_id GLOB 'tier_*' OR NOT EXISTS (SELECT 1 FROM llm_wiki_events fe WHERE fe.related_entry_id = e.id AND fe.forgotten_at IS NOT NULL) OR EXISTS (SELECT 1 FROM llm_wiki_events le WHERE le.related_entry_id = e.id AND le.forgotten_at IS NULL))",
+            "e.deleted_at IS NULL AND e.title IS NOT NULL AND e.body IS NOT NULL AND e.embedding_blob IS NOT NULL AND (e.superseded_by IS NULL OR (typeof(e.superseded_at) IN ('integer','real') AND e.superseded_at > :now)) AND (e.source_type = 'user_stated' OR e.id = e.entity_id OR e.id GLOB 'tier_*' OR e.entity_id GLOB 'tier_*' OR NOT EXISTS (SELECT 1 FROM llm_wiki_events fe WHERE fe.related_entry_id = e.id AND fe.forgotten_at IS NOT NULL) OR EXISTS (SELECT 1 FROM llm_wiki_events le WHERE le.related_entry_id = e.id AND le.forgotten_at IS NULL))",
         ),
         (
             "neither",
@@ -5079,7 +5102,7 @@ mod tests {
         ),
         (
             "no_forgotten",
-            "e.deleted_at IS NULL AND e.title IS NOT NULL AND e.body IS NOT NULL AND e.embedding_blob IS NOT NULL AND (e.superseded_by IS NULL OR e.superseded_at > :now) AND (e.valid_to IS NULL OR e.valid_to > :now)",
+            "e.deleted_at IS NULL AND e.title IS NOT NULL AND e.body IS NOT NULL AND e.embedding_blob IS NOT NULL AND (e.superseded_by IS NULL OR (typeof(e.superseded_at) IN ('integer','real') AND e.superseded_at > :now)) AND (e.valid_to IS NULL OR (typeof(e.valid_to) IN ('integer','real') AND e.valid_to > :now))",
         ),
         (
             "bare",
@@ -5087,7 +5110,7 @@ mod tests {
         ),
         (
             "scheme_instr1",
-            "e.deleted_at IS NULL AND e.title IS NOT NULL AND e.body IS NOT NULL AND e.embedding_blob IS NOT NULL AND embed_scheme = 'instr1' AND (e.superseded_by IS NULL OR e.superseded_at > :now) AND (e.valid_to IS NULL OR e.valid_to > :now) AND (e.source_type = 'user_stated' OR e.id = e.entity_id OR e.id GLOB 'tier_*' OR e.entity_id GLOB 'tier_*' OR NOT EXISTS (SELECT 1 FROM llm_wiki_events fe WHERE fe.related_entry_id = e.id AND fe.forgotten_at IS NOT NULL) OR EXISTS (SELECT 1 FROM llm_wiki_events le WHERE le.related_entry_id = e.id AND le.forgotten_at IS NULL))",
+            "e.deleted_at IS NULL AND e.title IS NOT NULL AND e.body IS NOT NULL AND e.embedding_blob IS NOT NULL AND embed_scheme = 'instr1' AND (e.superseded_by IS NULL OR (typeof(e.superseded_at) IN ('integer','real') AND e.superseded_at > :now)) AND (e.valid_to IS NULL OR (typeof(e.valid_to) IN ('integer','real') AND e.valid_to > :now)) AND (e.source_type = 'user_stated' OR e.id = e.entity_id OR e.id GLOB 'tier_*' OR e.entity_id GLOB 'tier_*' OR NOT EXISTS (SELECT 1 FROM llm_wiki_events fe WHERE fe.related_entry_id = e.id AND fe.forgotten_at IS NOT NULL) OR EXISTS (SELECT 1 FROM llm_wiki_events le WHERE le.related_entry_id = e.id AND le.forgotten_at IS NULL))",
         ),
     ];
 
@@ -5155,8 +5178,8 @@ mod tests {
             .1;
         assert_eq!(
             temporal_arms_sql_for_alias(&t, "x").unwrap(),
-            " AND (x.superseded_by IS NULL OR x.superseded_at > :now) \
-             AND (x.valid_to IS NULL OR x.valid_to > :now)"
+            " AND (x.superseded_by IS NULL OR (typeof(x.superseded_at) IN ('integer','real') AND x.superseded_at > :now)) \
+             AND (x.valid_to IS NULL OR (typeof(x.valid_to) IN ('integer','real') AND x.valid_to > :now))"
         );
     }
 
@@ -5238,8 +5261,8 @@ mod tests {
         assert!(a.needs_now);
         assert!(a.has_source_type && a.has_okf_type && a.has_okf_verified);
         assert!(a.sql.starts_with(
-            " AND (e.superseded_by IS NULL OR e.superseded_at > :now) \
-             AND (e.valid_to IS NULL OR e.valid_to > :now) AND (e.source_type = 'user_stated'"
+            " AND (e.superseded_by IS NULL OR (typeof(e.superseded_at) IN ('integer','real') AND e.superseded_at > :now)) \
+             AND (e.valid_to IS NULL OR (typeof(e.valid_to) IN ('integer','real') AND e.valid_to > :now)) AND (e.source_type = 'user_stated'"
         ));
         let t = temporal_columns_shape_only(&conn).unwrap();
         assert_eq!(a.sql, temporal_arms_sql(&t));
@@ -5269,7 +5292,7 @@ mod tests {
         let a = entry_recall_arms(&s1).unwrap();
         assert_eq!(
             a.sql,
-            " AND (e.superseded_by IS NULL OR e.superseded_at > :now)"
+            " AND (e.superseded_by IS NULL OR (typeof(e.superseded_at) IN ('integer','real') AND e.superseded_at > :now))"
         );
         assert!(a.needs_now);
         assert!(!a.has_source_type);
