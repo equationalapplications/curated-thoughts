@@ -20,6 +20,26 @@ fn temp_paths(json: &str) -> (TempDir, BrainPaths) {
     (temp, paths)
 }
 
+/// DD10 (owner override): a malformed `contradiction` block fails closed to
+/// `flag_unsigned`, says so, and leaves the other blocks alone.
+#[test]
+fn leniency_malformed_contradiction_block_fails_closed() {
+    use tauri_app_lib::config::ContradictionMode;
+    let json = r#"{"vault_path":"~/v","contradiction":{"mode":"banana"},"generation":{},"embedding":{},"privacy":{}}"#;
+    let (_temp, paths) = temp_paths(json);
+
+    let report = BrainConfig::load_lenient(&paths).unwrap();
+    assert_eq!(
+        report.config.contradiction.mode,
+        ContradictionMode::FlagUnsigned
+    );
+    assert!(report
+        .diagnostics
+        .iter()
+        .any(|d| d.contains("contradiction")));
+    assert_eq!(report.config.vault_path.as_deref(), Some("~/v"));
+}
+
 #[test]
 fn leniency_drop_unknown_embed_variant() {
     let json = r#"{"vault_path":"~/v","embed_profile":"unknown_variant","generation":{},"embedding":{},"privacy":{}}"#;

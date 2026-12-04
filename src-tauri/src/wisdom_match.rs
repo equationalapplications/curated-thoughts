@@ -22,8 +22,10 @@ use serde::Serialize;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
+use crate::config::{contradiction_config_for_db, ContradictionConfig, ContradictionMode};
 use crate::embed_scheme::{floor_key_for, resolve_reader_scheme, Scheme};
 use crate::embedder::{CloudProvider, EmbedProfile};
+use crate::prompt_drop::is_human_tier;
 use crate::search::{bytes_to_f32, cosine_similarity};
 use crate::wiki_graph::tier_weight;
 
@@ -160,6 +162,11 @@ pub struct WisdomItem {
     /// byte-identically to before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// `Some(true)` only in `flag_unsigned` mode, on a listed `kind` that no
+    /// person has signed (#346 W7). A flag, never a hold: absent otherwise,
+    /// so `auto` output is byte-identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub awaits_signature: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -1202,6 +1209,7 @@ fn gated_entries(
     };
 
     let dim = query_vec.len();
+    let contradiction = contradiction_config_for_db(conn.path());
     let mut scored: Vec<(f32, WisdomItem)> = Vec::new();
     // Band-membership sets, built once per call (§17 gate-5 m3: the band is
     // the bound group the row's entity_id falls in). Corrections are NOT
@@ -1270,6 +1278,9 @@ fn gated_entries(
             }
         }
         let weighted = raw * tier_weight(&entity_id);
+        let kind = kind_for(okf_type.as_deref());
+        let awaits_signature =
+            awaits_signature(&contradiction, kind.as_deref(), source_type.as_deref());
         scored.push((
             weighted,
             WisdomItem {
@@ -1281,7 +1292,8 @@ fn gated_entries(
                 provenance: provenance_for(source_type.as_deref()),
                 band,
                 area: area_out,
-                kind: kind_for(okf_type.as_deref()),
+                kind,
+                awaits_signature,
             },
         ));
     }
@@ -2035,6 +2047,7 @@ fn find_corrections(
     temporal: &Temporal,
 ) -> Result<Vec<WisdomItem>> {
     let exclude_set: HashSet<&str> = exclude.iter().map(String::as_str).collect();
+    let contradiction = contradiction_config_for_db(conn.path());
     let mut seen: HashSet<&str> = HashSet::new();
     let mut out: Vec<WisdomItem> = Vec::new();
     let mut by_head: HashMap<String, usize> = HashMap::new();
@@ -2052,7 +2065,7 @@ fn find_corrections(
             out[i].supersedes.push(old.clone());
             continue;
         }
-        let Some(mut item) = load_item(conn, &head, temporal)? else {
+        let Some(mut item) = load_item(conn, &head, temporal, &contradiction)? else {
             continue;
         };
         item.supersedes.push(old.clone());
@@ -2129,7 +2142,25 @@ type LoadedItemRow = (
     Option<String>,
 );
 
-fn load_item(conn: &Connection, id: &str, temporal: &Temporal) -> Result<Option<WisdomItem>> {
+/// #346 W7: `Some(true)` only in `flag_unsigned` mode, for a listed kind that
+/// is not human tier. Presentation only — nothing is held or re-judged.
+fn awaits_signature(
+    config: &ContradictionConfig,
+    kind: Option<&str>,
+    source_type: Option<&str>,
+) -> Option<bool> {
+    (config.mode == ContradictionMode::FlagUnsigned
+        && kind.is_some_and(|k| config.signature_kinds.iter().any(|s| s == k))
+        && !is_human_tier(source_type))
+    .then_some(true)
+}
+
+fn load_item(
+    conn: &Connection,
+    id: &str,
+    temporal: &Temporal,
+    contradiction: &ContradictionConfig,
+) -> Result<Option<WisdomItem>> {
     // `okf_type` is selected only when the shape has it (probed once by the
     // caller's `Temporal`; no per-correction PRAGMA).
     let kind_col = if temporal.has_okf_type {
@@ -2155,6 +2186,9 @@ fn load_item(conn: &Connection, id: &str, temporal: &Temporal) -> Result<Option<
         })
         .optional()?;
     Ok(row.and_then(|(title, body, source_type, okf_type)| {
+        let kind = kind_for(okf_type.as_deref());
+        let awaits_signature =
+            awaits_signature(contradiction, kind.as_deref(), source_type.as_deref());
         Some(WisdomItem {
             id: id.to_string(),
             title: title?,
@@ -2164,7 +2198,8 @@ fn load_item(conn: &Connection, id: &str, temporal: &Temporal) -> Result<Option<
             provenance: provenance_for(source_type.as_deref()),
             band: None,
             area: None,
-            kind: kind_for(okf_type.as_deref()),
+            kind,
+            awaits_signature,
         })
     }))
 }
@@ -2258,6 +2293,55 @@ mod tests {
             None,
             None,
             None,
+        );
+    }
+
+    /// #346 W7: the flag marks an unsigned listed kind, on matched entries
+    /// and on corrections, and only in `flag_unsigned` mode.
+    #[test]
+    fn awaits_signature_marks_only_unsigned_listed_kinds() {
+        let brain = tempfile::TempDir::new().unwrap();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+            ],
+            || {
+                let conn =
+                    crate::db::connection::open_app_db(&brain.path().join("brain.db"), None)
+                        .unwrap();
+                for (id, kind, source_type) in [
+                    ("agent_decision", "decision", "librarian_inferred"),
+                    ("human_decision", "decision", "user_confirmed"),
+                    ("agent_rule", "rule", "librarian_inferred"),
+                ] {
+                    seed(&conn, id, "ent", &[1.0, 0.0]);
+                    conn.execute(
+                        "UPDATE llm_wiki_entries SET okf_type = ?2, source_type = ?3
+                          WHERE id = ?1",
+                        params![id, kind, source_type],
+                    )
+                    .unwrap();
+                }
+                let temporal = temporal_columns(&conn, None).unwrap();
+                let flags = || {
+                    let config = contradiction_config_for_db(conn.path());
+                    ["agent_decision", "human_decision", "agent_rule"].map(|id| {
+                        load_item(&conn, id, &temporal, &config)
+                            .unwrap()
+                            .unwrap()
+                            .awaits_signature
+                    })
+                };
+                assert_eq!(flags(), [None, None, None], "absent block = auto");
+
+                std::fs::write(
+                    brain.path().join("config.json"),
+                    r#"{"contradiction":{"mode":"flag_unsigned","signature_kinds":["decision"]}}"#,
+                )
+                .unwrap();
+                assert_eq!(flags(), [Some(true), None, None]);
+            },
         );
     }
 

@@ -221,7 +221,7 @@ pub fn apply_supersession_deposit(
 
 /// Owner guardrail 1: every judgment is logged with the two normalized
 /// remainders. The durable contradiction-log row (W8) is appended here.
-fn log_judgment(candidate: &Candidate, judgment: &Judgment) {
+pub(super) fn log_judgment(candidate: &Candidate, judgment: &Judgment) {
     let (target_remainder, incoming_remainder) = judgment
         .conflict
         .as_ref()

@@ -190,8 +190,10 @@ fn supersede_stale_pending(
     new_id: &str,
     proposal: &NewProposal,
     trigger_doc: i64,
+    bundle_ids: &[String],
     now: i64,
 ) -> Result<()> {
+    let bundle_ids = serde_json::to_string(bundle_ids)?;
     match proposal.kind {
         ProposalKind::UpdateEntity => {
             let entity_id = proposal
@@ -203,6 +205,7 @@ fn supersede_stale_pending(
                  SET status = 'superseded', resolved_at = ?1
                  WHERE status = 'pending'
                    AND id != ?2
+                   AND id NOT IN (SELECT value FROM json_each(?5))
                    AND entity_id = ?3
                    AND (
                      EXISTS (
@@ -220,7 +223,7 @@ fn supersede_stale_pending(
                          AND ds.doc_hash = (SELECT hash FROM documents WHERE id = ?4)
                      )
                    )",
-                params![now, new_id, entity_id, trigger_doc],
+                params![now, new_id, entity_id, trigger_doc, bundle_ids],
             )?;
         }
         ProposalKind::NewEntity => {
@@ -233,6 +236,7 @@ fn supersede_stale_pending(
                  SET status = 'superseded', resolved_at = ?1
                  WHERE status = 'pending'
                    AND id != ?2
+                   AND id NOT IN (SELECT value FROM json_each(?5))
                    AND kind = 'new_entity'
                    AND proposed_name = ?3
                    AND (
@@ -251,7 +255,7 @@ fn supersede_stale_pending(
                          AND ds.doc_hash = (SELECT hash FROM documents WHERE id = ?4)
                      )
                    )",
-                params![now, new_id, proposed_name, trigger_doc],
+                params![now, new_id, proposed_name, trigger_doc, bundle_ids],
             )?;
         }
     }
@@ -266,6 +270,18 @@ pub fn insert_proposal(
     proposal: &NewProposal,
     items: &[NewProposalItem],
     sources: &[NewProposalSource],
+) -> Result<()> {
+    insert_bundle_proposal(conn, proposal, items, sources, &[])
+}
+
+/// [`insert_proposal`] for one proposal of a multi-proposal bundle (#346 W4,
+/// E1): the stale sweep skips `bundle_ids`, which share entity and trigger.
+pub(crate) fn insert_bundle_proposal(
+    conn: &Connection,
+    proposal: &NewProposal,
+    items: &[NewProposalItem],
+    sources: &[NewProposalSource],
+    bundle_ids: &[String],
 ) -> Result<()> {
     if sources.is_empty() {
         bail!("proposal requires at least one source document");
@@ -329,7 +345,7 @@ pub fn insert_proposal(
         }
 
         if let Some(trigger_doc) = trigger_doc_id(sources) {
-            supersede_stale_pending(conn, &proposal.id, proposal, trigger_doc, now)?;
+            supersede_stale_pending(conn, &proposal.id, proposal, trigger_doc, bundle_ids, now)?;
         }
 
         Ok(())
@@ -816,6 +832,46 @@ mod tests {
             )
             .unwrap();
         assert_eq!(old_status, "superseded");
+    }
+
+    /// #346 W4 (E1): proposals written by one synthesis bundle share entity
+    /// and trigger; none of them may sweep another. An older pending proposal
+    /// outside the bundle is still swept.
+    #[test]
+    fn stale_sweep_skips_same_bundle_siblings() {
+        let conn = open_in_memory().unwrap();
+        let doc_id = seed_document(&conn, "/vault/documents/a.pdf");
+        let chunk_id = seed_chunk(&conn, doc_id, "x");
+        let bundle = ["prop-auto".to_string(), "prop-sibling".to_string()];
+        let sources = [NewProposalSource {
+            doc_id,
+            role: ProposalSourceRole::Trigger,
+        }];
+        insert_proposal(
+            &conn,
+            &sample_new_proposal("prop-old", "Alpha"),
+            &[sample_fact_item("item-old", chunk_id, "x")],
+            &sources,
+        )
+        .unwrap();
+        for (id, item) in bundle.iter().zip(["item-auto", "item-sibling"]) {
+            insert_bundle_proposal(
+                &conn,
+                &sample_new_proposal(id, "Alpha"),
+                &[sample_fact_item(item, chunk_id, "x")],
+                &sources,
+                &bundle,
+            )
+            .unwrap();
+        }
+
+        let mut pending: Vec<String> = list_proposals(&conn, &ProposalFilter::default())
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        pending.sort();
+        assert_eq!(pending, bundle.to_vec());
     }
 
     #[test]

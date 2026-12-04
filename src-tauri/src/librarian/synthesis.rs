@@ -1,12 +1,17 @@
 //! OKF-native librarian synthesis: structured JSON proposals into `curated_proposals`.
 
-use crate::db::commit::{resolve_proposal, ResolveOptions};
+use super::precedence::{judge, load_target_snapshot, Candidate, Detector, Reason, Verdict};
+use super::supersession::log_judgment;
+use crate::db::commit::{
+    all_documents_attested, fact_title_from_body, ms_now, resolve_proposal, ResolveOptions,
+};
 use crate::db::proposals::{
-    get_proposal_detail, insert_proposal, ItemDecision, ItemDecisionKind, NewProposal,
+    get_proposal_detail, insert_bundle_proposal, ItemDecision, ItemDecisionKind, NewProposal,
     NewProposalItem, NewProposalSource, ProposalKind, ProposalSourceRole, StoredEvidenceChunk,
 };
 use crate::inference::config::{resolve_chat_completions_url, GenerationProviderKind, LlmConfig};
 use crate::librarian::{assemble_librarian_context, build_structural_context, ChunkRow};
+use crate::prompt_drop::is_human_tier;
 use crate::search::{bytes_to_f32, cosine_similarity};
 use anyhow::{Context, Result};
 use rand::Rng;
@@ -2234,24 +2239,162 @@ fn stamp_valid_from(item: &mut NewProposalItem, date_ms: i64) {
     }
 }
 
+/// What an auto-approved bundle may commit by itself, and what only a person
+/// may accept (one pending sibling proposal each).
+struct JudgedBundle {
+    auto: Vec<NewProposalItem>,
+    routed: Vec<(NewProposal, NewProposalItem)>,
+}
+
+/// #346 W4: the model's `update` op is only the detection (DD5); the fixed
+/// rules decide it before anything is inserted. An `archive` of a human-tier
+/// fact routes too (DD6).
+fn judge_auto_bundle(
+    conn: &Connection,
+    source_path: &str,
+    bundle: &ValidatedProposal,
+) -> Result<JudgedBundle> {
+    let doc_ids: Vec<i64> = bundle.sources.iter().map(|s| s.doc_id).collect();
+    let incoming_human = all_documents_attested(conn, &doc_ids)?;
+    // Targets an earlier item of this bundle will already have replaced.
+    let mut retired: HashSet<String> = HashSet::new();
+    let mut judged = JudgedBundle {
+        auto: Vec::new(),
+        routed: Vec::new(),
+    };
+    for item in &bundle.items {
+        let mut item = item.clone();
+        let target_id = item.target_id.clone().filter(|_| {
+            matches!(item.item_type.as_str(), "fact_update" | "fact_archive")
+        });
+        let Some(target_id) = target_id else {
+            judged.auto.push(item);
+            continue;
+        };
+        let mut snapshot = load_target_snapshot(conn, &target_id)?;
+        let (route, reason) = if item.item_type == "fact_archive" {
+            let human = snapshot
+                .as_ref()
+                .is_some_and(|t| is_human_tier(t.source_type.as_deref()));
+            (human, Reason::HumanTarget)
+        } else {
+            if let Some(t) = snapshot.as_mut().filter(|_| retired.contains(&target_id)) {
+                t.superseded_by = Some(item.id.clone());
+            }
+            let body = item.payload["body"].as_str().unwrap_or_default();
+            let candidate = Candidate {
+                detector: Detector::Synthesis,
+                target_id: target_id.clone(),
+                incoming_title: fact_title_from_body(body),
+                incoming_body: body.to_string(),
+                incoming_date_ms: item.payload["valid_from"].as_i64().unwrap_or_else(ms_now),
+                incoming_human,
+                declared_whole: false,
+                source_path: source_path.to_string(),
+            };
+            let judgment = judge(&candidate, snapshot.as_ref());
+            log_judgment(&candidate, &judgment);
+            match judgment.verdict {
+                Verdict::Retire => {
+                    retired.insert(target_id.clone());
+                }
+                Verdict::KeepBoth | Verdict::NoTarget | Verdict::AlreadyReplaced => {
+                    item.item_type = "fact_add".into();
+                    item.target_id = None;
+                }
+                Verdict::Route => {}
+            }
+            (judgment.verdict == Verdict::Route, judgment.reason)
+        };
+        if !route {
+            judged.auto.push(item);
+            continue;
+        }
+        // The sibling belongs to the same entity. A new-entity bundle has
+        // none yet, so it takes the entity the target already lives on.
+        let entity_id = match &bundle.proposal.entity_id {
+            Some(id) => id.clone(),
+            None => {
+                let owner: String = conn.query_row(
+                    "SELECT entity_id FROM llm_wiki_entries WHERE id = ?1",
+                    [&target_id],
+                    |r| r.get(0),
+                )?;
+                crate::db::entities::resolve_entity_id(conn, &owner)?
+            }
+        };
+        let sibling = NewProposal {
+            id: generate_id("prop_"),
+            kind: ProposalKind::UpdateEntity,
+            entity_id: Some(entity_id),
+            proposed_name: None,
+            proposed_type: None,
+            reasoning: Some(format!(
+                "{}/{}: {}",
+                Verdict::Route.as_str(),
+                reason.as_str(),
+                bundle.proposal.reasoning.as_deref().unwrap_or_default()
+            )),
+            model: bundle.proposal.model.clone(),
+        };
+        judged.routed.push((sibling, item));
+    }
+    Ok(judged)
+}
+
 fn write_proposal_bundle(
     conn: &mut Connection,
-    _source_path: &str,
+    source_path: &str,
     bundle: &ValidatedProposal,
     auto_approve: bool,
 ) -> Result<()> {
     let proposal_id = bundle.proposal.id.clone();
-    insert_proposal(conn, &bundle.proposal, &bundle.items, &bundle.sources)?;
+    // A proposal that waits for a person needs no judge: the person decides.
+    let judged = if auto_approve {
+        judge_auto_bundle(conn, source_path, bundle)?
+    } else {
+        JudgedBundle {
+            auto: bundle.items.clone(),
+            routed: Vec::new(),
+        }
+    };
+    // E1: the bundle's proposals share entity and trigger, so each insert
+    // tells the stale sweep to leave the others alone.
+    let bundle_ids: Vec<String> = std::iter::once(proposal_id.clone())
+        .chain(judged.routed.iter().map(|(p, _)| p.id.clone()))
+        .collect();
+    let has_auto = !judged.auto.is_empty();
+    if has_auto {
+        insert_bundle_proposal(
+            conn,
+            &bundle.proposal,
+            &judged.auto,
+            &bundle.sources,
+            &bundle_ids,
+        )?;
+    }
+    for (sibling, item) in &judged.routed {
+        insert_bundle_proposal(
+            conn,
+            sibling,
+            std::slice::from_ref(item),
+            &bundle.sources,
+            &bundle_ids,
+        )?;
+    }
 
     // Test-only seam (Tier-1.5 rung 4): deletes the trigger document AFTER
     // the insert commits but BEFORE auto-approve — the exact window the D1
     // guard in `resolve_proposal` exists for. Path-keyed, self-disarming,
     // compiled out of non-test builds.
     #[cfg(test)]
-    test_delete_before_approve_hook(conn, _source_path)?;
+    test_delete_before_approve_hook(conn, source_path)?;
 
     if auto_approve {
-        auto_approve_proposal(conn, &proposal_id)?;
+        // Every item routed means there is nothing to approve.
+        if has_auto {
+            auto_approve_proposal(conn, &proposal_id)?;
+        }
     } else if let Some(entity_id) = bundle.proposal.entity_id.as_deref() {
         let label = bundle
             .proposal
@@ -4938,6 +5081,224 @@ mod tests {
         );
     }
 
+    // ---- #346 W4: synthesis conflicts go through the judge --------------
+
+    const W4_PATH: &str = "/vault/immutable-source-files/alpha-w4.md";
+    const W4_OLD: &str = "Alpha deploys to the staging cluster every Friday";
+    const W4_NEAR: &str = "Alpha deploys to the staging cluster every Monday";
+    const W4_FAR: &str = "Alpha has moved to continuous delivery";
+
+    /// One auto-approved synthesis of `facts` against `fact-a1`, whose body
+    /// is `W4_OLD` at `target_tier`.
+    fn run_w4_synthesis(target_tier: &str, facts: serde_json::Value) -> Connection {
+        let mut conn = open_in_memory().unwrap();
+        let (doc_id, chunk_id) = seed_doc_and_chunk(&conn, W4_PATH, "Alpha deploy notes");
+        seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
+        conn.execute(
+            "UPDATE llm_wiki_entries SET body = ?1, source_type = ?2 WHERE id = 'fact-a1'",
+            params![W4_OLD, target_tier],
+        )
+        .unwrap();
+        let json = serde_json::json!({
+            "proposals": [{
+                "target": { "existing_id": "ent-alpha" },
+                "reasoning": "Because",
+                "facts": facts,
+                "edges": [],
+                "tasks": []
+            }]
+        })
+        .to_string();
+        let chunks = vec![ChunkRow {
+            id: chunk_id,
+            entity_id: "tier_working::abc".into(),
+            text: "Alpha deploy notes".into(),
+            symbol_name: None,
+            start_line: 1,
+            end_line: 3,
+            tier: "user_doc".into(),
+            path: W4_PATH.into(),
+        }];
+        // Auto-approve resolves brain paths; redirect them (issue #178).
+        let brain = tempfile::TempDir::new().unwrap();
+        temp_env::with_vars(
+            [
+                (
+                    "CURATED_BRAIN_DIR",
+                    Some(brain.path().to_string_lossy().into_owned()),
+                ),
+                ("CURATED_BRAIN_CONFIG", None),
+                ("CURATED_BRAIN_DB", None),
+            ],
+            || {
+                run_synthesis_with_completer(
+                    &mut conn,
+                    W4_PATH,
+                    &chunks,
+                    doc_id,
+                    SynthesisMode::Synthesize,
+                    true,
+                    None,
+                    &MockCompleter::new(vec![json]),
+                    "test-model",
+                    false,
+                )
+                .unwrap()
+            },
+        );
+        conn
+    }
+
+    fn w4_update(body: &str) -> serde_json::Value {
+        serde_json::json!([{
+            "op": "update",
+            "target_id": "fact-a1",
+            "body": body,
+            "tags": ["deploy"],
+            "evidence": ["C1"]
+        }])
+    }
+
+    /// (body, superseded_by, deleted_at) of the seeded target.
+    fn w4_target(conn: &Connection) -> (String, Option<String>, Option<i64>) {
+        conn.query_row(
+            "SELECT body, superseded_by, deleted_at FROM llm_wiki_entries WHERE id = 'fact-a1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    fn w4_live_bodies(conn: &Connection) -> Vec<String> {
+        conn.prepare(
+            "SELECT body FROM llm_wiki_entries
+              WHERE deleted_at IS NULL AND superseded_by IS NULL ORDER BY body",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    /// (item type, proposal status) for every item, ordered.
+    fn w4_items(conn: &Connection) -> Vec<(String, String)> {
+        conn.prepare(
+            "SELECT i.item_type, p.status FROM curated_proposals p
+               JOIN curated_proposal_items i ON i.proposal_id = p.id
+              ORDER BY i.item_type, p.status",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    fn pair(item_type: &str, status: &str) -> (String, String) {
+        (item_type.into(), status.into())
+    }
+
+    #[test]
+    fn auto_update_on_human_target_routes_sibling() {
+        let conn = run_w4_synthesis("user_confirmed", w4_update(W4_NEAR));
+        assert_eq!(w4_target(&conn), (W4_OLD.to_string(), None, None));
+        assert_eq!(w4_live_bodies(&conn), vec![W4_OLD.to_string()]);
+        // Every item was routed, so no auto-approved proposal is written.
+        assert_eq!(w4_items(&conn), vec![pair("fact_update", "pending")]);
+    }
+
+    #[test]
+    fn auto_update_partial_conflict_becomes_fact_add() {
+        let conn = run_w4_synthesis("librarian_inferred", w4_update(W4_FAR));
+        assert_eq!(w4_target(&conn), (W4_OLD.to_string(), None, None));
+        assert_eq!(
+            w4_live_bodies(&conn),
+            vec![W4_OLD.to_string(), W4_FAR.to_string()]
+        );
+        assert_eq!(w4_items(&conn), vec![pair("fact_add", "approved")]);
+        let (payload, target, evidence): (String, Option<String>, String) = conn
+            .query_row(
+                "SELECT payload, target_id, evidence FROM curated_proposal_items",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["body"], W4_FAR);
+        assert_eq!(payload["tags"], serde_json::json!(["deploy"]));
+        assert_eq!(payload["confidence"], "inferred");
+        assert_eq!(target, None);
+        assert_ne!(evidence, "[]");
+    }
+
+    #[test]
+    fn auto_update_near_verbatim_retires() {
+        let conn = run_w4_synthesis("librarian_inferred", w4_update(W4_NEAR));
+        let (body, superseded_by, deleted_at) = w4_target(&conn);
+        assert_eq!((body.as_str(), deleted_at), (W4_OLD, None));
+        assert!(superseded_by.is_some(), "retired and linked");
+        assert_eq!(w4_live_bodies(&conn), vec![W4_NEAR.to_string()]);
+        assert_eq!(w4_items(&conn), vec![pair("fact_update", "approved")]);
+    }
+
+    /// `already_replaced`: a second update of a target the first one retires
+    /// lands as an add instead of failing the whole commit.
+    #[test]
+    fn auto_second_update_of_one_target_becomes_fact_add() {
+        let mut facts = w4_update(W4_NEAR);
+        let second = w4_update(W4_FAR)[0].clone();
+        facts.as_array_mut().unwrap().push(second);
+        let conn = run_w4_synthesis("librarian_inferred", facts);
+        assert_eq!(
+            w4_live_bodies(&conn),
+            vec![W4_NEAR.to_string(), W4_FAR.to_string()]
+        );
+        assert_eq!(
+            w4_items(&conn),
+            vec![pair("fact_add", "approved"), pair("fact_update", "approved")]
+        );
+    }
+
+    #[test]
+    fn auto_archive_on_human_target_routes() {
+        let facts = serde_json::json!([{ "op": "archive", "target_id": "fact-a1" }]);
+        let conn = run_w4_synthesis("user_stated", facts.clone());
+        assert_eq!(w4_target(&conn), (W4_OLD.to_string(), None, None));
+        assert_eq!(w4_items(&conn), vec![pair("fact_archive", "pending")]);
+        // An agent-tier target archives as before (DD6).
+        let conn = run_w4_synthesis("librarian_inferred", facts);
+        assert!(w4_target(&conn).2.is_some(), "archived");
+        assert_eq!(w4_items(&conn), vec![pair("fact_archive", "approved")]);
+    }
+
+    #[test]
+    fn routed_sibling_is_not_superseded_by_stale_sweep() {
+        let mut facts = w4_update(W4_NEAR);
+        let list = facts.as_array_mut().unwrap();
+        list.push(serde_json::json!({ "op": "archive", "target_id": "fact-a1" }));
+        list.push(serde_json::json!({
+            "op": "add",
+            "body": "Alpha uses Rust.",
+            "tags": [],
+            "evidence": ["C1"]
+        }));
+        let conn = run_w4_synthesis("user_confirmed", facts);
+        // The auto-approved proposal and BOTH one-item siblings exist.
+        assert_eq!(
+            w4_items(&conn),
+            vec![
+                pair("fact_add", "approved"),
+                pair("fact_archive", "pending"),
+                pair("fact_update", "pending"),
+            ]
+        );
+        let proposals: i64 = conn
+            .query_row("SELECT COUNT(*) FROM curated_proposals", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(proposals, 3, "one item per routed sibling");
+    }
+
     /// §6.6: an `area` value outside the matched hub's areas-file vocabulary
     /// is rejected AND reported (never silently lost).
     #[test]
@@ -5942,10 +6303,11 @@ mod tests {
                     .unwrap();
                     seed_doc_and_chunk(&conn, &note, "Delta notes");
                     seed_entity_with_fact(&conn, "ent-delta", "Delta", "fact-d1");
-                    // Agent tier: the W2 backstop refuses an auto-approved
-                    // update of a human fact.
+                    // Agent tier and a near-verbatim pair, so the W4 judge
+                    // retires it and the update stays a `fact_update`.
                     conn.execute(
-                        "UPDATE llm_wiki_entries SET source_type = 'librarian_inferred' \
+                        "UPDATE llm_wiki_entries SET source_type = 'librarian_inferred', \
+                         body = 'The delta release ships every Friday' \
                          WHERE id = 'fact-d1'",
                         [],
                     )
@@ -5958,7 +6320,7 @@ mod tests {
                                 { "op": "add", "body": "A dated new fact.", "tags": [],
                                   "evidence": ["C1"] },
                                 { "op": "update", "target_id": "fact-d1",
-                                  "body": "A dated replacement.", "tags": [],
+                                  "body": "The delta release ships every Monday", "tags": [],
                                   "evidence": ["C1"] }
                             ],
                             "edges": [],
@@ -5971,7 +6333,7 @@ mod tests {
                         &mut conn, &note, "test-model", false, &mock,
                     )
                     .unwrap();
-                    ["A dated new fact.", "A dated replacement."]
+                    ["A dated new fact.", "The delta release ships every Monday"]
                         .iter()
                         .map(|body| {
                             conn.query_row(
