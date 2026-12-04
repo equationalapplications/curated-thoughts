@@ -111,13 +111,23 @@ fn seed_fixture(conn: &rusqlite::Connection) -> anyhow::Result<()> {
 }
 
 fn seed_wiki_fixture(conn: &rusqlite::Connection) -> anyhow::Result<()> {
+    // Wiki rows are stamped `embed_scheme = 'instr1'` (NOT the column default
+    // 'raw'): this test opens a fresh brain with CURATED_EMBED_STUB=constant8
+    // through a hooked host (AppDb::open_with_config), which flips the read
+    // scheme to instr1 per the #414 spec — and `wiki_search` surfaces only the
+    // active scheme's rows (wiki_graph.rs), so raw rows would be invisible and
+    // the seed-a/seed-b asserts would fail (spec §Known test fallout, primary
+    // deterministic mode; resolution class "assert the instr1 outcome that
+    // production now gives"). The stub is scheme-independent
+    // (stub:constant8:instr1 floor = stub:constant8 floor = 0.5), so cosine
+    // scores are unchanged by the stamp.
     // AppDb::open (via seed_fixture's caller) already runs V7 migrations; only insert rows.
     let blob = f32_vec_to_blob(&[1.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
     conn.execute(
         "INSERT INTO llm_wiki_entries (
             id, entity_id, title, body, tags, confidence, source_type,
-            created_at, updated_at, embedding_blob
-         ) VALUES (?1, ?2, ?3, ?4, '[]', 'inferred', 'librarian_inferred', 1, 1, ?5)",
+            created_at, updated_at, embedding_blob, embed_scheme
+         ) VALUES (?1, ?2, ?3, ?4, '[]', 'inferred', 'librarian_inferred', 1, 1, ?5, 'instr1')",
         (
             "seed-a",
             "tier_fact",
@@ -129,8 +139,8 @@ fn seed_wiki_fixture(conn: &rusqlite::Connection) -> anyhow::Result<()> {
     conn.execute(
         "INSERT INTO llm_wiki_entries (
             id, entity_id, title, body, tags, confidence, source_type,
-            created_at, updated_at, embedding_blob
-         ) VALUES (?1, ?2, ?3, ?4, '[]', 'inferred', 'librarian_inferred', 1, 1, ?5)",
+            created_at, updated_at, embedding_blob, embed_scheme
+         ) VALUES (?1, ?2, ?3, ?4, '[]', 'inferred', 'librarian_inferred', 1, 1, ?5, 'instr1')",
         ("seed-b", "tier_fact", "MCP seed B", "seed body B", blob),
     )?;
     conn.execute(

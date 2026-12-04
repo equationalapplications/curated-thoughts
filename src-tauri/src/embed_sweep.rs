@@ -306,6 +306,18 @@ pub fn count_unstamped_entries(conn: &Connection) -> Result<usize> {
     )? as usize)
 }
 
+/// Unlocked probe: does at least one row match the `count_unstamped_entries`
+/// predicate? `EXISTS` stops at the first hit (spec §1.1).
+pub fn has_unstamped_entries(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM llm_wiki_entries
+          WHERE deleted_at IS NULL AND embedding_blob IS NOT NULL
+            AND embed_scheme != ?1)",
+        [crate::embed_scheme::WRITE_SCHEME],
+        |r| r.get::<_, bool>(0),
+    )?)
+}
+
 /// Per-scheme counts over live rows — what `ct wisdom scheme status` reports.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SchemeCounts {
@@ -428,6 +440,51 @@ mod tests {
             params![id, format!("Title {id}"), deleted_at_ms, blob],
         )
         .unwrap();
+    }
+
+    /// Local copy of the `embed_scheme.rs` test helper, extended with
+    /// `deleted_at` / NULL-blob knobs for the U15 fixtures.
+    fn seed_with_blob(
+        conn: &Connection,
+        id: &str,
+        scheme: &str,
+        deleted_at_ms: Option<i64>,
+        blob: Option<&[u8]>,
+    ) {
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (
+                id, entity_id, title, body, tags, confidence, source_type,
+                source_hash, source_ref, created_at, updated_at, last_accessed_at,
+                access_count, deleted_at, embedding_blob, embed_scheme, embedding
+             ) VALUES (?1, 'ent-1', 'T', 'B', '[]', 'inferred',
+                       'librarian_inferred', NULL, NULL, 100, 100, NULL, 0,
+                       ?3, ?4, ?2, NULL)",
+            params![id, scheme, deleted_at_ms, blob],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn u15_has_unstamped_entries_matches_count() {
+        type Seed = Option<(&'static str, Option<i64>, Option<&'static [u8]>)>;
+        let blob: Option<&[u8]> = Some(&[0, 0, 0, 0]);
+        let fixtures: Vec<(&str, Seed, bool)> = vec![
+            ("empty", None, false),
+            ("instr1 only", Some(("instr1", None, blob)), false),
+            ("null-blob raw", Some(("raw", None, None)), false),
+            ("soft-deleted raw", Some(("raw", Some(5), blob)), false),
+            ("live raw", Some(("raw", None, blob)), true),
+            ("live future scheme", Some(("some_future_scheme", None, blob)), true),
+        ];
+        for (name, seed, expected) in fixtures {
+            let conn = open_in_memory().unwrap();
+            if let Some((scheme, del, b)) = seed {
+                seed_with_blob(&conn, "e1", scheme, del, b);
+            }
+            let probe = has_unstamped_entries(&conn).unwrap();
+            assert_eq!(probe, count_unstamped_entries(&conn).unwrap() > 0, "{name}");
+            assert_eq!(probe, expected, "{name}");
+        }
     }
 
     fn blob_of(conn: &Connection, id: &str) -> Option<Vec<u8>> {

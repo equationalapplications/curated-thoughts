@@ -111,6 +111,8 @@ instr1), #415 (calibrate the local `nomic-embed-code` recall cutoffs).
 accepted that day on branch `lane-414-fresh-brain-scheme`, which lives in
 the lane worktree (not on origin); no pull request existed then.
 
+#414 — Done — merged 2026-12-04, PR #432, spec specs/2026-12-01-fresh-brain-scheme-activation/spec.md
+
 ### Step 2 — Strict privacy and agent trust boundaries hold
 
 #393 — Done — merged 2026-12-03, PR #437, spec specs/2026-12-03-strict-embed-gate/spec.md

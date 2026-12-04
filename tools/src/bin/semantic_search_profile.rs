@@ -37,7 +37,8 @@ fn main() {
 
     let db_path = temp_db_path();
     let paths = resolve_brain_paths();
-    let db = AppDb::open_with_config(&db_path, &paths.config_path).expect("open db");
+    let db = AppDb::open_with_config_without_activation(&db_path, &paths.config_path)
+        .expect("open db");
     let conn = &db.0;
 
     let profile = EmbedProfile::default();

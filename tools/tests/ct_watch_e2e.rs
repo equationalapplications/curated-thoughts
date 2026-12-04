@@ -168,3 +168,75 @@ fn ct_watch_e2e_emits_event_and_flips_db_row_to_pending() {
         },
     );
 }
+
+/// #414 H3 call-site test: `ct watch` startup on a flip-eligible brain
+/// (empty wisdom table, constant8 stub — flip-eligible because the stub
+/// profile's floor `stub:constant8:instr1` is calibrated, `wisdom_match.rs:94`)
+/// activates `instr1` at the open.
+/// The fixture is created through the NON-activating opener so the brain is
+/// provably not `instr1` until the watcher starts.
+#[test]
+fn ct_watch_startup_activates_instr1_on_a_flip_eligible_brain() {
+    let brain = TempDir::new().unwrap();
+    let vault = TempDir::new().unwrap();
+    let brain_path = brain.path().to_path_buf();
+    let brain_str = brain_path.to_str().unwrap().to_string();
+    let vault_str = vault.path().to_str().unwrap().to_string();
+
+    with_vars(
+        [
+            ("CURATED_BRAIN_DIR", Some(brain_str.as_str())),
+            ("CURATED_VAULT_ROOT", Some(vault_str.as_str())),
+            ("CURATED_EMBED_STUB", Some("constant8")),
+            ("CURATED_BRAIN_CONFIG", None::<&str>),
+            ("CURATED_BRAIN_DB", None::<&str>),
+        ],
+        || {
+            let config_json = serde_json::json!({ "vault_path": vault_str }).to_string();
+            std::fs::write(brain_path.join("config.json"), config_json).unwrap();
+            {
+                let paths = tauri_app_lib::retrieval::resolve_brain_paths();
+                let _db = tauri_app_lib::retrieval::AppDb::open_with_config_without_activation(
+                    &paths.db_path,
+                    &paths.config_path,
+                )
+                .expect("non-activating fixture open");
+            }
+            let read_scheme = || -> String {
+                let conn = rusqlite::Connection::open(brain_path.join("brain.db")).unwrap();
+                conn.query_row(
+                    "SELECT value FROM llm_wiki_meta WHERE key = 'wisdom_active_scheme'",
+                    [],
+                    |r| r.get(0),
+                )
+                // Don't swallow read errors into `None`: the fixture open has
+                // already migrated, so the row must exist — a missing or
+                // unreadable row should fail loudly, not pass the
+                // precondition vacuously.
+                .expect("wisdom_active_scheme row readable")
+            };
+            assert_ne!(
+                read_scheme().as_str(),
+                "instr1",
+                "precondition: the fixture must not be activated before the watcher starts"
+            );
+
+            let out = StdCommand::new(env!("CARGO_BIN_EXE_ct"))
+                .args(["watch", "--once", "--json", "--once-timeout", "2s"])
+                .output()
+                .expect("failed to run ct watch");
+            assert!(
+                out.status.success(),
+                "ct watch failed: {:?} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                read_scheme().as_str(),
+                "instr1",
+                "H3: watcher startup must activate instr1 on a flip-eligible brain; stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        },
+    );
+}

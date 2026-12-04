@@ -6,7 +6,9 @@
 //!
 //! Two subcommands:
 //! - `--build <db-path> [--stub] [--docs N] [--chunks-per-doc N]` — build the
-//!   scratch brain through the REAL migration path (`AppDb::open_with_config`),
+//!   scratch brain through the REAL migration path but WITHOUT open-time
+//!   scheme activation (`AppDb::open_with_config_without_activation`, #414 —
+//!   maintenance bins are not host brains),
 //!   default corpus 2,000 docs (500 deposit-lane) / 10 chunks per doc, all
 //!   indexed with embeddings. Embeddings cycle a sample pool (<=256 distinct
 //!   texts) of REAL-dimension vectors through the configured embed profile
@@ -184,7 +186,7 @@ fn build(args: &Args) -> anyhow::Result<()> {
     if let Some(parent) = args.db_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let db = AppDb::open_with_config(&args.db_path, &paths.config_path)
+    let db = AppDb::open_with_config_without_activation(&args.db_path, &paths.config_path)
         .map_err(|e| anyhow::anyhow!("open db at {}: {e}", args.db_path.display()))?;
     let conn = &db.0;
 
@@ -350,7 +352,7 @@ fn percentile(sorted: &[f64], pct: f64) -> f64 {
 
 fn measure(args: &Args) -> anyhow::Result<()> {
     let paths = resolve_brain_paths();
-    let db = AppDb::open_with_config(&args.db_path, &paths.config_path)
+    let db = AppDb::open_with_config_without_activation(&args.db_path, &paths.config_path)
         .map_err(|e| anyhow::anyhow!("open db at {}: {e}", args.db_path.display()))?;
     let conn = &db.0;
 

@@ -3013,6 +3013,68 @@ pub(crate) fn warn_on_malformed_source_refs(conn: &Connection) -> usize {
     }
 }
 
+/// Result of the production activation helper, returned as a value so tests
+/// assert on it instead of log output (#414 r2-n1).
+pub type OpenActivationReport = anyhow::Result<crate::embed_scheme::OpenActivation>;
+
+static SCHEME_UNREADABLE_WARNED: std::sync::atomic::AtomicBool =
+    // Warns ONCE PER PROCESS: a long-lived desktop app that switches vaults
+    // warns only for the first brain with an unreadable scheme. Intended —
+    // the outcome is also returned as a value on every open.
+    std::sync::atomic::AtomicBool::new(false);
+
+static PROFILE_UNAVAILABLE_WARNED: std::sync::atomic::AtomicBool =
+    // Same once-per-process pattern: a malformed/unreadable embed-profile
+    // config would otherwise silently disable open-time activation with no
+    // operator signal (#414 T4 M5).
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Injectable core of open-time scheme activation (#414 §2). Reads no process
+/// state. Logs per spec §10 (unconditional `eprintln!`) and returns the
+/// outcome; callers must never fail an open on an `Err` here.
+pub fn activate_scheme_on_open_with(
+    conn: &Connection,
+    load_profile: impl FnOnce() -> anyhow::Result<crate::embedder::EmbedProfile>,
+    stub: Option<&str>,
+) -> anyhow::Result<crate::embed_scheme::OpenActivation> {
+    use crate::embed_scheme::OpenActivation;
+    let result = crate::embed_scheme::activate_instr1_on_open(conn, load_profile, stub);
+    match &result {
+        Ok(OpenActivation::Activated { .. }) => eprintln!(
+            "[curated-thoughts] embed scheme: activated instr1 read scheme on open (zero unstamped rows; issue #414)"
+        ),
+        Ok(OpenActivation::SkippedSchemeUnreadable) => {
+            if !SCHEME_UNREADABLE_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "[curated-thoughts] WARNING: stored embed scheme value is unreadable; open-time activation skipped (issue #414)"
+                );
+            }
+        }
+        Ok(OpenActivation::SkippedProfileUnavailable) => {
+            if !PROFILE_UNAVAILABLE_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "[curated-thoughts] WARNING: embed profile config unavailable; open-time activation skipped (issue #414)"
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!(
+            "[curated-thoughts] WARNING: open-time embed scheme activation failed ({e:#}); continuing (issue #414)"
+        ),
+    }
+    result
+}
+
+/// Production wrapper used at H1, H2 and H3: the only place that reads the
+/// process globals (config-derived profile, `CURATED_EMBED_STUB`).
+pub fn activate_scheme_on_open(conn: &Connection, config_path: &Path) -> OpenActivationReport {
+    activate_scheme_on_open_with(
+        conn,
+        || crate::retrieval::load_embed_profile(config_path),
+        crate::embedder::active_embed_stub().as_deref(),
+    )
+}
+
 #[allow(dead_code)]
 pub struct AppDb(pub Connection);
 
@@ -3022,16 +3084,43 @@ impl AppDb {
     /// All new callers should use [`AppDb::open_with_config`] directly so the
     /// config path is explicit; this thin wrapper preserves the historical
     /// single-arg API while routing through the unified resolver.
+    ///
+    /// Non-host open (#414): routes through
+    /// [`AppDb::open_with_config_without_activation`], so it does NOT run
+    /// open-time scheme activation. A future host caller must use
+    /// [`AppDb::open_with_config`] (or call the activation helper itself).
     pub fn open(path: &Path) -> Result<Self> {
         let paths = crate::retrieval::resolve_brain_paths();
-        Self::open_with_config(path, &paths.config_path)
+        Self::open_with_config_without_activation(path, &paths.config_path)
     }
 
     /// Open the brain database, resolving the vault root from an explicit
     /// config path. Callers that honor split `CURATED_BRAIN_DB` /
     /// `CURATED_BRAIN_CONFIG` environments must use this instead of [`AppDb::open`],
     /// which derives config.json from the database's parent directory.
+    ///
+    /// Host open (#414 H1): runs open-time scheme activation after the
+    /// migrate → ensure → okf order. Non-host callers (stub swap, bench and
+    /// maintenance bins) use [`AppDb::open_with_config_without_activation`].
+    ///
+    /// NOTE: activation reads the resolved embed profile, which honors
+    /// `CURATED_EMBED_STUB` — a set stub re-keys the gate to the calibrated
+    /// `stub:constant8` floor, so whether a given open flips depends on that
+    /// env var. Tests asserting on the stored scheme must pin it
+    /// (`temp_env::with_vars`) or run serially.
     pub fn open_with_config(path: &Path, config_path: impl AsRef<Path>) -> Result<Self> {
+        let db = Self::open_with_config_without_activation(path, config_path.as_ref())?;
+        // Outcome is returned as a value for tests; the open never fails on it.
+        let _ = activate_scheme_on_open(&db.0, config_path.as_ref());
+        Ok(db)
+    }
+
+    /// Today's `open_with_config` body, with no open-time scheme activation
+    /// (#414 r2-m1). For openers that are not brains.
+    pub fn open_with_config_without_activation(
+        path: &Path,
+        config_path: impl AsRef<Path>,
+    ) -> Result<Self> {
         let mut conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout = 5000;")?;
         let vault_roots = VaultConfig::new(config_path.as_ref().to_path_buf())
@@ -3103,6 +3192,29 @@ pub fn open_app_db(path: &Path, _config: Option<&Path>) -> Result<Connection> {
     migrate(&conn, None::<VaultRoots>, path.parent())?;
     Ok(conn)
 }
+/// Shared body of [`migrate_brain_db`] and [`migrate_and_activate_brain_db`]:
+/// open the brain read-write for the schema check, tolerating a held write
+/// lock. `None` = the reason is printed and the caller must return.
+fn open_rw_for_migration(db_path: &std::path::Path) -> Option<rusqlite::Connection> {
+    let opened =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE);
+    match opened {
+        Ok(conn) => {
+            // Tolerate the desktop app or librarian holding the write lock.
+            let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+            Some(conn)
+        }
+        Err(e) => {
+            eprintln!(
+                "curated-thoughts: schema check skipped, {} not writable ({e}); \
+                 reads work, writes may fail on a missing column",
+                db_path.display()
+            );
+            None
+        }
+    }
+}
+
 /// Best-effort schema bring-up for non-app hosts (MCP sidecar, `ct` wisdom
 /// commands): open the brain DB read-write, tolerate locks, migrate, and warn
 /// (not fail) on a read-only or contended database. Reads still work when this
@@ -3114,26 +3226,37 @@ pub fn migrate_brain_db(db_path: &std::path::Path) {
         // don't pre-empt it with a second, vaguer message.
         return;
     }
-    let opened =
-        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE);
-    let conn = match opened {
-        Ok(conn) => conn,
-        Err(e) => {
-            eprintln!(
-                "curated-thoughts: schema check skipped, {} not writable ({e}); \
-                 reads work, writes may fail on a missing column",
-                db_path.display()
-            );
-            return;
-        }
+    let Some(conn) = open_rw_for_migration(db_path) else {
+        return;
     };
-    // Tolerate the desktop app or librarian holding the write lock.
-    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     if let Err(e) = migrate_open_db(&conn, db_path.parent()) {
         eprintln!(
             "curated-thoughts: schema migration failed ({e}); \
              reads work, writes may fail on a missing column"
         );
+    }
+}
+
+/// H2 (#414): [`migrate_brain_db`] plus open-time scheme activation on the
+/// same read-write connection when migration succeeds.
+pub fn migrate_and_activate_brain_db(db_path: &std::path::Path, config_path: &std::path::Path) {
+    if !db_path.exists() {
+        // Openers report the missing file with the actionable env-var hint;
+        // don't pre-empt it with a second, vaguer message.
+        return;
+    }
+    let Some(conn) = open_rw_for_migration(db_path) else {
+        return;
+    };
+    match migrate_open_db(&conn, db_path.parent()) {
+        // Same read-write connection; failures are reported inside the helper.
+        Ok(_) => {
+            let _ = activate_scheme_on_open(&conn, config_path);
+        }
+        Err(e) => eprintln!(
+            "curated-thoughts: schema migration failed ({e}); \
+             reads work, writes may fail on a missing column"
+        ),
     }
 }
 

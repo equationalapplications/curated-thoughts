@@ -263,6 +263,89 @@ pub fn activate_instr1(conn: &Connection, target: &str) -> Result<ActivateOutcom
     result
 }
 
+/// Outcome of [`activate_instr1_on_open`] (#414, spec §1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenActivation {
+    /// Flip executed; carries the step-4 gate key.
+    Activated { gate_key: String },
+    /// Read-only connection: nothing is written (constraint 2).
+    SkippedReadOnly,
+    /// No `embed_scheme` column on `llm_wiki_entries`.
+    SkippedPreV27,
+    /// Stored scheme value is unknown (parse failure only).
+    SkippedSchemeUnreadable,
+    /// Steady state: the read scheme is already `instr1`.
+    SkippedAlreadyInstr1,
+    /// The embed profile could not be loaded.
+    SkippedProfileUnavailable,
+    /// The `instr1` gate key has no calibrated floor (constraint 3).
+    SkippedProfileUncalibrated { gate_key: String },
+    /// The unlocked probe found a live blob row not stamped `instr1`.
+    SkippedUnstampedRows,
+    /// Race: another host flipped between the probe and the lock.
+    AlreadyActive,
+    /// Race: a row landed between the probe and the lock.
+    Refused { outstanding: usize },
+}
+
+/// Fail-closed open-time activation check (#414, spec §1). Steps 1-5 take no
+/// write lock; only step 6 ([`activate_instr1`]) takes `BEGIN IMMEDIATE`. The
+/// caller must be in autocommit mode.
+pub fn activate_instr1_on_open(
+    conn: &Connection,
+    load_profile: impl FnOnce() -> Result<crate::embedder::EmbedProfile>,
+    stub: Option<&str>,
+) -> Result<OpenActivation> {
+    // 1. Read-only openers stay pure.
+    if conn.is_readonly(rusqlite::DatabaseName::Main)? {
+        return Ok(OpenActivation::SkippedReadOnly);
+    }
+    // 2a. Table shape. I/O errors propagate.
+    let cols = crate::db::ddl_compat::existing_columns(conn, "llm_wiki_entries")?;
+    if !cols.iter().any(|c| c == "embed_scheme") {
+        return Ok(OpenActivation::SkippedPreV27);
+    }
+    // 2b. Raw stored value; a missing key means `raw`. I/O errors propagate.
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM llm_wiki_meta WHERE key = ?1",
+            [ACTIVE_SCHEME_META_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // 2c. Parse failure alone is `SkippedSchemeUnreadable`.
+    let scheme = match stored.as_deref() {
+        None => Scheme::Raw,
+        Some(v) => match Scheme::parse(v) {
+            Ok(s) => s,
+            Err(_) => return Ok(OpenActivation::SkippedSchemeUnreadable),
+        },
+    };
+    if scheme == Scheme::Instr1 {
+        return Ok(OpenActivation::SkippedAlreadyInstr1);
+    }
+    // 3. Profile.
+    let profile = match load_profile() {
+        Ok(p) => p,
+        Err(_) => return Ok(OpenActivation::SkippedProfileUnavailable),
+    };
+    // 4. Calibrated floor for the instr1 key.
+    let gate_key = crate::wisdom_match::gate_model_key_for_scheme(&profile, stub, Scheme::Instr1);
+    if crate::wisdom_match::gate_floor(&gate_key).is_none() {
+        return Ok(OpenActivation::SkippedProfileUncalibrated { gate_key });
+    }
+    // 5. Unlocked probe (fast path, not the authority).
+    if crate::embed_sweep::has_unstamped_entries(conn)? {
+        return Ok(OpenActivation::SkippedUnstampedRows);
+    }
+    // 6. The locked check-and-flip.
+    Ok(match activate_instr1(conn, WRITE_SCHEME)? {
+        ActivateOutcome::Activated => OpenActivation::Activated { gate_key },
+        ActivateOutcome::AlreadyActive => OpenActivation::AlreadyActive,
+        ActivateOutcome::Refused { outstanding } => OpenActivation::Refused { outstanding },
+    })
+}
+
 /// Body of [`activate_instr1`]; runs under the caller's write lock.
 fn activate_instr1_locked(conn: &Connection) -> Result<ActivateOutcome> {
     let outstanding = crate::embed_sweep::count_unstamped_entries(conn)?;
@@ -1016,6 +1099,358 @@ mod tests {
             ActivateOutcome::Refused { outstanding: 1 }
         );
         assert_eq!(read_scheme(&conn).unwrap(), Scheme::Raw);
+    }
+
+    // ---- #414 open_activation: activate_instr1_on_open (U1-U14, U16) ----
+
+    use crate::embedder::{CloudProvider, EmbedProfile, ExternalEmbedProfile};
+
+    fn oa_ext4b() -> EmbedProfile {
+        EmbedProfile::External {
+            profile: ExternalEmbedProfile {
+                base_url: "http://localhost".into(),
+                model: "qwen/qwen3-embedding-4b".into(),
+                api_key: None,
+            },
+        }
+    }
+    fn oa_nomic() -> EmbedProfile {
+        EmbedProfile::Local {
+            model: "nomic-embed-code".into(),
+        }
+    }
+    fn oa_voyage() -> EmbedProfile {
+        EmbedProfile::Cloud {
+            provider: CloudProvider::Voyage,
+            model: "voyage-code-3".into(),
+            api_key: String::new(),
+        }
+    }
+    fn oa_meta(conn: &Connection) -> Vec<(String, String)> {
+        let mut stmt = conn
+            .prepare("SELECT key, value FROM llm_wiki_meta ORDER BY key")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        rows
+    }
+    fn oa_set_scheme(conn: &Connection, v: &str) {
+        conn.execute(
+            "INSERT INTO llm_wiki_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![ACTIVE_SCHEME_META_KEY, v],
+        )
+        .unwrap();
+    }
+    fn oa_seed_raw(conn: &Connection, id: &str, deleted_at: Option<i64>, blob: bool) {
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (
+                id, entity_id, title, body, tags, confidence, source_type,
+                source_hash, source_ref, created_at, updated_at, last_accessed_at,
+                access_count, deleted_at, embedding_blob, embed_scheme, embedding
+             ) VALUES (?1, 'ent-1', 'T', 'B', '[]', 'inferred',
+                       'librarian_inferred', NULL, NULL, 100, 100, NULL, 0,
+                       ?2, CASE WHEN ?3 THEN x'00000000' ELSE NULL END, 'raw', NULL)",
+            params![id, deleted_at, blob],
+        )
+        .unwrap();
+    }
+    fn oa_on_open(
+        conn: &Connection,
+        p: EmbedProfile,
+        stub: Option<&str>,
+    ) -> Result<OpenActivation> {
+        activate_instr1_on_open(conn, || Ok(p), stub)
+    }
+
+    #[test]
+    fn open_activation_u1_empty_raw_calibrated_activates() {
+        let conn = open_in_memory().unwrap();
+        assert_eq!(
+            oa_on_open(&conn, oa_ext4b(), None).unwrap(),
+            OpenActivation::Activated {
+                gate_key: "external:qwen/qwen3-embedding-4b:instr1".into()
+            }
+        );
+        assert_eq!(read_scheme(&conn).unwrap(), Scheme::Instr1);
+        assert!(conn.is_autocommit());
+    }
+
+    #[test]
+    fn open_activation_u2_instr1_rows_plus_null_blob_raw_activates() {
+        let conn = open_in_memory().unwrap();
+        seed_with_blob(&conn, "done", WRITE_SCHEME);
+        oa_seed_raw(&conn, "nullblob", None, false);
+        assert_eq!(
+            oa_on_open(&conn, oa_ext4b(), None).unwrap(),
+            OpenActivation::Activated {
+                gate_key: "external:qwen/qwen3-embedding-4b:instr1".into()
+            }
+        );
+        assert_eq!(read_scheme(&conn).unwrap(), Scheme::Instr1);
+    }
+
+    #[test]
+    fn open_activation_u3_live_raw_row_skips_unstamped() {
+        let conn = open_in_memory().unwrap();
+        seed_with_blob(&conn, "live_raw", SCHEME_RAW);
+        let before = oa_meta(&conn);
+        assert_eq!(
+            oa_on_open(&conn, oa_ext4b(), None).unwrap(),
+            OpenActivation::SkippedUnstampedRows
+        );
+        assert_eq!(oa_meta(&conn), before);
+    }
+
+    #[test]
+    fn open_activation_u4_soft_deleted_raw_only_activates() {
+        let conn = open_in_memory().unwrap();
+        oa_seed_raw(&conn, "gone", Some(5), true);
+        assert_eq!(
+            oa_on_open(&conn, oa_ext4b(), None).unwrap(),
+            OpenActivation::Activated {
+                gate_key: "external:qwen/qwen3-embedding-4b:instr1".into()
+            }
+        );
+    }
+
+    #[test]
+    fn open_activation_u5_uncalibrated_skips() {
+        let conn = open_in_memory().unwrap();
+        let before = oa_meta(&conn);
+        assert_eq!(
+            oa_on_open(&conn, oa_nomic(), None).unwrap(),
+            OpenActivation::SkippedProfileUncalibrated {
+                gate_key: "local:nomic-embed-code:instr1".into()
+            }
+        );
+        assert_eq!(oa_meta(&conn), before);
+        assert_eq!(
+            oa_on_open(&conn, oa_voyage(), None).unwrap(),
+            OpenActivation::SkippedProfileUncalibrated {
+                gate_key: "cloud:voyage:voyage-code-3:instr1".into()
+            }
+        );
+        assert_eq!(oa_meta(&conn), before);
+    }
+
+    #[test]
+    fn open_activation_u6_profile_load_error_skips() {
+        let conn = open_in_memory().unwrap();
+        let before = oa_meta(&conn);
+        let out = activate_instr1_on_open(&conn, || Err(anyhow!("no config")), None).unwrap();
+        assert_eq!(out, OpenActivation::SkippedProfileUnavailable);
+        assert_eq!(oa_meta(&conn), before);
+    }
+
+    #[test]
+    fn open_activation_u7_already_instr1_never_loads_profile() {
+        let conn = open_in_memory().unwrap();
+        oa_set_scheme(&conn, WRITE_SCHEME);
+        let mut called = false;
+        let out = activate_instr1_on_open(
+            &conn,
+            || {
+                called = true;
+                Ok(oa_ext4b())
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(out, OpenActivation::SkippedAlreadyInstr1);
+        assert!(!called, "load_profile must not be called");
+    }
+
+    #[test]
+    fn open_activation_u8_unknown_stored_scheme_skips_unreadable() {
+        let conn = open_in_memory().unwrap();
+        oa_set_scheme(&conn, "some_future_scheme");
+        let before = oa_meta(&conn);
+        assert_eq!(
+            oa_on_open(&conn, oa_ext4b(), None).unwrap(),
+            OpenActivation::SkippedSchemeUnreadable
+        );
+        assert_eq!(oa_meta(&conn), before);
+    }
+
+    #[test]
+    fn open_activation_u9_pre_v27_table_skips() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE llm_wiki_entries (id TEXT PRIMARY KEY);")
+            .unwrap();
+        assert_eq!(
+            oa_on_open(&conn, oa_ext4b(), None).unwrap(),
+            OpenActivation::SkippedPreV27
+        );
+    }
+
+    #[test]
+    #[cfg(unix)] // read-only-dir premise comes from POSIX mode bits (0444)
+    fn open_activation_u10_read_only_openers_skip() {
+        use rusqlite::OpenFlags;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("brain.db");
+        let before = {
+            let c = crate::db::connection::open_app_db(&path, None).unwrap();
+            oa_meta(&c)
+        };
+        // Case 1: SQLITE_OPEN_READ_ONLY.
+        let ro = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(
+            oa_on_open(&ro, oa_ext4b(), None).unwrap(),
+            OpenActivation::SkippedReadOnly
+        );
+        drop(ro);
+        // Case 2: 0444 file, READ_WRITE only (production path).
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        // Root (CAP_DAC_OVERRIDE) can write a 0444 file; the read-only-open
+        // premise only holds for unprivileged users (same skip rule as I9).
+        if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            eprintln!("skipping U10 case 2: running as root, 0444 not enforceable");
+            return;
+        }
+        let rw = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+        assert!(rw.is_readonly(rusqlite::DatabaseName::Main).unwrap());
+        assert_eq!(
+            oa_on_open(&rw, oa_ext4b(), None).unwrap(),
+            OpenActivation::SkippedReadOnly
+        );
+        drop(rw);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let again = Connection::open(&path).unwrap();
+        assert_eq!(oa_meta(&again), before);
+    }
+
+    #[test]
+    fn open_activation_u11_steady_state_takes_no_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mk = |name: &str| {
+            let path = dir.path().join(name);
+            let conn = crate::db::connection::open_app_db(&path, None).unwrap();
+            (path, conn)
+        };
+        let lock = |path: &std::path::Path| {
+            let w = Connection::open(path).unwrap();
+            w.execute_batch("BEGIN IMMEDIATE").unwrap();
+            w
+        };
+        // instr1 brain.
+        let (p, c) = mk("a.db");
+        oa_set_scheme(&c, WRITE_SCHEME);
+        c.busy_timeout(std::time::Duration::from_millis(0)).unwrap();
+        let w = lock(&p);
+        assert_eq!(
+            oa_on_open(&c, oa_ext4b(), None).unwrap(),
+            OpenActivation::SkippedAlreadyInstr1
+        );
+        drop(w);
+        // uncalibrated brain.
+        let (p, c) = mk("b.db");
+        c.busy_timeout(std::time::Duration::from_millis(0)).unwrap();
+        let w = lock(&p);
+        assert!(matches!(
+            oa_on_open(&c, oa_nomic(), None).unwrap(),
+            OpenActivation::SkippedProfileUncalibrated { .. }
+        ));
+        drop(w);
+        // live raw row.
+        let (p, c) = mk("c.db");
+        seed_with_blob(&c, "live_raw", SCHEME_RAW);
+        c.busy_timeout(std::time::Duration::from_millis(0)).unwrap();
+        let w = lock(&p);
+        assert_eq!(
+            oa_on_open(&c, oa_ext4b(), None).unwrap(),
+            OpenActivation::SkippedUnstampedRows
+        );
+        drop(w);
+        // flip-eligible: needs the lock -> Err, meta unchanged, autocommit.
+        let (p, c) = mk("d.db");
+        c.busy_timeout(std::time::Duration::from_millis(0)).unwrap();
+        let before = oa_meta(&c);
+        let w = lock(&p);
+        assert!(oa_on_open(&c, oa_ext4b(), None).is_err());
+        assert!(c.is_autocommit());
+        assert_eq!(oa_meta(&c), before);
+        drop(w);
+    }
+
+    #[test]
+    fn open_activation_u13_downgrade_refires_or_holds() {
+        let conn = open_in_memory().unwrap();
+        assert!(matches!(
+            oa_on_open(&conn, oa_ext4b(), None).unwrap(),
+            OpenActivation::Activated { .. }
+        ));
+        oa_set_scheme(&conn, SCHEME_RAW);
+        assert!(matches!(
+            oa_on_open(&conn, oa_ext4b(), None).unwrap(),
+            OpenActivation::Activated { .. }
+        ));
+        oa_set_scheme(&conn, SCHEME_RAW);
+        seed_with_blob(&conn, "live_raw", SCHEME_RAW);
+        let before = oa_meta(&conn);
+        assert_eq!(
+            oa_on_open(&conn, oa_ext4b(), None).unwrap(),
+            OpenActivation::SkippedUnstampedRows
+        );
+        assert_eq!(oa_meta(&conn), before);
+        assert_eq!(read_scheme(&conn).unwrap(), Scheme::Raw);
+    }
+
+    #[test]
+    fn open_activation_u14_identity_with_manual_activate() {
+        let a = open_in_memory().unwrap();
+        let b = open_in_memory().unwrap();
+        assert!(matches!(
+            oa_on_open(&a, oa_ext4b(), None).unwrap(),
+            OpenActivation::Activated { .. }
+        ));
+        assert_eq!(
+            activate_instr1(&b, WRITE_SCHEME).unwrap(),
+            ActivateOutcome::Activated
+        );
+        assert_eq!(oa_meta(&a), oa_meta(&b));
+        // Twin refusal: both leave meta unchanged on an unstamped brain.
+        let c = open_in_memory().unwrap();
+        let d = open_in_memory().unwrap();
+        seed_with_blob(&c, "r", SCHEME_RAW);
+        seed_with_blob(&d, "r", SCHEME_RAW);
+        let before = oa_meta(&c);
+        assert_eq!(
+            oa_on_open(&c, oa_ext4b(), None).unwrap(),
+            OpenActivation::SkippedUnstampedRows
+        );
+        assert_eq!(
+            activate_instr1(&d, WRITE_SCHEME).unwrap(),
+            ActivateOutcome::Refused { outstanding: 1 }
+        );
+        assert_eq!(oa_meta(&c), before);
+        assert_eq!(oa_meta(&c), oa_meta(&d));
+    }
+
+    #[test]
+    fn open_activation_u16_stub_rule() {
+        let stub_key = "stub:constant8:instr1";
+        for p in [oa_ext4b(), oa_nomic()] {
+            let conn = open_in_memory().unwrap();
+            assert_eq!(
+                oa_on_open(&conn, p, Some("constant8")).unwrap(),
+                OpenActivation::Activated {
+                    gate_key: stub_key.into()
+                }
+            );
+        }
+        let conn = open_in_memory().unwrap();
+        assert_eq!(
+            oa_on_open(&conn, oa_nomic(), None).unwrap(),
+            OpenActivation::SkippedProfileUncalibrated {
+                gate_key: "local:nomic-embed-code:instr1".into()
+            }
+        );
     }
 
     #[test]
