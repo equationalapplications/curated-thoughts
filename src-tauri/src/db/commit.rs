@@ -1227,11 +1227,10 @@ fn deposit_origin_tier(
 fn evidence_json_with_hashes(
     conn: &Connection,
     proposal_id: &str,
-    evidence: &[StoredEvidenceChunk],
+    item: &LoadedItem,
 ) -> Result<String> {
+    let evidence = &item.evidence;
     let mut entries = Vec::with_capacity(evidence.len());
-    // Which document versions the evidence was read from.
-    let mut source_docs: Vec<serde_json::Value> = Vec::new();
     for e in evidence {
         // Always prefer the chunk row's content_hash (truth on disk)
         // over the proposal's in-memory value (which may be empty).
@@ -1253,26 +1252,6 @@ fn evidence_json_with_hashes(
         } else {
             String::new()
         };
-        // The cited chunk names its document; without it, only a content
-        // hash that a single document holds does.
-        let doc: Option<(i64, String)> = conn
-            .query_row(
-                "SELECT d.id, d.hash FROM chunks c JOIN documents d ON d.id = c.doc_id
-                  WHERE c.content_hash = ?2
-                    AND (c.id = ?1 OR (?2 <> '' AND 1 = (
-                          SELECT COUNT(DISTINCT doc_id) FROM chunks WHERE content_hash = ?2)))
-                  ORDER BY c.id IS ?1 DESC
-                  LIMIT 1",
-                params![e.chunk_id, resolved_hash],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((doc_id, doc_hash)) = doc {
-            let doc = serde_json::json!({ "doc_id": doc_id, "doc_hash": doc_hash });
-            if !source_docs.contains(&doc) {
-                source_docs.push(doc);
-            }
-        }
         entries.push(serde_json::json!({
             "chunk_id": e.chunk_id,
             "content_hash": resolved_hash,
@@ -1286,8 +1265,14 @@ fn evidence_json_with_hashes(
         "proposal_id": proposal_id,
         "evidence": entries,
     });
-    if !source_docs.is_empty() {
-        blob["source_docs"] = source_docs.into();
+    // Which document versions the evidence was read from, as the producer
+    // recorded them at read time. The disk may have moved on since, so there
+    // is no commit-time fallback: unrecorded suppresses nothing.
+    if let Some(docs) = item.payload["source_docs"]
+        .as_array()
+        .filter(|docs| !docs.is_empty())
+    {
+        blob["source_docs"] = docs.clone().into();
     }
     Ok(blob.to_string())
 }
@@ -1809,7 +1794,7 @@ fn commit_fact_add(
     // update/archive). No fuzzy/similarity matching.
     let normalized = normalize_fact_body(&body);
     // Evidence is CT-owned and lives in `librarian_evidence`.
-    let evidence_json = evidence_json_with_hashes(conn, &ctx.proposal_id, &item.evidence)?;
+    let evidence_json = evidence_json_with_hashes(conn, &ctx.proposal_id, item)?;
     // TODO(pr-followup): loading every non-deleted body for the entity into
     // memory is O(N) per fact_add and unbounded as the entity grows. Consider
     // a precomputed index or `SELECT body WHERE normalized_body = ?1` if
@@ -2258,6 +2243,19 @@ pub(crate) fn link_superseded(
     new_id: &str,
     now_ms: i64,
 ) -> rusqlite::Result<()> {
+    link_superseded_at(conn, entity_id, old_id, new_id, now_ms)
+}
+
+/// [`link_superseded`] with the clock supplied, so tests can pin the
+/// ordering token.
+#[doc(hidden)]
+pub fn link_superseded_at(
+    conn: &Connection,
+    entity_id: &str,
+    old_id: &str,
+    new_id: &str,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
     // Retirement closes the interval, never extends it, and `updated_at` (the
     // remote ordering token, which a rename may have pushed ahead of the
     // clock) only moves forward. A malformed value in either is overwritten.
@@ -2268,7 +2266,7 @@ pub(crate) fn link_superseded(
                                  AND valid_to < ?1 THEN valid_to ELSE ?1 END,
                 superseded_by = ?2, superseded_at = ?1,
                 updated_at = CASE WHEN typeof(updated_at) = 'integer'
-                                   AND updated_at > ?1 THEN updated_at + 1 ELSE ?1 END,
+                                   AND updated_at >= ?1 THEN updated_at + 1 ELSE ?1 END,
                 entity_id = ?3
           WHERE id = ?4",
         params![now_ms, new_id, entity_id, old_id],
@@ -2327,7 +2325,7 @@ fn supersede_with_new_row(
 
     let new_id = generate_llm_id("fact_");
     let source_ref = librarian_source_ref_token(&new_id);
-    let evidence_json = evidence_json_with_hashes(conn, &ctx.proposal_id, &item.evidence)?;
+    let evidence_json = evidence_json_with_hashes(conn, &ctx.proposal_id, item)?;
     let valid_from = payload
         .get("valid_from")
         .and_then(|v| v.as_i64())
@@ -3348,10 +3346,11 @@ pub(crate) fn precompute_entry_embeddings(
 /// Path B's attested-source predicate (spec §7.5, user-confirmation-queue
 /// Task 8): the proposal has AT LEAST ONE source document AND EVERY source
 /// document has a `stated_attestations` row whose `content_hash` matches the
-/// ingested `documents.hash`. THE TABLE is the only attestation authority
-/// (spec §3.3) — a source file's attestation-shaped frontmatter proves
-/// nothing, so this predicate never reads the file; a content-hash mismatch
-/// (file edited after attestation) reads as NOT attested.
+/// version the producer READ (`read_sources` on the item payloads), never the
+/// one current at commit: a version that arrived since was not seen. A source
+/// with no recorded read version is not attested. THE TABLE is the only
+/// attestation authority (spec §3.3) — a source file's attestation-shaped
+/// frontmatter proves nothing, so this predicate never reads the file.
 ///
 /// Deleted sources are handled UPSTREAM: `curated_proposal_sources.doc_id`
 /// is `REFERENCES documents(id) ON DELETE CASCADE` (okf_ddl.rs), so
@@ -3360,44 +3359,53 @@ pub(crate) fn precompute_entry_embeddings(
 /// ever sees live sources. (CodeRabbit round-2 claimed the row survives and
 /// the INNER JOIN fails open; the cascade makes that premise false — pinned
 /// by `deleted_source_document_cascades_out_of_attested_set`.)
-fn all_sources_attested(conn: &Connection, proposal_id: &str) -> Result<bool> {
-    let source_count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM curated_proposal_sources WHERE proposal_id = ?1",
-        [proposal_id],
-        |r| r.get(0),
-    )?;
-    if source_count < 1 {
-        // Zero sources can never be human-tier (spec §7.5).
-        return Ok(false);
-    }
+fn all_sources_attested(
+    conn: &Connection,
+    proposal_id: &str,
+    items: &[LoadedItem],
+) -> Result<bool> {
     let doc_ids: Vec<i64> = conn
         .prepare("SELECT doc_id FROM curated_proposal_sources WHERE proposal_id = ?1")?
         .query_map([proposal_id], |r| r.get(0))?
         .collect::<std::result::Result<_, _>>()?;
-    all_documents_attested(conn, &doc_ids)
-}
-
-/// The attestation predicate over a set of source documents, shared by
-/// [`all_sources_attested`] (a stored proposal) and the precedence
-/// detectors (#346 W1.1: `incoming_human`, before any proposal exists).
-/// An empty set is never attested.
-pub(crate) fn all_documents_attested(conn: &Connection, doc_ids: &[i64]) -> Result<bool> {
+    // Zero sources can never be human-tier (spec §7.5).
     if doc_ids.is_empty() {
         return Ok(false);
     }
-    let placeholders = vec!["?"; doc_ids.len()].join(", ");
-    let unattested: i64 = conn.query_row(
-        &format!(
-            "SELECT COUNT(*)
-             FROM documents d
-             LEFT JOIN stated_attestations a
-               ON a.document_path = d.path AND a.content_hash = d.hash
-             WHERE d.id IN ({placeholders}) AND a.document_path IS NULL"
-        ),
-        rusqlite::params_from_iter(doc_ids),
+    for doc_id in doc_ids {
+        let mut read = items
+            .iter()
+            .filter_map(|item| item.payload["read_sources"].as_array())
+            .flatten()
+            .filter(|doc| doc["doc_id"].as_i64() == Some(doc_id))
+            .peekable();
+        if read.peek().is_none() {
+            return Ok(false);
+        }
+        for doc in read {
+            let Some(hash) = doc["doc_hash"].as_str() else {
+                return Ok(false);
+            };
+            if !version_attested(conn, doc_id, hash)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether version `hash` of a document is attested. Shared by
+/// [`all_sources_attested`] (a stored proposal) and the precedence
+/// detectors (#346 W1.1: `incoming_human`, before any proposal exists).
+pub(crate) fn version_attested(conn: &Connection, doc_id: i64, hash: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM documents d
+           JOIN stated_attestations a
+             ON a.document_path = d.path AND a.content_hash = ?2
+          WHERE d.id = ?1)",
+        params![doc_id, hash],
         |r| r.get(0),
-    )?;
-    Ok(unattested == 0)
+    )?)
 }
 
 /// Typed D1 refusal (issue #299, Tier-1.5 rung 4, Kurt option A): an
@@ -3495,15 +3503,16 @@ pub(crate) fn resolve_proposal_with(
             }
             _ => false,
         });
-    let source_type =
-        if !options.human_surface && !has_accepted_edit && all_sources_attested(conn, proposal_id)?
-        {
-            "user_stated"
-        } else if !options.auto_approve && options.human_surface {
-            "user_confirmed"
-        } else {
-            "librarian_inferred"
-        };
+    let source_type = if !options.human_surface
+        && !has_accepted_edit
+        && all_sources_attested(conn, proposal_id, &items)?
+    {
+        "user_stated"
+    } else if !options.auto_approve && options.human_surface {
+        "user_confirmed"
+    } else {
+        "librarian_inferred"
+    };
     // Arm 2's durable marker: a manual approval that did NOT happen on the
     // desktop surface resolves at agent tier, and the resolution says so.
     // Task-8 E5 closeout — choice (a), suppress-event-on-attested: when the
@@ -4767,8 +4776,10 @@ mod tests {
         const BODY: &str = "The port is 8080.";
         let conn = open_in_memory().unwrap();
         seed_entity(&conn, "ent-kl", "Existing", "Summary", 100);
-        let add = |path: &str, hash: &str| {
-            let doc_id = upsert_document(&conn, path, hash).unwrap();
+        // `read` is the document version extraction saw (None: not recorded);
+        // `current` is the version on disk when the proposal commits.
+        let add = |path: &str, read: Option<&str>, current: &str| {
+            let doc_id = upsert_document(&conn, path, current).unwrap();
             let chunk_id: Option<i64> = conn
                 .query_row("SELECT id FROM chunks WHERE doc_id = ?1", [doc_id], |r| {
                     r.get(0)
@@ -4776,7 +4787,7 @@ mod tests {
                 .optional()
                 .unwrap();
             let chunk_id = chunk_id.unwrap_or_else(|| seed_chunk(&conn, doc_id));
-            let item = fact_add_item_with_body(
+            let mut item = fact_add_item_with_body(
                 BODY,
                 vec![StoredEvidenceChunk {
                     chunk_id: Some(chunk_id),
@@ -4787,22 +4798,40 @@ mod tests {
                     source_kind: None,
                 }],
             );
+            if let Some(read) = read {
+                item.payload["source_docs"] =
+                    serde_json::json!([{ "doc_id": doc_id, "doc_hash": read }]);
+            }
             let mut ctx = test_ctx("ent-kl");
             let outcome = commit_fact_add(&conn, &mut ctx, &item, &item.payload).unwrap();
             (outcome, ctx.committed.pop().map(|c| c.record_id))
         };
-        let first = add("a.md", "v1").1.expect("the fact lands");
+        // Read at v1, committed after the file moved on to v2.
+        let first = add("a.md", Some("v1"), "v2").1.expect("the fact lands");
         let mut ctx = test_ctx("ent-kl");
         let update = test_item("item-up", "fact_update", Some(first.as_str()));
         let payload = serde_json::json!({ "body": "The port is 9090." });
         commit_fact_update(&conn, &mut ctx, &update, &payload).unwrap();
 
-        assert!(matches!(add("a.md", "v1").0, FactAddOutcome::Duplicate));
-        let other = add("b.md", "v1").1.expect("another source lands");
-        // That live copy now suppresses; remove it to test the edited version.
-        conn.execute("DELETE FROM llm_wiki_entries WHERE id = ?1", [other])
-            .unwrap();
-        assert!(add("a.md", "v2").1.is_some(), "an edited version lands");
+        assert!(matches!(
+            add("a.md", Some("v1"), "v2").0,
+            FactAddOutcome::Duplicate
+        ));
+        // A landed copy is live and suppresses; remove it before the next case.
+        let remove = |id: String| {
+            conn.execute("DELETE FROM llm_wiki_entries WHERE id = ?1", [id])
+                .unwrap();
+        };
+        remove(add("b.md", Some("v1"), "v1").1.expect("another source lands"));
+        remove(
+            add("a.md", Some("v2"), "v2")
+                .1
+                .expect("a restatement from a newer version lands"),
+        );
+        assert!(
+            add("a.md", None, "v2").1.is_some(),
+            "no read-time version suppresses nothing"
+        );
     }
 
     #[test]
@@ -5975,9 +6004,19 @@ mod tests {
         id: &str,
         kind: ProposalKind,
         entity_id: Option<&str>,
-        items: Vec<NewProposalItem>,
+        mut items: Vec<NewProposalItem>,
         doc_id: i64,
     ) {
+        // As a producer does: record the source version that was read.
+        let hash: String = conn
+            .query_row("SELECT hash FROM documents WHERE id = ?1", [doc_id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        for item in &mut items {
+            item.payload["read_sources"] =
+                serde_json::json!([{ "doc_id": doc_id, "doc_hash": hash }]);
+        }
         insert_proposal(
             conn,
             &NewProposal {

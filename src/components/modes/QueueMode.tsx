@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   captureStatement,
   confirmQueueFact,
@@ -48,15 +48,25 @@ export function QueueMode({ onQueueChanged }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  // Only the most recently started refresh may publish: a slow earlier load
+  // must not overwrite or clear what a later one showed.
+  const latestRefresh = useRef(0);
+
   const refresh = useCallback(async () => {
+    const request = ++latestRefresh.current;
+    const superseded = () => request !== latestRefresh.current;
     // Applied on its own: neither side's failure may drop the other's result,
     // and stale corrections must not stay actionable.
     const signaturesApplied = listSignatures()
       .catch((err: unknown) => {
-        setError(err instanceof Error ? err.message : String(err));
+        if (!superseded()) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
         return [];
       })
-      .then((next) => setSignatures(Array.isArray(next) ? next : []));
+      .then((next) => {
+        if (!superseded()) setSignatures(Array.isArray(next) ? next : []);
+      });
     try {
       // Null-safe: a backend that fails to answer leaves the queue empty
       // rather than crashing the screen.
@@ -64,11 +74,15 @@ export function QueueMode({ onQueueChanged }: Props) {
         listQueue(),
         listDenied(),
       ]);
-      setRows(Array.isArray(nextRows) ? nextRows : []);
-      setDenied(Array.isArray(nextDenied) ? nextDenied : []);
+      if (!superseded()) {
+        setRows(Array.isArray(nextRows) ? nextRows : []);
+        setDenied(Array.isArray(nextDenied) ? nextDenied : []);
+      }
     } catch (err) {
-      setRows([]);
-      setError(err instanceof Error ? err.message : String(err));
+      if (!superseded()) {
+        setRows([]);
+        setError(err instanceof Error ? err.message : String(err));
+      }
     }
     // Callers stay `busy` until this list is in too.
     await signaturesApplied;

@@ -4,9 +4,11 @@
 use rusqlite::{params, Connection};
 use std::path::{Path, PathBuf};
 use tauri_app_lib::chunker::{Chunk, ChunkStrategyTag};
-use tauri_app_lib::db::commit::librarian_source_ref_token;
+use tauri_app_lib::db::commit::{librarian_source_ref_token, link_superseded_at};
 use tauri_app_lib::db::connection::open_app_db;
-use tauri_app_lib::db::contradiction::{report, retire_older, reverse, ReportFilter, ReportRow};
+use tauri_app_lib::db::contradiction::{
+    report, retire_older, reverse, reverse_at, ReportFilter, ReportRow,
+};
 use tauri_app_lib::db::events::{list_events, TimelineFilter};
 use tauri_app_lib::db::queries::{insert_chunk, upsert_document};
 
@@ -289,6 +291,69 @@ fn reverse_never_moves_updated_at_backwards() {
             )
             .unwrap();
         assert!(updated_at > AHEAD, "{updated_at}");
+    });
+}
+
+/// An equal token still advances, or the remote drops the reversal as stale.
+#[test]
+fn reverse_advances_an_equal_updated_at() {
+    const NOW: i64 = 4_000_000_000_000;
+    with_brain(|conn, root| {
+        target(conn, "fact_a", "librarian_inferred");
+        deposit(conn, root, "retire", "fact_a", LATER);
+        let retire = row(conn, "retire");
+        conn.execute(
+            "UPDATE llm_wiki_entries SET updated_at = ?1 WHERE id = 'fact_a'",
+            [NOW],
+        )
+        .unwrap();
+
+        reverse_at(conn, &retire.id, NOW).unwrap();
+
+        let updated_at: i64 = conn
+            .query_row(
+                "SELECT updated_at FROM llm_wiki_entries WHERE id = 'fact_a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(updated_at, NOW + 1);
+    });
+}
+
+/// The retirement path (`link_superseded`) is the twin of the reversal fix:
+/// an equal token must advance there too, or the remote drops the
+/// `superseded_by`/`valid_to` change as stale.
+#[test]
+fn retire_advances_an_equal_updated_at() {
+    const NOW: i64 = 4_000_000_000_000;
+    with_brain(|conn, _root| {
+        target(conn, "fact_a", "librarian_inferred");
+        target(conn, "fact_b", "librarian_inferred");
+        conn.execute(
+            "UPDATE llm_wiki_entries SET updated_at = ?1 WHERE id = 'fact_a'",
+            [NOW],
+        )
+        .unwrap();
+
+        link_superseded_at(conn, "ent", "fact_a", "fact_b", NOW).unwrap();
+
+        let updated_at: i64 = conn
+            .query_row(
+                "SELECT updated_at FROM llm_wiki_entries WHERE id = 'fact_a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(updated_at, NOW + 1);
+        let superseded_by: String = conn
+            .query_row(
+                "SELECT superseded_by FROM llm_wiki_entries WHERE id = 'fact_a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(superseded_by, "fact_b");
     });
 }
 

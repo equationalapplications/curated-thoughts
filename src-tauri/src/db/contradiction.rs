@@ -257,6 +257,12 @@ fn push_update(conn: &Connection, entity_id: &str, id: &str, now_ms: i64) -> Res
 /// Undo a `retire` row (W8.3): the target is live again and the incoming fact
 /// is retired in its favour. App-only (INTENT rule 1). Nothing is deleted.
 pub fn reverse(conn: &mut Connection, log_id: &str) -> Result<()> {
+    reverse_at(conn, log_id, ms_now())
+}
+
+/// [`reverse`] with the clock supplied, so tests can pin the ordering token.
+#[doc(hidden)]
+pub fn reverse_at(conn: &mut Connection, log_id: &str, now: i64) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let row = load_row(&tx, log_id)?;
     if row.verdict != "retire" {
@@ -280,7 +286,6 @@ pub fn reverse(conn: &mut Connection, log_id: &str) -> Result<()> {
         bail!("the replaced fact changed since: {}", row.target_id);
     }
 
-    let now = ms_now();
     let schedule = schedule_of(&row.reason)?;
     let schedule = schedule.as_ref();
     // The engine's `reopen` rule: restore `prior_valid_to` only when it is an
@@ -293,7 +298,7 @@ pub fn reverse(conn: &mut Connection, log_id: &str) -> Result<()> {
                                  AND prior_valid_to > ?2 THEN prior_valid_to END,
                 superseded_by = ?4, superseded_at = ?5, prior_valid_to = ?6,
                 updated_at = CASE WHEN typeof(updated_at) = 'integer'
-                                   AND updated_at > ?3 THEN updated_at + 1 ELSE ?3 END
+                                   AND updated_at >= ?3 THEN updated_at + 1 ELSE ?3 END
           WHERE id = ?1",
         params![
             row.target_id,

@@ -243,6 +243,25 @@ test("Sign stays disabled until the list has refreshed", async () => {
   );
 });
 
+test("a slow first load cannot clear what a signing refresh published", async () => {
+  let lists = 0;
+  let failFirst: (reason: unknown) => void = () => {};
+  vi.mocked(invoke).mockImplementation((cmd: string) => {
+    if (cmd === "queue_list_cmd" && ++lists === 1)
+      return new Promise((_, reject) => (failFirst = reject));
+    return withSignatures(cmd);
+  });
+  renderWithTheme(<QueueMode />);
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Sign Deploy port" }),
+  );
+  expect(await screen.findByText("The oldest fact body.")).toBeInTheDocument();
+  failFirst("stale load");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(screen.getByText("The oldest fact body.")).toBeInTheDocument();
+  expect(screen.queryByText("stale load")).not.toBeInTheDocument();
+});
+
 test("the corrections section does not attribute every row to the person", async () => {
   vi.mocked(invoke).mockImplementation(withSignatures);
   renderWithTheme(<QueueMode />);

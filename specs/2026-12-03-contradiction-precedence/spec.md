@@ -18,14 +18,27 @@ Owner merge-gate rulings (2026-12-04):
 - **D2** (msg 1578461804487770123): the `fact_add` duplicate check lets a
   retired copy suppress a re-statement only from the same unchanged source
   document (same document and hash, recorded as `source_docs` in the
-  evidence JSON). Live copies suppress as before. A retired row whose
-  evidence records no `source_docs` (written before this change) suppresses
-  nothing.
+  evidence JSON). The hash is the one read at extraction time and carried on
+  the item payload, never the one on disk at commit. Live copies suppress as
+  before. A retired row whose evidence records no `source_docs`, or an
+  incoming item that carries none, suppresses nothing.
 - **D3** (msg 1578462202308993221): intentional divergence from the embedded
   engine's scheduled-supersession guard (INTENT rule 12): the writer refuses
   only a supersession in effect; a scheduled link may be overwritten, and its
   schedule is captured in the log row's reason JSON (`scheduled`) and
-  reinstated by Reverse.
+  reinstated by Reverse. The in-effect writer gate is an APPROVED divergence
+  from INTENT rule 12's refusal of any scheduled link, recorded per this
+  ruling. `INTENT.md` is untouched by design.
+- **Opt-out exception to INTENT rule 4** (§W3, errata m5): in opted-out
+  ingests (`index`, `chunks-only`, `wisdom: false`) supersessions do not
+  apply, and they read `pending` while the opt-out stands. `INTENT.md` is
+  untouched by design.
+- **Legacy pending proposals** (errata m1, delta review): a pending
+  proposal stored before `read_sources` existed carries no read-time
+  identity, and "unrecorded earns nothing" applies — resolved off the
+  desktop surface it lands `librarian_inferred` even when every source is
+  attested at its current hash. Approval in the app still lands
+  `user_confirmed`. Accepted as the D2 fail-open cost; no migration.
 **Issues:** #346 (closes), #328 (closes), #413 (closes).
 **Roadmap:** Step 7, "The Librarian applies replacements by fixed rules"
 (`docs/ROADMAP.md:224-238`). #413 moved into this lane from Step 4 by
@@ -625,7 +638,9 @@ leaves one token on each side and shares 4 of 5 tokens. It passes.
 `wisdom: false` check, and before the `synthesize`/`summarize` choice.
 The extraction opt-outs therefore win: a deposit one of them suppresses
 records no outcome, so it reads `pending` for as long as the opt-out
-stands.
+stands. This is an explicit exception to INTENT rule 4: in an opted-out
+(`index`, `chunks-only` or `wisdom: false`) ingest the supersession is not
+applied while the opt-out stands.
 
 1. When `source_path` sits under `SUPERSESSIONS_PREFIX`
    (`wisdom_deposit.rs:23`), the Librarian must run the applier and

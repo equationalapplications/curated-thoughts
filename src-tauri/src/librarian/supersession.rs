@@ -19,8 +19,8 @@ use super::precedence::{
 };
 use super::synthesis::auto_approve_proposal;
 use crate::db::commit::{
-    all_documents_attested, generate_llm_id, ms_now, normalize_fact_body, CommitResult,
-    CommittedRef, SourceVanished,
+    generate_llm_id, ms_now, normalize_fact_body, version_attested, CommitResult, CommittedRef,
+    SourceVanished,
 };
 use crate::db::contradiction::{self, LogEntry};
 use crate::db::proposals::{
@@ -195,13 +195,17 @@ pub fn apply_supersession_deposit(
     }
 
     let source_date = source_date_ms(&content);
+    // Attestation belongs to the bytes just read: if they are no longer the
+    // ingested version (the one the evidence chunks hold), none applies.
+    let read_hash = crate::hasher::hash_bytes(content.as_bytes());
+    let read_is_ingested = read_hash == doc.hash;
     let candidate = Candidate {
         detector: Detector::SupersessionDeposit,
         target_id,
         incoming_title: file.title.clone(),
         incoming_body: file.body.clone(),
         incoming_date_ms: source_date.unwrap_or_else(ms_now),
-        incoming_human: all_documents_attested(conn, &[doc.id])?,
+        incoming_human: read_is_ingested && version_attested(conn, doc.id, &doc.hash)?,
         declared_whole: true,
         source_path: source_path.to_string(),
     };
@@ -252,7 +256,14 @@ pub fn apply_supersession_deposit(
         "body": candidate.incoming_body,
         "tags": tags,
         "confidence": "inferred",
+        // The version whose bytes were actually read (D2 suppression); when
+        // the read matches the ingested version this equals doc.hash.
+        "source_docs": [{ "doc_id": doc.id, "doc_hash": read_hash }],
     });
+    // Commit attests this version (Path B); unrecorded earns nothing.
+    if read_is_ingested {
+        payload["read_sources"] = serde_json::json!([{ "doc_id": doc.id, "doc_hash": doc.hash }]);
+    }
     if let Some(date) = source_date {
         payload["valid_from"] = serde_json::json!(date);
     }

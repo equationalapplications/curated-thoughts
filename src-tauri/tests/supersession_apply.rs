@@ -95,6 +95,26 @@ fn ingest(conn: &mut Connection, path: &str) {
     tauri_app_lib::librarian::generate_summary(conn, path, "no-model", false).unwrap();
 }
 
+/// The file's hash as the pipeline records it.
+fn content_hash(path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(std::fs::read(path).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The app's attestation of the file as it is now.
+fn attest(conn: &Connection, path: &str) {
+    conn.execute(
+        "INSERT OR REPLACE INTO stated_attestations
+           (document_path, content_hash, attested_by, attested_at)
+         VALUES (?1, ?2, 'human:test', '2026-10-21T00:00:00Z')",
+        [path, content_hash(path).as_str()],
+    )
+    .unwrap();
+}
+
 /// The document + chunk rows alone.
 fn stage(conn: &mut Connection, path: &str) {
     let content = std::fs::read_to_string(path).unwrap();
@@ -105,7 +125,7 @@ fn stage(conn: &mut Connection, path: &str) {
         .optional()
         .unwrap();
     if existing.is_none() {
-        let doc_id = upsert_document(conn, path, "hash").unwrap();
+        let doc_id = upsert_document(conn, path, &content_hash(path)).unwrap();
         let chunk = Chunk {
             text: content,
             start_line: 1,
@@ -466,13 +486,9 @@ fn attested_identical_deposit_dedupes_instead_of_retiring() {
         let v = vault();
         let path = deposit(&v, "s.md", &librarian_source_ref_token(TARGET), LATER, body);
         with_brain(&v, "librarian_inferred", |conn| {
-            conn.execute(
-                "INSERT INTO stated_attestations
-                   (document_path, content_hash, attested_by, attested_at)
-                 VALUES (?1, 'hash', 'human:test', '2026-10-21T00:00:00Z')",
-                [&path],
-            )
-            .unwrap();
+            // The attestation covers the staged version, so stage first.
+            stage(conn, &path);
+            attest(conn, &path);
             if expired {
                 conn.execute("UPDATE llm_wiki_entries SET valid_to = 1767225600001", [])
                     .unwrap();
@@ -508,6 +524,52 @@ fn attested_identical_deposit_dedupes_instead_of_retiring() {
                     assert!(got[0].1.starts_with("keep_both/"), "{case}: {got:?}");
                 }
             }
+        });
+    }
+}
+
+/// Attested precedence belongs to the bytes the applier read. A deposit edited
+/// since ingest is judged as unattested, even where the new bytes are attested.
+#[test]
+fn attested_precedence_needs_the_ingested_bytes() {
+    use tauri_app_lib::librarian::supersession::apply_supersession_deposit;
+    // Dated before the target: only an attested source retires it (P4 vs P6).
+    const EARLIER: &str = "2025-06-01T00:00:00Z";
+    let token = librarian_source_ref_token(TARGET);
+    let human = ("retire", "human_correction");
+    let agent = ("keep_both", "target_newer");
+    // (edited after ingest, attest the edit too, expected row, expected tier)
+    for (edited, reattest, row, tier) in [
+        (false, false, human, "user_stated"),
+        (true, false, agent, "librarian_inferred"),
+        (true, true, agent, "librarian_inferred"),
+    ] {
+        let case = format!("edited={edited} reattest={reattest}");
+        let v = vault();
+        let path = deposit(&v, "s.md", &token, EARLIER, NEW);
+        with_brain(&v, "librarian_inferred", |conn| {
+            stage(conn, &path);
+            attest(conn, &path);
+            if edited {
+                deposit(&v, "s.md", &token, EARLIER, "the deploy port is 7070");
+                if reattest {
+                    attest(conn, &path);
+                }
+            }
+            apply_supersession_deposit(conn, &path).unwrap();
+            assert_eq!(
+                log_rows(conn),
+                vec![(row.0.to_string(), row.1.to_string())],
+                "{case}"
+            );
+            let committed: String = conn
+                .query_row(
+                    "SELECT source_type FROM llm_wiki_entries WHERE id != ?1",
+                    [TARGET],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(committed, tier, "{case}");
         });
     }
 }

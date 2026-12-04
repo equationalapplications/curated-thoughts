@@ -5,7 +5,7 @@ use super::precedence::{
 };
 use super::supersession::log_judgment;
 use crate::db::commit::{
-    all_documents_attested, fact_title_from_body, ms_now, resolve_proposal_with, CommitResult,
+    fact_title_from_body, ms_now, resolve_proposal_with, version_attested, CommitResult,
     CommittedRef, ResolveOptions,
 };
 use crate::db::proposals::{
@@ -1794,6 +1794,7 @@ pub(crate) fn run_synthesis_areas_with_completer(
         .and_then(|content| crate::librarian::precedence::source_date_ms(&content));
     let AssembledContext { candidates, numbered, truncated, .. } =
         assemble_synthesis_context(conn, source_path, source_chunks, deposit_hub)?;
+    let read = read_snapshot(conn, trigger_doc_id, &numbered)?;
 
     // Constrain edge extraction to each target's declared vocabulary (#158).
     // Summarize mode emits no edges, so it never carries a vocabulary.
@@ -2005,9 +2006,22 @@ pub(crate) fn run_synthesis_areas_with_completer(
         return Ok(());
     }
 
-    if let Some(date) = source_date {
-        for item in validated.iter_mut().flat_map(|b| b.items.iter_mut()) {
-            stamp_valid_from(item, date);
+    for bundle in &mut validated {
+        // Every source's version as read; commit attests these (Path B).
+        let read_sources: Vec<serde_json::Value> = bundle
+            .sources
+            .iter()
+            .filter_map(|s| {
+                let doc = read.get(&s.doc_id)?;
+                Some(serde_json::json!({ "doc_id": s.doc_id, "doc_hash": doc.hash }))
+            })
+            .collect();
+        for item in &mut bundle.items {
+            item.payload["read_sources"] = read_sources.clone().into();
+            stamp_source_docs(item, &numbered, &read);
+            if let Some(date) = source_date {
+                stamp_valid_from(item, date);
+            }
         }
     }
 
@@ -2017,7 +2031,7 @@ pub(crate) fn run_synthesis_areas_with_completer(
         // production no-op, compiled out of non-test builds.
         #[cfg(test)]
         test_mid_loop_delete_hook(conn, source_path)?;
-        if let Err(e) = write_proposal_bundle(conn, source_path, &bundle, auto_approve) {
+        if let Err(e) = write_proposal_bundle(conn, source_path, &bundle, auto_approve, &read) {
             // Belt-and-braces for the same race one bundle later (the
             // delete can land BETWEEN bundle writes): a constraint refusal
             // is only benign when the trigger row is actually gone — if the
@@ -2256,6 +2270,65 @@ fn stamp_valid_from(item: &mut NewProposalItem, date_ms: i64) {
     }
 }
 
+/// One source document as it stood when synthesis read it.
+struct ReadDoc {
+    hash: String,
+    attested: bool,
+}
+
+/// The trigger and every context document, taken BEFORE the model call: an
+/// edit or attestation made while it runs belongs to a version it never saw.
+fn read_snapshot(
+    conn: &Connection,
+    trigger_doc_id: i64,
+    numbered: &[NumberedChunk],
+) -> Result<HashMap<i64, ReadDoc>> {
+    let mut read = HashMap::new();
+    for doc_id in std::iter::once(trigger_doc_id).chain(numbered.iter().map(|c| c.doc_id)) {
+        if read.contains_key(&doc_id) {
+            continue;
+        }
+        let hash: Option<String> = conn
+            .query_row("SELECT hash FROM documents WHERE id = ?1", [doc_id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if let Some(hash) = hash {
+            let attested = version_attested(conn, doc_id, &hash)?;
+            read.insert(doc_id, ReadDoc { hash, attested });
+        }
+    }
+    Ok(read)
+}
+
+/// Record on a fact-writing item which document versions its evidence was
+/// read from; commit compares retired copies against these, not the disk.
+fn stamp_source_docs(
+    item: &mut NewProposalItem,
+    numbered: &[NumberedChunk],
+    read: &HashMap<i64, ReadDoc>,
+) {
+    if !matches!(item.item_type.as_str(), "fact_add" | "fact_update") {
+        return;
+    }
+    let mut docs: Vec<serde_json::Value> = Vec::new();
+    for chunk_id in item.evidence.iter().filter_map(|e| e.chunk_id) {
+        let Some(chunk) = numbered.iter().find(|c| c.chunk_id == chunk_id) else {
+            continue;
+        };
+        let Some(source) = read.get(&chunk.doc_id) else {
+            continue;
+        };
+        let doc = serde_json::json!({ "doc_id": chunk.doc_id, "doc_hash": source.hash });
+        if !docs.contains(&doc) {
+            docs.push(doc);
+        }
+    }
+    if !docs.is_empty() {
+        item.payload["source_docs"] = docs.into();
+    }
+}
+
 /// What an auto-approved bundle may commit by itself, and what only a person
 /// may accept (one pending sibling proposal each).
 struct JudgedBundle {
@@ -2272,9 +2345,14 @@ fn judge_auto_bundle(
     conn: &Connection,
     source_path: &str,
     bundle: &ValidatedProposal,
+    read: &HashMap<i64, ReadDoc>,
 ) -> Result<JudgedBundle> {
-    let doc_ids: Vec<i64> = bundle.sources.iter().map(|s| s.doc_id).collect();
-    let incoming_human = all_documents_attested(conn, &doc_ids)?;
+    // Human only if every source was attested at the version that was read.
+    let incoming_human = !bundle.sources.is_empty()
+        && bundle
+            .sources
+            .iter()
+            .all(|s| read.get(&s.doc_id).is_some_and(|d| d.attested));
     // Targets an earlier item of this bundle will already have replaced.
     let mut retired: HashSet<String> = HashSet::new();
     let mut judged = JudgedBundle {
@@ -2405,11 +2483,12 @@ fn write_proposal_bundle(
     source_path: &str,
     bundle: &ValidatedProposal,
     auto_approve: bool,
+    read: &HashMap<i64, ReadDoc>,
 ) -> Result<()> {
     let proposal_id = bundle.proposal.id.clone();
     // A proposal that waits for a person needs no judge: the person decides.
     let judged = if auto_approve {
-        judge_auto_bundle(conn, source_path, bundle)?
+        judge_auto_bundle(conn, source_path, bundle, read)?
     } else {
         JudgedBundle {
             auto: bundle.items.clone(),
@@ -5191,15 +5270,12 @@ mod tests {
         facts: serde_json::Value,
         setup_sql: &str,
     ) -> (Connection, Result<()>) {
-        let mut conn = open_in_memory().unwrap();
-        let (doc_id, chunk_id) = seed_doc_and_chunk(&conn, W4_PATH, "Alpha deploy notes");
-        seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
-        conn.execute(
-            "UPDATE llm_wiki_entries SET body = ?1, source_type = ?2 WHERE id = 'fact-a1'",
-            params![W4_OLD, target_tier],
-        )
-        .unwrap();
-        let json = serde_json::json!({
+        let completer = MockCompleter::new(vec![w4_response(facts)]);
+        try_w4_on(open_in_memory().unwrap(), target_tier, setup_sql, &completer)
+    }
+
+    fn w4_response(facts: serde_json::Value) -> String {
+        serde_json::json!({
             "proposals": [{
                 "target": { "existing_id": "ent-alpha" },
                 "reasoning": "Because",
@@ -5208,7 +5284,22 @@ mod tests {
                 "tasks": []
             }]
         })
-        .to_string();
+        .to_string()
+    }
+
+    fn try_w4_on(
+        mut conn: Connection,
+        target_tier: &str,
+        setup_sql: &str,
+        completer: &dyn LlmCompleter,
+    ) -> (Connection, Result<()>) {
+        let (doc_id, chunk_id) = seed_doc_and_chunk(&conn, W4_PATH, "Alpha deploy notes");
+        seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
+        conn.execute(
+            "UPDATE llm_wiki_entries SET body = ?1, source_type = ?2 WHERE id = 'fact-a1'",
+            params![W4_OLD, target_tier],
+        )
+        .unwrap();
         let chunks = vec![ChunkRow {
             id: chunk_id,
             entity_id: "tier_working::abc".into(),
@@ -5240,7 +5331,7 @@ mod tests {
                     SynthesisMode::Synthesize,
                     true,
                     None,
-                    &MockCompleter::new(vec![json]),
+                    completer,
                     "test-model",
                     false,
                 )
@@ -5435,6 +5526,100 @@ mod tests {
         let replacement = w4_target(&conn).1;
         assert!(replacement.is_some(), "retired and linked");
         assert_eq!(rows[0].incoming_id, replacement);
+    }
+
+    /// Precedence and the recorded source version belong to the document the
+    /// model read, not to what is on disk when its answer arrives.
+    #[test]
+    fn attestation_and_source_version_follow_the_read_snapshot() {
+        struct EditMidFlight {
+            db_path: std::path::PathBuf,
+            sql: &'static str,
+            json: String,
+        }
+        impl LlmCompleter for EditMidFlight {
+            fn complete(&self, _system: &str, _user: &str) -> Result<String> {
+                crate::db::connection::open_app_db(&self.db_path, None)?
+                    .execute_batch(self.sql)?;
+                Ok(self.json.clone())
+            }
+        }
+        // (setup, mid-flight edit, expected verdict, committed tier)
+        let cases = [
+            (
+                "",
+                "UPDATE documents SET hash = 'hash2';
+                 INSERT INTO stated_attestations
+                   (document_path, content_hash, attested_by, attested_at)
+                 VALUES ('/vault/immutable-source-files/alpha-w4.md', 'hash2',
+                         'human:test', '2026-10-21T00:00:00Z');",
+                "keep_both",
+                "librarian_inferred",
+            ),
+            (
+                "INSERT INTO stated_attestations
+                   (document_path, content_hash, attested_by, attested_at)
+                 VALUES ('/vault/immutable-source-files/alpha-w4.md', 'hash',
+                         'human:test', '2026-10-21T00:00:00Z');",
+                "UPDATE documents SET hash = 'hash2';",
+                "retire",
+                "user_stated",
+            ),
+        ];
+        for (setup, sql, verdict, tier) in cases {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let db_path = tmp.path().join("brain.db");
+            let completer = EditMidFlight {
+                db_path: db_path.clone(),
+                sql,
+                json: w4_response(w4_update(W4_FAR)),
+            };
+            let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+            let (conn, result) = try_w4_on(conn, "librarian_inferred", setup, &completer);
+            result.unwrap();
+            let rows = crate::db::contradiction::report(&conn, &Default::default()).unwrap();
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].verdict, verdict, "{rows:?}");
+            let payload: String = conn
+                .query_row("SELECT payload FROM curated_proposal_items", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(payload["source_docs"][0]["doc_hash"], "hash", "{payload}");
+            let committed: String = conn
+                .query_row(
+                    "SELECT source_type FROM llm_wiki_entries WHERE id <> 'fact-a1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(committed, tier, "{verdict}");
+        }
+    }
+
+    /// Spec P3 comes before the restatement conversion: an identical-body
+    /// update of a human-tier fact waits for a person, whatever its source.
+    #[test]
+    fn identical_update_on_human_target_routes() {
+        let attest = "INSERT INTO stated_attestations
+               (document_path, content_hash, attested_by, attested_at)
+             VALUES ('/vault/immutable-source-files/alpha-w4.md', 'hash',
+                     'human:test', '2026-10-21T00:00:00Z');";
+        for tier in ["user_confirmed", "user_stated"] {
+            for setup in ["", attest] {
+                let (conn, result) = try_w4_synthesis(tier, w4_update(W4_OLD), setup);
+                result.unwrap();
+                assert_eq!(w4_target(&conn), (W4_OLD.to_string(), None, None));
+                assert_eq!(w4_items(&conn), vec![pair("fact_update", "pending")]);
+                let rows = crate::db::contradiction::report(&conn, &Default::default()).unwrap();
+                assert_eq!(rows.len(), 1, "{rows:?}");
+                assert_eq!(
+                    (rows[0].verdict.as_str(), rows[0].reason.as_str()),
+                    ("route", "human_target")
+                );
+            }
+        }
     }
 
     /// W4.6 / W8: every synthesis verdict (and the routed archive) appends one
