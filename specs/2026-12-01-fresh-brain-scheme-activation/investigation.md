@@ -1,7 +1,7 @@
 # Investigation — #414: fresh brains read `raw` while every writer stamps `instr1`
 
 **Date:** 2026-12-01
-**Status:** Investigation — Step 0 CONVERGED (live repro + Opus r1 + Fable c1 REQUEST CHANGES folded + Fable c2 APPROVE; 3 residual one-line minors N1-N4 folded in r4). Next: Gate-1 spec authoring
+**Status:** Investigation — Step 0 CONVERGED (live repro + Opus r1 + Fable c1 REQUEST CHANGES folded + Fable c2 APPROVE; 3 residual one-line minors N1-N4 folded in r4). Superseded by `spec.md` (Implemented; PR #432)
 **Lane:** `lane-414-fresh-brain-scheme` (worktree `/mnt/kv-work/ct-414-scheme`, base `bb46486f`)
 **Issue:** equationalapplications/curated-thoughts#414 (OD-4 referral, parent spec `specs/2026-11-28-embedder-calibration-floors`)
 

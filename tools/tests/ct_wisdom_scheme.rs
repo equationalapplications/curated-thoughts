@@ -263,9 +263,15 @@ fn i5_read_only_openers_leave_raw_then_pending_flips() {
 
         // The fixture config has no vault root, so V22 defers and the later
         // migrations never create `deposit_kick_state`: `pending`'s query may
-        // exit 1 AFTER its H2 open. Only the activation is asserted here.
+        // exit 1 AFTER its H2 open. Assert exit codes {0, 1} so a failure
+        // inside the command itself (crash, abort) still trips, then assert
+        // the activation.
         let out = run_ct(&["wisdom", "pending"]);
-        eprintln!("pending exit: {:?}", out.status.code());
+        assert!(
+            matches!(out.status.code(), Some(0) | Some(1)),
+            "pending exit: {:?}",
+            out.status.code()
+        );
         assert_eq!(stored_scheme(), "instr1", "pending (H2) activates");
     });
 }

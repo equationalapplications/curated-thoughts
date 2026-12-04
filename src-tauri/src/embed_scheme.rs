@@ -1145,7 +1145,7 @@ mod tests {
         )
         .unwrap();
     }
-    fn oa_seed_null_blob(conn: &Connection, id: &str, deleted_at: Option<i64>, blob: bool) {
+    fn oa_seed_raw(conn: &Connection, id: &str, deleted_at: Option<i64>, blob: bool) {
         conn.execute(
             "INSERT INTO llm_wiki_entries (
                 id, entity_id, title, body, tags, confidence, source_type,
@@ -1183,7 +1183,7 @@ mod tests {
     fn open_activation_u2_instr1_rows_plus_null_blob_raw_activates() {
         let conn = open_in_memory().unwrap();
         seed_with_blob(&conn, "done", WRITE_SCHEME);
-        oa_seed_null_blob(&conn, "nullblob", None, false);
+        oa_seed_raw(&conn, "nullblob", None, false);
         assert_eq!(
             oa_on_open(&conn, oa_ext4b(), None).unwrap(),
             OpenActivation::Activated {
@@ -1208,7 +1208,7 @@ mod tests {
     #[test]
     fn open_activation_u4_soft_deleted_raw_only_activates() {
         let conn = open_in_memory().unwrap();
-        oa_seed_null_blob(&conn, "gone", Some(5), true);
+        oa_seed_raw(&conn, "gone", Some(5), true);
         assert_eq!(
             oa_on_open(&conn, oa_ext4b(), None).unwrap(),
             OpenActivation::Activated {

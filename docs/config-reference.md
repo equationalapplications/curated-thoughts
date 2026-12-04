@@ -129,7 +129,7 @@ scheme activated for them automatically (issue #414). Operator contract:
    `ct proposals review`, or the hooked `ct wisdom` commands `ct wisdom
    status`, `ct wisdom pending`, and the deposit/supersession paths. One
    stderr line records the activation. (The admin command `ct wisdom scheme
-   status` is deliberately NOT hooked — see fact 5.)
+   status` is deliberately NOT hooked — see item 6.)
 2. **Unstamped rows.** A brain with unstamped rows keeps the E7 operator
    contract: run `ct wisdom scheme sweep`, then
    `ct wisdom scheme activate instr1`.
@@ -141,7 +141,9 @@ scheme activated for them automatically (issue #414). Operator contract:
    rollback build (without the open-time hooks), sweep under `raw`, then set
    the read scheme to `raw`. Hand SQL that only rewrites stamps is forbidden.
 5. **Facts missing after an upgrade.** Run `ct wisdom scheme status`, then
-   `ct wisdom scheme sweep`.
+   `ct wisdom scheme sweep`, then a hooked command or
+   `ct wisdom scheme activate instr1` — the sweep refreshes calibration
+   data but does not change the read scheme (see item 6).
 6. **Re-evaluation timing.** Activation is evaluated only when a host opens
    the brain. After a profile change or a completed sweep, restart the host
    or run a hooked command (`ct wisdom status` — NOT the admin `ct wisdom
@@ -150,6 +152,10 @@ scheme activated for them automatically (issue #414). Operator contract:
 7. **Activity gate.** The flip makes the message gate deliver. The activity
    gate (`--path`, `--command`, `--pattern`) still abstains with
    `uncalibrated` until `:activity:instr1` floors exist.
+8. **`CURATED_EMBED_STUB` (dev/test).** A set stub re-keys the calibration
+   check to `stub:constant8`, so a shell that exports it outside tests
+   would auto-flip a default `nomic` brain on open. Unset it in production
+   shells.
 
 The older E7 statement, "recall still returns nothing for instr1-stamped
 deposits until the brain's instr1 scheme is activated" (`activate_instr1`,
