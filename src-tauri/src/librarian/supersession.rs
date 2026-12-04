@@ -19,7 +19,7 @@ use super::precedence::{
 };
 use super::synthesis::auto_approve_proposal;
 use crate::db::commit::{
-    all_documents_attested, generate_llm_id, ms_now, CommitResult, SourceVanished,
+    all_documents_attested, generate_llm_id, ms_now, CommitResult, CommittedRef, SourceVanished,
 };
 use crate::db::contradiction::{self, LogEntry};
 use crate::db::proposals::{
@@ -119,14 +119,22 @@ pub fn apply_supersession_deposit(
     let target_id = target
         .as_ref()
         .map_or_else(|| file.target_token.clone(), |(id, _)| id.clone());
-    // Idempotency (W3.5): the log has a row for this deposit once it was
-    // judged, whatever the verdict.
-    let logged: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM contradiction_log
-          WHERE source_path = ?1 AND detector = ?2 AND verdict <> 'reversed')",
-        rusqlite::params![source_path, detector_name(Detector::SupersessionDeposit)],
-        |r| r.get(0),
-    )?;
+    // Idempotency (W3.5): at most one TERMINAL row per deposit. The row of a
+    // failed attempt (a writing verdict with no incoming fact) blocks nothing.
+    // (stored reason, is terminal), a terminal row first.
+    let logged: Option<(String, bool)> = conn
+        .query_row(
+            "SELECT reason, incoming_id IS NOT NULL
+                    OR verdict IN ('no_target', 'already_replaced', 'route') AS terminal
+               FROM contradiction_log
+              WHERE source_path = ?1 AND detector = ?2 AND verdict <> 'reversed'
+              ORDER BY terminal DESC, rowid DESC
+              LIMIT 1",
+            rusqlite::params![source_path, detector_name(Detector::SupersessionDeposit)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let terminal = logged.as_ref().is_some_and(|(_, terminal)| *terminal);
 
     // Idempotency: one application per deposit document.
     let existing: Option<(String, String, Option<String>)> = conn
@@ -148,16 +156,20 @@ pub fn apply_supersession_deposit(
         } else {
             None
         };
-        // The application stopped before its log row; write it now.
-        if !logged {
+        // The application stopped before its log row, or a retry succeeded
+        // after a failed one: write the row now.
+        let fact = committed.as_ref().and_then(sole_fact);
+        if !terminal && (fact.is_some() || logged.is_none()) {
+            // A failed row's reason holds the judgment's remainders.
+            let reason = logged.as_ref().map_or(reason, |(stored, _)| stored);
             contradiction::append(
                 conn,
                 &LogEntry {
                     verdict,
-                    reason,
+                    reason: &reason_with_schedule(reason, fact),
                     detector: detector_name(Detector::SupersessionDeposit),
                     target_id: &target_id,
-                    incoming_id: committed.as_ref().and_then(sole_fact),
+                    incoming_id: fact.map(|c| c.record_id.as_str()),
                     proposal_id: Some(&proposal_id),
                     source_path: Some(source_path),
                     reverses_id: None,
@@ -166,7 +178,7 @@ pub fn apply_supersession_deposit(
         }
         return Ok(None);
     }
-    if logged {
+    if terminal {
         return Ok(None);
     }
 
@@ -286,12 +298,16 @@ fn detector_name(detector: Detector) -> &'static str {
 }
 
 /// The fact a one-item application created, if any.
-fn sole_fact(result: &CommitResult) -> Option<&str> {
-    result
-        .committed
-        .iter()
-        .find(|c| c.table == "entries")
-        .map(|c| c.record_id.as_str())
+fn sole_fact(result: &CommitResult) -> Option<&CommittedRef> {
+    result.committed.iter().find(|c| c.table == "entries")
+}
+
+/// `reason`, plus the schedule the committed fact's write overwrote.
+fn reason_with_schedule(reason: &str, committed: Option<&CommittedRef>) -> String {
+    match committed.and_then(|c| c.replaced_schedule.as_ref()) {
+        Some(schedule) => contradiction::with_schedule(reason, schedule),
+        None => reason.to_string(),
+    }
 }
 
 /// Owner guardrail 1: every judgment is logged with the two normalized
@@ -300,7 +316,7 @@ pub(super) fn log_judgment(
     conn: &Connection,
     candidate: &Candidate,
     judgment: &Judgment,
-    incoming_id: Option<&str>,
+    committed: Option<&CommittedRef>,
     proposal_id: Option<&str>,
 ) -> Result<()> {
     let (target_remainder, incoming_remainder) = judgment
@@ -315,6 +331,7 @@ pub(super) fn log_judgment(
     } else {
         code.to_string()
     };
+    let reason = reason_with_schedule(&reason, committed);
     // No body text in the process log: the remainders live in `reason` only.
     tracing::info!(
         detector = ?candidate.detector,
@@ -330,7 +347,7 @@ pub(super) fn log_judgment(
             reason: &reason,
             detector: detector_name(candidate.detector),
             target_id: &candidate.target_id,
-            incoming_id,
+            incoming_id: committed.map(|c| c.record_id.as_str()),
             proposal_id,
             source_path: Some(&candidate.source_path),
             reverses_id: None,

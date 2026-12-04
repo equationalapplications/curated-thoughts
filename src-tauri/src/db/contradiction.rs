@@ -93,6 +93,36 @@ pub(crate) fn stored_reason(code: &str, target_rem: &str, incoming_rem: &str) ->
     format!("{code} {remainders}")
 }
 
+/// A scheduled (not yet in effect) succession that a correction overwrote:
+/// what reversal needs to reinstate it. Kept in the row's reason JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplacedSchedule {
+    pub superseded_by: String,
+    pub superseded_at: i64,
+    /// The fact's `prior_valid_to` before the overwrite.
+    pub prior_valid_to: Option<i64>,
+}
+
+/// `reason` with `schedule` added to its JSON.
+pub(crate) fn with_schedule(reason: &str, schedule: &ReplacedSchedule) -> String {
+    let mut json: serde_json::Map<String, serde_json::Value> = reason
+        .split_once(' ')
+        .and_then(|(_, json)| serde_json::from_str(json).ok())
+        .unwrap_or_default();
+    json.insert("scheduled".into(), serde_json::json!(schedule));
+    let json = serde_json::Value::Object(json);
+    format!("{} {json}", reason_code(reason))
+}
+
+fn schedule_of(reason: &str) -> Result<Option<ReplacedSchedule>> {
+    let Some((_, json)) = reason.split_once(' ') else {
+        return Ok(None);
+    };
+    let mut json: serde_json::Value =
+        serde_json::from_str(json).context("unreadable reason on this row")?;
+    serde_json::from_value(json["scheduled"].take()).context("unreadable schedule on this row")
+}
+
 /// A fact a supersession may still act on: neither archived nor replaced.
 fn is_live(alias: &str) -> String {
     format!(
@@ -162,20 +192,23 @@ struct Logged {
     target_id: String,
     incoming_id: String,
     source_path: Option<String>,
+    /// The stored `reason` column.
+    reason: String,
 }
 
 fn load_row(conn: &Connection, log_id: &str) -> Result<Logged> {
-    let (verdict, target_id, incoming_id, source_path): (
+    let (verdict, target_id, incoming_id, source_path, reason): (
         String,
         String,
         Option<String>,
         Option<String>,
+        String,
     ) = conn
         .query_row(
-            "SELECT verdict, target_id, incoming_id, source_path
+            "SELECT verdict, target_id, incoming_id, source_path, reason
                FROM contradiction_log WHERE id = ?1",
             [log_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?
         .context("report row not found")?;
@@ -184,6 +217,7 @@ fn load_row(conn: &Connection, log_id: &str) -> Result<Logged> {
         target_id,
         incoming_id: incoming_id.context("this row has no incoming fact")?,
         source_path,
+        reason,
     })
 }
 
@@ -247,17 +281,28 @@ pub fn reverse(conn: &mut Connection, log_id: &str) -> Result<()> {
     }
 
     let now = ms_now();
+    let schedule = schedule_of(&row.reason)?;
+    let schedule = schedule.as_ref();
     // The engine's `reopen` rule: restore `prior_valid_to` only when it is an
-    // integer later than the fact's statement date, else open-ended.
+    // integer later than the fact's statement date, else open-ended. An
+    // overwritten schedule is instead reinstated as it was.
     tx.execute(
         "UPDATE llm_wiki_entries
-            SET valid_to = CASE WHEN typeof(prior_valid_to) = 'integer'
+            SET valid_to = CASE WHEN ?4 IS NOT NULL THEN prior_valid_to
+                                WHEN typeof(prior_valid_to) = 'integer'
                                  AND prior_valid_to > ?2 THEN prior_valid_to END,
-                prior_valid_to = NULL, superseded_by = NULL, superseded_at = NULL,
+                superseded_by = ?4, superseded_at = ?5, prior_valid_to = ?6,
                 updated_at = CASE WHEN typeof(updated_at) = 'integer'
                                    AND updated_at > ?3 THEN updated_at + 1 ELSE ?3 END
           WHERE id = ?1",
-        params![row.target_id, target.statement_date, now],
+        params![
+            row.target_id,
+            target.statement_date,
+            now,
+            schedule.map(|s| &s.superseded_by),
+            schedule.map(|s| s.superseded_at),
+            schedule.and_then(|s| s.prior_valid_to),
+        ],
     )?;
     link_superseded(&tx, &target.entity_id, &row.incoming_id, &row.target_id, now)?;
     for id in [&row.target_id, &row.incoming_id] {

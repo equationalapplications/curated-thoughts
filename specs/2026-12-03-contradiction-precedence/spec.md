@@ -12,6 +12,20 @@ Errata folded at implementation: §W7 body "degraded reads auto" superseded
 by the DD10 owner override; undated replacement rows carry
 `valid_from = supersession time` (engine-follower, INTENT rule 4 — near-
 equivalent under COALESCE(valid_from, created_at)).
+Owner merge-gate rulings (2026-12-04):
+- **D1** (msg 1578461419131637961): §W3.5 narrowed to at most one TERMINAL
+  (non-failed) outcome row per deposit.
+- **D2** (msg 1578461804487770123): the `fact_add` duplicate check lets a
+  retired copy suppress a re-statement only from the same unchanged source
+  document (same document and hash, recorded as `source_docs` in the
+  evidence JSON). Live copies suppress as before. A retired row whose
+  evidence records no `source_docs` (written before this change) suppresses
+  nothing.
+- **D3** (msg 1578462202308993221): intentional divergence from the embedded
+  engine's scheduled-supersession guard (INTENT rule 12): the writer refuses
+  only a supersession in effect; a scheduled link may be overwritten, and its
+  schedule is captured in the log row's reason JSON (`scheduled`) and
+  reinstated by Reverse.
 **Issues:** #346 (closes), #328 (closes), #413 (closes).
 **Roadmap:** Step 7, "The Librarian applies replacements by fixed rules"
 (`docs/ROADMAP.md:224-238`). #413 moved into this lane from Step 4 by
@@ -632,9 +646,13 @@ stands.
      resolves it in the app.
    - `no_target`, `already_replaced`: write nothing to the facts.
    - Every verdict appends one contradiction-log row (W8).
-5. **Idempotency.** A second ingest of the same file must write no
-   second fact and no second log row. The applier checks the log for a
-   row with the same `source_path` and a non-`reversed` verdict first.
+5. **Idempotency.** There is at most one TERMINAL (non-failed) outcome row
+   per deposit. A terminal row has an incoming fact, or a verdict of
+   `route`, `no_target` or `already_replaced`. A re-run after one writes no
+   second fact and no second log row. The row of a failed attempt (a writing
+   verdict with no incoming fact) does not block: a successful retry appends
+   a complete, reversible row and leaves the failed row untouched. A failed
+   row offers no Reverse.
 6. **Only the ingesting machine applies.** The applier runs only inside
    the ingest pipeline of the machine that ingests the file. No synced
    row triggers it.

@@ -403,6 +403,48 @@ fn replacement_inherits_target_tags() {
     });
 }
 
+/// D1: a failed attempt's row does not block the retry, which appends the one
+/// terminal, reversible row; later runs append nothing.
+#[test]
+fn retry_after_a_failed_approval_appends_the_terminal_row() {
+    use tauri_app_lib::db::contradiction::{report, ReportFilter};
+    use tauri_app_lib::librarian::supersession::apply_supersession_deposit;
+    let v = vault();
+    let path = deposit(&v, "s.md", &librarian_source_ref_token(TARGET), LATER, NEW);
+    with_brain(&v, "librarian_inferred", |conn| {
+        let rows = |conn: &Connection| report(conn, &ReportFilter::default()).unwrap();
+        stage(conn, &path);
+        conn.execute_batch(
+            "CREATE TRIGGER refuse_new_fact BEFORE INSERT ON llm_wiki_entries
+             BEGIN SELECT RAISE(ABORT, 'refused by test'); END",
+        )
+        .unwrap();
+        assert!(apply_supersession_deposit(conn, &path).is_err());
+        let failed = rows(conn).remove(0);
+        assert_eq!(
+            (failed.incoming_id.as_deref(), failed.can_reverse),
+            (None, false)
+        );
+
+        conn.execute_batch("DROP TRIGGER refuse_new_fact").unwrap();
+        apply_supersession_deposit(conn, &path).unwrap();
+        let after = rows(conn);
+        assert_eq!(after.len(), 2, "the retry appends its row");
+        let (terminal, untouched): (Vec<_>, Vec<_>) =
+            after.into_iter().partition(|r| r.incoming_id.is_some());
+        assert_eq!((terminal.len(), untouched.len()), (1, 1));
+        assert_eq!(terminal[0].incoming_id, target_link(conn));
+        assert_eq!(terminal[0].verdict, "retire");
+        assert_eq!(terminal[0].reason, "newer_replaces_older");
+        assert!(terminal[0].can_reverse);
+        assert_eq!(untouched[0].id, failed.id);
+        assert!(!untouched[0].can_reverse);
+
+        apply_supersession_deposit(conn, &path).unwrap();
+        assert_eq!(rows(conn).len(), 2, "nothing after a terminal row");
+    });
+}
+
 #[test]
 fn apply_runs_without_generation_model() {
     let v = vault();

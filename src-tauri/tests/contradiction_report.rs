@@ -224,6 +224,47 @@ fn reverse_restores_target_and_relinks() {
     });
 }
 
+/// D3: a correction over a SCHEDULED succession records the schedule on its
+/// log row, and reversal reinstates it.
+#[test]
+fn reverse_reinstates_an_overwritten_schedule() {
+    const WHEN: i64 = 4_102_444_800_000;
+    with_brain(|conn, root| {
+        target(conn, "fact_a", "librarian_inferred");
+        conn.execute(
+            "UPDATE llm_wiki_entries
+                SET superseded_by = 'fact_later', superseded_at = ?1, valid_to = ?1
+              WHERE id = 'fact_a'",
+            [WHEN],
+        )
+        .unwrap();
+        deposit(conn, root, "retire", "fact_a", LATER);
+        let retire = row(conn, "retire");
+        let (stored, prior_end): (String, Option<i64>) = conn
+            .query_row(
+                "SELECT c.reason, e.prior_valid_to
+                   FROM contradiction_log c JOIN llm_wiki_entries e ON e.id = c.target_id
+                  WHERE c.id = ?1",
+                [&retire.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let json = stored.split_once(' ').expect("code then JSON").1;
+        let json: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(json["scheduled"]["superseded_by"], "fact_later");
+        assert_eq!(json["scheduled"]["superseded_at"], WHEN);
+        assert_eq!(prior_end, Some(WHEN));
+        assert!(!retire.reason.contains(' '), "{}", retire.reason);
+
+        reverse(conn, &retire.id).unwrap();
+
+        assert_eq!(
+            link(conn, "fact_a"),
+            (Some("fact_later".to_string()), Some(WHEN), Some(WHEN), None)
+        );
+    });
+}
+
 /// `updated_at` is the remote ordering token: a reversal only moves it forward.
 #[test]
 fn reverse_never_moves_updated_at_backwards() {

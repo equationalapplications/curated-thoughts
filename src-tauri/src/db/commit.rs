@@ -1,5 +1,6 @@
 //! Proposal resolution — commits accepted items to `llm_wiki_*` + outbox in one transaction.
 
+use crate::db::contradiction::ReplacedSchedule;
 use crate::db::outbox_format::{self, OutboxOperation, OutboxPushParams};
 use crate::db::proposals::{ItemDecision, ItemDecisionKind, ProposalKind, StoredEvidenceChunk};
 use crate::embedder::EmbedProfile;
@@ -141,6 +142,9 @@ pub struct CommittedRef {
     pub item_id: String,
     pub table: String,
     pub record_id: String,
+    /// The scheduled succession this write overwrote (#346).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_schedule: Option<ReplacedSchedule>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1226,6 +1230,8 @@ fn evidence_json_with_hashes(
     evidence: &[StoredEvidenceChunk],
 ) -> Result<String> {
     let mut entries = Vec::with_capacity(evidence.len());
+    // Which document versions the evidence was read from.
+    let mut source_docs: Vec<serde_json::Value> = Vec::new();
     for e in evidence {
         // Always prefer the chunk row's content_hash (truth on disk)
         // over the proposal's in-memory value (which may be empty).
@@ -1247,6 +1253,26 @@ fn evidence_json_with_hashes(
         } else {
             String::new()
         };
+        // The cited chunk names its document; without it, only a content
+        // hash that a single document holds does.
+        let doc: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT d.id, d.hash FROM chunks c JOIN documents d ON d.id = c.doc_id
+                  WHERE c.content_hash = ?2
+                    AND (c.id = ?1 OR (?2 <> '' AND 1 = (
+                          SELECT COUNT(DISTINCT doc_id) FROM chunks WHERE content_hash = ?2)))
+                  ORDER BY c.id IS ?1 DESC
+                  LIMIT 1",
+                params![e.chunk_id, resolved_hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((doc_id, doc_hash)) = doc {
+            let doc = serde_json::json!({ "doc_id": doc_id, "doc_hash": doc_hash });
+            if !source_docs.contains(&doc) {
+                source_docs.push(doc);
+            }
+        }
         entries.push(serde_json::json!({
             "chunk_id": e.chunk_id,
             "content_hash": resolved_hash,
@@ -1256,11 +1282,14 @@ fn evidence_json_with_hashes(
             "source_kind": e.source_kind,
         }));
     }
-    Ok(serde_json::json!({
+    let mut blob = serde_json::json!({
         "proposal_id": proposal_id,
         "evidence": entries,
-    })
-    .to_string())
+    });
+    if !source_docs.is_empty() {
+        blob["source_docs"] = source_docs.into();
+    }
+    Ok(blob.to_string())
 }
 
 /// The temporal columns a fact outbox payload carries (#346 W2): the
@@ -1708,6 +1737,54 @@ fn resolve_edge_ref(
     bail!("unsupported edge endpoint reference: {value}");
 }
 
+/// A RETIRED copy of the body suppresses a re-statement only when it came
+/// from the same unchanged source: same document, same document hash. A row
+/// whose evidence records no source suppresses nothing.
+fn retired_copy_of_same_source(
+    conn: &Connection,
+    ctx: &CommitContext,
+    normalized: &str,
+    evidence_json: &str,
+) -> Result<bool> {
+    let incoming = source_docs_of(evidence_json);
+    if incoming.is_empty() {
+        return Ok(false);
+    }
+    let cluster = crate::db::entities::cluster_ids(conn, &ctx.entity_id)?;
+    // The ids are positional, `:now` follows them.
+    let retired = crate::wisdom_match::superseded_in_effect_sql()
+        .replace(":now", &format!("?{}", cluster.len() + 1));
+    let mut stmt = conn.prepare(&format!(
+        "SELECT e.body, l.evidence_json
+           FROM llm_wiki_entries e
+           JOIN librarian_evidence l ON l.entry_id = e.id
+          WHERE e.entity_id IN ({}) AND e.deleted_at IS NULL AND ({retired})",
+        crate::db::entities::in_placeholders(&cluster)
+    ))?;
+    let mut binds: Vec<rusqlite::types::Value> =
+        cluster.iter().map(|id| id.clone().into()).collect();
+    binds.push(ctx.now_ms.into());
+    let mut rows = stmt.query(rusqlite::params_from_iter(binds))?;
+    while let Some(row) = rows.next()? {
+        if normalize_fact_body(&row.get::<_, String>(0)?) == normalized
+            && source_docs_of(&row.get::<_, String>(1)?)
+                .iter()
+                .any(|doc| incoming.contains(doc))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The `source_docs` of an evidence blob (see [`evidence_json_with_hashes`]).
+fn source_docs_of(evidence_json: &str) -> Vec<serde_json::Value> {
+    serde_json::from_str::<serde_json::Value>(evidence_json)
+        .ok()
+        .and_then(|v| v["source_docs"].as_array().cloned())
+        .unwrap_or_default()
+}
+
 fn commit_fact_add(
     conn: &Connection,
     ctx: &mut CommitContext,
@@ -1726,6 +1803,8 @@ fn commit_fact_add(
     // can still be keyed to a loser — R2.7.5, same closure as fact
     // update/archive). No fuzzy/similarity matching.
     let normalized = normalize_fact_body(&body);
+    // Evidence is CT-owned and lives in `librarian_evidence`.
+    let evidence_json = evidence_json_with_hashes(conn, &ctx.proposal_id, &item.evidence)?;
     // TODO(pr-followup): loading every non-deleted body for the entity into
     // memory is O(N) per fact_add and unbounded as the entity grows. Consider
     // a precomputed index or `SELECT body WHERE normalized_body = ?1` if
@@ -1762,13 +1841,15 @@ fn commit_fact_add(
     {
         return Ok(FactAddOutcome::Duplicate);
     }
+    if retired_copy_of_same_source(conn, ctx, &normalized, &evidence_json)? {
+        return Ok(FactAddOutcome::Duplicate);
+    }
 
     let fact_id = generate_llm_id("fact_");
     let title = fact_title_from_body(&body);
-    // Evidence is CT-owned and lives in `librarian_evidence`; `source_ref`
-    // carries only a normalizer-idempotent token so the engine's setup-time
-    // rewrite (dist/index.js:7782-7791) is a no-op for our rows. Spec §2.2.
-    let evidence_json = evidence_json_with_hashes(conn, &ctx.proposal_id, &item.evidence)?;
+    // `source_ref` carries only a normalizer-idempotent token so the engine's
+    // setup-time rewrite (dist/index.js:7782-7791) is a no-op for our rows.
+    // Spec §2.2.
     let source_ref = librarian_source_ref_token(&fact_id);
 
     // Phase-2 strict gate (spec §2.4): a fact whose evidence anchors no
@@ -1908,6 +1989,7 @@ fn commit_fact_add(
         item_id: item.id.clone(),
         table: "entries".into(),
         record_id: fact_id,
+        replaced_schedule: None,
     });
     ctx.facts_added += 1;
     Ok(FactAddOutcome::Applied)
@@ -2140,6 +2222,7 @@ fn commit_fact_update(
         item_id: item.id.clone(),
         table: "entries".into(),
         record_id: fact_id.to_string(),
+        replaced_schedule: None,
     });
     ctx.facts_updated += 1;
     Ok(())
@@ -2202,16 +2285,34 @@ fn supersede_with_new_row(
     new: NewRowContent<'_>,
 ) -> Result<()> {
     // The judge's P2 rule: only a supersession IN EFFECT refuses. A scheduled
-    // one is overwritten by this correction.
-    let (tier, replaced_by): (Option<String>, Option<String>) = conn.query_row(
+    // one is overwritten by this correction, and captured for reversal.
+    type Text = Option<String>;
+    type Millis = Option<i64>;
+    let (tier, replaced_by, scheduled_by, scheduled_at, prior_valid_to): (
+        Text,
+        Text,
+        Text,
+        Millis,
+        Millis,
+    ) = conn.query_row(
         &format!(
-            "SELECT e.tier, CASE WHEN {} THEN e.superseded_by END
+            "SELECT e.tier, CASE WHEN {} THEN e.superseded_by END, e.superseded_by,
+                    CASE WHEN typeof(e.superseded_at) IN ('integer','real')
+                          AND e.superseded_at > :now
+                         THEN CAST(e.superseded_at AS INTEGER) END,
+                    CASE WHEN typeof(e.prior_valid_to) IN ('integer','real')
+                         THEN CAST(e.prior_valid_to AS INTEGER) END
                FROM llm_wiki_entries e WHERE e.id = :id",
             crate::wisdom_match::superseded_in_effect_sql()
         ),
         rusqlite::named_params! { ":id": old_id, ":now": ctx.now_ms },
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
+    let scheduled = |(superseded_by, superseded_at)| ReplacedSchedule {
+        superseded_by,
+        superseded_at,
+        prior_valid_to,
+    };
     // A second link would orphan the first replacement.
     if let Some(successor) = replaced_by {
         bail!("fact_update target already replaced: {old_id} -> {successor}");
@@ -2274,6 +2375,7 @@ fn supersede_with_new_row(
         item_id: item.id.clone(),
         table: "entries".into(),
         record_id: new_id,
+        replaced_schedule: scheduled_by.zip(scheduled_at).map(scheduled),
     });
     ctx.facts_updated += 1;
     Ok(())
@@ -2341,6 +2443,7 @@ fn commit_fact_archive(
         item_id: item.id.clone(),
         table: "entries".into(),
         record_id: fact_id.to_string(),
+        replaced_schedule: None,
     });
     ctx.facts_archived += 1;
     Ok(())
@@ -2377,6 +2480,7 @@ fn commit_summary_update(
         item_id: item.id.clone(),
         table: "entities".into(),
         record_id: ctx.entity_id.clone(),
+        replaced_schedule: None,
     });
     Ok(SummaryUpdateOutcome::Applied)
 }
@@ -2463,6 +2567,7 @@ fn commit_task_add(
         item_id: item.id.clone(),
         table: "tasks".into(),
         record_id: task_id,
+        replaced_schedule: None,
     });
     ctx.tasks_added += 1;
     Ok(())
@@ -2629,6 +2734,7 @@ fn commit_edge_add(
             item_id: item.id.clone(),
             table: "edges".into(),
             record_id: edge_id,
+            replaced_schedule: None,
         });
     }
     Ok(())
@@ -4604,6 +4710,51 @@ mod tests {
             add("The original body."),
             FactAddOutcome::Duplicate
         ));
+    }
+
+    /// D2: a retired copy suppresses a re-statement only from the same
+    /// unchanged source document.
+    #[test]
+    fn a_retired_copy_suppresses_only_its_own_unchanged_source() {
+        const BODY: &str = "The port is 8080.";
+        let conn = open_in_memory().unwrap();
+        seed_entity(&conn, "ent-kl", "Existing", "Summary", 100);
+        let add = |path: &str, hash: &str| {
+            let doc_id = upsert_document(&conn, path, hash).unwrap();
+            let chunk_id: Option<i64> = conn
+                .query_row("SELECT id FROM chunks WHERE doc_id = ?1", [doc_id], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .unwrap();
+            let chunk_id = chunk_id.unwrap_or_else(|| seed_chunk(&conn, doc_id));
+            let item = fact_add_item_with_body(
+                BODY,
+                vec![StoredEvidenceChunk {
+                    chunk_id: Some(chunk_id),
+                    content_hash: String::new(),
+                    quote: "evidence".into(),
+                    start_line: Some(1),
+                    end_line: Some(2),
+                    source_kind: None,
+                }],
+            );
+            let mut ctx = test_ctx("ent-kl");
+            let outcome = commit_fact_add(&conn, &mut ctx, &item, &item.payload).unwrap();
+            (outcome, ctx.committed.pop().map(|c| c.record_id))
+        };
+        let first = add("a.md", "v1").1.expect("the fact lands");
+        let mut ctx = test_ctx("ent-kl");
+        let update = test_item("item-up", "fact_update", Some(first.as_str()));
+        let payload = serde_json::json!({ "body": "The port is 9090." });
+        commit_fact_update(&conn, &mut ctx, &update, &payload).unwrap();
+
+        assert!(matches!(add("a.md", "v1").0, FactAddOutcome::Duplicate));
+        let other = add("b.md", "v1").1.expect("another source lands");
+        // That live copy now suppresses; remove it to test the edited version.
+        conn.execute("DELETE FROM llm_wiki_entries WHERE id = ?1", [other])
+            .unwrap();
+        assert!(add("a.md", "v2").1.is_some(), "an edited version lands");
     }
 
     #[test]

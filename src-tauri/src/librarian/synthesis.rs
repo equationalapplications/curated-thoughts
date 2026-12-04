@@ -2446,8 +2446,7 @@ fn write_proposal_bundle(
                     .map_or(&proposal_id, |(sibling, _)| &sibling.id);
                 let incoming = committed
                     .iter()
-                    .find(|c| &c.item_id == item_id && c.table == "entries")
-                    .map(|c| c.record_id.as_str());
+                    .find(|c| &c.item_id == item_id && c.table == "entries");
                 log_judgment(conn, candidate, judgment, incoming, Some(holder))?;
             }
             Ok(())
