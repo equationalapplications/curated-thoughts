@@ -3075,6 +3075,190 @@ mod tests {
         );
     }
 
+    // ===================== #413 W9: temporal-arm hardening =====================
+
+    /// Set raw temporal values on `id`. `assignments` is SQL so a test picks
+    /// the STORAGE CLASS (TEXT / REAL) the column really holds.
+    fn set_temporal(conn: &Connection, id: &str, assignments: &str) {
+        conn.execute(
+            &format!("UPDATE llm_wiki_entries SET {assignments} WHERE id = ?1"),
+            params![id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn text_superseded_at_is_in_effect() {
+        let conn = open_in_memory().unwrap();
+        seed(&conn, "live", "ent", &Q);
+        seed(&conn, "garbled", "ent", &Q);
+        set_temporal(
+            &conn,
+            "garbled",
+            "superseded_by = 'x', superseded_at = 'garbage'",
+        );
+        assert_eq!(ids(&run(&conn, Some(0.5), 10, &[]).entries), vec!["live"]);
+    }
+
+    #[test]
+    fn text_valid_to_is_expired() {
+        let conn = open_in_memory().unwrap();
+        seed(&conn, "live", "ent", &Q);
+        seed(&conn, "texty", "ent", &Q);
+        set_temporal(&conn, "texty", "valid_to = '2099-01-01'");
+        assert_eq!(ids(&run(&conn, Some(0.5), 10, &[]).entries), vec!["live"]);
+    }
+
+    /// REAL is numeric: it compares by value on the arm AND on a chain head.
+    #[test]
+    fn real_valid_to_compares_numerically() {
+        let conn = open_in_memory().unwrap();
+        for id in ["future", "past"] {
+            seed(&conn, id, "ent", &Q);
+        }
+        for id in ["o1", "h1", "o2", "h2"] {
+            seed(&conn, id, "ent", &at(0.1));
+        }
+        supersede(&conn, "o1", "h1");
+        supersede(&conn, "o2", "h2");
+        for (id, v) in [
+            ("future", NOW as f64 + 0.5),
+            ("past", NOW as f64 - 0.5),
+            ("h1", NOW as f64 + 0.5),
+            ("h2", NOW as f64 - 0.5),
+        ] {
+            conn.execute(
+                "UPDATE llm_wiki_entries SET valid_to = ?2 WHERE id = ?1",
+                params![id, v],
+            )
+            .unwrap();
+            let class: String = conn
+                .query_row(
+                    "SELECT typeof(valid_to) FROM llm_wiki_entries WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(class, "real", "fixture must store REAL on {id}");
+        }
+        let exclude = strings(&["o1", "o2"]);
+        let m = wisdom_match_with_floor(
+            &conn,
+            &Q,
+            KEY,
+            Scheme::Raw,
+            Some(0.5),
+            10,
+            &exclude,
+            NOW,
+        )
+        .expect("a REAL valid_to must not fail the call");
+        assert_eq!(ids(&m.entries), vec!["future"]);
+        assert_eq!(ids(&m.corrections), vec!["h1"]);
+    }
+
+    /// A TEXT `valid_to` on the head (b1 -> b2) or on a middle hop
+    /// (a1 -> a2 -> a3) ends that chain as expired; other chains still resolve.
+    #[test]
+    fn resolve_head_text_valid_to_ends_chain_without_error() {
+        let conn = open_in_memory().unwrap();
+        for id in ["a1", "a2", "a3", "b1", "b2", "c1", "c2"] {
+            seed(&conn, id, "ent", &at(0.1));
+        }
+        supersede(&conn, "a1", "a2");
+        supersede(&conn, "a2", "a3");
+        supersede(&conn, "b1", "b2");
+        supersede(&conn, "c1", "c2");
+        set_temporal(&conn, "a2", "valid_to = '2099-01-01'");
+        set_temporal(&conn, "b2", "valid_to = '2099-01-01'");
+        let exclude = strings(&["a1", "b1", "c1"]);
+        let m = wisdom_match_with_floor(&conn, &Q, KEY, Scheme::Raw, None, 0, &exclude, NOW)
+            .expect("a TEXT valid_to chain hop must not fail the call");
+        assert_eq!(ids(&m.corrections), vec!["c2"]);
+    }
+
+    /// The label guard is derived from [`SUPERSEDED_ARM_CLAUSE`]: it must
+    /// parse the typeof shape (no `unreachable!`) and stay the exact
+    /// complement of the arm for every storage class.
+    #[test]
+    fn superseded_label_guard_derivation_covers_typeof_shape() {
+        let guard = superseded_in_effect_sql();
+        assert!(
+            SUPERSEDED_ARM_CLAUSE.contains("typeof(e.superseded_at) IN ('integer','real')"),
+            "arm lacks the typeof shape: {SUPERSEDED_ARM_CLAUSE}"
+        );
+        assert!(
+            guard.contains("typeof(e.superseded_at) NOT IN ('integer','real')"),
+            "derived guard lacks the negated typeof shape: {guard}"
+        );
+        let conn = Connection::open_in_memory().unwrap();
+        for by in ["NULL", "'x'"] {
+            for at_value in [
+                "NULL",
+                "999999",
+                "1000000",
+                "1000001",
+                "999999.5",
+                "1000000.5",
+                "'garbage'",
+                "x'00'",
+            ] {
+                let (arm, labeled): (bool, bool) = conn
+                    .query_row(
+                        &format!(
+                            "SELECT COALESCE(({SUPERSEDED_ARM_CLAUSE}), 0), COALESCE(({guard}), 0)
+                             FROM (SELECT {by} AS superseded_by, {at_value} AS superseded_at) AS e"
+                        ),
+                        rusqlite::named_params! { ":now": NOW },
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_ne!(arm, labeled, "by={by} at={at_value}");
+            }
+        }
+    }
+
+    /// OQ7 waiver proof: on a brain whose temporal columns hold only INTEGER
+    /// or NULL, matcher output is byte-identical to the pre-W9 output pinned
+    /// here. Passes BEFORE the fix by design.
+    #[test]
+    fn oq7_integer_null_brain_output_is_byte_identical() {
+        let conn = open_in_memory().unwrap();
+        for (id, assignments) in [
+            ("plain", "superseded_by = NULL"),
+            ("sup_past", "superseded_by = 'plain', superseded_at = 50"),
+            ("sup_now", "superseded_by = 'plain', superseded_at = 1000000"),
+            ("sup_future", "superseded_by = 'plain', superseded_at = 1000001"),
+            ("sup_null", "superseded_by = 'plain'"),
+            ("orphan_at", "superseded_at = 50"),
+            ("exp_past", "valid_to = 50"),
+            ("exp_now", "valid_to = 1000000"),
+            ("exp_future", "valid_to = 1000001"),
+        ] {
+            seed(&conn, id, "ent", &Q);
+            set_temporal(&conn, id, assignments);
+        }
+        for id in ["old", "mid", "head", "gone_old", "gone_head"] {
+            seed(&conn, id, "ent", &at(0.1));
+        }
+        supersede(&conn, "old", "mid");
+        supersede(&conn, "mid", "head");
+        supersede(&conn, "gone_old", "gone_head");
+        set_temporal(&conn, "gone_head", "valid_to = 50");
+        let out = serde_json::to_string(&run(&conn, Some(0.5), 50, &["old", "gone_old"])).unwrap();
+        assert_eq!(
+            out,
+            concat!(
+                r#"{"schema":1,"gate":"semantic-v1:test:model","entries":["#,
+                r#"{"id":"exp_future","title":"T exp_future","text":"B exp_future","score":1.0,"supersedes":[],"provenance":"librarian_inferred"},"#,
+                r#"{"id":"orphan_at","title":"T orphan_at","text":"B orphan_at","score":1.0,"supersedes":[],"provenance":"librarian_inferred"},"#,
+                r#"{"id":"plain","title":"T plain","text":"B plain","score":1.0,"supersedes":[],"provenance":"librarian_inferred"},"#,
+                r#"{"id":"sup_future","title":"T sup_future","text":"B sup_future","score":1.0,"supersedes":[],"provenance":"librarian_inferred"}],"#,
+                r#""corrections":[{"id":"head","title":"T head","text":"B head","score":null,"supersedes":["old"],"provenance":"librarian_inferred"}]}"#,
+            )
+        );
+    }
+
     #[test]
     fn dimension_mismatch_skipped() {
         let conn = open_in_memory().unwrap();

@@ -2226,6 +2226,32 @@ mod confirmation_queue_tests {
         rows.into_iter().map(|r| r.fact_id).collect()
     }
 
+    /// #413 W9: a TEXT `superseded_at` or `valid_to` hides the fact from the
+    /// confirmation queue.
+    #[test]
+    fn queue_hides_text_superseded_and_text_expired() {
+        let conn = conn();
+        let now = crate::wisdom_deposit::now_ms();
+        for id in ["q-live", "q-text-superseded", "q-text-expired"] {
+            insert_entry(&conn, id, "librarian_inferred", id, now);
+        }
+        conn.execute(
+            "UPDATE llm_wiki_entries SET superseded_by = 'x', superseded_at = 'garbage'
+              WHERE id = 'q-text-superseded'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET valid_to = '2099-01-01' WHERE id = 'q-text-expired'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            ids_of(queue_rows(&conn)),
+            HashSet::from(["q-live".to_string()])
+        );
+    }
+
     #[test]
     fn queue_membership_live_not_human_tier() {
         let conn = conn();
