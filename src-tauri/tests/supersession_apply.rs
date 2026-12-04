@@ -119,6 +119,16 @@ fn target_link(conn: &Connection) -> Option<String> {
     .unwrap()
 }
 
+/// (verdict, reason code) of every contradiction-log row.
+fn log_rows(conn: &Connection) -> Vec<(String, String)> {
+    let filter = tauri_app_lib::db::contradiction::ReportFilter::default();
+    tauri_app_lib::db::contradiction::report(conn, &filter)
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.verdict, r.reason))
+        .collect()
+}
+
 /// (status, reasoning) of every proposal.
 fn proposals(conn: &Connection) -> Vec<(String, String)> {
     let mut stmt = conn
@@ -235,26 +245,26 @@ fn reingest_is_idempotent() {
             ingest(conn, &path);
             assert_eq!(count(conn, "SELECT COUNT(*) FROM llm_wiki_entries"), facts);
             assert_eq!(proposals(conn), before);
+            assert_eq!(log_rows(conn).len(), 1, "no second log row");
         });
     }
 }
 
-/// A missing or already-replaced target writes nothing. The `target_gone`
-/// contradiction-log row itself arrives with W8's table.
+/// A missing target writes no fact and no proposal, only its log row.
 #[test]
 fn missing_target_logs_target_gone() {
     let v = vault();
     let path = deposit(&v, "s.md", &librarian_source_ref_token("fact_nobody"), LATER, NEW);
     with_brain(&v, "librarian_inferred", |conn| {
-        let applied = {
-            ingest(conn, &path);
-            tauri_app_lib::librarian::supersession::apply_supersession_deposit(conn, &path)
-                .unwrap()
-                .expect("judged")
-        };
-        assert_eq!(applied.judgment.verdict.as_str(), "no_target");
-        assert_eq!(applied.judgment.reason.as_str(), "target_gone");
-        assert_eq!(applied.proposal_id, None);
+        ingest(conn, &path);
+        assert_eq!(
+            log_rows(conn),
+            [("no_target".to_string(), "target_gone".to_string())]
+        );
+        // The row keeps a re-ingest from judging it again (W3.5).
+        let again = tauri_app_lib::librarian::supersession::apply_supersession_deposit(conn, &path);
+        assert!(again.unwrap().is_none());
+        assert_eq!(log_rows(conn).len(), 1);
         assert!(proposals(conn).is_empty());
         assert_eq!(count(conn, "SELECT COUNT(*) FROM llm_wiki_entries"), 1);
     });

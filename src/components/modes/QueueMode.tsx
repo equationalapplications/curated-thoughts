@@ -5,9 +5,12 @@ import {
   denyQueueFact,
   listDenied,
   listQueue,
+  listSignatures,
+  resolveProposal,
   unDenyQueueFact,
   type DenialRow,
   type QueueRow,
+  type SignatureRow,
 } from "../../lib/tauri";
 import { ConfirmDenyModal } from "../queue/ConfirmDenyModal";
 
@@ -37,6 +40,7 @@ function ageLabel(days: number): string {
 export function QueueMode({ onQueueChanged }: Props) {
   const [rows, setRows] = useState<QueueRow[] | null>(null);
   const [denied, setDenied] = useState<DenialRow[]>([]);
+  const [signatures, setSignatures] = useState<SignatureRow[]>([]);
   const [checked, setChecked] = useState<Set<string>>(() => new Set());
   const [actionRow, setActionRow] = useState<QueueRow | null>(null);
   const [captureText, setCaptureText] = useState("");
@@ -48,10 +52,12 @@ export function QueueMode({ onQueueChanged }: Props) {
     try {
       // Null-safe: a backend that fails to answer leaves the queue empty
       // rather than crashing the screen.
-      const [nextRows, nextDenied] = await Promise.all([
+      const [nextRows, nextDenied, nextSignatures] = await Promise.all([
         listQueue(),
         listDenied(),
+        listSignatures(),
       ]);
+      setSignatures(Array.isArray(nextSignatures) ? nextSignatures : []);
       setRows(Array.isArray(nextRows) ? nextRows : []);
       setDenied(Array.isArray(nextDenied) ? nextDenied : []);
     } catch (err) {
@@ -90,6 +96,29 @@ export function QueueMode({ onQueueChanged }: Props) {
       // spec §4, so the state was never wrong, just stale).
       afterAction();
     } finally {
+      setBusy(false);
+    }
+  }
+
+  // "Sign" (#346 W6.3): confirm the fact, or approve the routed proposal from
+  // this surface. Both are the person's own act.
+  async function sign(row: SignatureRow) {
+    setBusy(true);
+    setError(null);
+    try {
+      if (row.fact_id) {
+        await confirmQueueFact(row.fact_id);
+      } else if (row.proposal_id) {
+        await resolveProposal(
+          row.proposal_id,
+          row.item_ids.map((item_id) => ({ item_id, decision: "accept" })),
+        );
+      }
+      setNotice("Signed");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      afterAction();
       setBusy(false);
     }
   }
@@ -154,6 +183,43 @@ export function QueueMode({ onQueueChanged }: Props) {
         <p role="status" className="queue-notice">
           {notice}
         </p>
+      )}
+
+      {signatures.length > 0 && (
+        <section className="queue-signatures" aria-label="Your corrections">
+          <h3>Your corrections ({signatures.length})</h3>
+          <p className="queue-subtitle">
+            Corrections you gave an agent. Signing one protects it from being
+            replaced by an agent later.
+          </p>
+          <ul className="queue-rows">
+            {signatures.map((row) => (
+              <li key={row.fact_id ?? row.proposal_id} className="queue-row">
+                <div className="queue-row-main">
+                  <div className="queue-row-meta">
+                    {row.proposal_id && <span>replaces a fact of yours</span>}
+                    {row.attributed_speaker && (
+                      <span className="queue-row-speaker">
+                        via {row.attributed_speaker}
+                      </span>
+                    )}
+                  </div>
+                  <h3 className="queue-row-title">{row.title}</h3>
+                  <p className="queue-row-body">{row.body}</p>
+                </div>
+                <div className="queue-row-actions">
+                  <button
+                    disabled={busy}
+                    aria-label={`Sign ${row.title}`}
+                    onClick={() => void sign(row)}
+                  >
+                    Sign
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
 
       {checked.size > 0 && (

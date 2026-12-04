@@ -8,8 +8,8 @@
 //! An application that writes anything leaves a `curated_proposals` row with
 //! `model = PRECEDENCE_MODEL` sourced to the deposit document; that row is
 //! what makes a re-ingest a no-op and what `wisdom_deposit_status` reads.
-//! `no_target` and `already_replaced` write nothing, so they are re-judged
-//! on a re-ingest until the contradiction log (W8) records them.
+//! `no_target` and `already_replaced` write no proposal; their contradiction
+//! log row (W8) is what keeps a re-ingest from judging them again.
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
@@ -18,7 +18,10 @@ use super::precedence::{
     judge, load_target_snapshot, source_date_ms, Candidate, Detector, Judgment, Verdict,
 };
 use super::synthesis::auto_approve_proposal;
-use crate::db::commit::{all_documents_attested, generate_llm_id, ms_now, SourceVanished};
+use crate::db::commit::{
+    all_documents_attested, generate_llm_id, ms_now, CommitResult, SourceVanished,
+};
+use crate::db::contradiction::{self, LogEntry};
 use crate::db::proposals::{
     insert_proposal, NewProposal, NewProposalItem, NewProposalSource, ProposalKind,
     ProposalSourceRole, StoredEvidenceChunk,
@@ -101,6 +104,30 @@ pub fn apply_supersession_deposit(
         return Ok(None);
     };
 
+    // One token names one fact; a live row wins over an archived one.
+    let target: Option<(String, String)> = conn
+        .query_row(
+            "SELECT id, entity_id FROM llm_wiki_entries
+              WHERE source_ref = ?1
+              ORDER BY deleted_at IS NOT NULL
+              LIMIT 1",
+            [&file.target_token],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    // An unresolved target keeps the token as its only name.
+    let target_id = target
+        .as_ref()
+        .map_or_else(|| file.target_token.clone(), |(id, _)| id.clone());
+    // Idempotency (W3.5): the log has a row for this deposit once it was
+    // judged, whatever the verdict.
+    let logged: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM contradiction_log
+          WHERE source_path = ?1 AND detector = ?2 AND verdict <> 'reversed')",
+        rusqlite::params![source_path, detector_name(Detector::SupersessionDeposit)],
+        |r| r.get(0),
+    )?;
+
     // Idempotency: one application per deposit document.
     let existing: Option<(String, String, Option<String>)> = conn
         .query_row(
@@ -115,24 +142,34 @@ pub fn apply_supersession_deposit(
         .optional()?;
     if let Some((proposal_id, status, reasoning)) = existing {
         // An earlier automatic approval that failed is finished, not redone.
-        let (verdict, _) = split_reasoning(reasoning.as_deref().unwrap_or(""));
-        if status == "pending" && verdict != Verdict::Route.as_str() {
-            approve_by_rule(conn, &proposal_id)?;
+        let (verdict, reason) = split_reasoning(reasoning.as_deref().unwrap_or(""));
+        let committed = if status == "pending" && verdict != Verdict::Route.as_str() {
+            approve_by_rule(conn, &proposal_id)?
+        } else {
+            None
+        };
+        // The application stopped before its log row; write it now.
+        if !logged {
+            contradiction::append(
+                conn,
+                &LogEntry {
+                    verdict,
+                    reason,
+                    detector: detector_name(Detector::SupersessionDeposit),
+                    target_id: &target_id,
+                    incoming_id: committed.as_ref().and_then(sole_fact),
+                    proposal_id: Some(&proposal_id),
+                    source_path: Some(source_path),
+                    reverses_id: None,
+                },
+            )?;
         }
         return Ok(None);
     }
+    if logged {
+        return Ok(None);
+    }
 
-    // One token names one fact; a live row wins over an archived one.
-    let target: Option<(String, String)> = conn
-        .query_row(
-            "SELECT id, entity_id FROM llm_wiki_entries
-              WHERE source_ref = ?1
-              ORDER BY deleted_at IS NOT NULL
-              LIMIT 1",
-            [&file.target_token],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
     let snapshot = match &target {
         Some((id, _)) => load_target_snapshot(conn, id)?,
         None => None,
@@ -140,10 +177,7 @@ pub fn apply_supersession_deposit(
     let source_date = source_date_ms(&content);
     let candidate = Candidate {
         detector: Detector::SupersessionDeposit,
-        // An unresolved target keeps the token as its only name.
-        target_id: target
-            .as_ref()
-            .map_or_else(|| file.target_token.clone(), |(id, _)| id.clone()),
+        target_id,
         incoming_title: file.title.clone(),
         incoming_body: file.body.clone(),
         incoming_date_ms: source_date.unwrap_or_else(ms_now),
@@ -152,14 +186,15 @@ pub fn apply_supersession_deposit(
         source_path: source_path.to_string(),
     };
     let judgment = judge(&candidate, snapshot.as_ref());
-    log_judgment(&candidate, &judgment);
 
-    let nothing_written = Ok(Some(AppliedSupersession {
-        judgment: judgment.clone(),
-        proposal_id: None,
-    }));
     let (item_type, target_id) = match judgment.verdict {
-        Verdict::NoTarget | Verdict::AlreadyReplaced => return nothing_written,
+        Verdict::NoTarget | Verdict::AlreadyReplaced => {
+            log_judgment(conn, &candidate, &judgment, None, None)?;
+            return Ok(Some(AppliedSupersession {
+                judgment,
+                proposal_id: None,
+            }));
+        }
         Verdict::Retire | Verdict::Route => ("fact_update", Some(candidate.target_id.clone())),
         Verdict::KeepBoth => ("fact_add", None),
     };
@@ -210,23 +245,61 @@ pub fn apply_supersession_deposit(
         }],
     )?;
     // A routed proposal waits for a person; the rest apply at once.
-    if judgment.verdict != Verdict::Route {
-        approve_by_rule(conn, &proposal_id)?;
-    }
+    let committed = if judgment.verdict != Verdict::Route {
+        approve_by_rule(conn, &proposal_id)?
+    } else {
+        None
+    };
+    log_judgment(
+        conn,
+        &candidate,
+        &judgment,
+        committed.as_ref().and_then(sole_fact),
+        Some(&proposal_id),
+    )?;
     Ok(Some(AppliedSupersession {
         judgment,
         proposal_id: Some(proposal_id),
     }))
 }
 
+fn detector_name(detector: Detector) -> &'static str {
+    match detector {
+        Detector::SupersessionDeposit => "supersession_deposit",
+        Detector::Synthesis => "synthesis",
+    }
+}
+
+/// The fact a one-item application created, if any.
+fn sole_fact(result: &CommitResult) -> Option<&str> {
+    result
+        .committed
+        .iter()
+        .find(|c| c.table == "entries")
+        .map(|c| c.record_id.as_str())
+}
+
 /// Owner guardrail 1: every judgment is logged with the two normalized
-/// remainders. The durable contradiction-log row (W8) is appended here.
-pub(super) fn log_judgment(candidate: &Candidate, judgment: &Judgment) {
+/// remainders, and appends its contradiction-log row (W8).
+pub(super) fn log_judgment(
+    conn: &Connection,
+    candidate: &Candidate,
+    judgment: &Judgment,
+    incoming_id: Option<&str>,
+    proposal_id: Option<&str>,
+) -> Result<()> {
     let (target_remainder, incoming_remainder) = judgment
         .conflict
         .as_ref()
         .map(|c| (c.target_remainder.as_str(), c.incoming_remainder.as_str()))
         .unwrap_or_default();
+    let whole = judgment.conflict.as_ref().is_some_and(|c| c.whole);
+    let code = judgment.reason.as_str();
+    let reason = if whole {
+        contradiction::stored_reason(code, target_remainder, incoming_remainder)
+    } else {
+        code.to_string()
+    };
     tracing::info!(
         detector = ?candidate.detector,
         verdict = judgment.verdict.as_str(),
@@ -237,13 +310,26 @@ pub(super) fn log_judgment(candidate: &Candidate, judgment: &Judgment) {
         incoming_remainder,
         "precedence judgment"
     );
+    contradiction::append(
+        conn,
+        &LogEntry {
+            verdict: judgment.verdict.as_str(),
+            reason: &reason,
+            detector: detector_name(candidate.detector),
+            target_id: &candidate.target_id,
+            incoming_id,
+            proposal_id,
+            source_path: Some(&candidate.source_path),
+            reverses_id: None,
+        },
+    )
 }
 
-fn approve_by_rule(conn: &mut Connection, proposal_id: &str) -> Result<()> {
+fn approve_by_rule(conn: &mut Connection, proposal_id: &str) -> Result<Option<CommitResult>> {
     match auto_approve_proposal(conn, proposal_id) {
         // D1: the deposit vanished mid-apply; the proposal stays pending.
-        Err(e) if e.downcast_ref::<SourceVanished>().is_some() => Ok(()),
-        other => other,
+        Err(e) if e.downcast_ref::<SourceVanished>().is_some() => Ok(None),
+        other => other.map(Some),
     }
 }
 

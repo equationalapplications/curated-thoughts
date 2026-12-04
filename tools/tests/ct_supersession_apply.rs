@@ -89,6 +89,41 @@ fn propose_supersession_then_status_reads_ingested() {
     });
 }
 
+/// #346 W6.1: a correction note takes effect at once and, end to end, waits in
+/// the person's signature list.
+#[test]
+fn correction_note_flags_apply_and_wait_for_a_signature() {
+    with_brain_and_target(|| {
+        let token = librarian_source_ref_token("fact_t");
+        let v = json_of(&[
+            "wisdom",
+            "propose-supersession",
+            "--ref",
+            &token,
+            "--title",
+            "Deploy port",
+            "--body",
+            NEW_BODY,
+            "--reason",
+            "the port moved",
+            "--attributed-speaker",
+            "kurt",
+            "--attribution-kind",
+            "verbatim",
+            "--attribution-source",
+            "discord:123",
+            "--yes",
+        ]);
+        let path = v["path"].as_str().unwrap();
+        let status = json_of(&["wisdom", "status", path, "--json"]);
+        assert_eq!(status["outcome"]["verdict"], "retire", "{status}");
+        let waiting = tauri_app_lib::db::queue::signature_list(&brain_db()).unwrap();
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        assert_eq!(waiting[0].body, NEW_BODY);
+        assert_eq!(waiting[0].attributed_speaker.as_deref(), Some("kurt"));
+    });
+}
+
 #[test]
 fn wisdom_match_delivers_replacement_as_correction() {
     with_brain_and_target(|| {

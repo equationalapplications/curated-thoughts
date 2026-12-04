@@ -825,6 +825,58 @@ export interface DenialRow extends DenialKey {
 
 export const listQueue = (): Promise<QueueRow[]> => invoke("queue_list_cmd");
 
+/** A person's own correction waiting for a signature (#346 W6.2): a live fact
+ * (`fact_id`) or a routed proposal (`proposal_id` + `item_ids`). */
+export interface SignatureRow {
+  fact_id: string | null;
+  proposal_id: string | null;
+  item_ids: string[];
+  title: string;
+  body: string;
+  attributed_speaker: string | null;
+  source_document: string | null;
+}
+
+export const listSignatures = (): Promise<SignatureRow[]> =>
+  invoke("signature_list_cmd");
+
+export interface ContradictionRow {
+  id: string;
+  created_at: number;
+  verdict:
+    | "retire"
+    | "keep_both"
+    | "route"
+    | "no_target"
+    | "already_replaced"
+    | "reversed";
+  reason: string;
+  remainders: string | null;
+  detector: string;
+  target_id: string;
+  target_title: string | null;
+  incoming_id: string | null;
+  incoming_title: string | null;
+  proposal_id: string | null;
+  proposal_status: string | null;
+  source_path: string | null;
+  reverses_id: string | null;
+  can_reverse: boolean;
+  can_retire_older: boolean;
+}
+
+export const contradictionReport = (filter?: {
+  since_ms?: number;
+  limit?: number;
+}): Promise<ContradictionRow[]> =>
+  invoke("contradiction_report_cmd", { filter: filter ?? {} });
+
+export const reverseContradiction = (logId: string): Promise<void> =>
+  invoke("contradiction_reverse_cmd", { logId });
+
+export const retireOlderFact = (logId: string): Promise<void> =>
+  invoke("contradiction_retire_older_cmd", { logId });
+
 export const confirmQueueFact = (factId: string): Promise<void> =>
   invoke("queue_confirm_cmd", { factId });
 

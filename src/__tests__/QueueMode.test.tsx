@@ -123,6 +123,69 @@ test("denied section lists denials and undeny invokes the command", async () => 
   });
 });
 
+const SIGNATURES = [
+  {
+    fact_id: "fact_sig",
+    proposal_id: null,
+    item_ids: [],
+    title: "Deploy port",
+    body: "The deploy port is 9090.",
+    attributed_speaker: "kurt",
+    source_document: "agents/supersessions/a.md",
+  },
+  {
+    fact_id: null,
+    proposal_id: "prop_1",
+    item_ids: ["item_1"],
+    title: "Build host",
+    body: "The build host is atlas.",
+    attributed_speaker: "kurt",
+    source_document: "agents/supersessions/b.md",
+  },
+];
+
+function withSignatures(cmd: string, args?: unknown) {
+  if (cmd === "signature_list_cmd") return Promise.resolve(SIGNATURES);
+  if (cmd === "resolve_proposal_cmd") return Promise.resolve({});
+  return defaultInvoke(cmd, args as Record<string, unknown>);
+}
+
+test("shows the Your corrections section only when something waits", async () => {
+  renderWithTheme(<QueueMode />);
+  await screen.findByText("The oldest fact body.");
+  expect(screen.queryByText(/your corrections/i)).not.toBeInTheDocument();
+});
+
+test("signing a fact correction confirms the fact", async () => {
+  vi.mocked(invoke).mockImplementation(withSignatures);
+  renderWithTheme(<QueueMode />);
+  expect(
+    await screen.findByRole("heading", { name: /your corrections \(2\)/i }),
+  ).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Sign Deploy port" }));
+  await waitFor(() => {
+    expect(invoke).toHaveBeenCalledWith("queue_confirm_cmd", {
+      factId: "fact_sig",
+    });
+  });
+});
+
+test("signing a routed correction approves its proposal as the person", async () => {
+  vi.mocked(invoke).mockImplementation(withSignatures);
+  renderWithTheme(<QueueMode />);
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Sign Build host" }),
+  );
+  await waitFor(() => {
+    expect(invoke).toHaveBeenCalledWith("resolve_proposal_cmd", {
+      proposalId: "prop_1",
+      decisions: [{ item_id: "item_1", decision: "accept" }],
+      rejectReason: null,
+      autoApprove: false,
+    });
+  });
+});
+
 test("empty queue shows the queue-clear empty state", async () => {
   vi.mocked(invoke).mockImplementation((cmd: string) => {
     if (cmd === "queue_list_cmd") return Promise.resolve([]);

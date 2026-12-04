@@ -493,6 +493,16 @@ enum WisdomCmd {
         body: String,
         #[arg(long)]
         reason: String,
+        /// Correction note: who gave the correction. The three attribution
+        /// flags come together or not at all.
+        #[arg(long, requires_all = ["attribution_kind", "attribution_source"])]
+        attributed_speaker: Option<String>,
+        /// verbatim | restated_at_direction.
+        #[arg(long, requires = "attributed_speaker")]
+        attribution_kind: Option<String>,
+        /// Source handle, e.g. discord:123.
+        #[arg(long, requires = "attributed_speaker")]
+        attribution_source: Option<String>,
         /// Confirm the write.
         #[arg(long)]
         yes: bool,
@@ -866,10 +876,21 @@ fn wisdom_supersede_cmd(
     title: &str,
     body: &str,
     reason: &str,
+    attribution: (Option<String>, Option<String>, Option<String>),
     yes: bool,
 ) -> Result<i32> {
     use tauri_app_lib::wisdom_deposit::{
-        dispatch_wisdom_propose_supersession_awaiting_kick, WisdomProposeSupersessionParams,
+        dispatch_wisdom_propose_supersession_awaiting_kick, AttributionKind, DepositAttribution,
+        WisdomProposeSupersessionParams,
+    };
+    // clap enforces all-or-none.
+    let attribution = match attribution {
+        (Some(speaker), Some(kind), Some(source)) => Some(DepositAttribution {
+            speaker,
+            kind: AttributionKind::try_from(kind.as_str()).map_err(anyhow::Error::msg)?,
+            source,
+        }),
+        _ => None,
     };
     require_yes(yes, "wisdom propose-supersession")?;
     if (target_ref.is_none()) == (fact_id.is_none()) {
@@ -884,6 +905,7 @@ fn wisdom_supersede_cmd(
             replacement_title: title.to_string(),
             replacement_body: body.to_string(),
             reason: reason.to_string(),
+            attribution,
         },
     ))?;
     println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -1082,6 +1104,9 @@ fn run(cmd: Cmd, matches: &clap::ArgMatches) -> Result<i32> {
                 title,
                 body,
                 reason,
+                attributed_speaker,
+                attribution_kind,
+                attribution_source,
                 yes,
             } => wisdom_supersede_cmd(
                 target_ref.as_deref(),
@@ -1089,6 +1114,7 @@ fn run(cmd: Cmd, matches: &clap::ArgMatches) -> Result<i32> {
                 &title,
                 &body,
                 &reason,
+                (attributed_speaker, attribution_kind, attribution_source),
                 yes,
             ),
             WisdomCmd::Pending { json } => wisdom_pending_cmd(json),

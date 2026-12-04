@@ -695,5 +695,31 @@ async fn mcp_exposes_all_17_tools_and_curated_crud_roundtrip() {
         "fresh deposit must be pending: {pending}"
     );
 
+    // #346 W6.1: the correction note — one supersession carrying attribution.
+    let note: serde_json::Value = call_tool(
+        &client,
+        "wisdom_propose_supersession",
+        serde_json::json!({
+            "target_source_ref": tauri_app_lib::db::commit::librarian_source_ref_token("fact_x"),
+            "replacement_title": "Corrected",
+            "replacement_body": "Corrected body.",
+            "reason": "the person corrected it",
+            "attribution": {
+                "speaker": "kurt",
+                "kind": "verbatim",
+                "source": "discord:123"
+            }
+        }),
+    )
+    .await
+    .expect("wisdom_propose_supersession with attribution");
+    let note_rel = note["path"].as_str().expect("path");
+    let note_text = std::fs::read_to_string(std::path::Path::new(&vault).join(note_rel))
+        .expect("supersession file");
+    assert!(
+        note_text.starts_with("---\nattributed_speaker: kurt\n"),
+        "{note_text}"
+    );
+
     client.cancel().await.expect("shutdown");
 }

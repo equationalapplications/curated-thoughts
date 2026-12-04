@@ -1,9 +1,12 @@
 //! OKF-native librarian synthesis: structured JSON proposals into `curated_proposals`.
 
-use super::precedence::{judge, load_target_snapshot, Candidate, Detector, Reason, Verdict};
+use super::precedence::{
+    judge, load_target_snapshot, Candidate, Detector, Judgment, Reason, Verdict,
+};
 use super::supersession::log_judgment;
 use crate::db::commit::{
-    all_documents_attested, fact_title_from_body, ms_now, resolve_proposal, ResolveOptions,
+    all_documents_attested, fact_title_from_body, ms_now, resolve_proposal, CommitResult,
+    ResolveOptions,
 };
 use crate::db::proposals::{
     get_proposal_detail, insert_bundle_proposal, ItemDecision, ItemDecisionKind, NewProposal,
@@ -1460,7 +1463,10 @@ fn parse_json_only(raw: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn auto_approve_proposal(conn: &mut Connection, proposal_id: &str) -> Result<()> {
+pub(super) fn auto_approve_proposal(
+    conn: &mut Connection,
+    proposal_id: &str,
+) -> Result<CommitResult> {
     let detail =
         get_proposal_detail(conn, proposal_id)?.context("proposal missing after insert")?;
     let decisions: Vec<ItemDecision> = detail
@@ -1493,8 +1499,7 @@ pub(super) fn auto_approve_proposal(conn: &mut Connection, proposal_id: &str) ->
             deposit_default_tier: Some(crate::config::BrainConfig::deposit_default_tier_on_disk()),
             ..Default::default()
         },
-    )?;
-    Ok(())
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2244,6 +2249,8 @@ fn stamp_valid_from(item: &mut NewProposalItem, date_ms: i64) {
 struct JudgedBundle {
     auto: Vec<NewProposalItem>,
     routed: Vec<(NewProposal, NewProposalItem)>,
+    /// One log row per verdict (W8), with the id of the item it decided.
+    verdicts: Vec<(Candidate, Judgment, String)>,
 }
 
 /// #346 W4: the model's `update` op is only the detection (DD5); the fixed
@@ -2261,6 +2268,7 @@ fn judge_auto_bundle(
     let mut judged = JudgedBundle {
         auto: Vec::new(),
         routed: Vec::new(),
+        verdicts: Vec::new(),
     };
     for item in &bundle.items {
         let mut item = item.clone();
@@ -2276,6 +2284,28 @@ fn judge_auto_bundle(
             let human = snapshot
                 .as_ref()
                 .is_some_and(|t| is_human_tier(t.source_type.as_deref()));
+            if human {
+                // DD6: the routed archive is a verdict too, with no
+                // replacement text.
+                judged.verdicts.push((
+                    Candidate {
+                        detector: Detector::Synthesis,
+                        target_id: target_id.clone(),
+                        incoming_title: String::new(),
+                        incoming_body: String::new(),
+                        incoming_date_ms: ms_now(),
+                        incoming_human,
+                        declared_whole: false,
+                        source_path: source_path.to_string(),
+                    },
+                    Judgment {
+                        verdict: Verdict::Route,
+                        reason: Reason::HumanTarget,
+                        conflict: None,
+                    },
+                    item.id.clone(),
+                ));
+            }
             (human, Reason::HumanTarget)
         } else {
             if let Some(t) = snapshot.as_mut().filter(|_| retired.contains(&target_id)) {
@@ -2293,7 +2323,9 @@ fn judge_auto_bundle(
                 source_path: source_path.to_string(),
             };
             let judgment = judge(&candidate, snapshot.as_ref());
-            log_judgment(&candidate, &judgment);
+            judged
+                .verdicts
+                .push((candidate, judgment.clone(), item.id.clone()));
             match judgment.verdict {
                 Verdict::Retire => {
                     retired.insert(target_id.clone());
@@ -2356,6 +2388,7 @@ fn write_proposal_bundle(
         JudgedBundle {
             auto: bundle.items.clone(),
             routed: Vec::new(),
+            verdicts: Vec::new(),
         }
     };
     // E1: the bundle's proposals share entity and trigger, so each insert
@@ -2392,8 +2425,25 @@ fn write_proposal_bundle(
 
     if auto_approve {
         // Every item routed means there is nothing to approve.
-        if has_auto {
-            auto_approve_proposal(conn, &proposal_id)?;
+        let approval = has_auto.then(|| auto_approve_proposal(conn, &proposal_id));
+        // Logged even when the approval failed: the verdict was reached.
+        let committed = approval.as_ref().and_then(|a| a.as_ref().ok());
+        for (candidate, judgment, item_id) in &judged.verdicts {
+            let holder = judged
+                .routed
+                .iter()
+                .find(|(_, item)| &item.id == item_id)
+                .map_or(&proposal_id, |(sibling, _)| &sibling.id);
+            let incoming = committed.and_then(|r| {
+                r.committed
+                    .iter()
+                    .find(|c| &c.item_id == item_id && c.table == "entries")
+                    .map(|c| c.record_id.as_str())
+            });
+            log_judgment(conn, candidate, judgment, incoming, Some(holder))?;
+        }
+        if let Some(approval) = approval {
+            approval?;
         }
     } else if let Some(entity_id) = bundle.proposal.entity_id.as_deref() {
         let label = bundle
@@ -5270,6 +5320,40 @@ mod tests {
         let conn = run_w4_synthesis("librarian_inferred", facts);
         assert!(w4_target(&conn).2.is_some(), "archived");
         assert_eq!(w4_items(&conn), vec![pair("fact_archive", "approved")]);
+    }
+
+    /// W4.6 / W8: every synthesis verdict (and the routed archive) appends one
+    /// log row.
+    #[test]
+    fn synthesis_verdicts_reach_the_contradiction_log() {
+        let log = |conn: &Connection| {
+            crate::db::contradiction::report(conn, &Default::default()).unwrap()
+        };
+        let conn = run_w4_synthesis("librarian_inferred", w4_update(W4_NEAR));
+        let rows = log(&conn);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].verdict, "retire");
+        assert_eq!(rows[0].detector, "synthesis");
+        assert_eq!(rows[0].reason, "newer_replaces_older");
+        assert!(rows[0].incoming_id.is_some() && rows[0].remainders.is_some());
+
+        let conn = run_w4_synthesis("librarian_inferred", w4_update(W4_FAR));
+        let rows = log(&conn);
+        assert_eq!(rows[0].verdict, "keep_both");
+        assert!(rows[0].incoming_id.is_some(), "{rows:?}");
+
+        for facts in [
+            w4_update(W4_NEAR),
+            serde_json::json!([{ "op": "archive", "target_id": "fact-a1" }]),
+        ] {
+            let conn = run_w4_synthesis("user_confirmed", facts);
+            let rows = log(&conn);
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].verdict, "route");
+            assert_eq!(rows[0].reason, "human_target");
+            assert_eq!(rows[0].incoming_id, None);
+            assert_eq!(rows[0].proposal_status.as_deref(), Some("pending"));
+        }
     }
 
     #[test]

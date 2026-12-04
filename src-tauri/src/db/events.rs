@@ -1,4 +1,5 @@
-//! Unified Timeline API: unions llm_wiki_events, curated_agent_log, documents (ingestions).
+//! Unified Timeline API: unions llm_wiki_events, curated_agent_log, documents (ingestions)
+//! and contradiction_log.
 //! All timestamps normalized to milliseconds, reversed chronologically, with optional filtering.
 
 use anyhow::Result;
@@ -129,6 +130,26 @@ pub fn list_events(conn: &Connection, filter: &TimelineFilter) -> Result<Vec<Tim
                 d.last_indexed * 1000
             FROM documents d
             WHERE d.tier = 'user_doc' AND d.last_indexed IS NOT NULL
+
+            UNION ALL
+
+            -- contradiction_log (#346 W8.2; already milliseconds). Read
+            -- directly: it must never be mirrored into llm_wiki_events.
+            SELECT
+                'contradiction_' || c.id,
+                'other',
+                'Contradiction ' || c.verdict || ' on *' || COALESCE(t.title, c.target_id) || '*',
+                t.entity_id,
+                ce.name,
+                c.source_path,
+                'contradiction',
+                NULL,
+                c.created_at
+            FROM contradiction_log c
+            LEFT JOIN llm_wiki_entries t ON t.id = c.target_id
+            LEFT JOIN live_entities ce
+              ON ce.id = COALESCE((SELECT merged_into FROM entity_redirects r
+                                   WHERE r.entity_id = t.entity_id), t.entity_id)
         )
         WHERE
             (?1 IS NULL OR entity_id = ?1)
@@ -204,6 +225,40 @@ mod tests {
 
     fn setup_test_db() -> Result<Connection> {
         open_in_memory()
+    }
+
+    /// #346 W8.2: the contradiction log is the fourth timeline source.
+    #[test]
+    fn timeline_includes_contradiction_rows() -> Result<()> {
+        let conn = setup_test_db()?;
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (id, entity_id, title, body, created_at, updated_at)
+             VALUES ('fact_t', 'ent_1', 'Port', 'b', 1, 1)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO contradiction_log
+                (id, created_at, verdict, reason, detector, target_id, source_path)
+             VALUES ('clog_1', 5000, 'retire', 'newer_replaces_older', 'synthesis',
+                     'fact_t', '/v/s.md')",
+            [],
+        )?;
+        let filter = TimelineFilter {
+            kinds: Some(vec!["other".into()]),
+            ..Default::default()
+        };
+        let events = list_events(&conn, &filter)?;
+        assert_eq!(events.len(), 1);
+        let e = &events[0];
+        assert_eq!(
+            (e.id.as_str(), e.kind.as_str(), e.raw_type.as_str()),
+            ("contradiction_clog_1", "other", "contradiction")
+        );
+        assert_eq!(e.created_at_ms, 5000);
+        assert_eq!(e.entity_id.as_deref(), Some("ent_1"));
+        assert_eq!(e.doc_path.as_deref(), Some("/v/s.md"));
+        assert!(e.summary.contains("*Port*"), "{}", e.summary);
+        Ok(())
     }
 
     /// Issue #378 D1.1: the unified timeline drops forgotten wiki events;

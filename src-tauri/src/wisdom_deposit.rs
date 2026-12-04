@@ -90,6 +90,11 @@ pub struct WisdomProposeSupersessionParams {
     pub replacement_body: String,
     /// Why the supersession is proposed.
     pub reason: String,
+    /// Who gave the correction (#346 W6.1, the "correction note"): rendered as
+    /// the same frontmatter keys as a deposit and indexed the same way. `None`
+    /// renders the file byte-identically to the unattributed format.
+    #[serde(default)]
+    pub attribution: Option<DepositAttribution>,
 }
 
 // ---------------------------------------------------------------------------
@@ -188,6 +193,29 @@ fn flatten_line(s: &str) -> String {
     s.replace(['\n', '\r'], " ")
 }
 
+/// The attribution frontmatter lines (deposits and correction notes).
+fn attribution_lines(a: &DepositAttribution) -> String {
+    format!(
+        "attributed_speaker: {}\nattribution_kind: {}\nattribution_source: {}\n",
+        flatten_line(&a.speaker),
+        a.kind.as_str(),
+        a.source
+    )
+}
+
+/// Argument validation (spec rev 4.1 §1, rev 4 m8): attribution handles are
+/// rendered into YAML frontmatter and parsed back, so free text is rejected at
+/// the door — before any file is created.
+fn validate_attribution(a: Option<&DepositAttribution>) -> Result<()> {
+    if let Some(a) = a {
+        if a.speaker.trim().is_empty() {
+            bail!("attribution speaker is required");
+        }
+        validate_handle(&a.source).map_err(|e| anyhow!("invalid attribution_source: {e}"))?;
+    }
+    Ok(())
+}
+
 fn render_deposit_file(
     title: &str,
     body: &str,
@@ -213,9 +241,7 @@ fn render_deposit_file(
             out.push_str(&format!("kind: {k}\n"));
         }
         if let Some(a) = attribution {
-            out.push_str(&format!("attributed_speaker: {}\n", flatten_line(&a.speaker)));
-            out.push_str(&format!("attribution_kind: {}\n", a.kind.as_str()));
-            out.push_str(&format!("attribution_source: {}\n", a.source));
+            out.push_str(&attribution_lines(a));
         }
         if let Some(h) = hub {
             out.push_str(&format!("hub: {h}\n"));
@@ -241,7 +267,12 @@ fn render_supersession_file(
     replacement_title: &str,
     replacement_body: &str,
     reason: &str,
+    attribution: Option<&DepositAttribution>,
 ) -> String {
+    // The same frontmatter keys as a deposit; nothing at all without one.
+    let frontmatter = attribution.map_or_else(String::new, |a| {
+        format!("---\n{}---\n", attribution_lines(a))
+    });
     let replacement_title = flatten_line(replacement_title);
     let reason = flatten_line(reason);
     // now_ms() is milliseconds, so the _millis variant is required: the
@@ -251,7 +282,7 @@ fn render_supersession_file(
         .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string())
         .unwrap_or_default();
     format!(
-        "# Supersession: {replacement_title}\n\n\
+        "{frontmatter}# Supersession: {replacement_title}\n\n\
          - supersedes: `{target}`\n\
          - deposited_at: {stamp}\n\
          - reason: {reason}\n\n\
@@ -1084,16 +1115,7 @@ async fn deposit_inner(
             );
         }
     }
-    // Argument validation (spec rev 4.1 §1, rev 4 m8): attribution handles are
-    // rendered into YAML frontmatter and parsed back, so free text is rejected
-    // at the door — before any file is created.
-    if let Some(a) = &p.attribution {
-        if a.speaker.trim().is_empty() {
-            bail!("attribution speaker is required");
-        }
-        validate_handle(&a.source)
-            .map_err(|e| anyhow!("invalid attribution_source: {e}"))?;
-    }
+    validate_attribution(p.attribution.as_ref())?;
     // Tier-3 p2 F4: the lexical traversal vet of the user-controlled
     // sub-parent must run BEFORE the existence probe below — otherwise a
     // `..`-bearing path gets a distinguishing reply (`deposit_exists` vs
@@ -1449,12 +1471,14 @@ async fn supersession_inner(
         }
     };
 
+    validate_attribution(p.attribution.as_ref())?;
     let vault = vault_dir(ctx)?;
     let content = render_supersession_file(
         &target,
         &p.replacement_title,
         &p.replacement_body,
         &p.reason,
+        p.attribution.as_ref(),
     );
     // Lane chain first (fixed constant, not user input), created one
     // component at a time from the vault root refusing symlinked components
@@ -1516,7 +1540,7 @@ async fn supersession_inner(
         rel.clone(),
         initial_kick_state(true),
         None,
-        None,
+        p.attribution.clone(),
         &vault,
     )
     .await
@@ -1795,6 +1819,7 @@ mod tests {
                 replacement_title: "new".into(),
                 replacement_body: "new body".into(),
                 reason: "r".into(),
+                attribution: None,
             },
         )
         .await
@@ -1876,6 +1901,7 @@ mod tests {
                     replacement_title: "t".into(),
                     replacement_body: "b".into(),
                     reason: "r".into(),
+                    attribution: None,
                 },
             )
             .await
@@ -2002,6 +2028,7 @@ mod tests {
                     replacement_title: "t".into(),
                     replacement_body: "b".into(),
                     reason: "r".into(),
+                    attribution: None,
                 },
             )
             .await
@@ -2024,6 +2051,7 @@ mod tests {
                         replacement_title: "t".into(),
                         replacement_body: "b".into(),
                         reason: "r".into(),
+                        attribution: None,
                     },
                 )
                 .await
@@ -2041,6 +2069,7 @@ mod tests {
                     replacement_title: "t".into(),
                     replacement_body: "b".into(),
                     reason: "r".into(),
+                    attribution: None,
                 },
             )
             .await
@@ -2055,6 +2084,7 @@ mod tests {
                     replacement_title: "Gamma v3".into(),
                     replacement_body: "Gamma v3 replaced v2.".into(),
                     reason: "stale version".into(),
+                    attribution: None,
                 },
             )
             .await
@@ -2095,6 +2125,7 @@ mod tests {
                     replacement_title: "t".into(),
                     replacement_body: "b".into(),
                     reason: "r".into(),
+                    attribution: None,
                 },
             )
             .await
@@ -2134,6 +2165,7 @@ mod tests {
                     replacement_title: "t".into(),
                     replacement_body: "b".into(),
                     reason: "r".into(),
+                    attribution: None,
                 },
             )
             .await
@@ -2211,6 +2243,7 @@ mod tests {
                     replacement_title: "t".into(),
                     replacement_body: "b".into(),
                     reason: "r".into(),
+                    attribution: None,
                 },
             )
             .await
@@ -2258,6 +2291,7 @@ mod tests {
             "T\n# Evil",
             "B",
             "line one\n- forged bullet",
+            None,
         );
         let h1s = supersession.lines().filter(|l| l.starts_with("# ")).count();
         assert_eq!(h1s, 2, "exactly the two legit H1s, got:\n{supersession}");
@@ -2400,6 +2434,7 @@ mod tests {
                     replacement_title: "t".into(),
                     replacement_body: "b".into(),
                     reason: "r".into(),
+                    attribution: None,
                 },
             )
             .await
@@ -2427,6 +2462,7 @@ mod tests {
                         replacement_title: "t".into(),
                         replacement_body: "b".into(),
                         reason: "r".into(),
+                        attribution: None,
                     },
                 )
                 .await
@@ -2594,8 +2630,87 @@ mod tests {
     }
 
     #[test]
+    fn supersession_with_attribution_renders_frontmatter() {
+        let a = DepositAttribution {
+            speaker: "kurt".into(),
+            kind: AttributionKind::Verbatim,
+            source: "discord:123".into(),
+        };
+        let text = render_supersession_file("librarian-x", "T", "B", "r", Some(&a));
+        assert!(
+            text.starts_with(
+                "---\nattributed_speaker: kurt\nattribution_kind: verbatim\n\
+                 attribution_source: discord:123\n---\n# Supersession: T\n\n\
+                 - supersedes: `librarian-x`\n"
+            ),
+            "got:\n{text}"
+        );
+    }
+
+    #[test]
+    fn supersession_without_attribution_is_byte_identical() {
+        let text = render_supersession_file("librarian-x", "T", "B\n", "r", None);
+        let stamp = text
+            .lines()
+            .find_map(|l| l.strip_prefix("- deposited_at: "))
+            .unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "# Supersession: T\n\n- supersedes: `librarian-x`\n\
+                 - deposited_at: {stamp}\n- reason: r\n\n# T\n\nB\n"
+            )
+        );
+    }
+
+    #[test]
+    fn supersession_attribution_row_is_written_like_a_deposit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dir.path().to_owned();
+        let dir_for_env = dir.clone();
+        with_brain(&dir_for_env, || async move {
+            let ctx = wisdom_ctx(&dir);
+            let params = |source: &str| WisdomProposeSupersessionParams {
+                target_source_ref: Some(crate::db::commit::librarian_source_ref_token("fact_a")),
+                target_fact_id: None,
+                replacement_title: "new".into(),
+                replacement_body: "new body".into(),
+                reason: "why".into(),
+                attribution: Some(DepositAttribution {
+                    speaker: "kurt".into(),
+                    kind: AttributionKind::Verbatim,
+                    source: source.into(),
+                }),
+            };
+            // Same door check as a deposit: free text is refused before any file.
+            let refused =
+                dispatch_wisdom_propose_supersession_awaiting_kick(&ctx, params("free text"))
+                    .await;
+            assert!(refused
+                .unwrap_err()
+                .to_string()
+                .contains("attribution_source"));
+            dispatch_wisdom_propose_supersession_awaiting_kick(&ctx, params("discord:1"))
+                .await
+                .unwrap();
+            let conn = rusqlite::Connection::open(&ctx.db_path).unwrap();
+            let (speaker, kind, source): (String, String, String) = conn
+                .query_row(
+                    "SELECT speaker, kind, source FROM deposit_attribution",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                (speaker.as_str(), kind.as_str(), source.as_str()),
+                ("kurt", "verbatim", "discord:1")
+            );
+        });
+    }
+
+    #[test]
     fn supersession_stamp_is_a_current_utc_date() {
-        let text = render_supersession_file("librarian-x", "T", "B", "r");
+        let text = render_supersession_file("librarian-x", "T", "B", "r", None);
         let year = chrono::Utc::now().format("%Y").to_string();
         assert!(
             text.contains(&format!("- deposited_at: {year}-")),
@@ -2618,6 +2733,7 @@ mod tests {
                     replacement_title: "t".into(),
                     replacement_body: "b".into(),
                     reason: "r".into(),
+                    attribution: None,
                 },
             )
             .await

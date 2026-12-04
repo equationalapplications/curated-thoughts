@@ -2108,6 +2108,29 @@ struct NewRowContent<'a> {
     area: Option<&'a str>,
 }
 
+/// Retire `old_id` in favour of `new_id` with the engine's `supersede` column
+/// writes (see [`supersede_with_new_row`]). The one writer of a supersession
+/// link: the commit step and the app's reversal (W8.3) both use it.
+///
+/// `entity_id` rekeys a loser-keyed target to the survivor, so both ends of the
+/// link share one entity (the engine refuses a cross-entity link).
+pub(crate) fn link_superseded(
+    conn: &Connection,
+    entity_id: &str,
+    old_id: &str,
+    new_id: &str,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE llm_wiki_entries
+            SET prior_valid_to = valid_to, valid_to = ?1, superseded_by = ?2,
+                superseded_at = ?1, updated_at = ?1, entity_id = ?3
+          WHERE id = ?4",
+        params![now_ms, new_id, entity_id, old_id],
+    )?;
+    Ok(())
+}
+
 /// Keep-and-link (#346 W2): insert the replacement row and retire `old_id`,
 /// mirroring the column writes of the engine's `supersede` (core-llm-wiki
 /// 9.20.1 `dist/index.js` `supersedeInTx`, lines 9889-9915): the old row gets
@@ -2175,15 +2198,7 @@ fn supersede_with_new_row(
         ctx.now_ms,
     )?;
 
-    // `entity_id` rekeys a loser-keyed target to the survivor, so both ends
-    // of the link share one entity (the engine refuses a cross-entity link).
-    conn.execute(
-        "UPDATE llm_wiki_entries
-            SET prior_valid_to = valid_to, valid_to = ?1, superseded_by = ?2,
-                superseded_at = ?1, updated_at = ?1, entity_id = ?3
-          WHERE id = ?4",
-        params![ctx.now_ms, new_id, ctx.entity_id, old_id],
-    )?;
+    link_superseded(conn, &ctx.entity_id, old_id, &new_id, ctx.now_ms)?;
 
     for (id, operation) in [
         (new_id.as_str(), OutboxOperation::Insert),

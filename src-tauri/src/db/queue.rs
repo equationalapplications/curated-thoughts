@@ -488,6 +488,135 @@ fn queue_rows_inner(conn: &Connection) -> anyhow::Result<Vec<QueueRow>> {
 }
 
 // ---------------------------------------------------------------------------
+// The signature list (#346 W6.2)
+// ---------------------------------------------------------------------------
+
+/// One correction waiting for a person's signature: either a live fact
+/// (`fact_id`) or a routed proposal (`proposal_id` + `item_ids`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SignatureRow {
+    pub fact_id: Option<String>,
+    pub proposal_id: Option<String>,
+    pub item_ids: Vec<String>,
+    /// The fact's title; for a proposal, the title of the fact it replaces.
+    pub title: String,
+    /// The fact's body; for a proposal, the proposed replacement body.
+    pub body: String,
+    pub attributed_speaker: Option<String>,
+    pub source_document: Option<String>,
+}
+
+/// A person's own corrections that wait for a signature. App-only (INTENT
+/// rule 2): no agent surface lists or signs.
+///
+/// Empty when `confirmations.enabled` is false (DD9).
+pub fn signature_list(conn: &Connection) -> anyhow::Result<Vec<SignatureRow>> {
+    if !crate::config::confirmation_enabled_for_db(conn.path()) {
+        return Ok(Vec::new());
+    }
+    // A supersession deposit is what the fixed rules wrote a proposal for.
+    let precedence = crate::librarian::supersession::PRECEDENCE_MODEL;
+    // Owner guardrail 2a: an approval by a person — in the app, or in
+    // `ct proposals review` (which records the OS account) — already counts as
+    // the confirmation. Automatic approvals leave `reviewed_by` NULL.
+    let cli = crate::db::proposals_review::os_account()
+        .unwrap_or_else(|| "cli-operator".to_string());
+    let desktop = crate::proposals_api::DESKTOP_REVIEWER;
+
+    // Fact id -> the attributed correction behind it.
+    let mut waiting: std::collections::HashMap<String, (Option<String>, Option<String>)> = conn
+        .prepare(
+            "SELECT le.entry_id, da.speaker, d.path
+               FROM librarian_evidence le
+               JOIN curated_proposals p ON p.id = le.proposal_id
+               JOIN curated_proposal_sources s ON s.proposal_id = p.id
+               JOIN documents d ON d.id = s.doc_id
+               JOIN deposit_attribution da ON da.document_path = d.path
+              WHERE p.model = ?1
+                AND (p.reviewed_by IS NULL OR p.reviewed_by NOT IN (?2, ?3))",
+        )?
+        .query_map(params![precedence, desktop, cli], |r| {
+            Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    // Signature-flag mode (W6.2 item 2): automatic retirers of a listed kind.
+    let config = crate::config::contradiction_config_for_db(conn.path());
+    if config.mode == crate::config::ContradictionMode::FlagUnsigned {
+        let mut stmt = conn.prepare(
+            "SELECT e.id, e.okf_type
+               FROM contradiction_log c
+               JOIN llm_wiki_entries e ON e.id = c.incoming_id
+              WHERE c.verdict = 'retire' AND c.reason NOT LIKE 'person%'
+                AND NOT EXISTS (
+                    SELECT 1 FROM librarian_evidence le
+                      JOIN curated_proposals p ON p.id = le.proposal_id
+                     WHERE le.entry_id = e.id AND p.reviewed_by IN (?1, ?2))",
+        )?;
+        let retirers = stmt.query_map(params![desktop, cli], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        for retirer in retirers {
+            let (id, kind) = retirer?;
+            if kind.is_some_and(|k| config.signature_kinds.contains(&k)) {
+                waiting.entry(id).or_default();
+            }
+        }
+    }
+
+    // `queue_rows` is the "live and agent tier (and not denied)" predicate.
+    let mut out: Vec<SignatureRow> = queue_rows(conn)
+        .into_iter()
+        .filter_map(|row| {
+            let (speaker, source) = waiting.remove(&row.fact_id)?;
+            Some(SignatureRow {
+                fact_id: Some(row.fact_id),
+                proposal_id: None,
+                item_ids: Vec::new(),
+                title: row.title,
+                body: row.body,
+                attributed_speaker: speaker.or(row.attributed_speaker),
+                source_document: source.or(row.source_document),
+            })
+        })
+        .collect();
+
+    // Routed corrections still waiting for a person.
+    let mut stmt = conn.prepare(
+        "SELECT p.id, i.id, COALESCE(e.title, ''), i.payload, da.speaker, d.path
+           FROM curated_proposals p
+           JOIN curated_proposal_items i ON i.proposal_id = p.id
+           JOIN curated_proposal_sources s ON s.proposal_id = p.id AND s.role = 'trigger'
+           JOIN documents d ON d.id = s.doc_id
+           JOIN deposit_attribution da ON da.document_path = d.path
+           LEFT JOIN llm_wiki_entries e ON e.id = i.target_id
+          WHERE p.status = 'pending' AND p.model = ?1 AND p.reasoning LIKE 'route/%'
+          ORDER BY p.created_at, p.id",
+    )?;
+    let routed = stmt.query_map([precedence], |r| {
+        let payload: String = r.get(3)?;
+        let body = serde_json::from_str::<serde_json::Value>(&payload)
+            .ok()
+            .and_then(|v| v["body"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        Ok(SignatureRow {
+            fact_id: None,
+            proposal_id: Some(r.get(0)?),
+            // A routed proposal carries exactly one item (W4).
+            item_ids: vec![r.get(1)?],
+            title: r.get(2)?,
+            body,
+            attributed_speaker: r.get(4)?,
+            source_document: r.get(5)?,
+        })
+    })?;
+    for row in routed {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
 // Confirm / deny / undeny actions (user-confirmation-queue plan Task 5; spec
 // rev 4.1 §3.3 + §8). FRONTEND-ONLY exposure: the Tauri command layer (Task 9)
 // is the only caller. NO MCP tool, NO CLI wrapper, NO dispatch registration —
@@ -1815,6 +1944,206 @@ mod tests {
 // §3.2). The queue is a QUERY over llm_wiki_entries, not a table: live entries
 // whose provenance is not human-tier, minus deny-suppressed rows.
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod signature_list_tests {
+    use super::{confirm_fact_at, signature_list, SignatureRow};
+    use crate::db::connection::{open_app_db, open_in_memory};
+    use crate::librarian::precedence::{judge, load_target_snapshot, Candidate, Detector, Verdict};
+    use rusqlite::{params, Connection};
+
+    /// One fact whose evidence is the deposit at `doc`, written by `model`.
+    fn seed_correction(conn: &Connection, id: &str, model: &str, doc: &str, attributed: bool) {
+        conn.execute(
+            "INSERT INTO llm_wiki_entries
+                (id, entity_id, title, body, source_type, okf_type, created_at, updated_at)
+             VALUES (?1, 'ent', ?1, 'new body', 'librarian_inferred', 'decision', 1, 1)",
+            [id],
+        )
+        .unwrap();
+        let proposal = format!("prop_{id}");
+        seed_proposal(conn, &proposal, model, "approved", "retire/x: r", doc, attributed);
+        crate::db::commit::insert_librarian_evidence(
+            conn,
+            id,
+            &proposal,
+            &serde_json::json!({ "proposal_id": proposal, "evidence": [] }).to_string(),
+            false,
+            1,
+        )
+        .unwrap();
+    }
+
+    fn seed_proposal(
+        conn: &Connection,
+        id: &str,
+        model: &str,
+        status: &str,
+        reasoning: &str,
+        doc: &str,
+        attributed: bool,
+    ) {
+        let doc_id = crate::db::queries::upsert_document(conn, doc, "h").unwrap();
+        conn.execute(
+            "INSERT INTO curated_proposals (id, kind, model, status, reasoning, created_at)
+             VALUES (?1, 'update_entity', ?2, ?3, ?4, 1)",
+            params![id, model, status, reasoning],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO curated_proposal_sources (proposal_id, doc_id, role)
+             VALUES (?1, ?2, 'trigger')",
+            params![id, doc_id],
+        )
+        .unwrap();
+        if attributed {
+            conn.execute(
+                "INSERT INTO deposit_attribution
+                    (document_path, speaker, kind, source, deposited_at)
+                 VALUES (?1, 'kurt', 'verbatim', 'discord:1', 'now')",
+                [doc],
+            )
+            .unwrap();
+        }
+    }
+
+    fn fact_ids(rows: &[SignatureRow]) -> Vec<&str> {
+        rows.iter().filter_map(|r| r.fact_id.as_deref()).collect()
+    }
+
+    #[test]
+    fn signature_list_holds_attributed_corrections() {
+        let conn = open_in_memory().unwrap();
+        seed_correction(&conn, "fact_mine", "precedence-rules", "/v/a.md", true);
+        seed_correction(&conn, "fact_anon", "precedence-rules", "/v/b.md", false);
+        seed_correction(&conn, "fact_note", "some-model", "/v/c.md", true);
+        // A routed correction: pending, against a human-tier fact.
+        conn.execute(
+            "INSERT INTO llm_wiki_entries
+                (id, entity_id, title, body, source_type, created_at, updated_at)
+             VALUES ('fact_h', 'ent', 'Port', 'old', 'user_confirmed', 1, 1)",
+            [],
+        )
+        .unwrap();
+        seed_proposal(
+            &conn,
+            "prop_routed",
+            "precedence-rules",
+            "pending",
+            "route/human_target: r",
+            "/v/d.md",
+            true,
+        );
+        conn.execute(
+            "INSERT INTO curated_proposal_items (id, proposal_id, item_type, target_id, payload)
+             VALUES ('item_r', 'prop_routed', 'fact_update', 'fact_h', '{\"body\":\"9090\"}')",
+            [],
+        )
+        .unwrap();
+
+        let got = signature_list(&conn).unwrap();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(fact_ids(&got), ["fact_mine"]);
+        assert_eq!(got[0].attributed_speaker.as_deref(), Some("kurt"));
+        let routed = &got[1];
+        assert_eq!(routed.proposal_id.as_deref(), Some("prop_routed"));
+        assert_eq!(routed.item_ids, ["item_r"]);
+        assert_eq!((routed.title.as_str(), routed.body.as_str()), ("Port", "9090"));
+
+        // Owner guardrail 2a: a person's `ct proposals review` approval is a
+        // confirmation, so nothing is left to sign.
+        conn.execute(
+            "UPDATE curated_proposals SET reviewed_by = ?1 WHERE id = 'prop_fact_mine'",
+            [crate::db::proposals_review::os_account()
+                .unwrap_or_else(|| "cli-operator".into())],
+        )
+        .unwrap();
+        assert!(fact_ids(&signature_list(&conn).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn signed_correction_leaves_list_and_resists_agent_supersession() {
+        let conn = open_in_memory().unwrap();
+        let vault = tempfile::TempDir::new().unwrap();
+        seed_correction(&conn, "fact_mine", "precedence-rules", "/v/a.md", true);
+        assert_eq!(fact_ids(&signature_list(&conn).unwrap()), ["fact_mine"]);
+
+        confirm_fact_at(&conn, vault.path(), "fact_mine").unwrap();
+
+        assert!(signature_list(&conn).unwrap().is_empty());
+        let snapshot = load_target_snapshot(&conn, "fact_mine").unwrap().unwrap();
+        assert_eq!(snapshot.source_type.as_deref(), Some("user_confirmed"));
+        let verdict = judge(
+            &Candidate {
+                detector: Detector::SupersessionDeposit,
+                target_id: "fact_mine".into(),
+                incoming_title: "t".into(),
+                incoming_body: "later body".into(),
+                incoming_date_ms: i64::MAX,
+                incoming_human: false,
+                declared_whole: true,
+                source_path: "/v/z.md".into(),
+            },
+            Some(&snapshot),
+        )
+        .verdict;
+        assert_eq!(verdict, Verdict::Route);
+    }
+
+    fn with_file_brain(config: &str, f: impl FnOnce(&Connection)) {
+        let brain = tempfile::TempDir::new().unwrap();
+        std::fs::write(brain.path().join("config.json"), config).unwrap();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None),
+            ],
+            || f(&open_app_db(&brain.path().join("brain.db"), None).unwrap()),
+        );
+    }
+
+    #[test]
+    fn signature_list_empty_when_confirmations_disabled() {
+        with_file_brain(r#"{"confirmations":{"enabled":false}}"#, |conn| {
+            seed_correction(conn, "fact_mine", "precedence-rules", "/v/a.md", true);
+            assert!(signature_list(conn).unwrap().is_empty());
+        });
+    }
+
+    /// W6.2 item 2: flag mode adds automatic retirers of a listed kind.
+    #[test]
+    fn signature_list_flag_mode_adds_automatic_retirers_of_listed_kinds() {
+        let config =
+            r#"{"contradiction":{"mode":"flag_unsigned","signature_kinds":["decision"]}}"#;
+        with_file_brain(config, |conn| {
+            seed_correction(conn, "fact_auto", "some-model", "/v/a.md", false);
+            seed_correction(conn, "fact_other_kind", "some-model", "/v/b.md", false);
+            seed_correction(conn, "fact_person", "some-model", "/v/c.md", false);
+            conn.execute(
+                "UPDATE llm_wiki_entries SET okf_type = 'lesson' WHERE id = 'fact_other_kind'",
+                [],
+            )
+            .unwrap();
+            for (n, (incoming, reason)) in [
+                ("fact_auto", "newer_replaces_older"),
+                ("fact_other_kind", "newer_replaces_older"),
+                ("fact_person", "person"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                conn.execute(
+                    "INSERT INTO contradiction_log
+                        (id, created_at, verdict, reason, detector, target_id, incoming_id)
+                     VALUES (?1, 1, 'retire', ?2, 'synthesis', 'fact_old', ?3)",
+                    params![format!("clog_{n}"), reason, incoming],
+                )
+                .unwrap();
+            }
+            assert_eq!(fact_ids(&signature_list(conn).unwrap()), ["fact_auto"]);
+        });
+    }
+}
 
 #[cfg(test)]
 mod confirmation_queue_tests {

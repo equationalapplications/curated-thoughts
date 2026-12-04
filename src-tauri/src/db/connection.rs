@@ -2,8 +2,8 @@ use crate::db::okf_ddl;
 use crate::db::schema::{
     DELETED_SOURCES_DDL, MIGRATION_V1, MIGRATION_V10, MIGRATION_V11, MIGRATION_V12, MIGRATION_V13,
     MIGRATION_V14, MIGRATION_V15, MIGRATION_V16, MIGRATION_V18, MIGRATION_V19, MIGRATION_V2,
-    MIGRATION_V21, MIGRATION_V26, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5, MIGRATION_V6,
-    MIGRATION_V9,
+    MIGRATION_V21, MIGRATION_V26, MIGRATION_V27, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5,
+    MIGRATION_V6, MIGRATION_V9,
 };
 use crate::hasher::hash_bytes;
 use crate::vault::VaultConfig;
@@ -892,6 +892,9 @@ fn migrate(conn: &Connection, vault_root: Option<VaultRoots>, db_dir: Option<&Pa
     // db::stated_ledger::rebuild_rederive (wired immediately below). Same
     // ungated, idempotent DDL shape as 0001 — no schema_version stamp.
     conn.execute_batch(include_str!("migrations/0002_stated_verification.sql"))?;
+
+    // Contradiction log (#346 W8.1): ungated, idempotent, unstamped.
+    conn.execute_batch(MIGRATION_V27)?;
 
     // §8 rebuild convergence (PR #294 round-2 review, aws-cloud-agent A3):
     // `rebuild_rederive` is the ONLY writer that re-derives the Task-1/Task-2

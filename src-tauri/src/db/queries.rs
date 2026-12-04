@@ -1402,6 +1402,10 @@ mod clear_vault_tables_tests {
             // may name old-vault documents (spec Q9 sub-ruling: keep, caveat).
             "pipeline_heartbeat",
             "pipeline_stalls",
+            // #346 W8.1: append-only and never expires, so the sweep may not
+            // delete it. Same caveat as above: rows may name old-vault facts
+            // and documents.
+            "contradiction_log",
         ];
         // Run the sweep, then prove every SWEPT table that exists is empty.
         let mut swept_conn = conn;

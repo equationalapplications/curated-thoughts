@@ -1,5 +1,6 @@
 //! Tauri commands for the Timeline and Tasks feeds (Phase 5).
 
+use crate::db::contradiction::{self, ReportFilter, ReportRow};
 use crate::db::events::{list_events, TimelineEvent, TimelineFilter};
 use crate::db::tasks::{archive_task, create_task, list_tasks, set_task_status, TaskRow};
 use crate::DbState;
@@ -12,6 +13,33 @@ pub fn list_events_cmd(
 ) -> Result<Vec<TimelineEvent>, String> {
     let guard = db_state.0.lock().map_err(|e| e.to_string())?;
     list_events(&guard.0, &filter.unwrap_or_default()).map_err(|e| e.to_string())
+}
+
+/// The contradiction report (#346 W8.2).
+#[tauri::command]
+pub fn contradiction_report_cmd(
+    filter: Option<ReportFilter>,
+    db_state: State<DbState>,
+) -> Result<Vec<ReportRow>, String> {
+    let guard = db_state.0.lock().map_err(|e| e.to_string())?;
+    contradiction::report(&guard.0, &filter.unwrap_or_default()).map_err(|e| e.to_string())
+}
+
+/// Reverse a retirement (#346 W8.3). App-only: no MCP or CLI surface (DD11).
+#[tauri::command]
+pub fn contradiction_reverse_cmd(log_id: String, db_state: State<DbState>) -> Result<(), String> {
+    let mut guard = db_state.0.lock().map_err(|e| e.to_string())?;
+    contradiction::reverse(&mut guard.0, &log_id).map_err(|e| e.to_string())
+}
+
+/// "Retire the older fact" of an open conflict (#346 W8.3). App-only.
+#[tauri::command]
+pub fn contradiction_retire_older_cmd(
+    log_id: String,
+    db_state: State<DbState>,
+) -> Result<(), String> {
+    let mut guard = db_state.0.lock().map_err(|e| e.to_string())?;
+    contradiction::retire_older(&mut guard.0, &log_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
