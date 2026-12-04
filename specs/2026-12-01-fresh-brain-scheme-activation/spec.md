@@ -1,7 +1,10 @@
 # Spec — #414: activate the `instr1` read scheme on read-write brain open (Direction D)
 
 **Date:** 2026-12-01
-**Status:** Reviewed (r6) — Tier-4 gate CLOSED (delta APPROVE WITH NITS, 2026-12-01)
+**Status:** Implemented (2026-12-03) — PR #432 green: full CI-recipe gate
+2516/0 + clippy clean locally; CI all checks SUCCESS on `f5404d51`
+(rust-ubuntu/rust-macos red resolved by the fallout-addendum commit).
+Previously: Reviewed (r6) — Tier-4 gate CLOSED (delta APPROVE WITH NITS, 2026-12-01)
 
 **Revision history** (newest first)
 - r6 (2026-12-01): T4 DELTA VERDICT: APPROVE WITH NITS ($1.49/10t, receipt
