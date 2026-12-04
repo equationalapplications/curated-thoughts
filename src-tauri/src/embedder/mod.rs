@@ -507,7 +507,11 @@ pub fn prepare_fastembed_cache(
         (legacy.canonicalize(), cache.canonicalize()),
         (Ok(a), Ok(b)) if a == b
     );
-    if let Some(hash) = warm_snapshot(legacy).filter(|_| !same) {
+    // T4 c2 nit 1 (CodeRabbit round 2): when `HF_HOME` overrides the cache,
+    // `cache` IS a user-chosen shared directory — migrating model files
+    // into it would be a side effect on someone else's cache. Skip.
+    let hf_home_override = std::env::var("HF_HOME").is_ok();
+    if let Some(hash) = warm_snapshot(legacy).filter(|_| !same && !hf_home_override) {
         if let Err(e) = migrate_legacy_fastembed_cache(legacy, &cache, &hash) {
             eprintln!("[embedder] could not migrate the legacy model cache: {e}");
         }

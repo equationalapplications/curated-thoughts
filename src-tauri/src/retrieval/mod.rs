@@ -234,7 +234,9 @@ mod hint_tests {
             .context("error sending request for url");
         let out = mcp_error_hint(&err);
         assert!(
-            out.contains("Strict privacy mode blocks non-loopback embedding endpoints"),
+            out.contains(
+                "Strict privacy mode blocks non-loopback and external embedding endpoints",
+            ),
             "got: {out}"
         );
         assert!(!out.contains("check reachability"), "got: {out}");
