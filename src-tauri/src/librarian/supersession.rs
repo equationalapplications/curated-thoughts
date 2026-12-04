@@ -15,11 +15,12 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
 
 use super::precedence::{
-    judge, load_target_snapshot, source_date_ms, Candidate, Detector, Judgment, Verdict,
+    judge, load_target_snapshot, source_date_ms, Candidate, Detector, Judgment, Reason, Verdict,
 };
 use super::synthesis::auto_approve_proposal;
 use crate::db::commit::{
-    all_documents_attested, generate_llm_id, ms_now, CommitResult, CommittedRef, SourceVanished,
+    all_documents_attested, generate_llm_id, ms_now, normalize_fact_body, CommitResult,
+    CommittedRef, SourceVanished,
 };
 use crate::db::contradiction::{self, LogEntry};
 use crate::db::proposals::{
@@ -136,6 +137,15 @@ pub fn apply_supersession_deposit(
         .optional()?;
     let terminal = logged.as_ref().is_some_and(|(_, terminal)| *terminal);
 
+    let snapshot = match &target {
+        Some((id, _)) => load_target_snapshot(conn, id)?,
+        None => None,
+    };
+    // An identical normalized body is no conflict (spec W2).
+    let restated = snapshot
+        .as_ref()
+        .is_some_and(|t| normalize_fact_body(&t.body) == normalize_fact_body(&file.body));
+
     // Idempotency: one application per deposit document.
     let existing: Option<(String, String, Option<String>)> = conn
         .query_row(
@@ -159,7 +169,9 @@ pub fn apply_supersession_deposit(
         // The application stopped before its log row, or a retry succeeded
         // after a failed one: write the row now.
         let fact = committed.as_ref().and_then(sole_fact);
-        if !terminal && (fact.is_some() || logged.is_none()) {
+        // A restatement taken as an add has no row to catch up on.
+        let no_row = restated && verdict == Verdict::KeepBoth.as_str();
+        if !no_row && !terminal && (fact.is_some() || logged.is_none()) {
             // A failed row's reason holds the judgment's remainders.
             let reason = logged.as_ref().map_or(reason, |(stored, _)| stored);
             contradiction::append(
@@ -182,10 +194,6 @@ pub fn apply_supersession_deposit(
         return Ok(None);
     }
 
-    let snapshot = match &target {
-        Some((id, _)) => load_target_snapshot(conn, id)?,
-        None => None,
-    };
     let source_date = source_date_ms(&content);
     let candidate = Candidate {
         detector: Detector::SupersessionDeposit,
@@ -197,7 +205,19 @@ pub fn apply_supersession_deposit(
         declared_whole: true,
         source_path: source_path.to_string(),
     };
-    let judgment = judge(&candidate, snapshot.as_ref());
+    let mut judgment = judge(&candidate, snapshot.as_ref());
+    // Even where the source alone would retire, a restatement goes to the
+    // dedupe as an add: a retirement would name the target as its own
+    // replacement. It is recorded as a non-attested restatement already is,
+    // and gets no contradiction-log row.
+    let dedupe_only = restated && judgment.verdict == Verdict::Retire;
+    if dedupe_only {
+        judgment = Judgment {
+            verdict: Verdict::KeepBoth,
+            reason: Reason::PartialConflict,
+            conflict: None,
+        };
+    }
 
     let (item_type, target_id) = match judgment.verdict {
         Verdict::NoTarget | Verdict::AlreadyReplaced => {
@@ -272,17 +292,19 @@ pub fn apply_supersession_deposit(
         Ok(None)
     };
     // The verdict is logged even when its approval failed.
-    log_judgment(
-        conn,
-        &candidate,
-        &judgment,
-        approval
-            .as_ref()
-            .ok()
-            .and_then(Option::as_ref)
-            .and_then(sole_fact),
-        Some(&proposal_id),
-    )?;
+    if !dedupe_only {
+        log_judgment(
+            conn,
+            &candidate,
+            &judgment,
+            approval
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .and_then(sole_fact),
+            Some(&proposal_id),
+        )?;
+    }
     approval?;
     Ok(Some(AppliedSupersession {
         judgment,

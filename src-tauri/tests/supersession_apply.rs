@@ -445,6 +445,73 @@ fn retry_after_a_failed_approval_appends_the_terminal_row() {
     });
 }
 
+/// An attested deposit retires any real change, but restating the target's
+/// body is a duplicate: no self-replacement, no log row (spec W2: an
+/// identical pair is not a conflict). The proposal records the dedupe:
+/// `rejected` for a duplicate, `approved` when the add lands.
+#[test]
+fn attested_identical_deposit_dedupes_instead_of_retiring() {
+    use tauri_app_lib::db::contradiction::{report, ReportFilter};
+    let spaced = OLD.replace(' ', "  ");
+    // (deposit body, target expired, proposal status, facts afterwards)
+    for (body, expired, status, facts) in [
+        (OLD, false, "rejected", 1),
+        (spaced.as_str(), false, "rejected", 1),
+        // An expired target is no copy of the add, so it lands.
+        (OLD, true, "approved", 2),
+        // A genuine change still retires.
+        (NEW, false, "approved", 2),
+    ] {
+        let case = format!("{body:?} expired={expired}");
+        let v = vault();
+        let path = deposit(&v, "s.md", &librarian_source_ref_token(TARGET), LATER, body);
+        with_brain(&v, "librarian_inferred", |conn| {
+            conn.execute(
+                "INSERT INTO stated_attestations
+                   (document_path, content_hash, attested_by, attested_at)
+                 VALUES (?1, 'hash', 'human:test', '2026-10-21T00:00:00Z')",
+                [&path],
+            )
+            .unwrap();
+            if expired {
+                conn.execute("UPDATE llm_wiki_entries SET valid_to = 1767225600001", [])
+                    .unwrap();
+            }
+            // The second ingest must neither apply nor log anything more.
+            for run in 1..=2 {
+                ingest(conn, &path);
+                let case = format!("{case} run {run}");
+                let rows = report(conn, &ReportFilter::default()).unwrap();
+                assert!(
+                    rows.iter()
+                        .all(|r| r.incoming_id.as_ref() != Some(&r.target_id)),
+                    "{case}: {rows:?}"
+                );
+                let link = target_link(conn);
+                assert_ne!(link.as_deref(), Some(TARGET), "{case}");
+                let got = proposals(conn);
+                assert_eq!(got.len(), 1, "{case}");
+                assert_eq!(got[0].0, status, "{case}");
+                assert_eq!(
+                    count(conn, "SELECT COUNT(*) FROM llm_wiki_entries"),
+                    facts,
+                    "{case}"
+                );
+                if body == NEW {
+                    assert_eq!(rows.len(), 1, "{case}: {rows:?}");
+                    assert_eq!(rows[0].verdict, "retire", "{case}");
+                    assert!(link.is_some(), "{case}");
+                    assert_eq!(rows[0].incoming_id, link, "{case}");
+                } else {
+                    assert!(rows.is_empty(), "{case}: {rows:?}");
+                    assert_eq!(link, None, "{case}");
+                    assert!(got[0].1.starts_with("keep_both/"), "{case}: {got:?}");
+                }
+            }
+        });
+    }
+}
+
 #[test]
 fn apply_runs_without_generation_model() {
     let v = vault();
