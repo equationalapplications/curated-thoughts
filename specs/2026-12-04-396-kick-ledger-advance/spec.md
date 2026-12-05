@@ -147,7 +147,7 @@ The flip fires only when the document's watermark is CURRENT —
 (`src-tauri/src/librarian/synthesis.rs` helper re-exported at
 `librarian/mod.rs:255`) with the DISK hash of the file being processed
 (`crate::hasher::hash_bytes` over its raw bytes — the indexer's own
-function, `pipeline/mod.rs:943`), the same currency test the watermark
+function — the same hasher the ingest path applies to raw bytes), the same currency test the watermark
 gate uses to skip re-synthesis (`synthesis.rs:1769-1786`).
 `active_model` is a parameter, not a hidden lookup (round-2 M1/N1): the
 worker passes the exact string it hands `generate_summary` — the
@@ -196,23 +196,8 @@ had no mechanism behind it: deposits are `create_new(true)` and
 append-only (`wisdom_deposit.rs:1185-1190`), so the same path never gets a
 second kick, and nothing schedules a reprocess of an unchanged file.
 
-Fix at the write site (rev 6 shape — rev 5's hoist is narrowed by round-5
-M1). First, HOIST ONLY THE PURE PIECES: `let model = active_generation_model(recommended_model())` and `deposit_root_forms(Some(&vault_dir))`
-move to BEFORE the lock retry loop (round-4 M1: `model` had no existence at
-the write site). The KEY DERIVATION STAYS WHERE IT IS (after the lock is
-acquired): `virtual_path_key_at_root` is fallible (`?` — "canonical vault
-root: …") and hoisting it would turn today's retry-and-`queued_watcher`
-behavior into an early `Err` when the root is briefly uncanonicalizable
-while the worker holds the lock — a contention-path behavior change
-(round-5 M1). The D5 branch therefore derives its own key forms inside the
-lock-failure branch; if that derivation fails, D5 degrades to the plain
-`set_kick_state(..., "queued_watcher", None)` write with one stderr note
-(same degrade shape as every other miss; never `Err`). D5 adjudication
-(round-4 M1 question): the guard reads watermark currency REGARDLESS of
-the generation-config gate's state — the watermark is the success record
-even if generation config changed after the synthesis ran.
-
-The write itself (rev 9). Bindings: the D5 branch resolves its OWN `let
+The write itself (rev 9; final — later paragraphs supersede the earlier
+layered attempts, now deleted). Bindings: the D5 branch resolves its OWN `let
 model = active_generation_model(recommended_model());` locally — the
 resolver is pure and cheap, the branch always returns (`:716`) so `:783`
 can never double-run in one kick, and leaving `:783` untouched avoids
@@ -227,10 +212,10 @@ lock-held tests cannot parallelize (round-8 MAJOR-1); exactly ONE
 lock-held end-to-end case drives `run_kick_with` through the retry loop
 to pin the wiring, and the budget is
 `N_lock_held_cases × KICK_LOCK_RETRIES × KICK_LOCK_RETRY_MS`
-(`:600-601`; 5 × 500 ms per case). Inside the function: hash the BYTES
+(`:600-601`). Inside the function: hash the BYTES
 ON DISK with the indexer's own hasher — `crate::hasher::hash_bytes`
-(defined `src-tauri/src/hasher.rs:3`; the ingest path applies it at
-`pipeline/mod.rs:943`) — and require `is_doc_clean(synth_hash,
+(defined `src-tauri/src/hasher.rs:3`; the ingest path applies it to the
+raw file bytes in `pipeline/mod.rs`) — and require `is_doc_clean(synth_hash,
 synth_model, disk_hash, model)`: `ingested` only when the stored
 watermark certifies exactly the on-disk content, under the current
 model. `is_doc_clean` is strict string equality, so the probe MUST reuse
@@ -315,9 +300,9 @@ it never invents a root.
 - `src-tauri/tests/pipeline.rs` — one worker-level wiring test (§7.6).
 - `docs/ROADMAP.md` — Step-2 gate line gains the dated #396 done-mark.
 - Unit tests live in `src-tauri/src/wisdom_deposit.rs` `#[cfg(test)]`,
-  mirroring the existing watcher-lane flip tests at `:4025+` and the
-  key-form tests at `:4151` (legacy) and `:4240` (symlinked) — ranges
-  corrected in round 2.
+  mirroring the existing watcher-lane flip-test family and the legacy-key
+  and symlinked-root key-form tests (locate by test name — line ranges
+  shift with this diff).
 
 ## 7. Test plan
 
@@ -330,7 +315,8 @@ it never invents a root.
    `pending`; both flips require `state = 'queued_watcher'`.
 3. **Key-form pins mirrored for success:** canonical-root, virtual-spelling,
    symlinked-root, and pre-B1 legacy-key forms all flip (mirrors the failure
-   arm's matrix at `:4018-4142`, `:4144+`, `:4318`).
+   arm's matrix (failure flip, legacy-key, symlinked-root tests — locate
+   by name).
 4. **D2 pin (zero proposals):** drive `generate_summary_with` (the in-lib
    completer seam, `librarian/mod.rs:298`) with a zero-proposal stub
    completer, then the helper: watermark stamped → row flips `ingested`.

@@ -752,6 +752,13 @@ fn record_contended_kick(
     let disk_hash = canonical_root
         .and_then(|root| std::fs::read(root.join(rel_path)).ok())
         .map(|bytes| crate::hasher::hash_bytes(&bytes));
+    if disk_hash.is_none() {
+        // Spec §7.1 promises one stderr note when the derivation fails —
+        // the write stays queued_watcher (safe), but never silently.
+        eprintln!(
+            "[wisdom_deposit] watermark probe skipped for {rel_path}: no canonical root or unreadable file"
+        );
+    }
     let doc_keys = deposit_doc_key_forms(canonical_root, virtual_root, rel_path);
     let attempt = || -> Result<&'static str> {
         let tx =

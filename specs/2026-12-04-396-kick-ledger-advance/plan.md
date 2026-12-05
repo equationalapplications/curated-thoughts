@@ -1,4 +1,4 @@
-# Plan — #396 watcher-lane kick ledger advance (PR #439), rev 9
+# Plan — #396 watcher-lane kick ledger advance (PR #439), rev 10
 
 Base: `origin/main` `9e07a07b` · Branch: `lane/396-kick-ledger-advance` ·
 Worktree: `/mnt/kv-work/build/worktrees/curated-thoughts/ct-step2-residue`
