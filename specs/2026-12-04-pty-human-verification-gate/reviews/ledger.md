@@ -14,4 +14,13 @@ Verdict artifacts: `rung1-haiku-high.md`, `rung2-sonnet-xhigh.md`, `rung3-haiku-
 
 Reviewer self-disclosure on rung 3: max-depth cross-file trace NOT completed (first pass) — minors adjudicated against the tree by symbol; T3/T4 own range coverage.
 
-Ladder state: T1.5 complete; T3 closed the Opus phase (APPROVE WITH NITS, 0 BLOCKER/MAJOR); T4 cycle 1 of max 3 complete at APPROVE WITH NITS. Next: T4-fold commit + T3-tail confirmation round (delta, or `--pr` to satisfy the SOP letter) → rebase onto moved origin/main (`c6705fae`) → Step-8 cleanup commit → merge ask (merge HELD for owner). Spend through T4: ~$4.25 of ~$13.
+Ladder state: COMPLETE. T1.5 rungs 1–3, T3 Opus (closed the Opus phase),
+T4 Fable (cycle 1 of max 3), T3-tail delta — converged at APPROVE WITH
+NITS or better with zero BLOCKER/MAJOR code findings. Total paid spend:
+$4.54 across 7 receipted runs, all within announced caps. Deferred to
+this cleanup commit (now done): spec status casing, ROADMAP #327 done
+mark, this ledger's forward-looking text removed. Still OPEN owner-menu
+items (flagged, not taken): §7.6 items 4 (audit-pruning exemption),
+5 (routed-refusal audit logging), 7 (reserved-label resolver
+sanitation). Merge is held for the owner's word; the Step-8 gate
+Fable named is satisfied by this commit.

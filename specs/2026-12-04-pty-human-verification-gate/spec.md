@@ -1,6 +1,10 @@
 # Spec: PTY Human Verification Gate — `ct proposals review` (#327 item 2, D12)
 
-**Status:** IMPLEMENTED (2026-12-04/05) — owner approved implementation (msg `1578579265560252628`); implementation on `lane/327-pty-spec` with both owner edge cases pinned, plus the T1.5 ladder folds (rung 1: refusal-message byte-identity on audit failure; rung 2: routed corrections undecidable off-app, W6.3 supersession recorded, audit-retention limit documented). Merge held for owner's final word; review ladder in flight.
+**Status:** Implemented (2026-12-04/05) — owner approved implementation
+(msg `1578579265560252628`) and delivered on `lane/327-pty-spec`
+(PR #441) through the 3-3 review ladder: T1.5 rungs 1–3, T3 Opus,
+T4 Fable, T3-tail delta — all APPROVE-or-better, verdicts archived in
+`reviews/`.
 **Base:** `origin/main` `9e07a07b`. Cites verified live on 2026-12-04.
 **Owner rulings honored:** D12 (`docs/ROADMAP.md`, "Owner rulings" item 11, lines 320–324); DD11 and DD12 (`specs/2026-12-03-contradiction-precedence/spec.md`); INTENT rules 1, 2, 4, and 8.
 **Issue:** #327 item 2: "`ct proposals review` can be driven through a pseudo-terminal, bypassing the human-only intent."
