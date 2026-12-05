@@ -28,7 +28,9 @@ fn run_pipeline_job_with_count_file(
     jobs: Vec<PipelineJob>,
     count_file: Option<&std::path::Path>,
 ) {
-    let _stub_lock = PIPELINE_STUB_GUARD.lock().unwrap();
+    let _stub_lock = PIPELINE_STUB_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     std::env::set_var("CURATED_EMBED_STUB", "constant8");
     struct CountFileUnset;
     impl Drop for CountFileUnset {
@@ -72,7 +74,9 @@ fn ingest_skips_vault_wiki_markdown_under_vault_root() {
     std::fs::create_dir_all(wiki_file.parent().unwrap()).unwrap();
     std::fs::write(&wiki_file, "# Legacy\n\n".to_owned() + &"word ".repeat(20)).unwrap();
 
-    let _stub_lock = PIPELINE_STUB_GUARD.lock().unwrap();
+    let _stub_lock = PIPELINE_STUB_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     std::env::set_var("CURATED_EMBED_STUB", "constant8");
     let _stub_cleanup = StubUnset;
 
@@ -513,6 +517,17 @@ fn run_wiring_case(synth_model: Option<&str>, with_provider: bool) -> WiringOutc
     std::env::set_var("CURATED_EMBED_STUB", "constant8");
     let _stub_cleanup = StubUnset;
     // The worker's model and provider resolution must read this brain only.
+    struct BrainDirRestore(Option<std::ffi::OsString>);
+    impl Drop for BrainDirRestore {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => std::env::set_var("CURATED_BRAIN_DIR", v),
+                None => std::env::remove_var("CURATED_BRAIN_DIR"),
+            }
+        }
+    }
+    // Captured BEFORE the override below, so Drop restores the prior value.
+    let _brain_cleanup = BrainDirRestore(std::env::var_os("CURATED_BRAIN_DIR"));
     std::env::set_var("CURATED_BRAIN_DIR", tmp.path());
     // `brain_paths_for` honors CURATED_BRAIN_CONFIG and CURATED_BRAIN_DB over
     // the fixture's paths whenever either is exported, so an inherited value
@@ -537,13 +552,6 @@ fn run_wiring_case(synth_model: Option<&str>, with_provider: bool) -> WiringOutc
     );
     std::env::remove_var("CURATED_BRAIN_CONFIG");
     std::env::remove_var("CURATED_BRAIN_DB");
-    struct BrainDirUnset;
-    impl Drop for BrainDirUnset {
-        fn drop(&mut self) {
-            std::env::remove_var("CURATED_BRAIN_DIR");
-        }
-    }
-    let _brain_cleanup = BrainDirUnset;
 
     drop(tauri_app_lib::make_test_app(tmp.path()));
     let db_path = tmp.path().join("brain.db");

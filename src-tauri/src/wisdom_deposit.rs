@@ -703,9 +703,6 @@ fn flip_queued_watcher_row(
 ) -> Result<usize> {
     let want = crate::db::queue::virtual_path_key(std::path::Path::new(doc_path))
         .map_err(|e| anyhow!("watcher-lane doc key: {e:#}"))?;
-    // Roots resolved ONCE: the old loop canonicalized the root per ledger
-    // row — a syscall per row.
-    let (canonical_root, virtual_root) = deposit_root_forms(Some(vault_root));
     let mut stmt = conn
         .prepare("SELECT path FROM deposit_kick_state WHERE state = 'queued_watcher'")
         .map_err(|e| anyhow!("kick-state read failed: {e}"))?;
@@ -714,6 +711,12 @@ fn flip_queued_watcher_row(
         .map_err(|e| anyhow!("kick-state read failed: {e}"))?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| anyhow!("kick-state read failed: {e}"))?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    // Roots resolved ONCE: the old loop canonicalized the root per ledger
+    // row — a syscall per row.
+    let (canonical_root, virtual_root) = deposit_root_forms(Some(vault_root));
     let matched = rows.into_iter().find_map(|rel| {
         let keys = deposit_doc_key_forms(canonical_root.as_deref(), virtual_root.as_deref(), &rel);
         keys.contains(&want).then_some((rel, keys))
@@ -753,7 +756,7 @@ fn record_contended_kick(
         .and_then(|root| std::fs::read(root.join(rel_path)).ok())
         .map(|bytes| crate::hasher::hash_bytes(&bytes));
     if disk_hash.is_none() {
-        // Spec §7.1 promises one stderr note when the derivation fails —
+        // Spec D5/§9 promise one stderr note when the derivation fails —
         // the write stays queued_watcher (safe), but never silently.
         eprintln!(
             "[wisdom_deposit] watermark probe skipped for {rel_path}: no canonical root or unreadable file"
@@ -785,7 +788,9 @@ fn record_contended_kick(
     match attempt().or_else(|_| attempt()) {
         Ok(state) => Ok(state.to_string()),
         Err(e) => {
-            eprintln!("[wisdom_deposit] watermark probe skipped for {rel_path}: {e:#}");
+            eprintln!(
+                "[wisdom_deposit] watermark probe attempts failed for {rel_path}, degrading to plain queued_watcher write: {e:#}"
+            );
             set_kick_state(conn, rel_path, "queued_watcher", None)?;
             Ok("queued_watcher".to_string())
         }
@@ -4261,15 +4266,16 @@ mod tests {
                 Some(root.to_string_lossy().as_ref()),
             )
             .unwrap();
-            // Pin the row's content hash to the exact written bytes; the
-            // watermark itself is left for the synthesis to stamp.
-            let seeded = conn
-                .execute(
-                    "UPDATE documents SET hash = ?2 WHERE path = ?1",
-                    [&doc_key, &disk_hash],
+            // The ingest itself stores the hash of the exact written bytes;
+            // the watermark is left for the synthesis to stamp.
+            let stored: String = conn
+                .query_row(
+                    "SELECT hash FROM documents WHERE path = ?1",
+                    [&doc_key],
+                    |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(seeded, 1, "fixture: the deposit must be indexed");
+            assert_eq!(stored, disk_hash, "ingest must store the disk hash");
             set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
 
             let completer = WatcherLegCompleter {
@@ -4353,8 +4359,9 @@ mod tests {
             };
 
             assert_eq!(record(Some(&root)), "queued_watcher", "no document row");
-            // The last case is the overwritten deposit: the row reads clean
-            // against its own stored hash, but the disk holds new bytes.
+            // The middle case is the overwritten deposit: the row reads clean
+            // against its own stored hash, but the disk holds new bytes. The
+            // last case is the model mismatch.
             for (body, model) in [
                 (None, None),
                 (Some("predecessor bytes"), Some(LEDGER_MODEL)),
@@ -4366,6 +4373,58 @@ mod tests {
             seed_watermark(&conn, &key, Some(LEDGER_BODY), Some(LEDGER_MODEL));
             assert_eq!(record(None), "queued_watcher", "underivable root");
             assert_eq!(record(Some(&root)), "ingested");
+        });
+    }
+
+    /// D5 two-tier write: when both `BEGIN IMMEDIATE` attempts fail busy,
+    /// the plain degrade write records `queued_watcher` even though the
+    /// watermark is clean.
+    #[test]
+    fn contended_kick_degrades_to_plain_queued_write_when_immediate_stays_busy() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/degraded.md";
+            write_deposit(&root, rel, LEDGER_BODY);
+            let key = crate::db::queue::virtual_path_key(&root.join(rel)).unwrap();
+            seed_watermark(
+                &ctx.conn.lock().unwrap(),
+                &key,
+                Some(LEDGER_BODY),
+                Some(LEDGER_MODEL),
+            );
+            let scratch = rusqlite::Connection::open(&ctx.db_path).unwrap();
+            scratch
+                .busy_timeout(std::time::Duration::from_millis(100))
+                .unwrap();
+            let record = || {
+                record_contended_kick(&scratch, Some(&root), Some(&root), rel, LEDGER_MODEL)
+                    .unwrap()
+            };
+            // Control: uncontended, this fixture certifies as clean.
+            assert_eq!(record(), "ingested");
+            set_kick_state(&scratch, rel, "queued_watcher", None).unwrap();
+
+            // Hold the write lock past both 100 ms attempts, then release it
+            // inside the degrade write's own busy wait.
+            let db_path = ctx.db_path.clone();
+            let (held_tx, held_rx) = std::sync::mpsc::channel();
+            let holder = std::thread::spawn(move || {
+                let blocker = rusqlite::Connection::open(db_path).unwrap();
+                blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+                held_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                blocker.execute_batch("COMMIT").unwrap();
+            });
+            held_rx.recv().unwrap();
+            let state = record();
+            holder.join().unwrap();
+            assert_eq!(state, "queued_watcher");
+            assert_eq!(ledger_row(&scratch, rel), (state, None));
         });
     }
 

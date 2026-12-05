@@ -88,6 +88,8 @@ gap (MINOR-2); the hasher cite names its definition site
 (`hasher.rs:3`) with `pipeline/mod.rs:943` as the ingest call site
 (MINOR-3).
 
+[voided rounds omitted from this history]
+
 Round 3 (GLM APPROVE WITH NITS N-1/N-2; Opus REQUEST CHANGES M1/M2, m1-m4)
 produced rev 4: D5's shape is settled as a `BEGIN IMMEDIATE` transaction
 with a Rust-side read — a single `INSERT … SELECT` both inserts zero rows
@@ -147,8 +149,8 @@ The flip fires only when the document's watermark is CURRENT —
 (`src-tauri/src/librarian/synthesis.rs` helper re-exported at
 `librarian/mod.rs:255`) with the DISK hash of the file being processed
 (`crate::hasher::hash_bytes` over its raw bytes — the indexer's own
-function — the same hasher the ingest path applies to raw bytes), the same currency test the watermark
-gate uses to skip re-synthesis (`synthesis.rs:1769-1786`).
+function, as the ingest path applies it), the same currency test the
+watermark gate uses to skip re-synthesis (`synthesis.rs:1769-1786`).
 `active_model` is a parameter, not a hidden lookup (round-2 M1/N1): the
 worker passes the exact string it hands `generate_summary` — the
 `active_generation_model(recommended_model())` expression at
@@ -199,8 +201,9 @@ second kick, and nothing schedules a reprocess of an unchanged file.
 The write itself (rev 9; final — later paragraphs supersede the earlier
 layered attempts, now deleted). Bindings: the D5 branch resolves its OWN `let
 model = active_generation_model(recommended_model());` locally — the
-resolver is pure and cheap, the branch always returns (`:716`) so `:783`
-can never double-run in one kick, and leaving `:783` untouched avoids
+resolver is pure and cheap, the branch always returns, so the
+kick-owned lane's later model binding can never double-run in one kick,
+and leaving that binding untouched avoids
 both the timing change and the shadowing risk a hoist creates
 (round-8 MINOR-1). Root forms and key derivation happen in-branch
 (fallible → degrade; round-5 M1). The probe+write is a STANDALONE
@@ -238,8 +241,8 @@ degraded path is exactly rev-1 behavior. Degrade scope (round-6 M2): the
 never-`Err` rule covers the PROBE and GUARD decisions only — derivation
 failure, missing document row, unreadable hash, or model mismatch all
 read as NOT current and write `queued_watcher`. Pre-existing failure
-paths are unchanged: the DB open (`:713`) and the final plain write
-(`:715`) keep returning `Err` today exactly as they do on main; this
+paths are unchanged: the DB open and the final plain write
+keep returning `Err` today exactly as they do on main; this
 lane does not promise away those errors. The D5 branch applies NO
 generation-config gate and NO supersession-prefix exemption (round-8
 MINOR-2): it is a pure watermark read, and supersession-class deposits —
@@ -247,7 +250,7 @@ which the supersession applier processes without synthesis — keep
 `queued_watcher`, a documented member of the D2 skip-class known gap
 absorbed by the follow-up issue. Lane asymmetry, deliberate (round-9
 MINOR-1): the kick-owned lane writes `ingested` for ANY `Ok` from
-`generate_summary` (`:794-797`), including skip classes; the worker lane
+`generate_summary`, including skip classes; the worker lane
 (this lane) writes only on watermark currency. A skip-class deposit can
 therefore read `ingested` when its kick held the lock and
 `queued_watcher` when the watcher lane handled it — recorded here and in
@@ -315,7 +318,7 @@ it never invents a root.
    `pending`; both flips require `state = 'queued_watcher'`.
 3. **Key-form pins mirrored for success:** canonical-root, virtual-spelling,
    symlinked-root, and pre-B1 legacy-key forms all flip (mirrors the failure
-   arm's matrix (failure flip, legacy-key, symlinked-root tests — locate
+   arm's matrix (failure flip, legacy-key, symlinked-root tests) — locate
    by name).
 4. **D2 pin (zero proposals):** drive `generate_summary_with` (the in-lib
    completer seam, `librarian/mod.rs:298`) with a zero-proposal stub
@@ -345,7 +348,7 @@ it never invents a root.
    worker computes under the test's pinned env, seed the `queued_watcher`
    row, and run the real `PipelineWorker` (`new_with_vault` harness, stub
    embed env); assert the row ends `ingested`. ERRATA (implemented state,
-   T5.1): the "no provider" proof method above is WRONG — `run_synthesis`
+   T5.1): a "no provider" proof method (the original plan's) is WRONG — `run_synthesis`
    builds the completer BEFORE the watermark check, so with no provider
    the kick errors and the row stays `queued_watcher` for a different
    reason. The shipped test instead configures an external provider
@@ -387,23 +390,47 @@ Brain-locality: `deposit_kick_state` appears in no outbox module
 (verified 2026-12-04); the PR body records the negative result.
 
 **Errata (closeout 2026-12-05):**
-- **Two-machine benchmark: BLOCKED.** No local embedding backend exists on
-  this Linux machine (no Ollama at :11434; strict privacy mode blocks
-  external embedding endpoints), so the benchmark could not run with real
-  embeddings per the INTENT quality bar. Recorded per the plan's fail-open
-  rule; the fact-ID determinism invariant it would have pinned is
-  unchanged by this lane (the ledger is brain-local and post-ingest).
-  Re-run on macbook-01 once its LaunchAgent is restored (#415 dependency).
+- **Two-machine benchmark: WAIVED by owner ruling 2026-12-05** (Kurt
+  VanDusen; recorded here and in the PR body per INTENT's waiver
+  convention; supersedes the earlier plan-fail-open recording, whose rule
+  lives only in the deleted plan). Grounds: (1) **brain-local scope** —
+  #396 touches only local post-ingest deposit-ledger cursor state, no
+  outbox/cross-machine sync protocol surface, and no change to the
+  chunking, embedding, or LLM extraction hot paths the two-machine ingest
+  benchmark exists to guard; (2) **external infra blocker tracked
+  separately** — macbook-01's Ollama LaunchAgent is offline (#415 /
+  kanban `t_49005a62`), and holding a verified bugfix on unrelated
+  remote-host ops leaves the deposit-ledger bug live on `main` for zero
+  diagnostic gain. The benchmark itself remains BLOCKED meanwhile — no
+  local embedding backend on this Linux machine (no Ollama at :11434;
+  strict privacy mode blocks external embedding endpoints) — and the
+  fact-ID determinism invariant it would have pinned is unchanged by this
+  lane (the ledger is brain-local and post-ingest). Once macbook-01 is
+  back up, the next routine two-machine benchmark run covers `main`
+  inclusive of #396 (noted on #415 and kanban `t_49005a62`).
 - **Brain-locality verified:** `deposit_kick_state` appears in no outbox
   module (grep-verified 2026-12-04); the ledger does not replicate.
-- **Integration gates (T4, all green):** clippy canonical clean; lib
-  2272+ passed / 4 pre-existing env-flake failures (base-identical);
-  pipeline 8/8, pipeline_config 2/2, librarian_evidence_e2e 1/1,
-  mcp_write_integration 17/17.
+- **Integration gates (T4):** green EXCEPT 4 base-identical pre-existing
+  lib env-flake failures:
+  `db::ddl_compat::tests::rust_llm_wiki_ddl_matches_core_llm_wiki_package`,
+  `outbox::sync_batch_tests::halt_policy_stops_on_first_failure_and_acks_prior`,
+  `outbox::sync_batch_tests::sync_batch_passes_supersession_fields_through_unchanged`,
+  `outbox::sync_batch_tests::sync_batch_processes_all_events_and_acks`
+  (a 5th named flake,
+  `strict_embed_command_tests::search_vault_returns_exactly_the_refusal_constant`,
+  passed on a later run). Clippy canonical clean; lib 2272+ passed;
+  pipeline 11/11 (`--features test-utils`), pipeline_config 2/2,
+  librarian_evidence_e2e 1/1, mcp_write_integration 17/17.
 - **Skip-class known gap (D2)** and the **kick-owned-lane asymmetry**
   (round-9 MINOR-1), plus the **pre-existing fast-failure race**, are
   consolidated in follow-up issue #442.
-- Review ladder: Tier-3 Opus APPROVE WITH NITS ($0.7881); Tier-1.5
+- Review ladder: the GLM (Tier-2) tier is suspended; the Tier-3 Opus
+  full-range review stood as the rail in its place (APPROVE WITH NITS,
+  $0.7881). The Fable second review per the owner ruling 2026-11-27
+  (INTENT rule 3) is this PR's Tier-4 cycle: cycle 1 returned
+  REQUEST CHANGES (2026-12-05, $3.0874) — the process BLOCKER (this
+  benchmark gate) resolved by the owner waiver above, and all MINOR/NIT
+  findings adjudicated and folded (receipts in the PR); Tier-1.5
   concluded; SOR unavailable (Jev key 401 — flagged for reissue).
 
 Review round 2: the `wisdom_deposit_status` tool description now says
@@ -440,6 +467,10 @@ reaches the ledger.
   main. Never-`Err` scope (round-6 M2): probe and guard decisions only;
   the DB open and the final plain write keep their pre-existing `Err`
   behavior.
+- Worst-case kick latency: under sustained writer contention a contended
+  kick can now wait up to two 5 s `BEGIN IMMEDIATE` attempts plus the 5 s
+  plain write (~15 s), on top of the 2.5 s lock retry. `KICK_SERIAL` is held
+  throughout, so queued deposits stall behind it.
 - Rev 2's "healed by the next kick or pass" claim is DELETED (round-2 M2):
   no heal trigger exists. The atomic D5 step is what closes the window;
   no other mechanism is claimed.
