@@ -133,10 +133,11 @@ rule 11's "cuts all networking", with #393 plus #363 items 1–4 as the
 known set. #396 is ruled a bug: the deposit ledger advances on
 successful synthesis (D11); the ledger change touches ingest records, so
 it runs INTENT's two-machine benchmark too.
-**#396 — Done — merged 2026-12-05, PR #439, spec
-specs/2026-12-04-396-kick-ledger-advance/spec.md (watermark-governed
-success flip + contended-kick D5 guard; two-machine benchmark recorded
-BLOCKED — no local embedding backend — in the spec Errata).** #327's item 2
+#396 — Done — merged 2026-12-05, PR #439, spec
+specs/2026-12-04-396-kick-ledger-advance/spec.md (two-machine benchmark
+waived by owner ruling 2026-12-05, recorded in the spec Errata and PR
+body; next routine benchmark run covers `main` inclusive of #396).
+#327's item 2
 is ruled (D12): the goal is blocking PTY-driven automation of
 `ct proposals review`, and the must-not-break set is legitimate human
 sessions over `tmux`, `ssh`, and standard terminal emulators — they are
