@@ -598,8 +598,13 @@ pub fn signature_list(conn: &Connection) -> anyhow::Result<Vec<SignatureRow>> {
     // two cannot diverge.
     // Not-live targets (soft-deleted or absent) are unsignable, so their rows
     // are left out (issue #440); the proposal itself stays pending. Forgotten
-    // targets are signable and stay listed.
-    let mut stmt = conn.prepare(
+    // targets are signable and stay listed. Targets with an in-effect
+    // supersession are unsignable too ("fact_update target already replaced",
+    // commit.rs:2328-2334), so they are excluded as well (owner ruling ②
+    // extension, PR #443 review); a supersession SCHEDULED for later
+    // (`superseded_at > :now`) keeps the row listed. The underlying proposal
+    // stays pending either way.
+    let mut stmt = conn.prepare(&format!(
         "SELECT p.id, i.id, e.title, i.payload, da.speaker, d.path
            FROM curated_proposals p
            JOIN curated_proposal_items i ON i.proposal_id = p.id
@@ -609,8 +614,12 @@ pub fn signature_list(conn: &Connection) -> anyhow::Result<Vec<SignatureRow>> {
            LEFT JOIN llm_wiki_entries e ON e.id = i.target_id AND e.deleted_at IS NULL
           WHERE p.status = 'pending' AND p.model = ?1 AND p.reasoning LIKE 'route/%'
             AND e.id IS NOT NULL
-          ORDER BY p.created_at, p.id",
-    )?;
+            AND {}",
+        crate::wisdom_match::arms_with_now_literal(
+            crate::wisdom_match::SUPERSEDED_ARM_CLAUSE,
+            crate::db::commit::ms_now(),
+        ),
+    ))?;
     let routed = stmt.query_map([precedence], |r| {
         let payload: String = r.get(3)?;
         let body = serde_json::from_str::<serde_json::Value>(&payload)
@@ -2562,6 +2571,42 @@ mod signature_list_tests {
             )
             .unwrap();
         assert_eq!(visible, 0);
+        let got = signature_list(&conn).unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].title, "Port");
+    }
+
+    #[test]
+    fn routed_in_effect_superseded_target_is_excluded() {
+        let conn = open_in_memory().unwrap();
+        seed_routed(&conn);
+        // An in-effect supersession: superseded_by set, superseded_at in the
+        // past. Signing such a target fails ("already replaced",
+        // commit.rs:2328-2334), so the row is excluded (owner ruling ②
+        // extension, PR #443 code review).
+        conn.execute(
+            "UPDATE llm_wiki_entries
+                SET superseded_by = 'fact_new', superseded_at = 5
+              WHERE id = 'fact_t'",
+            [],
+        )
+        .unwrap();
+        assert_excluded_and_proposal_pending(&conn);
+    }
+
+    #[test]
+    fn routed_scheduled_supersession_keeps_row_listed_with_title() {
+        let conn = open_in_memory().unwrap();
+        seed_routed(&conn);
+        // A supersession scheduled for later is not yet in effect: the row
+        // stays listed and signable, with its title.
+        conn.execute(
+            "UPDATE llm_wiki_entries
+                SET superseded_by = 'fact_new', superseded_at = ?1
+              WHERE id = 'fact_t'",
+            params![crate::db::commit::ms_now() + 86_400_000],
+        )
+        .unwrap();
         let got = signature_list(&conn).unwrap();
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(got[0].title, "Port");

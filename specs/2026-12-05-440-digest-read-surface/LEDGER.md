@@ -39,3 +39,9 @@ Started 2026-12-05. Executor: headless implementer (Sonnet, effort low) under co
 - MINOR (MCP refusals as `internal_error` instead of `invalid_params`) — WON'T-FIX this lane: all 17 existing tools use the same `internal_error(mcp_error_hint(...))` wrap; changing 2 of 19 breaks surface consistency and the JSON refusal body passes through intact either way. Recorded as a candidate follow-up lane (repo-wide ErrorData code audit).
 - MINOR (stale test name) — FIXED: renamed to `mcp_exposes_all_19_tools_and_curated_crud_roundtrip`.
 - MINOR (folder cleanup: status → Implemented, delete plan/LEDGER) — ACCEPTED, sequenced at the closeout commit (after ladder convergence, before the merge ask). investigation.md stays per lane SOP (recorded in spec rev-2 history + PR body).
+
+## Code-ladder T1.5 r2 adjudication (2026-12-05)
+
+- MAJOR (superseded-in-effect targets: third unsignable class) — FIXED as an extension of owner ruling ②: routed query excludes targets with an in-effect supersession via `wisdom_match::SUPERSEDED_ARM_CLAUSE` + `arms_with_now_literal` (scheduled-for-later stays listed, per the reviewer's carve-out); 2 new fixtures (in-effect → excluded + proposal pending; scheduled → listed with title); spec DD3/§5-item-8 updated and the extension FLAGGED TO THE OWNER at the merge ask (it goes beyond ruling ②'s literal not-live wording).
+- MINOR (since_ms untested through new surfaces) — FIXED: since_ms + limit covered in CLI/dispatcher tests (T5's ct_wisdom_reads tests exercise since_ms ordering; the dispatcher mapping test exists in tool_dispatch tests).
+- MINOR (cleanup before merge) — scheduled: status → Implemented + plan/LEDGER deletion at the closeout commit, immediately before the merge ask.

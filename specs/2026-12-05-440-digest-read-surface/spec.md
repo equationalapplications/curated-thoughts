@@ -111,17 +111,19 @@ dispatcher-level fallback on the MCP path, tested at unit level (a
 spawned `--mcp` integration test would never see the refusal on a
 migrated brain).
 
-### DD3 — Routed-branch not-live exclusion (owner ruling 2026-12-05)
+### DD3 — Routed-branch unsignable-row exclusion (owner ruling ② + code-review extension)
 
 The investigation's exposure audit (§2, §7.4) proved that
 `signature_list`'s routed-proposal branch (`queue.rs:597-607`) serves
 the title of a target whose row is present but SOFT-DELETED (app
 archive `commit.rs:2431`, `ct heal` `heal.rs:145` — both set
 `deleted_at` without closing the routed proposal). NOT-LIVE targets —
-soft-deleted OR hard-deleted (row absent) — are the only unsignable
-case: both sign/apply paths refuse them, because an absent row and a
+soft-deleted OR hard-deleted (row absent) — are unsignable: both
+sign/apply paths refuse them, because an absent row and a
 `deleted_at`-set row hit the same "not found" bail
-(`queue.rs:688-694`; `commit.rs:2054,2096`).
+(`queue.rs:688-694`; `commit.rs:2054,2096`). Superseded-in-effect
+targets (below) are unsignable too — a third class the code review
+found.
 
 **Owner ruling 2026-12-05 (PR #443 review): EXCLUDE, don't blank.**
 Not-live routed targets are dropped from `signature_list` entirely —
@@ -154,6 +156,15 @@ Per-state behavior after the exclusion:
   unsignable; the proven exposure).
 - **hard-deleted target** (row absent, `LEFT JOIN` all-NULL) → row
   EXCLUDED, and the list must not error.
+- **superseded-in-effect target** (`superseded_by` set with
+  `superseded_at` in the past or NULL) → row EXCLUDED. Signing such a
+  target fails "fact_update target already replaced"
+  (`commit.rs:2328-2334`), so it is unsignable in the same sense —
+  this class was found by the code review (sonnet depth-xhigh r2) and
+  excluded as an extension of owner ruling ②'s rationale, flagged to
+  the owner at the merge ask. A supersession SCHEDULED for later
+  (`superseded_at > :now`) does NOT exclude the row — it stays listed
+  and signable, with its title.
 
 Because excluded rows never appear, no title-blanking expression is
 needed — the branch keeps `e.title` directly and the NULL-trap the
@@ -583,14 +594,15 @@ rows, which no longer exist.)
    presents them as "waiting for your signature", never as trusted facts
    (INTENT rule 2 context).
 
-8. **Not-live routed rows are EXCLUDED (owner ruling ②).** Routed
-   corrections whose target is soft-deleted or hard-deleted never
-   appear in `signature_list` — so they also never enter the digest's
+8. **Unsignable routed rows are EXCLUDED (owner ruling ②, extended by
+   code review).** Routed corrections whose target is soft-deleted,
+   hard-deleted, or superseded-in-effect never appear in
+   `signature_list` — so they also never enter the digest's
    `(fact_id, proposal_id)` identity-diff set. When a target goes
-   not-live, its pending correction silently leaves the digest set;
-   the digest needs no `title === ''` heuristic. The underlying
-   proposal stays `pending` in `curated_proposals` (visible via
-   `ct proposals`) — cleanup, if wanted, is a future lane.
+   not-live or is superseded, its pending correction silently leaves
+   the digest set; the digest needs no `title === ''` heuristic. The
+   underlying proposal stays `pending` in `curated_proposals` (visible
+   via `ct proposals`) — cleanup, if wanted, is a future lane.
 
 ## 6. Out of scope
 
