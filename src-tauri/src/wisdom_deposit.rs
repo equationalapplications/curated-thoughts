@@ -4265,6 +4265,12 @@ mod tests {
             let n = mark_watcher_lane_synthesis_succeeded(&conn, &root, &doc_key, &model).unwrap();
             assert_eq!(n, 1, "a zero-proposal synthesis is a success");
             assert_eq!(ledger_row(&conn, rel), ("ingested".to_string(), None));
+            // Status precedence: the advance shows in `kick`, while `state`
+            // still depends on fact evidence (none here, chunks present).
+            let status = deposit_status_row(&conn, rel, Some(&root)).unwrap();
+            assert_eq!(status["kick"], "ingested");
+            assert_eq!(status["state"], "chunked");
+            assert_eq!(status["facts"], serde_json::json!([]));
         });
     }
 

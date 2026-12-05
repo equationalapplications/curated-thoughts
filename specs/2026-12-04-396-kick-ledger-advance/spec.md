@@ -403,6 +403,15 @@ Brain-locality: `deposit_kick_state` appears in no outbox module
 **Errata (filled at closeout):** benchmark results, skip-class known-gap
 note (D2), follow-up issue link for the honest skip state.
 
+Review round 2: the `wisdom_deposit_status` tool description now says
+`queued_watcher` is normally transient and may remain when synthesis is
+skipped, instead of claiming it always advances. A pre-existing
+fast-failure race, found in review and recorded for the follow-up issue,
+predates this lane: if watcher synthesis fails while the kick is still
+retrying the lock, the row is still `pending`, so the failure flip updates
+nothing, the kick then writes `queued_watcher`, and the failure never
+reaches the ledger.
+
 ## 9. Risks
 
 - The success arm runs on every synthesized file. Its cost is one
