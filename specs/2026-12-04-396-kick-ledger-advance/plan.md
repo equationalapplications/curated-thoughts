@@ -1,8 +1,8 @@
-# Plan — #396 watcher-lane kick ledger advance (PR #439), rev 5
+# Plan — #396 watcher-lane kick ledger advance (PR #439), rev 6
 
 Base: `origin/main` `9e07a07b` · Branch: `lane/396-kick-ledger-advance` ·
 Worktree: `/mnt/kv-work/build/worktrees/curated-thoughts/ct-step2-residue`
-Spec: `specs/2026-12-04-396-kick-ledger-advance/spec.md` rev 5 (this PR)
+Spec: `specs/2026-12-04-396-kick-ledger-advance/spec.md` rev 6 (this PR)
 
 Rev 3 folds plan-review round 2 (GLM APPROVE WITH NITS N1-N3; Opus REQUEST
 CHANGES M1/M2, m1-m4). Delta from rev 2: `active_model` is an explicit
@@ -83,26 +83,31 @@ corrected ranges):
 0. RED: write the four spec §7.5 D5 cases FIRST (current watermark →
    `ingested`; missing document row → `queued_watcher`; stale watermark →
    `queued_watcher`; model mismatch → `queued_watcher`), plus the
-   symlinked-root case, using the lock-holding test at `:4436` as the
-   pattern, pre-seeding the documents row for the current case; budget
-   ≈2.5 s retry wait per case (round-3 M1).
-1. GREEN (rev 5): HOIST `let model = active_generation_model(
-   recommended_model());` and the root/key derivation
-   (`deposit_root_forms` + `virtual_path_key_at_root`) to BEFORE the lock
-   retry loop — pure resolution, no side effects; the config gate keeps
-   its early `chunked` return; `:783`'s consumers keep the single binding
-   (round-4 M1: neither binding exists at the `:705-716` write site
-   today). Then replace the `queued_watcher` write with ONE `BEGIN
-   IMMEDIATE` transaction, INLINE in the lock-failure branch (round-4 GLM
-   N-2: no new helper): read the document row via
-   `deposit_root_forms(Some(&vault_dir))` → `deposit_doc_key_forms(...)`
-   → probe candidate keys against `documents`; `is_doc_clean` with the
-   hoisted `model`; `ingested` if ANY matching row is clean (round-4 M2),
-   else `queued_watcher`; `set_kick_state` inside the same tx. Two-tier
-   promise (round-4 m1/N-1): busy/failed BEGIN → roll back → retry once →
-   fall back to the plain `set_kick_state(queued_watcher)` + one stderr
-   note. Never `Err` (round-2 N2). Symlinked-root test case rides the
-   hoisted key forms. OWN COMMIT — decided (round-3 m4).
+   symlinked-root case AND the uncanonicalizable-root case (lock held, root
+   not canonicalizable → kick returns `Ok("queued_watcher")` — round-5 M1
+   behavior pin), using the lock-holding test at `:4436` as the pattern,
+   pre-seeding the documents row for the current case. Budget per case:
+   `KICK_LOCK_RETRIES × KICK_LOCK_RETRY_MS` (defined at
+   `wisdom_deposit.rs:600-601`, 5 × 500 ms = 2.5 s) — compute the wait from
+   the constants in the test, so the suite doesn't silently slow if they
+   change (round-5 m3).
+1. GREEN (rev 6): HOIST ONLY THE PURE PIECES — `let model =
+   active_generation_model(recommended_model());` and
+   `deposit_root_forms(Some(&vault_dir))` (infallible, returns Options) to
+   BEFORE the lock retry loop; `:783`'s consumers keep the single binding.
+   The KEY DERIVATION STAYS WHERE IT IS (after the lock): it is fallible
+   (`?`) and hoisting it would turn today's retry-and-`queued_watcher` into
+   an early `Err` on an uncanonicalizable root (round-5 M1). Then, in the
+   lock-failure branch, derive the key forms locally and write via ONE
+   `BEGIN IMMEDIATE` transaction (INLINE — no new helper, round-4 nit):
+   probe documents by the derived key forms; `ingested` if ANY matching row
+   is clean using the hoisted `model` (round-4 M2), else `queued_watcher`;
+   `set_kick_state` inside the same tx. Two-tier promise (round-4 m1):
+   busy/failed BEGIN → roll back → retry once → plain
+   `set_kick_state(queued_watcher)` + one stderr note. Degration rule:
+   derivation failure, missing row, unreadable hash, model mismatch → all
+   read NOT current / degrade to the plain write — never `Err` (round-2
+   N2; round-5 M1). OWN COMMIT — decided (round-3 m4).
 2. Wire: `pipeline/mod.rs:337` is `if let Err(e)` today — restructure into
    a two-arm dispatch (round-1 m1). Pull the model resolver into ONE
    `let model = active_generation_model(recommended_model());` binding
@@ -122,7 +127,9 @@ sentence (worded per spec D4); reword the module doc at
 stale comments that cite `wisdom_deposit.rs:484-491` for the fallback —
 `wisdom_deposit.rs:4444-4445` AND `db/wisdom.rs:1396-1397` — citing
 `run_kick_with`'s queued_watcher fallback BY NAME, not line numbers, so
-they cannot go stale again (round-4 m2). Commit with T2.
+they cannot go stale again (round-4 m2). Commit with T2 step 2 (the wiring
+commit — round-5 m2: the docs describe the worker-owned pair, and T2 now
+has two commits, so the grouping must be explicit).
 
 **T4 — gates (controller).** Full lib suite + all four integration targets
 (see Environment facts); clippy `-D warnings` per T0's clean-base shape.

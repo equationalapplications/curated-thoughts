@@ -23,6 +23,8 @@ every controller-side verification with its evidence.
 | 15 | 12-04 21:5x | Plan-review round 4, Opus rail (opus-review --doc, cap $0.60) | $0.4392 | REQUEST CHANGES: M1 model/doc_key bindings don't exist at the D5 site (post-return, gate-owned) → hoist; M2 key-form ambiguity → any-matching-row probe via deposit_root_forms→deposit_doc_key_forms; m1 BEGIN-busy fallback; m2 second stale comment db/wisdom.rs:1396-1397; m3 binding placement |
 | 16 | ~~12-04 21:5x~~ | ~~Plan-review round 4, GLM rail~~ VOID | $0 (zai) | VOID — suspended tier; see row 13 |
 | 17 | 12-04 22:0x | Spec rev 5 + plan rev 5 committed (hoist, any-row probe, two-tier busy fallback, inline, both stale comments, placement) | $0 | round-5 convergence check next |
+| 18 | 12-04 22:1x | Plan-review round 5, Opus rail ONLY (opus-review --doc, cap $0.50; GLM tier suspended) | $0.3732 | REQUEST CHANGES: M1 hoisting the fallible key derivation changes contention-path behavior (early Err vs queued_watcher) → hoist only model + root forms, D5 derives keys in-branch with degrade; m1 legacy-row clean reads → §9 known gap; m2 T3 joins wiring commit; m3 budget from constants :600-601 |
+| 19 | 12-04 22:2x | Spec rev 6 + plan rev 6 committed (narrowed hoist, in-branch derivation + degrade, uncanonicalizable-root test, constants-derived budget, commit grouping, §9 legacy-row gap) | $0 | round-6 convergence check (Opus-only) next |
 
 **CONTROLLER CORRECTION (2026-12-04 ~22:05, Kurt flag):** the Tier-2 GLM
 review tier has been SUSPENDED since 2026-10-28 (Kurt, conserve zai plan

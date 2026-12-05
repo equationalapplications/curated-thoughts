@@ -1,6 +1,6 @@
 # Spec: Watcher-lane kick ledger advances on successful synthesis (#396)
 
-**Status:** Draft (rev 5 — plan-review round 4 folded)
+**Status:** Draft (rev 6 — plan-review round 5 folded)
 **Branch:** `lane/396-kick-ledger-advance`
 **Issue:** #396 — watcher-lane deposit rows stay `queued_watcher` forever after
 a successful synthesis.
@@ -9,6 +9,12 @@ deposit ledger advances on successful synthesis. The owner directed this lane
 to proceed through implementation and bring the merge ask.
 
 ## Revision history
+
+Note (2026-12-04 correction): review rounds 1-5 on the plan were dual-rail;
+the GLM (Tier-2) legs were later VOIDED — the Tier-2 GLM review tier is
+suspended (Kurt, 2026-10-28). The revision history below names GLM
+observations for provenance only; every fold is backed by the Opus rail's
+same-round findings. Round 5 onward ran Opus-only.
 
 Rev 1 proposed flipping the ledger on ANY `Ok` from `generate_summary`.
 Plan-review round 1 (two independent rails) rejected that: `generate_summary`
@@ -28,6 +34,18 @@ heal trigger exists — deposits are append-only and nothing reschedules an
 unchanged file (M2/N3); a missing document row degrades to `queued_watcher`,
 never `Err` (N2); test citations corrected and the wiring test now seeds
 its watermark from a real `ingest_file` pass (m1-m3).
+
+Round 5 (Opus only — see the correction note above) produced rev 6: the
+hoist is narrowed to the pure pieces (`model` + the infallible root
+forms); the fallible key derivation stays after the lock and the D5
+branch derives its own keys, degrading to a plain `queued_watcher` write
+on derivation failure — hoisting it would have turned today's
+retry-and-`queued_watcher` into an early `Err` when the root is briefly
+uncanonicalizable (M1, a contention-path behavior change). Also: the
+uncanonicalizable-root behavior pin test, the test budget computed from
+`KICK_LOCK_RETRIES × KICK_LOCK_RETRY_MS` (`:600-601`), T3 docs joining
+the wiring commit explicitly, and the pre-B1 legacy-row clean-read edge
+recorded in §9 (m1-m3).
 
 Round 3 (GLM APPROVE WITH NITS N-1/N-2; Opus REQUEST CHANGES M1/M2, m1-m4)
 produced rev 4: D5's shape is settled as a `BEGIN IMMEDIATE` transaction
@@ -135,31 +153,28 @@ had no mechanism behind it: deposits are `create_new(true)` and
 append-only (`wisdom_deposit.rs:1185-1190`), so the same path never gets a
 second kick, and nothing schedules a reprocess of an unchanged file.
 
-Fix at the write site (rev 5 shape). First, HOIST: `let model =
-active_generation_model(recommended_model())` and the root/key derivation
-(`deposit_root_forms` + `virtual_path_key_at_root`) move to BEFORE the lock
-retry loop (round-4 M1: at rev 4's cite they sat after the early `return`
-— `:736-738` and `:783` — and `model` sat behind the generation-config
-gate, so neither was in scope at the write site). Both are pure resolution
-with no side effects; the config gate keeps its early `chunked` return and
-`:783`'s consumers keep the single binding. D5 adjudication (round-4 M1
-question): the guard reads watermark currency REGARDLESS of the
-generation-config gate's state — the watermark is the success record even
-if generation config changed after the synthesis ran; an unconfigured or
-unusable gate never makes a current watermark stale. Round 4 verdicts
-(GLM APPROVE WITH NITS; Opus REQUEST CHANGES M1/M2, m1-m3) produced rev 5
-in the same fold: the hoist, the any-matching-row probe, the two-tier
-busy fallback, the inline (no-helper) implementation, and the worker-side
-binding placement.
+Fix at the write site (rev 6 shape — rev 5's hoist is narrowed by round-5
+M1). First, HOIST ONLY THE PURE PIECES: `let model = active_generation_model(recommended_model())` and `deposit_root_forms(Some(&vault_dir))`
+move to BEFORE the lock retry loop (round-4 M1: `model` had no existence at
+the write site). The KEY DERIVATION STAYS WHERE IT IS (after the lock is
+acquired): `virtual_path_key_at_root` is fallible (`?` — "canonical vault
+root: …") and hoisting it would turn today's retry-and-`queued_watcher`
+behavior into an early `Err` when the root is briefly uncanonicalizable
+while the worker holds the lock — a contention-path behavior change
+(round-5 M1). The D5 branch therefore derives its own key forms inside the
+lock-failure branch; if that derivation fails, D5 degrades to the plain
+`set_kick_state(..., "queued_watcher", None)` write with one stderr note
+(same degrade shape as every other miss; never `Err`). D5 adjudication
+(round-4 M1 question): the guard reads watermark currency REGARDLESS of
+the generation-config gate's state — the watermark is the success record
+even if generation config changed after the synthesis ran.
 
-The write itself: inside ONE `BEGIN IMMEDIATE` transaction, read the
-document row via `deposit_root_forms(Some(&vault_dir))` →
-`deposit_doc_key_forms(...)` → probe the candidate keys against
-`documents` — `ingested` if ANY matching row is clean (round-4 M2: a
-single canonical-form probe misses watcher-staged rows under symlinked
-roots), `queued_watcher` otherwise — and `set_kick_state` in the same
-transaction. Implemented INLINE in the lock-failure branch (round-4 GLM
-N-2: single site, no new helper). Two-tier write promise (round-4 m1/GLM
+The write itself: inside ONE `BEGIN IMMEDIATE` transaction, probe the
+document row using the key forms derived in the D5 branch
+(`deposit_doc_key_forms` over the root forms) — `ingested` if ANY matching
+row is clean, `queued_watcher` otherwise — and `set_kick_state` in the
+same transaction. Implemented INLINE in the lock-failure branch (review rail
+N-2: single site, no new helper). Two-tier write promise (round-4 m1
 N-1): if `BEGIN IMMEDIATE` fails or times out busy (past the 5 s
 `busy_timeout`), roll back, retry once, then fall back to the pre-existing
 plain `set_kick_state(..., "queued_watcher", None)` with one stderr note —
@@ -310,6 +325,20 @@ note (D2), follow-up issue link for the honest skip state.
   watcher re-ingests could read the predecessor's watermark as current and
   write `ingested` for never-synthesized content. `create_new(true)`
   append-only deposits make this rare; accepted for this lane.
+- Accepted edge (round-5 m1), same family: a pre-B1 legacy row (relative
+  path key) synthesized for old content can read as clean while the
+  current canonical-keyed row is unsynthesized, so the kick-side guard
+  writes `ingested` for v2 content that never synthesized. The
+  worker-side success flip — which runs immediately after a real
+  synthesis pass — is the authoritative advance; the kick-side guard is
+  best-effort. Accepted for this lane; recorded here so the follow-up
+  issue (skip-class ledger honesty) can absorb it.
+- Two-tier write promise (round-4 m1): the atomic `BEGIN IMMEDIATE` path
+  is best-effort — busy or failed (past the 5 s `busy_timeout`) rolls
+  back, retries once, then falls back to the plain `queued_watcher` write
+  with one stderr note; derivation failure inside the D5 branch degrades
+  the same way (round-5 M1). The degraded path is exactly pre-lane
+  behavior, so no failure mode makes the ledger less honest than main.
 - Rev 2's "healed by the next kick or pass" claim is DELETED (round-2 M2):
   no heal trigger exists. The atomic D5 step is what closes the window;
   no other mechanism is claimed.
