@@ -465,8 +465,20 @@ fn run_vault_ingest(db_path: &std::path::Path, vault: &std::path::Path, doc: &st
     handle.join().expect("pipeline worker panicked");
 }
 
-/// #396 (spec §7.6): the real worker flips a `queued_watcher` deposit row to
-/// `ingested` when synthesis succeeds on a current watermark.
+const WIRING_MODEL: &str = "ledger-wiring-model";
+
+/// What the second worker pass left behind.
+struct WiringOutcome {
+    state: String,
+    error: Option<String>,
+    /// `accept()` on the provider listener: `Err(WouldBlock)` = never contacted.
+    contact: Result<(), std::io::ErrorKind>,
+    errors_log: String,
+}
+
+/// Ingest a deposit, seed a `queued_watcher` row, then run the worker again.
+/// `synth_model` is the stamped watermark model (`None` leaves it unstamped);
+/// `with_provider` configures the external provider at a local listener.
 ///
 /// Differs from plan T5.1, which assumed no generation provider: the real
 /// `run_synthesis` builds a completer BEFORE the watermark gate, so without a
@@ -474,9 +486,7 @@ fn run_vault_ingest(db_path: &std::path::Path, vault: &std::path::Path, doc: &st
 /// therefore configures an external provider pointing at a local listener
 /// that must never be contacted. Its `model_name` is also the model string
 /// the worker resolves, which pins the watermark's `synth_model`.
-#[test]
-fn deposit_watcher_lane_kick_advances_to_ingested_on_synthesis_success() {
-    const MODEL: &str = "ledger-wiring-model";
+fn run_wiring_case(synth_model: Option<&str>, with_provider: bool) -> WiringOutcome {
     // The ledger keys deposits by the vault-relative handle.
     const REL: &str = "immutable-source-files/agents/wiring.md";
 
@@ -496,7 +506,10 @@ fn deposit_watcher_lane_kick_advances_to_ingested_on_synthesis_success() {
     let mut config = serde_json::json!({ "vault_path": vault.to_string_lossy() });
     std::fs::write(&config_path, config.to_string()).unwrap();
 
-    let _stub_lock = PIPELINE_STUB_GUARD.lock().unwrap();
+    // A failed sibling must not cascade into poison errors here.
+    let _stub_lock = PIPELINE_STUB_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     std::env::set_var("CURATED_EMBED_STUB", "constant8");
     let _stub_cleanup = StubUnset;
     // The worker's model and provider resolution must read this brain only.
@@ -516,13 +529,15 @@ fn deposit_watcher_lane_kick_advances_to_ingested_on_synthesis_success() {
     run_vault_ingest(&db_path, &vault, &doc_path);
 
     let conn = rusqlite::Connection::open(&db_path).unwrap();
-    let stamped = conn
-        .execute(
-            "UPDATE documents SET synth_hash = hash, synth_model = ?2 WHERE path = ?1",
-            [doc_path.as_str(), MODEL],
-        )
-        .unwrap();
-    assert_eq!(stamped, 1, "fixture: the first pass must index the deposit");
+    if let Some(synth_model) = synth_model {
+        let stamped = conn
+            .execute(
+                "UPDATE documents SET synth_hash = hash, synth_model = ?2 WHERE path = ?1",
+                [doc_path.as_str(), synth_model],
+            )
+            .unwrap();
+        assert_eq!(stamped, 1, "fixture: the first pass must index the deposit");
+    }
     conn.execute(
         "INSERT INTO deposit_kick_state (path, state, error, updated_ms)
          VALUES (?1, 'queued_watcher', NULL, 0)",
@@ -532,14 +547,19 @@ fn deposit_watcher_lane_kick_advances_to_ingested_on_synthesis_success() {
 
     let provider = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     provider.set_nonblocking(true).unwrap();
-    config["generation"] = serde_json::json!({
-        "provider": "external",
-        "external_url": format!("http://{}/v1", provider.local_addr().unwrap()),
-        "model_name": MODEL,
-        "timeout_secs": 2,
-    });
-    config["privacy"] = serde_json::json!({ "mode": "connected", "chosen": true });
-    std::fs::write(&config_path, config.to_string()).unwrap();
+    if with_provider {
+        config["generation"] = serde_json::json!({
+            "provider": "external",
+            "external_url": format!("http://{}/v1", provider.local_addr().unwrap()),
+            "model_name": WIRING_MODEL,
+            "timeout_secs": 2,
+        });
+        config["privacy"] = serde_json::json!({ "mode": "connected", "chosen": true });
+        std::fs::write(&config_path, config.to_string()).unwrap();
+    }
+    // Only the second pass's journal lines are evidence.
+    let log_path = vault.join(".brain").join("errors.log");
+    let _ = std::fs::remove_file(&log_path);
 
     run_vault_ingest(&db_path, &vault, &doc_path);
 
@@ -550,11 +570,49 @@ fn deposit_watcher_lane_kick_advances_to_ingested_on_synthesis_success() {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!((state.as_str(), error), ("ingested", None));
+    WiringOutcome {
+        state,
+        error,
+        contact: provider.accept().map(|_| ()).map_err(|e| e.kind()),
+        errors_log: std::fs::read_to_string(log_path).unwrap_or_default(),
+    }
+}
+
+/// #396 (spec §7.6): the real worker flips a `queued_watcher` deposit row to
+/// `ingested` when synthesis succeeds on a current watermark.
+#[test]
+fn deposit_watcher_lane_kick_advances_to_ingested_on_synthesis_success() {
+    let out = run_wiring_case(Some(WIRING_MODEL), true);
+    assert_eq!((out.state.as_str(), out.error), ("ingested", None));
     // A connection attempt would be waiting in the accept backlog.
     assert_eq!(
-        provider.accept().map(|_| ()).map_err(|e| e.kind()),
+        out.contact,
         Err(std::io::ErrorKind::WouldBlock),
         "the watermark gate must short-circuit before any LLM call"
     );
+}
+
+/// #396 negative control (spec §7.6 errata): with a stale watermark model the
+/// provider IS contacted and the transport failure flips the row to `failed`,
+/// so the positive case above depends on the watermark gate.
+#[test]
+fn deposit_watcher_lane_kick_with_stale_watermark_calls_provider_and_fails() {
+    let out = run_wiring_case(Some("stale-model"), true);
+    assert_eq!(out.contact, Ok(()), "a stale watermark must reach the LLM");
+    assert_eq!(out.state, "failed", "got: {:?}", out.error);
+    assert!(out.error.is_some(), "the failure reason must ride along");
+}
+
+/// #396 (spec §7.1): an error that is not a `SynthesisFailure` (here: no
+/// generation provider configured) writes nothing to the ledger.
+#[test]
+fn deposit_watcher_lane_non_synthesis_error_leaves_ledger_untouched() {
+    let out = run_wiring_case(None, false);
+    // Proof the worker really took the error arm.
+    assert!(
+        out.errors_log.contains("LLM provider not configured"),
+        "got: {}",
+        out.errors_log
+    );
+    assert_eq!((out.state.as_str(), out.error), ("queued_watcher", None));
 }

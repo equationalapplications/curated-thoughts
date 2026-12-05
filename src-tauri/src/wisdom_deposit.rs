@@ -4218,6 +4218,56 @@ mod tests {
         });
     }
 
+    /// #396 D2 pin (spec §7.4): a real, successful, zero-proposal synthesis
+    /// stamps the watermark, so the success flip counts it.
+    #[test]
+    fn watcher_lane_success_counts_zero_proposal_synthesis() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/zero-proposals.md";
+            write_deposit(&root, rel, LEDGER_BODY);
+            let doc_key = crate::db::queue::virtual_path_key(&root.join(rel)).unwrap();
+            let disk_hash = crate::hasher::hash_bytes(LEDGER_BODY.as_bytes());
+            let mut conn = ctx.conn.lock().unwrap();
+            crate::pipeline::ingest_document_virtual(
+                &conn,
+                &ctx.profile,
+                &doc_key,
+                &root.join(rel).to_string_lossy(),
+                false,
+                Some(root.to_string_lossy().as_ref()),
+            )
+            .unwrap();
+            // Pin the row's content hash to the exact written bytes; the
+            // watermark itself is left for the synthesis to stamp.
+            let seeded = conn
+                .execute(
+                    "UPDATE documents SET hash = ?2 WHERE path = ?1",
+                    [&doc_key, &disk_hash],
+                )
+                .unwrap();
+            assert_eq!(seeded, 1, "fixture: the deposit must be indexed");
+            set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+
+            let completer = WatcherLegCompleter {
+                response: r#"{"proposals": []}"#.to_string(),
+            };
+            let model =
+                crate::librarian::active_generation_model(crate::setup::recommended_model());
+            crate::librarian::generate_summary_with(&mut conn, &doc_key, &model, false, &completer)
+                .unwrap();
+
+            let n = mark_watcher_lane_synthesis_succeeded(&conn, &root, &doc_key, &model).unwrap();
+            assert_eq!(n, 1, "a zero-proposal synthesis is a success");
+            assert_eq!(ledger_row(&conn, rel), ("ingested".to_string(), None));
+        });
+    }
+
     /// #396 key-form mirrors: canonical, virtual, symlinked-root and legacy
     /// relative document keys all certify the success flip.
     #[cfg(unix)]
