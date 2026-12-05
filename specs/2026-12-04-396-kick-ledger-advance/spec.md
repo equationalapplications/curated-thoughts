@@ -1,6 +1,6 @@
 # Spec: Watcher-lane kick ledger advances on successful synthesis (#396)
 
-**Status:** Draft (rev 10 — round 9 APPROVE WITH NITS; nits folded)
+**Status:** Implemented (rev 10; round 9 APPROVE WITH NITS; nits folded)
 **Branch:** `lane/396-kick-ledger-advance`
 **Issue:** #396 — watcher-lane deposit rows stay `queued_watcher` forever after
 a successful synthesis.
@@ -386,8 +386,25 @@ Errata and the PR body, per the fail-open rule.
 Brain-locality: `deposit_kick_state` appears in no outbox module
 (verified 2026-12-04); the PR body records the negative result.
 
-**Errata (filled at closeout):** benchmark results, skip-class known-gap
-note (D2), follow-up issue link for the honest skip state.
+**Errata (closeout 2026-12-05):**
+- **Two-machine benchmark: BLOCKED.** No local embedding backend exists on
+  this Linux machine (no Ollama at :11434; strict privacy mode blocks
+  external embedding endpoints), so the benchmark could not run with real
+  embeddings per the INTENT quality bar. Recorded per the plan's fail-open
+  rule; the fact-ID determinism invariant it would have pinned is
+  unchanged by this lane (the ledger is brain-local and post-ingest).
+  Re-run on macbook-01 once its LaunchAgent is restored (#415 dependency).
+- **Brain-locality verified:** `deposit_kick_state` appears in no outbox
+  module (grep-verified 2026-12-04); the ledger does not replicate.
+- **Integration gates (T4, all green):** clippy canonical clean; lib
+  2272+ passed / 4 pre-existing env-flake failures (base-identical);
+  pipeline 8/8, pipeline_config 2/2, librarian_evidence_e2e 1/1,
+  mcp_write_integration 17/17.
+- **Skip-class known gap (D2)** and the **kick-owned-lane asymmetry**
+  (round-9 MINOR-1), plus the **pre-existing fast-failure race**, are
+  consolidated in follow-up issue #442.
+- Review ladder: Tier-3 Opus APPROVE WITH NITS ($0.7881); Tier-1.5
+  concluded; SOR unavailable (Jev key 401 — flagged for reissue).
 
 Review round 2: the `wisdom_deposit_status` tool description now says
 `queued_watcher` is normally transient and may remain when synthesis is
