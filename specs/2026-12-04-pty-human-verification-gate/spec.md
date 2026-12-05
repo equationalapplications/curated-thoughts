@@ -446,6 +446,17 @@ is the ONLY consumer of the CLI-counts-as-confirmation coupling):
    SHORT-HORIZON audit trail; `reviewed_by`, proposal status, and the
    `approved_at_agent_tier` events outlive it. Exempting these tool
    names from pruning is an owner decision — flagged, not taken.
+5. **Routed-guard refusals write no audit row (rung-3 fold).** The
+   routed guard refuses BEFORE the resolution transaction's audit
+   insert (`commit.rs` resolver guard; the item-less early path in
+   `proposals_review.rs`), and §7.3's C3 refusal log covers only the
+   piped-stdin gate refusal — so a refused off-app attempt on a routed
+   correction leaves no `curated_agent_log` trace. The refused row stays
+   `pending`, keeps surfacing in every review queue and in the person's
+   `signature_list`, and repeated attempts change nothing — the
+   exposure is bounded to "the attempt itself is not recorded".
+   Extending refusal logging to routed refusals is an owner decision —
+   flagged, not taken.
 
 ## 8. Files touched (ruled design)
 

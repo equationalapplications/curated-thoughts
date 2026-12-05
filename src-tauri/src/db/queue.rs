@@ -2234,9 +2234,13 @@ mod signature_list_tests {
         let routed_before = signature_list(&conn).unwrap();
         assert_eq!(routed_before.len(), 1, "{routed_before:?}");
 
+        let brain_dir = tempfile::TempDir::new().unwrap();
         temp_env::with_vars(
             [
-                ("CURATED_BRAIN_DIR", Some(std::path::Path::new("/tmp").to_str().unwrap())),
+                (
+                    "CURATED_BRAIN_DIR",
+                    Some(brain_dir.path().to_str().unwrap()),
+                ),
                 ("CURATED_BRAIN_CONFIG", None::<&str>),
                 ("CURATED_BRAIN_DB", None::<&str>),
             ],
