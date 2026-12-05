@@ -4376,9 +4376,71 @@ mod tests {
         });
     }
 
+    /// D5 contention, portable pin (no threads, no timing): while another
+    /// connection holds the writer lock, both `BEGIN IMMEDIATE` attempts
+    /// fail busy (zero busy timeout) and the plain degrade write fails with
+    /// them, so the call reports `Err` — it never fakes success, and the
+    /// row stays `queued_watcher`.
+    #[test]
+    fn contended_kick_fails_honestly_while_the_writer_lock_is_held() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/degraded.md";
+            write_deposit(&root, rel, LEDGER_BODY);
+            let key = crate::db::queue::virtual_path_key(&root.join(rel)).unwrap();
+            seed_watermark(
+                &ctx.conn.lock().unwrap(),
+                &key,
+                Some(LEDGER_BODY),
+                Some(LEDGER_MODEL),
+            );
+            let scratch = rusqlite::Connection::open(&ctx.db_path).unwrap();
+            scratch.busy_timeout(std::time::Duration::ZERO).unwrap();
+            let record = || {
+                record_contended_kick(&scratch, Some(&root), Some(&root), rel, LEDGER_MODEL)
+                    .unwrap()
+            };
+            // Control: uncontended, this fixture certifies as clean.
+            assert_eq!(record(), "ingested");
+            set_kick_state(&scratch, rel, "queued_watcher", None).unwrap();
+
+            // Hold the writer lock on the same thread: the attempts and the
+            // degrade write all fail busy instantly, so no scheduling margin
+            // is involved.
+            let blocker = rusqlite::Connection::open(&ctx.db_path).unwrap();
+            blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let held = record_contended_kick(&scratch, Some(&root), Some(&root), rel, LEDGER_MODEL);
+            assert!(
+                held.is_err(),
+                "held writer lock must fail the attempts and the degrade write, got {held:?}"
+            );
+            assert_eq!(
+                ledger_row(&scratch, rel),
+                ("queued_watcher".to_string(), None),
+                "the failed call must leave the row honest"
+            );
+            blocker.execute_batch("ROLLBACK").unwrap();
+            drop(blocker);
+
+            // Lock released: the uncontended call ingests the clean watermark.
+            assert_eq!(record(), "ingested");
+        });
+    }
+
     /// D5 two-tier write: when both `BEGIN IMMEDIATE` attempts fail busy,
     /// the plain degrade write records `queued_watcher` even though the
-    /// watermark is clean.
+    /// watermark is clean. The mid-call release needs a holder thread with
+    /// timing margins, which macOS CI runners have empirically broken twice
+    /// (2026-12-05: the test thread stalled past even a 2 s hold, attempt 1
+    /// ran unlocked and read `ingested`) — so the full degrade behavior is
+    /// pinned on Linux CI only; every other platform gets the portable
+    /// honest-failure pin above.
+    #[cfg(target_os = "linux")]
     #[test]
     fn contended_kick_degrades_to_plain_queued_write_when_immediate_stays_busy() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -4409,9 +4471,7 @@ mod tests {
             // Hold the write lock well past both 1 s attempts (they total
             // 2 s < 2.5 s hold), then release it inside the degrade write's
             // own busy wait. The wide margins absorb slow/loaded CI runners:
-            // the record() call must merely START within the 2 s hold, and
-            // macOS runners have stalled the test thread for hundreds of
-            // milliseconds after the lock-acquired signal.
+            // the record() call must merely START within the 2 s hold.
             scratch
                 .busy_timeout(std::time::Duration::from_secs(1))
                 .unwrap();
