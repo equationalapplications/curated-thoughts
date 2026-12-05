@@ -1,6 +1,6 @@
 # Spec: Agent-readable read-only surface for the contradiction report and pending-signature queue (issue #440)
 
-**Status:** Draft (rev 7; T1.5 + Opus doc r1 + Fable gate r1 folded, owner decisions pending at PR review)
+**Status:** Draft (rev 8; Fable gate r1 + delta r2 folded, owner decisions pending at PR review)
 **Branch:** lane/440-digest-read-surface
 **Issue:** #440 — Agent-readable read-only surface: contradiction report + pending-signature queue (the executive digest's read half)
 **Dossier:** `specs/2026-12-05-440-digest-read-surface/investigation.md` (converged, 6-cycle review ladder: Opus r1–r2, Fable r1–r3).
@@ -104,23 +104,24 @@ dispatcher-level fallback on the MCP path, tested at unit level (a
 spawned `--mcp` integration test would never see the refusal on a
 migrated brain).
 
-### DD3 — Routed-branch live-target guard (soft-deleted targets only)
+### DD3 — Routed-branch live-target guard (not-live targets only)
 
 The investigation's exposure audit (§2, §7.4) proved that
 `signature_list`'s routed-proposal branch (`queue.rs:597-607`) serves
 the title of a target whose row is present but SOFT-DELETED (app
 archive `commit.rs:2431`, `ct heal` `heal.rs:145` — both set
-`deleted_at` without closing the routed proposal). Soft-deleted targets
-are also the only UNsignable case: both sign/apply paths filter
-`deleted_at IS NULL` and refuse (`queue.rs:688-694`;
-`commit.rs:2054,2096`).
+`deleted_at` without closing the routed proposal). NOT-LIVE targets —
+soft-deleted OR hard-deleted (row absent) — are the only unsignable
+case: both sign/apply paths refuse them, because an absent row and a
+`deleted_at`-set row hit the same "not found" bail
+(`queue.rs:688-694`; `commit.rs:2054,2096`).
 
 The guard therefore blanks ONLY not-live targets' titles:
 
 `COALESCE(CASE WHEN e.id IS NOT NULL AND e.deleted_at IS NULL THEN
 e.title END, '')`
 
-One expression, five states, no forgotten arm. **"Not live" = the
+One expression, four states, no forgotten arm. **"Not live" = the
 target row is absent (hard-deleted) OR `deleted_at` is set
 (soft-deleted)** — both take the same sign-refusal bail
 (`queue.rs:688-694`; `commit.rs:2054,2096`: an absent row and a
@@ -164,12 +165,12 @@ this because `ReportRow` titles are `Option<String>`. (A forgotten arm
 in the CASE is deliberately ABSENT after the T1.5 r3 review; see DD10
 and Open questions — re-adding it re-creates the sign-UX regression.)
 
-This lane adds the deleted-at guard to the routed branch — a small
+This lane adds the not-live guard to the routed branch — a small
 shared-logic change inside `signature_list` that fixes the app surface
-too. Semantics: **the row stays listed; only SOFT-DELETED targets'
-titles are blanked** (forgotten targets keep theirs — DD3). The
-app-visible change is recorded in the #346 errata alongside the listing
-amendment (§2 item 1).
+too. Semantics: **the row stays listed; only NOT-LIVE targets' titles
+are blanked** (soft-deleted and hard-deleted; forgotten targets keep
+theirs — DD3). The app-visible change is recorded in the #346 errata
+alongside the listing amendment (§2 item 1).
 
 ### DD4 — Probe order for signatures
 
@@ -215,10 +216,11 @@ with stderr usage and break `--json` consumers); the MCP params struct
 runs the same function.
 The shared validation rejects `limit` < 1 on both surfaces: a `limit`
 of 0 returns zero rows and would hang a consumer that reads the paging
-stop condition literally (§5). It also rejects a `before_id` that
-matches no row — a nonexistent or typo'd cursor makes the tie-break
-subquery NULL exactly like a lone `before_ms`, silently dropping
-boundary rows.
+stop condition literally (§5). It is PURE — no database access — so the
+cursor-existence check (a `before_id` matching no row silently drops
+boundary rows, exactly like a lone `before_ms`) does NOT live here: it
+belongs to the DD4 library function, after the probe, where a
+connection exists.
 
 This deliberate asymmetry is stated so nobody "fixes" `report` to match
 the agent restriction.
@@ -291,8 +293,9 @@ sonnet rung.)
   agents through the read — is surfaced to the owner at PR review.
 
 **Recommended behavior (OWNER DECISION pending — see Open questions):**
-unsignable routed rows (soft-deleted targets) stay listed with blanked
-titles. The digest consumer treats blank-titled rows as informational
+unsignable — NOT-LIVE: soft-deleted OR hard-deleted — routed rows stay
+listed with blanked titles. The digest consumer treats blank-titled
+rows as informational
 ("a correction exists against a now-archived target"). No automatic
 cleanup — manual cleanup, if wanted, belongs to a future lane. The
 alternative — dropping or flagging unsignable rows from
@@ -387,7 +390,8 @@ unchanged at 4/4/4).
   `ct wisdom contradictions --json`.
 - `curated_signature_list` returns the same rows as
   `ct wisdom signatures --json`.
-- Both tools write exactly one `curated_agent_log` row per call.
+- Both tools write exactly one `curated_agent_log` row per SUCCESSFUL
+  call; probe refusals and propagated errors write NONE (DD8).
 - A pre-`contradiction_log` brain returns a tool error with the shared
   hint text, not a crash.
 - The params struct for `curated_contradictions` rejects `before_ms`
@@ -404,9 +408,18 @@ One shared `contradiction_log` existence probe (DD2):
 5. The report surface calls it before `report`.
 6. The signatures surface calls it only under DD4 conditions — via ONE
    public library function placed next to `signature_list` that
-   performs gate → mode → probe → list and returns a typed refusal
-   (both the Tauri layer and the CLI shell call only that; the gate and
-   mode reads stay in ONE place instead of being repeated per crate).
+   performs gate → mode → probe → cursor-existence → list and returns a
+   typed refusal (both the Tauri layer and the CLI shell call only
+   that; the gate and mode reads stay in ONE place instead of being
+   repeated per crate). The cursor-existence check lives HERE — after
+   the probe, before `report` — because it needs a connection: it
+   refuses a `before_id` matching no row (a nonexistent or typo'd
+   cursor would make the tie-break subquery NULL and silently drop
+   boundary rows), and it looks the cursor up as
+   `id = ? AND created_at = ?` so a `before_id` belonging to a
+   different millisecond is refused too (same silent-drop hazard at
+   `contradiction.rs:159-161`). The DD6 shared validation stays PURE
+   (pair rule + `limit` >= 1, no DB access) and runs before this.
 
 **Acceptance criteria:**
 
@@ -419,11 +432,12 @@ One shared `contradiction_log` existence probe (DD2):
 ### 4.4 — Routed-branch guard
 
 The routed-proposal branch of `signature_list` (`queue.rs:597-607`)
-gains the deleted-at guard (DD3). NO forgotten arm is added — DD3 keeps
+gains the not-live guard (DD3). NO forgotten arm is added — DD3 keeps
 forgotten targets' titles so signable rows stay identifiable.
 
 The guard's SQL replaces the bare `COALESCE(e.title, '')` with
-`COALESCE(CASE WHEN e.deleted_at IS NULL THEN e.title END, '')`.
+`COALESCE(CASE WHEN e.id IS NOT NULL AND e.deleted_at IS NULL THEN
+e.title END, '')` — the SAME expression DD3 specifies.
 **The outer COALESCE is mandatory, not cosmetic (a regression risk the
 wrap prevents — base code already wraps, so this is not a current bug):**
 for a HARD-deleted
@@ -437,8 +451,9 @@ this because `ReportRow` titles are `Option<String>`.
 
 Three fixtures — only the first is RED-first; the other two are
 regression pins expected GREEN on base `fa76c812` (the current code
-already has the bare `COALESCE`, so forgotten and hard-deleted targets
-already serve `''`):
+already has the bare `COALESCE`, so a hard-deleted target already
+serves `''` — and a forgotten target already serves its TITLE, which is
+exactly what fixture 2 pins):
 
 1. **RED-first.** Target row present with `deleted_at` SET
    (archive/heal soft state) — row listed, title blank. This is the
@@ -478,14 +493,17 @@ Same hint text and error shape on both surfaces in every case.
 `ct wisdom signatures --json` with `confirmations.enabled = false`
 outputs `[]`.
 
-### 4.7 — Lone-cursor and limit validation tests
+### 4.7 — Lone-cursor, limit, and cursor-existence tests
 
 `--before-ms` without `--before-id` (and vice versa) is refused on the
 CLI exactly as the MCP params struct does: JSON error object on stdout,
 exit 1 (the shared validation, DD6 — no clap-level refusal). The
 shared validation also rejects `limit` < 1 (DD6): a `limit=0` refusal
 test exists on BOTH surfaces (CLI flag and MCP params), pinning the
-paging-loop-hang fix and the exit code.
+paging-loop-hang fix and the exit code. The DD4 cursor-existence check
+gets its own refusal tests on BOTH surfaces: a `before_id` matching no
+row, and a `before_id` present with a different `created_at` — same
+JSON error shape, exit 1.
 
 ### 4.8 — Registry exact-name pin update
 
@@ -557,14 +575,16 @@ the DD10 owner decision.
    returns at most 1000 rows; the shared validation rejects `limit` < 1,
    DD6).
 
-4. **Cursor fields travel together, and are per-machine.**
+4. **Cursor fields travel together, must exist, and are per-machine.**
    `before_ms` without `before_id` makes the tie-break subquery NULL
    (`contradiction.rs:159-161`) and silently drops rows sharing the
-   boundary millisecond; a `before_id` matching no row does the same.
-   The agent surfaces reject both cases (shared validation, DD6).
-   `contradiction_log` is local to this machine — cursors are not
-   portable across machines or brains; a carried-over cursor must be
-   treated as invalid.
+   boundary millisecond; a `before_id` matching no row — or belonging
+   to a different millisecond — does the same. The agent surfaces
+   reject the pair violation via the shared validation (DD6) and a
+   nonexistent or mismatched `before_id` via the DD4 library function's
+   cursor-existence check. `contradiction_log` is local to this
+   machine — cursors are not portable across machines or brains; a
+   carried-over cursor must be treated as invalid.
 
 5. **`can_reverse` / `can_retire_older` are app-only affordances.**
    `ReportRow` carries them (`contradiction.rs:75-76`) as informational
@@ -647,6 +667,8 @@ at least 30 GB free with `df -h "$(dirname "$CARGO_TARGET_DIR")"`.
 | Routed-guard: hard-deleted target | `db/queue.rs` tests | Row listed, title blank, list does NOT error (NULL-trap fixture) |
 | Limit validation (CLI) | `tools/tests/` | `limit=0` refused (DD6) |
 | Limit validation (MCP) | `tool_dispatch.rs` tests | `limit=0` refused (DD6) |
+| Cursor-existence (CLI) | `tools/tests/` | `before_id` matching no row, or mismatched `created_at`, refused (DD4) |
+| Cursor-existence (MCP) | `tool_dispatch.rs` tests | Same refusal, same error shape (DD4) |
 | QueueMode blank-title placeholder | vitest | Blanked routed rows render `(title unavailable)`, not an empty heading |
 | Old-schema: report refusal CLI+MCP | `tools/tests/` + `tool_dispatch.rs` tests | Probe error shape, same both surfaces |
 | Old-schema: signatures auto success | `tools/tests/` + `tool_dispatch.rs` tests | No probe in auto mode |
@@ -657,20 +679,24 @@ at least 30 GB free with `df -h "$(dirname "$CARGO_TARGET_DIR")"`.
 
 ## Open questions
 
-### OPEN-FOR-OWNER: Unsignable routed rows (soft-deleted targets; investigation §6)
+### OPEN-FOR-OWNER: Unsignable (not-live) routed rows (investigation §6)
 
-Scoped by the T1.5 sonnet rung: fact rows are NOT part of this question
-(they drop out of `signature_list` entirely — `queue_rows_inner`
-filters, `queue.rs:316-328`), and FORGOTTEN routed targets are signable
-(the commit path has no forgotten filter, `commit.rs:2054`). The
-question is only **soft-deleted routed targets**: both sign/apply paths
-refuse them (`queue.rs:688-694`; `commit.rs:2054,2096`), yet with DD3
-they stay listed, blank-titled. **The spec RECOMMENDS keeping them
-listed** (informational: "a correction exists against a now-archived
-target"; the digest labels them as such; no automatic cleanup), but
-this is an **owner decision, not a resolved question**: the alternative
-is dropping or flagging unsignable rows from `signature_list` (an
-app-visible change the #346 errata would record). **Separate owner
+Scoped by the T1.5 sonnet rung and widened by the spec Fable gate r1:
+fact rows are NOT part of this question (they drop out of
+`signature_list` entirely — `queue_rows_inner` filters,
+`queue.rs:316-328`), and FORGOTTEN routed targets are signable (the
+commit path has no forgotten filter, `commit.rs:2054`). The question is
+**not-live routed targets — soft-deleted (`deleted_at` set) or
+hard-deleted (row absent)**: both sign/apply paths refuse them
+(`queue.rs:688-694`; `commit.rs:2054,2096` — an absent row and a
+`deleted_at`-set row hit the same "not found" bail), yet with DD3 they
+stay listed, blank-titled. **The spec RECOMMENDS keeping them listed**
+(informational: "a correction exists against a now-archived target";
+the digest labels them as such; no automatic cleanup), but this is an
+**owner decision, not a resolved question**: the alternative is
+dropping or flagging unsignable rows from `signature_list` with the
+predicate `e.id IS NULL OR e.deleted_at IS NOT NULL` (an app-visible
+change the #346 errata would record). **Separate owner
 decision — forgotten-title divergence:** `report` blanks forgotten
 titles (its arm) while DD3 keeps them, so the two surfaces disagree on
 forgotten content. Options: keep titles (recommended — sign UX; the
@@ -687,6 +713,8 @@ DD9 classifies this as not a recall or injection change. The owner
 confirms or rejects this classification at PR review.
 
 ## Revision history
+
+- **Rev 8 (2026-12-05):** folded the spec Fable delta r2 ($1.35, session eabd6c90) — which caught that rev 7's M2 fix was only HALF-applied (DD3's SQL was updated but the heading, first paragraph, closing paragraph, §4.4, DD10 and the open question still carried the old "soft-deleted only" wording, leaving "unsignable" defined two ways). Full consistency sweep in this rev: DD3 heading/first paragraph/closing paragraph all say not-live; §4.4 carries the SAME guard SQL as DD3 (`e.id IS NOT NULL AND e.deleted_at IS NULL`); DD10, the open question, and §4.11 scoped to not-live; the drop/flag alternative's predicate (`e.id IS NULL OR e.deleted_at IS NOT NULL`) now stated in the open question; "five states" → four. F2 — §4.4 rationale corrected (on base a forgotten target serves its TITLE; only hard-deleted serves ''). F3 — §4.2 acceptance criterion aligned with the audit rule (one row per successful call, none on refusal). F4 — the before_id-existence check MOVED out of DD6's pure validation into the DD4 library function (after the probe, needs a connection), with the `id = ? AND created_at = ?` lookup (a mismatched-millisecond cursor is refused too), and refusal tests added on both surfaces (§4.7, §7.2).
 
 **Review record (INTENT "How changes are made" step 3):** the Tier-2
 GLM/GLM-5.3 rung of this spec's review ladder is replaced, per the
