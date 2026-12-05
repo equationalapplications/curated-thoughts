@@ -1,6 +1,6 @@
 # Spec: PTY Human Verification Gate — `ct proposals review` (#327 item 2, D12)
 
-**Status:** Owner option RULED 2026-12-04 (Discord msg `1578577854294392895`): **Option D + Q3 = No** — keep the TTY gate, decouple CLI review from `signature_list`, add refusal + resolution audit logging. Spec amended to the ruled design; delta awaiting owner sign-off. No implementation starts before sign-off.
+**Status:** REVIEWED — owner approved 2026-12-04 (Discord msg `1578579265560252628`). Implementation proceeding on `lane/327-pty-spec` with two pinned edge cases: (1) CLI-then-app signing round trip (§7.1), (2) refusal-log DB precondition + byte-identical refusal message (§7.3). Merge held for owner's final word.
 **Base:** `origin/main` `9e07a07b`. All cites verified live on 2026-12-04.
 **Owner rulings honored:** D12 (`docs/ROADMAP.md`, "Owner rulings" item 11, lines 320–324); DD11 and DD12 (`specs/2026-12-03-contradiction-precedence/spec.md`); INTENT rules 1, 2, 4, and 8.
 **Issue:** #327 item 2: "`ct proposals review` can be driven through a pseudo-terminal, bypassing the human-only intent."
