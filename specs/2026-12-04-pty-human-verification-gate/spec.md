@@ -1,6 +1,6 @@
 # Spec: PTY Human Verification Gate — `ct proposals review` (#327 item 2, D12)
 
-**Status:** Draft — awaiting owner review. No implementation starts until the owner rules on §7.
+**Status:** Owner option RULED 2026-12-04 (Discord msg `1578577854294392895`): **Option D + Q3 = No** — keep the TTY gate, decouple CLI review from `signature_list`, add refusal + resolution audit logging. Spec amended to the ruled design; delta awaiting owner sign-off. No implementation starts before sign-off.
 **Base:** `origin/main` `9e07a07b`. All cites verified live on 2026-12-04.
 **Owner rulings honored:** D12 (`docs/ROADMAP.md`, "Owner rulings" item 11, lines 320–324); DD11 and DD12 (`specs/2026-12-03-contradiction-precedence/spec.md`); INTENT rules 1, 2, 4, and 8.
 **Issue:** #327 item 2: "`ct proposals review` can be driven through a pseudo-terminal, bypassing the human-only intent."
@@ -188,13 +188,15 @@ Two OS facts matter for §7:
 - **C4 (tier law).** Nothing in this spec may create a CLI path that
   stamps `user_confirmed` or writes attestations. The app stays the only
   human-tier surface (INTENT rules 2 and 8, spec §3.7-A).
-- **C5 (guardrail 2a).** The `signature_list` semantics must not change
-  silently. If the owner re-scopes which approvals count as the person's
-  confirmation, that is a ruling, not an implementer choice (§10, Q3).
-- **C6 (convention placement).** Any new session/grant mechanism must not
-  invent a hard-coded vault file convention (owner product rule: CT stays
-  convention-free; opinionated layout belongs to CTI). The mechanism in
-  §7 keeps state in process memory or existing tables only.
+- **C5 (guardrail 2a).** The `signature_list` semantics change only by
+  owner ruling. RULED (2026-12-04, msg `1578577854294392895`): Q3 = No —
+  the CLI no longer counts as the person's confirmation; the app-only
+  signing boundary applies (§7.1).
+- **C6 (convention placement).** The ruled design adds no session or
+  grant mechanism; the only new persisted rows live in the EXISTING
+  `curated_agent_log` table. No hard-coded vault file convention, no
+  config key (owner product rule: CT stays convention-free; opinionated
+  layout belongs to CTI).
 
 ## 6. Options
 
@@ -236,7 +238,8 @@ CLI takes no decisions.
   CLI loop offers today.
 
 **Verdict: honest and strong, but it conflicts with the ruling as
-written.** Ship only if the owner amends D12.
+written.** Ship only if the owner amends D12. **NOT TAKEN** (owner ruling
+2026-12-04: headless-SSH ergonomics kept; see §7).
 
 ### Option C — app-issued review session code (the OS/app confirmation factor)
 
@@ -289,171 +292,200 @@ Costs:
   A human over plain `ssh` on a machine where the app cannot run loses the
   review path — the same C2 tension as Option B, but narrower: any desktop
   session of the app unlocks the terminal loop, and Kurt's normal pattern
-  (app on the desktop, terminal work alongside) keeps working. If the
-  owner rules headless-app-free review must survive, that is Option D or
-  an owner-issued standing grant — both are owner calls (§10, Q2).
+  (app on the desktop, terminal work alongside) keeps working. The owner
+  ruled against this friction (headless SSH has no app window at all) —
+  see §11.
 - New app surface: one command plus a small UI element (~a day of
   implementation with tests, both crates).
 
 **Verdict: the only option that names a concrete, real agent-vs-human
 signal without breaking tmux/ssh humans on a desktop machine.** Its
-limits are documented, not hidden.
+limits are documented, not hidden. **NOT TAKEN** (owner ruling
+2026-12-04: the GUI-to-CLI code-copy friction also breaks headless SSH,
+where no desktop app window exists to read the code from; the same
+ruling closes the real hole at the guardrail-2a source instead — §7).
 
-### Option D — keep the gate, document the limit, log refusals (accepted risk)
+### Option D — keep the gate, document the limit, log refusals (accepted risk) — **CHOSEN, with the Q3 decoupling**
 
 Keep `is_terminal` exactly as shipped. Add the C3 refusal log. Fix the two
 stale comments (§2.5). Rewrite the gate comment to state the bounded harm
 (§4) instead of the vague "rule-1 sandbox" line, and note the §2.6
 signing-queue consequence in the docs.
 
-- Stops: nothing new. The PTY walk-through stays open.
-- Justified only if the owner judges the §4 harms acceptable. §4.3 (the
-  quiet signing queue) is the hard one: DD11's precedent — the owner
-  already moved reversal app-only because agent surfaces must not close
-  human loops — suggests it is not acceptable.
+- Stops: nothing new at the terminal itself. The PTY walk-through stays
+  open.
+- Justified only if the §4 harms are acceptable. The owner ruled they are,
+  ON THE CONDITION that the worst harm (§4.3, the quiet signing queue) is
+  removed at the source: **Q3 = No — CLI review no longer counts as the
+  person's confirmation for `signature_list`**, and the CLI writes audit
+  rows for refusals AND for every resolution, making any unwanted queue
+  drain visible and reversible (§7). The ruling cites DD11 and the
+  app-only signing boundary as the precedent for decoupling.
 
-**Verdict: honest minimum, but it leaves D12's own goal unmet and the
-guardrail-2a hole open.**
+## 7. Proposed change — the ruled design: Option D + Q3 decoupling
 
-## 7. Proposed change (recommended: Option C + the D hygiene items)
+Ruled by the owner 2026-12-04 (Discord msg `1578577854294392895`). Four
+work items; no app surface, no migration, no new convention.
 
-If the owner rules Option C:
+### 7.1 Q3 decoupling — `signature_list` clears only on the app (the source fix)
 
-### 7.1 App side (`src-tauri`)
+- `src-tauri/src/db/queue.rs` `signature_list` (the "Your corrections"
+  query): drop the `cli` term from the review filter. Today line 536 reads
+  `AND (p.reviewed_by IS NULL OR p.reviewed_by NOT IN (?2, ?3))` with
+  `?2 = DESKTOP_REVIEWER` and `?3 = os_account()`. After the change the
+  filter keeps ONLY the desktop term. A CLI-reviewed proposal then stays
+  in the person's corrections list until the person signs it in the app —
+  a PTY-driving agent can no longer silence the human's review surface.
+  This matches DD11's app-only boundary and INTENT rule 8 ("the person
+  confirms them in the app").
+- Rewrite the owner-guardrail-2a comment above the query: it currently
+  says a CLI approval "already counts as the confirmation"; the ruled
+  text states the opposite (CLI approvals resolve at agent tier and never
+  clear the signing list; only the app signs).
+- Update the `queue.rs` test that pins the CLI exclusion (line ~2060) to
+  pin the NEW behavior: a CLI-reviewed proposal remains listed.
 
-- New `start_review_session` Tauri command (home: `src-tauri/src/queue_api.rs`,
-  next to the confirmation-surface commands). The command generates the
-  code (crypto-random, 8 chars, no ambiguous glyphs, 10-minute TTL),
-  shows the plaintext to the UI caller only, and writes the SHA-256
-  digest row of §7.2 into `curated_agent_log` (`client = "app"`,
-  `tool = "review_session"`, `operation = "write"`, digest + expiry in
-  `summary`). Consumption burns the row at first match; expired rows are
-  inert and pruned opportunistically on read.
-- UI: the review/corrections view gains a "Start terminal review" affordance
-  that calls the command and displays the code until expiry or use.
-- No migration. No new table. No config key.
+### 7.2 The TTY gate stays exactly as shipped
 
-### 7.2 CLI side (`tools`) — the process boundary, stated honestly
+The `is_terminal()` check in `tools/src/cmds.rs` `proposals_review_cmd`
+keeps its bail, its behavior, and its refusal semantics for piped stdin.
+No code prompt, no app dependency, no session code — tmux/ssh/headless
+human workflows keep working unchanged (C2 satisfied with zero friction).
 
-The CLI and the app are separate OS processes. The CLI cannot read the
-app's memory, so the session code must cross a process boundary. On one
-machine under one OS user, every writable shared channel (a DB row, a
-file, an env var) can also be written by the adversary. There is no
-same-user channel the adversary cannot forge. The design choice is
-therefore not "forgeable vs unforgeable" but "what does a forgery cost,
-and what does it leave behind":
+### 7.3 Refusal logging (D12's "log refused attempts")
 
-- **C-shared (recommended):** the app writes the code's SHA-256 digest as
-  a short-lived row of the EXISTING `curated_agent_log` table (no schema
-  change: `client = "app"`, `tool = "review_session"`, `operation =
-  "write"`, digest in `summary`). The CLI prompts the person, hashes the
-  typed code, and matches the unexpired, unconsumed row for its own brain
-  path; match burns the row and writes the consumption log row. A forged
-  row is possible for a same-user writer (§3) — but it is an active,
-  visible act: the Timeline shows the issuance row, a planted row leaves
-  a fingerprint beside the app's real rows, and the automation it unlocks
-  still logs its own consumption row. Compared with today's gate (the
-  agent needs nothing at all), this converts silent bypass into auditable
-  bypass.
-- **C-strong (rejected for this lane):** a channel the same-user adversary
-  cannot write requires privilege separation (a review broker running as
-  another uid). That is a system-level redesign, far beyond this lane;
-  §11 notes it as the end-state if the threat model ever hardens.
+Every gate refusal (piped/redirected stdin) writes ONE
+`curated_agent_log` row through `log_agent_access_checked_with_summary`:
+`client = "cli"`, `tool = "proposals_review_gate"`, `operation =
+"write"`, summary naming the reason and the observed stdin state.
+Fail-closed: a failed insert propagates instead of silently swallowing
+the refusal. The `ct wisdom areas rename` single-row precedent
+(`src-tauri/src/db/commit.rs`, spec §12.5 rev 12) is the sanctioned CLI
+writer; here the row rides no other transaction.
 
-C-shared's label, carried into the help text and the gate comment:
-"stops unthinking automation; raises deliberate circumvention to an
-auditable, visible act; does not stop a rule-1-violating agent writing
-the database."
+### 7.4 Resolution audit logging (new per the ruling)
 
-### 7.3 Refusal and consumption logging (C3, ships in every variant)
+CLI review resolutions currently pass `audit: None` (the
+`ResolveOptions` doc lists "the CLI" among paths that log "elsewhere or
+not at all" — verified: the CLI writes nothing today). The ruling makes
+every resolution visible:
 
-- Every refusal (piped stdin, wrong code, expired code, no session row)
-  writes one `curated_agent_log` row through
-  `log_agent_access_checked_with_summary` (client `cli`, tool
-  `proposals_review_gate`, operation `write`, summary with the reason and
-  the tty state). Fail-closed: a failed insert aborts the refusal path
-  with the insert error.
-- A successful session start also logs (tool `proposals_review_gate`,
-  operation `write`, summary `session code accepted`), so the audit trail
-  pairs every grant with its use.
+- `proposals_review_cmd` passes a `ResolveAudit` through
+  `ReviewOptions.audit` on BOTH decision paths (approve via
+  `review_approve_with_profile`, reject via `review_reject_with`):
+  `client = "cli"`, `tool = "proposals_review"`, `operation = "write"`.
+- The audit row writes INSIDE the resolution transaction (the existing
+  `ResolveOptions::audit` mechanism), so the decision and its record
+  commit or roll back together.
+- Effect: an agent-tier queue drain leaves one audit row per resolution
+  (plus `reviewed_by` and the `approved_at_agent_tier` event), queryable
+  and reviewable after the fact.
 
-### 7.4 Hygiene (ships in every variant)
+### 7.5 Hygiene (the two stale comments and the dead-tool mentions)
 
-- Fix the two stale comments (§2.5) to state the agent-tier truth: CLI
-  approvals stamp `reviewed_by` and resolve at agent tier; `user_confirmed`
-  is app-only (spec §3.7-A).
-- Update the stale `curated_proposal_decide` mentions at
+- Fix `tools/src/cmds.rs` line 2367 and the `Review` variant doc in
+  `tools/src/bin/ct.rs` (§2.5): CLI approvals stamp `reviewed_by` and
+  resolve at agent tier; `user_confirmed` is app-only (spec §3.7-A).
+- Update the stale `curated_proposal_decide` mentions in
   `src-tauri/src/mcp_server.rs` and `src-tauri/src/tool_dispatch.rs` to
-  past tense with the removal cite (PR #201 / INTENT rule 1).
-- Rewrite the gate comment to carry the §4 bounded-harm statement and, per
-  the shared-constant rule, note that any message-matching on the refusal
-  string depends on no extra `.context()` wrapping upstream.
+  past tense with the removal cite (PR #201, commit `47423003`; INTENT
+  rule 1 pins the tool "must not return").
+- Rewrite the gate comment to carry the §4 bounded-harm statement, the
+  §7.6 residual-exposure list, and the refusal-log behavior.
 
-## 8. Files touched (Option C-shared)
+### 7.6 Remaining exposure after the decoupling (owner-requested sweep)
 
-- `src-tauri/src/queue_api.rs` — `start_review_session` command + UI-side
-  store helpers (issuance row write, burn on match).
-- `src-tauri/src/db/queue.rs` or a small sibling — session row
-  issue/match/burn queries over `curated_agent_log` (no schema change).
-- `src-tauri/src/lib.rs` — register the new command (both invoke-handler
-  lists, matching the existing double-registration pattern).
-- App UI review view — the code display affordance (frontend, TS).
-- `tools/src/cmds.rs` — gate swap, code prompt, refusal/consumption
-  logging, gate comment rewrite, stale comment fix (line 2367).
+The owner asked: name any side effect of an agent draining the queue at
+agent tier that is not visible or auditable once `signature_list` is
+decoupled. The sweep (all consumers of `os_account`/`reviewed_by`/`DESKTOP_REVIEWER`
+grepped across `src-tauri/src` and `tools/src`; the `queue.rs:536` filter
+is the ONLY consumer of the CLI-counts-as-confirmation coupling):
+
+1. **All-accept approvals land agent-tier content without human eyes.**
+   Trust-equivalent to what the agent can achieve through its normal
+   deposit → Librarian path anyway (agent tier; no provenance gain).
+   Visible after §7.4: one `curated_agent_log` row + `reviewed_by` +
+   `approved_at_agent_tier` event per resolution. Reversible: agent-tier
+   facts are superseded by deposits (INTENT rule 4). Residual: the human
+   checkpoint is skipped, not prevented — that residual is inherent to
+   Option D and accepted by the ruling.
+2. **Mass rejections deny service to the review pipeline.** Each
+   rejection records `reject_reason` + `reviewed_by` and, after §7.4, an
+   audit row. Per-proposal the reject is FINAL — there is no un-reject
+   path (the proposal row resolves to `rejected`; only raw SQL could
+   revive it, which INTENT rule 5 forbids). Recovery is re-proposal:
+   source files persist, so re-synthesis or re-deposit can re-create the
+   proposal. Named honestly: the ROW is not reversible; the CONTENT is.
+3. **Attribution stays spoofable.** `reviewed_by` comes from
+   `$USER`/`$USERNAME` env. After §7.4 the audit trail proves a CLI
+   resolution happened and what it decided; it cannot prove WHO ran the
+   terminal. Not fixable CLI-side; accepted.
+
+## 8. Files touched (ruled design)
+
+- `src-tauri/src/db/queue.rs` — `signature_list` filter decoupling
+  (§7.1), guardrail-2a comment rewrite, exclusion-test flip (line ~2060).
+- `tools/src/cmds.rs` — refusal logging (§7.3), `ResolveAudit` plumbing
+  into both decision paths (§7.4), gate comment rewrite, stale comment
+  fix (line 2367).
 - `tools/src/bin/ct.rs` — `Review` variant doc fix (lines ~292–295).
-- Tests: `src-tauri` unit tests for issue/match/burn/expiry;
-  `tools/tests/ct_proposals.rs` for the gate behaviors (piped refusal
-  retained, wrong/expired/absent code refusals logged, correct code
-  proceeds; env `CURATED_REVIEW_CODE`-style override for tests only if a
-  non-interactive seam is needed — name it in the plan, never document it
-  for operators).
+- `src-tauri/src/mcp_server.rs`, `src-tauri/src/tool_dispatch.rs` —
+  stale `curated_proposal_decide` comment cleanups (§7.5).
+- Tests: `src-tauri` — `signature_list` includes CLI-reviewed proposals
+  and excludes only desktop/auto (new pin); resolve-with-audit row
+  assertions for the CLI audit shape (mirror the areas-rename row
+  checks). `tools/tests/ct_proposals.rs` — piped-stdin refusal kept
+  byte-identical AND now accompanied by the audit row; approve/reject
+  success paths unchanged apart from the audit row.
+
+No schema migration. No new table. No config key. No app/UI change.
 
 ## 9. Test plan
 
-1. Piped stdin still refuses before any prompt (existing test keeps
-   passing, byte-identical refusal string or an updated pinned string —
-   pin whichever the plan chooses; refusal strings shared with the log
-   summary stay byte-identical).
-2. Wrong code: refusal + one `curated_agent_log` row with the reason.
-3. Expired code (> TTL): refusal + log row.
-4. Correct code: loop proceeds; issuance row paired by a consumption log
-   row; code cannot match twice (single use).
-5. Code from another brain path: refusal (path check).
-6. No `user_confirmed` regression: the §2.4 pins stay green unchanged.
-7. `signature_list` unchanged: a CLI-approved proposal still counts as
-   confirmed for the signing list (C5); a refusal leaves the row pending.
-8. Cross-crate gates: `cargo --manifest-path tools/Cargo.toml test` and
-   the `src-tauri` lib suite through heavy-build per repo law.
+1. Piped stdin refuses exactly as shipped: the refusal message stays
+   byte-identical (existing test), and the refusal now ALSO writes one
+   `curated_agent_log` row (§7.3) — new pin asserts the row with
+   `client="cli"`, `tool="proposals_review_gate"`, reason in `summary`.
+2. CLI approve: resolution commits as before (agent-tier pins from §2.4
+   stay green) AND one in-transaction `curated_agent_log` row with
+   `client="cli"`, `tool="proposals_review"`, `operation="write"`.
+3. CLI reject: same audit-row pin; `reject_reason` + `reviewed_by`
+   unchanged.
+4. `signature_list` DECoupled (the §7.1 flip): a proposal approved through
+   the CLI (or by any non-desktop `reviewed_by`) REMAINS in the list; only
+   desktop-approved and auto-approved rows stay excluded. This test
+   REPLACES the old CLI-exclusion pin at `queue.rs` line ~2060.
+5. Crash-consistency: a forced failure between the decision write and the
+   audit insert rolls BOTH back (in-transaction audit, §7.4).
+6. No `user_confirmed` regression anywhere: the §2.4 pins stay green
+   unchanged.
+7. Cross-crate gates: `cargo --manifest-path tools/Cargo.toml test` and
+   the `src-tauri` lib suite through heavy-build per repo law (spec lane:
+   benchmark gate applies at implementation, not to the spec PR).
 
-## 10. Open questions for the owner (the stop)
+## 10. Owner rulings (recorded)
 
-- **Q1 (the ruling this spec exists for).** Which option?
-  1. **Option C-shared** (recommended): app-issued review session code,
-     hashed in an existing table, refusals logged, limits documented.
-     Real friction reduction for automation; auditable fingerprints for
-     deliberate bypass; does not stop a rule-1-violating agent writing
-     the DB.
-  2. **Option B** (DD11 precedent): decisions app-only; strongest
-     closure; requires amending D12's must-not-break set (ssh/tmux humans
-     lose CLI review).
-  3. **Option D** (accepted risk): keep today's gate, add refusal
-     logging + comment fixes; leaves the §4 harms open, notably the
-     quiet signing queue.
-  4. Option A: rejected — no robust CLI-only signal exists (§6.A);
-     listed so the ruling sees the full space.
-- **Q2 (only if C).** Is the app-must-run friction acceptable? If a
-  headless, app-free human review path must survive, that is Option D or
-  an owner-issued standing grant — the latter is a stored capability an
-  agent could find, so it needs its own ruling.
-- **Q3 (independent of the option).** Should guardrail 2a keep counting a
-  CLI review approval as the person's confirmation for the signing list?
-  Option C makes a CLI approval strictly harder to fake (code required),
-  which argues yes; Option B makes the question moot; Option D leaves the
-  quiet-queue hole open. Recommended: keep the counting under C, revisit
-  under B or D.
+- **Q1 — RULED (2026-12-04, msg `1578577854294392895`).** Option D +
+  Q3 = No. The GUI-to-CLI one-time-code friction (Option C) breaks
+  headless SSH and was rejected; Option B not taken; Option A rejected
+  on its merits (§6).
+- **Q3 — RULED: No.** CLI review no longer counts as the person's
+  confirmation for `signature_list`. Clearing/signing the list is
+  app-only, matching DD11 and the app-only signing boundary (§7.1).
+- **Side-effect sweep — delivered (§7.6).** All residual effects are
+  visible and auditable after §7.4; the named residuals (checkpoint skip,
+  final-per-row rejects recoverable by re-proposal, spoofable
+  attribution) are accepted by the ruling unless the owner objects at
+  delta sign-off.
 
 ## 11. Rejected alternatives
 
+- **Option C-shared** (app-issued session code): REJECTED by the owner
+  ruling — GUI-to-CLI code-copy friction, and headless SSH has no app
+  window to read the code from. The design detail survives here for the
+  record: the plaintext never touched disk; the SHA-256 handshake row in
+  `curated_agent_log` was forgeable by a same-user writer; limits were
+  documented, not hidden.
 - **Option A signals** (§6 table): theater or C2-breaking; rejected.
 - **Env-var grant** (`CURATED_REVIEW_GRANTED=1` set by the app when it
   launches the CLI): same-user env is spoofable; also `argv`/env leak
@@ -463,9 +495,9 @@ the database."
 - **Hardware-console check**: ruled out by D12/ruling 11.
 - **Timing heuristics**: imitable, flaky; rejected.
 - **Privilege separation** (review broker running as another uid): the
-  only true C-strong closure; a system-level redesign far beyond this
-  lane; rejected for now, noted for the owner as the end-state if the
-  threat model ever hardens.
+  only true same-user-proof closure; a system-level redesign far beyond
+  this lane; rejected for now, noted for the owner as the end-state if
+  the threat model ever hardens.
 
 ## 12. Out of scope
 
@@ -473,6 +505,6 @@ the database."
   in-process; audit log is the detection surface).
 - Hardening `os_account()` attribution (spoofable env is a labeling
   caveat, not this lane).
-- The stale-comment cleanups are IN scope (§7.4) because the touched
+- The stale-comment cleanups are IN scope (§7.5) because the touched
   files carry them; everything else in the hvg comment cluster is not.
 - CTI-side guidance changes (no integration surface changes here).
