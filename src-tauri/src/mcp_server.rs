@@ -253,6 +253,42 @@ impl VaultMcpServer {
     }
 
     #[tool(
+        name = "curated_contradictions",
+        description = "Read-only contradiction report: log rows, newest first, with fact titles and the proposal's live status. Optional since_ms and limit (at least 1; default 200, max 1000). To page, pass before_ms and before_id together, copied from the last row's created_at and id; stop when a page has fewer rows than the limit. can_reverse / can_retire_older describe desktop-app actions only: no mutation surface here."
+    )]
+    async fn curated_contradictions(
+        &self,
+        args: Parameters<tool_dispatch::CuratedContradictionsParams>,
+    ) -> Result<String, rmcp::ErrorData> {
+        let Parameters(params) = args;
+        let value = serde_json::to_value(params)
+            .map_err(|e| rmcp::ErrorData::internal_error(format!("params encode: {e}"), None))?;
+        let result = tool_dispatch::dispatch_tool_call(&self.ctx, "curated_contradictions", value)
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None))?;
+        serde_json::to_string(&result)
+            .map_err(|e| rmcp::ErrorData::internal_error(format!("json encode: {e}"), None))
+    }
+
+    #[tool(
+        name = "curated_signature_list",
+        description = "Read-only listing of the pending-signature queue: a person's own corrections waiting for their signature. They are unvouched, not trusted facts. Each item: fact_id or proposal_id with item_ids, title, body, attributed_speaker, source_document. Empty when confirmations are disabled. No mutation surface: signing lives in the desktop app only."
+    )]
+    async fn curated_signature_list(
+        &self,
+        args: Parameters<tool_dispatch::CuratedSignatureListParams>,
+    ) -> Result<String, rmcp::ErrorData> {
+        let Parameters(params) = args;
+        let value = serde_json::to_value(params)
+            .map_err(|e| rmcp::ErrorData::internal_error(format!("params encode: {e}"), None))?;
+        let result = tool_dispatch::dispatch_tool_call(&self.ctx, "curated_signature_list", value)
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None))?;
+        serde_json::to_string(&result)
+            .map_err(|e| rmcp::ErrorData::internal_error(format!("json encode: {e}"), None))
+    }
+
+    #[tool(
         name = "wisdom_deposit",
         description = "Append-only deposit of a fact file under immutable-source-files/agents/. Writes the file with agent provenance, kicks the per-document ingest+librarian pipeline (vault-lock serialized), and reports honest pending state. An optional ABSOLUTE `repo_path` (the checkout the deposit concerns) is resolved at deposit time against the configured wisdom.areas_paths checkout roots and rendered as a `hub:` frontmatter key; a relative repo_path is refused, and the reply carries `hub` plus `hub_reason` (absent | wisdom_unconfigured | no_prefix | unresolved). The Active Librarian is the sole writer of brain facts (INTENT rule 1); corrections go through wisdom_propose_supersession. Paths outside the agents lane (including agents/supersessions/) are refused; an existing path is refused (append-only, INTENT rule 9). The optional `kind` param tags the fact as one of `rule`, `decision`, `lesson`, `trap` — anything else fails the deposit at the door, and an absent kind leaves the fact untyped."
     )]
