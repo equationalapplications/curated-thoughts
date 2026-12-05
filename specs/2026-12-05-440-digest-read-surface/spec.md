@@ -1,6 +1,6 @@
 # Spec: Agent-readable read-only surface for the contradiction report and pending-signature queue (issue #440)
 
-**Status:** Draft (rev 8; Fable gate r1 + delta r2 folded, owner decisions pending at PR review)
+**Status:** Draft (rev 9; Fable gate + 2 deltas folded, Fable phase at cap — convergence check next, owner decisions pending at PR review)
 **Branch:** lane/440-digest-read-surface
 **Issue:** #440 — Agent-readable read-only surface: contradiction report + pending-signature queue (the executive digest's read half)
 **Dossier:** `specs/2026-12-05-440-digest-read-surface/investigation.md` (converged, 6-cycle review ladder: Opus r1–r2, Fable r1–r3).
@@ -219,7 +219,8 @@ of 0 returns zero rows and would hang a consumer that reads the paging
 stop condition literally (§5). It is PURE — no database access — so the
 cursor-existence check (a `before_id` matching no row silently drops
 boundary rows, exactly like a lone `before_ms`) does NOT live here: it
-belongs to the DD4 library function, after the probe, where a
+belongs to the report-side library function (DD2, §4.3 item 5 — placed
+next to `report`), after the probe, where a
 connection exists.
 
 This deliberate asymmetry is stated so nobody "fixes" `report` to match
@@ -374,7 +375,10 @@ Each tool:
 1. Has its own params struct deriving `JsonSchema` (DD5).
 2. The contradictions params struct rejects a lone `before_ms` or
    `before_id` (DD6).
-3. Runs the `contradiction_log` probe where required (DD2, DD4).
+3. Runs through ONE public library function placed next to `report`
+   (pure validation → probe → cursor-existence → `report`, typed
+   refusal — DD2, §4.3 item 5), which both shells call; the CLI never
+   runs the probe or cursor check itself.
 4. Runs on the readonly `ctx.conn`.
 5. Writes only via `log_curated_access_rw` (DD8): ONE audit row per
    SUCCESSFUL call, ZERO rows on a probe refusal or propagated error
@@ -405,21 +409,20 @@ One shared `contradiction_log` existence probe (DD2):
 2. Read-only. No migration.
 3. Own hint text (not areas-check's `UPGRADE_HINT`).
 4. Own JSON error-object shape (consistent across CLI and MCP).
-5. The report surface calls it before `report`.
+5. The report surface runs through ONE public library function placed
+   next to `report` — pure validation → probe → cursor-existence →
+   `report`, same typed refusal — which both the CLI shell and the MCP
+   dispatcher call (§4.1 item 7, §4.2 item 3).
 6. The signatures surface calls it only under DD4 conditions — via ONE
    public library function placed next to `signature_list` that
-   performs gate → mode → probe → cursor-existence → list and returns a
-   typed refusal (both the Tauri layer and the CLI shell call only
-   that; the gate and mode reads stay in ONE place instead of being
-   repeated per crate). The cursor-existence check lives HERE — after
-   the probe, before `report` — because it needs a connection: it
-   refuses a `before_id` matching no row (a nonexistent or typo'd
-   cursor would make the tie-break subquery NULL and silently drop
-   boundary rows), and it looks the cursor up as
-   `id = ? AND created_at = ?` so a `before_id` belonging to a
-   different millisecond is refused too (same silent-drop hazard at
-   `contradiction.rs:159-161`). The DD6 shared validation stays PURE
-   (pair rule + `limit` >= 1, no DB access) and runs before this.
+   performs gate → mode → probe → list and returns a typed refusal
+   (both the Tauri layer and the CLI shell call only that; the gate and
+   mode reads stay in ONE place instead of being repeated per crate).
+   The signatures function takes NO cursor and runs NO
+   cursor-existence check — that check belongs to the report-side
+   function (item 5), because only `curated_contradictions` takes a
+   `before_id`. The DD6 shared validation stays PURE (pair rule +
+   `limit` >= 1, no DB access) and runs before either function.
 
 **Acceptance criteria:**
 
@@ -545,7 +548,7 @@ at `:572` ("17") is fixed to "19". Same commit.
 `QueueMode.tsx` renders the row title in an `<h3>` (`:232`) and the
 sign button's ACCESSIBLE label as `` `Sign ${row.title}` `` — the
 visible button text is the fixed word "Sign" (`:236-241`). Blanked
-routed rows (soft-deleted targets, DD3) would render an empty `<h3>`
+routed rows (not-live targets, DD3) would render an empty `<h3>`
 and a screen-reader label of just "Sign" — indistinguishable rows.
 Render the placeholder `(title unavailable)` in BOTH the heading and
 the `aria-label` when the title is blank, and add an `aria-label`
@@ -581,8 +584,9 @@ the DD10 owner decision.
    boundary millisecond; a `before_id` matching no row — or belonging
    to a different millisecond — does the same. The agent surfaces
    reject the pair violation via the shared validation (DD6) and a
-   nonexistent or mismatched `before_id` via the DD4 library function's
-   cursor-existence check. `contradiction_log` is local to this
+   nonexistent or mismatched `before_id` via the report-side library
+   function's cursor-existence check (DD2, §4.3 item 5).
+   `contradiction_log` is local to this
    machine — cursors are not portable across machines or brains; a
    carried-over cursor must be treated as invalid.
 
@@ -713,6 +717,8 @@ DD9 classifies this as not a recall or injection change. The owner
 confirms or rejects this classification at PR review.
 
 ## Revision history
+
+- **Rev 9 (2026-12-05):** folded the spec Fable delta r3 ($1.35, session d5c68d5f). M1 — the cursor-existence check was placed in the WRONG function (the signatures one); it belongs to a report-side library function: §4.3 item 5 now defines it (placed next to `report`; pure validation → probe → cursor-existence → `report`, typed refusal, called by both shells), §4.3 item 6 restored to gate → mode → probe → list with an explicit "signatures take no cursor" note, §4.1 item 7 and §4.2 item 3 route through it, and the DD6/§4.7/§5-item-4/§7.2 cites repointed. The check itself confirmed sound (`report`'s tie-break is `c.rowid < (SELECT rowid FROM contradiction_log WHERE id = ?4)`, so the `id = ? AND created_at = ?` lookup closes both hazards; nothing deletes from `contradiction_log`, so a cursor cannot be invalidated between pages). N1 — §4.11 swept to "(not-live targets, DD3)". Fable phase at its 3-cycle cap after this rev; convergence confirmed next via a Tier-3 Opus delta per the convergence rules.
 
 - **Rev 8 (2026-12-05):** folded the spec Fable delta r2 ($1.35, session eabd6c90) — which caught that rev 7's M2 fix was only HALF-applied (DD3's SQL was updated but the heading, first paragraph, closing paragraph, §4.4, DD10 and the open question still carried the old "soft-deleted only" wording, leaving "unsignable" defined two ways). Full consistency sweep in this rev: DD3 heading/first paragraph/closing paragraph all say not-live; §4.4 carries the SAME guard SQL as DD3 (`e.id IS NOT NULL AND e.deleted_at IS NULL`); DD10, the open question, and §4.11 scoped to not-live; the drop/flag alternative's predicate (`e.id IS NULL OR e.deleted_at IS NOT NULL`) now stated in the open question; "five states" → four. F2 — §4.4 rationale corrected (on base a forgotten target serves its TITLE; only hard-deleted serves ''). F3 — §4.2 acceptance criterion aligned with the audit rule (one row per successful call, none on refusal). F4 — the before_id-existence check MOVED out of DD6's pure validation into the DD4 library function (after the probe, needs a connection), with the `id = ? AND created_at = ?` lookup (a mismatched-millisecond cursor is refused too), and refusal tests added on both surfaces (§4.7, §7.2).
 
