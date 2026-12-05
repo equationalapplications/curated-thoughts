@@ -514,6 +514,29 @@ fn run_wiring_case(synth_model: Option<&str>, with_provider: bool) -> WiringOutc
     let _stub_cleanup = StubUnset;
     // The worker's model and provider resolution must read this brain only.
     std::env::set_var("CURATED_BRAIN_DIR", tmp.path());
+    // `brain_paths_for` honors CURATED_BRAIN_CONFIG and CURATED_BRAIN_DB over
+    // the fixture's paths whenever either is exported, so an inherited value
+    // would bypass this fixture's config.json/brain.db (wrong model/provider,
+    // or a real external provider). Remove both; restore prior values on drop.
+    struct BrainEnvOverrideRestore(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+    impl Drop for BrainEnvOverrideRestore {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => std::env::set_var("CURATED_BRAIN_CONFIG", v),
+                None => std::env::remove_var("CURATED_BRAIN_CONFIG"),
+            }
+            match self.1.take() {
+                Some(v) => std::env::set_var("CURATED_BRAIN_DB", v),
+                None => std::env::remove_var("CURATED_BRAIN_DB"),
+            }
+        }
+    }
+    let _brain_env_restore = BrainEnvOverrideRestore(
+        std::env::var_os("CURATED_BRAIN_CONFIG"),
+        std::env::var_os("CURATED_BRAIN_DB"),
+    );
+    std::env::remove_var("CURATED_BRAIN_CONFIG");
+    std::env::remove_var("CURATED_BRAIN_DB");
     struct BrainDirUnset;
     impl Drop for BrainDirUnset {
         fn drop(&mut self) {
