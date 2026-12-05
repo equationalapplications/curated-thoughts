@@ -615,12 +615,14 @@ pub(crate) fn register_app_kick(conn: &rusqlite::Connection, rel_path: &str) -> 
     set_kick_state(conn, rel_path, "pending", None)
 }
 
-/// Watcher-lane failure honesty (#325): when a watcher holds the vault lock
-/// the kick records `queued_watcher` and the pipeline worker owns the
-/// deposit's outcome. On a typed `SynthesisFailure` the worker calls this to
-/// flip the ledger row to `failed` with the reason — ONLY while the row
-/// still reads `queued_watcher`, so a newer kick's state (a re-deposit's
-/// `pending`, a second kick's own `failed`) is never clobbered.
+/// Watcher-lane outcome honesty (#325, #396): when a watcher holds the vault
+/// lock the kick records `queued_watcher` and the pipeline worker owns the
+/// deposit's outcome, through a pair of flips: this one (`failed`, with the
+/// reason, on a typed `SynthesisFailure`) and
+/// [`mark_watcher_lane_synthesis_succeeded`] (`ingested`, on a current
+/// watermark). Both write ONLY while the row still reads `queued_watcher`, so
+/// a newer kick's state (a re-deposit's `pending`, a second kick's own
+/// `failed`) is never clobbered.
 /// `doc_path` is the worker's document path (the VIRTUAL absolute form the
 /// watcher/walker stage, issue #204); the ledger row is matched by deriving
 /// each row's key in EVERY form the deposit's document row can carry
@@ -4790,7 +4792,7 @@ mod tests {
             let rel = "immutable-source-files/agents/attributed.md";
 
             // App regime: hold the vault lock so the synchronous kick cannot
-            // ingest (queued_watcher fallback — wisdom_deposit.rs:484-491).
+            // ingest (`run_kick_with`'s queued_watcher fallback).
             let lock = crate::watcher::VaultLock::acquire(&dir).unwrap();
             dispatch_wisdom_deposit_awaiting_kick(
                 &ctx,

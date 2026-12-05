@@ -272,7 +272,7 @@ impl VaultMcpServer {
 
     #[tool(
         name = "wisdom_deposit_status",
-        description = "Ingest state of one deposited file (by its vault-relative path), keyed to librarian_evidence via curated_proposal_sources — never a source_ref guess. States: pending | chunked | ingested | failed | no_ingest_host | queued_watcher; ingested reports fact ids and, when the migration-13 columns are readable, tier/supersession enrichment."
+        description = "Ingest state of one deposited file (by its vault-relative path), keyed to librarian_evidence via curated_proposal_sources — never a source_ref guess. States: pending | chunked | ingested | failed | no_ingest_host | queued_watcher; ingested reports fact ids and, when the migration-13 columns are readable, tier/supersession enrichment. queued_watcher is transient: the watcher-lane worker advances the row to ingested on a successful synthesis or failed on a typed synthesis failure."
     )]
     async fn wisdom_deposit_status(
         &self,
