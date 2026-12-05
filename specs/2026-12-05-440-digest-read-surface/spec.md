@@ -1,6 +1,12 @@
 # Spec: Agent-readable read-only surface for the contradiction report and pending-signature queue (issue #440)
 
-**Status:** Draft (rev 10; spec ladder CONVERGED — T1.5 ×4, Opus doc, Fable gate + 2 deltas + Opus convergence check; owner decisions pending at PR review)
+**Status:** Reviewed (rev 11; owner rulings ①–⑥ folded 2026-12-05; implementation next)
+
+**Owner rulings (PR #443 review, 2026-12-05):** ① listing amendment
+approved; ② not-live routed rows EXCLUDED from `signature_list`;
+③ forgotten routed targets keep titles; ④ benchmark-gates
+classification confirmed; ⑤ rule-8 scoping classification confirmed;
+⑥ both surfaces approved.
 **Branch:** lane/440-digest-read-surface
 **Issue:** #440 — Agent-readable read-only surface: contradiction report + pending-signature queue (the executive digest's read half)
 **Dossier:** `specs/2026-12-05-440-digest-read-surface/investigation.md` (converged, 6-cycle review ladder: Opus r1–r2, Fable r1–r3).
@@ -104,7 +110,7 @@ dispatcher-level fallback on the MCP path, tested at unit level (a
 spawned `--mcp` integration test would never see the refusal on a
 migrated brain).
 
-### DD3 — Routed-branch live-target guard (not-live targets only)
+### DD3 — Routed-branch not-live exclusion (owner ruling 2026-12-05)
 
 The investigation's exposure audit (§2, §7.4) proved that
 `signature_list`'s routed-proposal branch (`queue.rs:597-607`) serves
@@ -116,17 +122,44 @@ case: both sign/apply paths refuse them, because an absent row and a
 `deleted_at`-set row hit the same "not found" bail
 (`queue.rs:688-694`; `commit.rs:2054,2096`).
 
-The guard therefore blanks ONLY not-live targets' titles:
+**Owner ruling 2026-12-05 (PR #443 review): EXCLUDE, don't blank.**
+Not-live routed targets are dropped from `signature_list` entirely —
+the routed join filters them out (`e.id IS NOT NULL AND
+e.deleted_at IS NULL` on the `LEFT JOIN llm_wiki_entries`), and the
+underlying proposal row is NOT mutated (it stays `pending` in
+`curated_proposals`, visible through `ct proposals`). Rationale the
+owner gave: keeping permanently unsignable rows with blank titles
+would (a) leave un-clearable entries in the app's "Your corrections"
+UI — clicking Sign just errors "not found" — and (b) permanently
+pollute CTI #124's `(fact_id, proposal_id)` identity-diff set (or
+force a fragile `title === ''` heuristic). Filtering not-live routed
+targets fixes both surfaces cleanly. Symmetry: the fact branch's
+`queue_rows_inner` already filters `deleted_at IS NULL`
+(`queue.rs:316-328`), so the routed branch now matches it.
 
-`COALESCE(CASE WHEN e.id IS NOT NULL AND e.deleted_at IS NULL THEN
-e.title END, '')`
+Per-state behavior after the exclusion:
 
-One expression, four states, no forgotten arm. **"Not live" = the
-target row is absent (hard-deleted) OR `deleted_at` is set
-(soft-deleted)** — both take the same sign-refusal bail
-(`queue.rs:688-694`; `commit.rs:2054,2096`: an absent row and a
-`deleted_at`-set row both produce "not found"), so unsignable means
-exactly "not live".
+- **live target** (`deleted_at` NULL, no forgotten event) → row listed
+  WITH title. Signable.
+- **forgotten target** (`deleted_at` NULL, forgotten backing event) →
+  row listed WITH title (owner ruling ③: keep titles — signing those
+  targets succeeds in the app, and blanking would force blind signing
+  in `QueueMode.tsx`; dropping them would hide signable work). The
+  commit path has no forgotten filter (`commit.rs:2054`), so signing
+  succeeds. Accepted note: a forgotten routed target's title reaches
+  agents through the read — same as the app's QueueMode, and the
+  report's blanking (its arm) reflects its incident-record purpose.
+- **soft-deleted target** (`deleted_at` set) → row EXCLUDED (not live;
+  unsignable; the proven exposure).
+- **hard-deleted target** (row absent, `LEFT JOIN` all-NULL) → row
+  EXCLUDED, and the list must not error.
+
+Because excluded rows never appear, no title-blanking expression is
+needed — the branch keeps `e.title` directly and the NULL-trap the
+earlier blank-title design worried about (unwrapped CASE on an all-NULL
+`LEFT JOIN` row) cannot occur. `SignatureRow.title: String`
+(`queue.rs:502`) is safe: every listed routed row has a live target
+row.
 
 **Terminology (INTENT rule 4 clash guard):** INTENT calls `deleted_at`
 "the engine's forgotten state" (`INTENT.md:136-137`). This spec uses
@@ -134,43 +167,13 @@ different words: **"soft-deleted"** means `llm_wiki_entries.deleted_at`
 set (INTENT's forgotten state); **"forgotten"** means a backing
 `llm_wiki_events.forgotten_at` with no live event (the
 `temporal_arms_sql` / `entry_not_forgotten_arm_for` state). Read every
-state below with those meanings.
+state above with those meanings.
 
-- **live target** (`deleted_at` NULL, no forgotten event) → title.
-- **forgotten target** (`deleted_at` NULL, forgotten backing event) →
-  **title KEPT, as an OWNER DECISION — not settled** (see Open
-  questions). These rows are signable (the commit path has no forgotten
-  filter), and blanking their titles would regress the app's existing
-  sign UX (`QueueMode.tsx:238`) — that is an app concern, not a
-  read-surface one, which is why DD3 does not silently absorb it. The
-  trade-off: `contradiction::report` DOES blank forgotten titles (its
-  arm), so the two surfaces diverge on forgotten content — the report
-  is an incident record, the signature list is a person-action list.
-  The owner picks at PR review: keep titles (recommended; sign UX),
-  blank forgotten titles on the agent surfaces only (costs a function
-  split or an app-visible blanking), or exclude forgotten routed rows
-  from the list (hides pending work).
-- **soft-deleted target** → blank (the proven exposure; not live, so
-  unsignable).
-- **hard-deleted target** (row absent, `LEFT JOIN` all-NULL) → blank,
-  and the list must not error. Also not live, hence unsignable: the
-  same bail fires.
-
-**The outer COALESCE is mandatory, not cosmetic:** for the hard-deleted
-case the CASE yields NULL (an all-NULL `e.*` row makes
-`e.deleted_at IS NULL` TRUE but `e.title` NULL), and
-`SignatureRow.title` is a plain `String` — without the wrap,
-`r.get(2)?` fails the ENTIRE list on every surface. `report` never hits
-this because `ReportRow` titles are `Option<String>`. (A forgotten arm
-in the CASE is deliberately ABSENT after the T1.5 r3 review; see DD10
-and Open questions — re-adding it re-creates the sign-UX regression.)
-
-This lane adds the not-live guard to the routed branch — a small
+This lane adds the not-live exclusion to the routed branch — a small
 shared-logic change inside `signature_list` that fixes the app surface
-too. Semantics: **the row stays listed; only NOT-LIVE targets' titles
-are blanked** (soft-deleted and hard-deleted; forgotten targets keep
-theirs — DD3). The app-visible change is recorded in the #346 errata
-alongside the listing amendment (§2 item 1).
+too. The app-visible change ("Your corrections" no longer lists routed
+corrections whose target was archived or healed) is recorded in the
+#346 errata alongside the listing amendment (§2 item 1).
 
 ### DD4 — Probe order for signatures
 
@@ -247,61 +250,40 @@ audit).
 
 The read surface is not a recall or injection change. Nothing enters the
 recall pipeline; the digest makes an explicit pull and presents rows it
-fetched. `report` serves retired facts' titles by design (that is what a
-contradiction log is). No LongMemEval/abstention/paraphrase gate
+fetched. `report` serves retired facts' titles by design (that is what
+a contradiction log is). No LongMemEval/abstention/paraphrase gate
 applies; the no-superseded-fact-injection rule governs recall paths, not
 explicit reads.
 
-This is a **classification, to be confirmed by the owner at PR review**
-— not a waiver, not yet confirmed. The spec records it so the
-verification section stays complete.
+**CONFIRMED by the owner, 2026-12-05 (PR #443 review).**
 
-**INTENT rule 8 (project scoping, `INTENT.md:176-189`) — same status.**
-Both reads return titles and bodies across all projects;
-`curated_queue_list` is the existing precedent, but this spec opens a
-new consumer that puts such rows into an agent session. Position: the
-reads mirror the app's own cross-project queues and impose no new
-scoping behavior; the owner confirms this classification at PR review
-alongside DD9.
+**INTENT rule 8 (project scoping, `INTENT.md:176-189`) — CONFIRMED by
+the owner, 2026-12-05 (PR #443 review).** Both reads return titles and
+bodies across all projects; `curated_queue_list` is the existing
+precedent, and the executive digest covers the whole brain —
+cross-project visibility matches the app's review/audit surfaces and
+imposes no new scoping behavior.
 
-### DD10 — Digest-visible behavior for unsignable routed rows (owner decision pending; investigation §6)
+### DD10 — Unsignable routed rows are EXCLUDED (owner ruling 2026-12-05; investigation §6)
 
-**Fact rows are not affected — they drop out, not blank.**
+**Fact rows are not affected — they already drop out.**
 `signature_list` builds fact rows ONLY from `queue_rows_inner`, which
 filters `e.deleted_at IS NULL`, `lifecycle_status = 'stable'`, and the
 temporal/forgotten arms (`queue.rs:316-328`). A soft-deleted OR
 forgotten fact target is simply not listed — on the app and on the new
-surfaces alike. (The investigation's earlier "blank-titled fact row
-would repeat unclearably" scenario was wrong; corrected after the T1.5
-sonnet rung.)
+surfaces alike.
 
-**Routed rows split by soft state:**
-
-- **Soft-deleted target** (`deleted_at` set — `fact_archive` commit,
-  `ct heal`): BOTH sign/apply paths verifiably refuse — the fact path
-  bails "fact not found or already archived" (`confirm_fact_at`,
-  `queue.rs:688-694`) and the routed apply path bails "fact_update
-  target not found" (`commit_fact_update`, `commit.rs:2054` + `:2096`,
-  same `deleted_at IS NULL` filter). With DD3's guard such a row stays
-  listed with a blanked title and CANNOT be resolved — this is the
-  owner decision below.
-- **Forgotten target** (`deleted_at` NULL, forgotten backing event): the
-  commit path has NO forgotten filter (`commit.rs:2054`), so signing a
-  forgotten routed target SUCCEEDS. DD3 therefore KEEPS its title — the
-  person continues to see what they sign (T1.5 r3 MAJOR-1: blanking
-  signable rows' titles would regress the app's existing sign flow).
-  The accepted consequence — a forgotten routed target's title reaches
-  agents through the read — is surfaced to the owner at PR review.
-
-**Recommended behavior (OWNER DECISION pending — see Open questions):**
-unsignable — NOT-LIVE: soft-deleted OR hard-deleted — routed rows stay
-listed with blanked titles. The digest consumer treats blank-titled
-rows as informational
-("a correction exists against a now-archived target"). No automatic
-cleanup — manual cleanup, if wanted, belongs to a future lane. The
-alternative — dropping or flagging unsignable rows from
-`signature_list` — is an app-visible change the #346 errata would
-record; the owner chooses at PR review.
+**Routed rows now match that behavior (owner ruling ②):** a routed
+correction whose target is not live — soft-deleted (`deleted_at` set
+via the `fact_archive` commit or `ct heal`) or hard-deleted (row
+absent) — is EXCLUDED from `signature_list`. Both sign/apply paths
+verifiably refuse such targets (`confirm_fact_at`, `queue.rs:688-694`;
+`commit_fact_update`, `commit.rs:2054` + `:2096`), so the excluded rows
+were permanently unsignable; keeping them listed would have left
+un-clearable entries in "Your corrections" and polluted CTI #124's
+`(fact_id, proposal_id)` identity-diff set. The underlying proposal
+row is NOT mutated. **Forgotten routed targets (deleted_at NULL) are
+KEPT with titles** (owner ruling ③) — they are signable.
 
 ## 4. Work items
 
@@ -436,44 +418,40 @@ One shared `contradiction_log` existence probe (DD2):
   returns the probe's error shape.
 - The probe never writes.
 
-### 4.4 — Routed-branch guard
+### 4.4 — Routed-branch exclusion
 
 The routed-proposal branch of `signature_list` (`queue.rs:597-607`)
-gains the not-live guard (DD3). NO forgotten arm is added — DD3 keeps
-forgotten targets' titles so signable rows stay identifiable.
+gains the not-live exclusion (DD3). NO forgotten arm is added —
+forgotten targets are live rows and stay listed with titles.
 
-The guard's SQL replaces the bare `COALESCE(e.title, '')` with
-`COALESCE(CASE WHEN e.id IS NOT NULL AND e.deleted_at IS NULL THEN
-e.title END, '')` — the SAME expression DD3 specifies.
-**The outer COALESCE is mandatory, not cosmetic (a regression risk the
-wrap prevents — base code already wraps, so this is not a current bug):**
-for a HARD-deleted
-target the `LEFT JOIN` yields an all-NULL `e.*` row, on which
-`e.deleted_at IS NULL` evaluates TRUE but `e.title` is NULL — the CASE
-then returns NULL, `SignatureRow.title` is a plain `String`, and
-`r.get(2)?` fails the ENTIRE list on every surface. `report` never hits
-this because `ReportRow` titles are `Option<String>`.
+The branch's `LEFT JOIN llm_wiki_entries e ON e.id = i.target_id`
+gains the live-target filter, and not-live rows are excluded before
+row construction: a target row that is absent (`e.id IS NULL`) or
+soft-deleted (`e.deleted_at IS NOT NULL`) drops the routed row from
+the result. Listed routed rows always have a live target, so
+`e.title` is served directly (no CASE, no COALESCE wrap needed — the
+NULL-trap the earlier blank-title design worried about cannot occur).
 
 **Acceptance criteria (tests committed with the fix):**
 
-Three fixtures — only the first is RED-first; the other two are
-regression pins expected GREEN on base `fa76c812` (the current code
-already has the bare `COALESCE`, so a hard-deleted target already
-serves `''` — and a forgotten target already serves its TITLE, which is
-exactly what fixture 2 pins):
+Four fixtures:
 
 1. **RED-first.** Target row present with `deleted_at` SET
-   (archive/heal soft state) — row listed, title blank. This is the
-   only fixture that fails on base.
-2. **Regression pin (green on base).** Target `deleted_at` NULL with a
+   (archive/heal soft state) — row EXCLUDED from the result. Fails on
+   base (base lists it with the stale title).
+2. **RED-first.** Target row HARD-deleted (`LEFT JOIN` all-NULL) — row
+   EXCLUDED, AND the list does not error. Fails on base (base lists it
+   with `''`).
+3. **Regression pin (green on base).** Target `deleted_at` NULL with a
    forgotten backing event and no live event
    (`wisdom_match.rs:961-968` state; target avoiding carve-outs, not
-   `user_stated`) — row listed, **title KEPT** (this fixture fails if
-   anyone re-adds a forgotten arm).
-3. **Regression pin (green on base).** Target row HARD-deleted
-   (`LEFT JOIN` all-NULL) — row listed, title blank, AND the list does
-   not error (this fixture catches the NULL trap if the wrap is ever
-   dropped).
+   `user_stated`) — row listed WITH title.
+4. **Regression pin (green on base).** Live target — row listed with
+   title.
+
+Errata note (§4.9 item 1) records the app-visible change: "Your
+corrections" (QueueMode) no longer lists routed corrections whose
+target was archived or healed.
 
 ### 4.5 — Old-schema battery
 
@@ -548,19 +526,15 @@ at `:572` ("17") is fixed to "19". Same commit.
    `src-tauri/tests/mcp_integration.rs:457`'s "all 16 tools" comment
    joins the §4.8 comment fixes.
 
-### 4.11 — QueueMode blank-title placeholder (frontend)
+### 4.11 — QueueMode frontend
 
-`QueueMode.tsx` renders the row title in an `<h3>` (`:232`) and the
-sign button's ACCESSIBLE label as `` `Sign ${row.title}` `` — the
-visible button text is the fixed word "Sign" (`:236-241`). Blanked
-routed rows (not-live targets, DD3) would render an empty `<h3>`
-and a screen-reader label of just "Sign" — indistinguishable rows.
-Render the placeholder `(title unavailable)` in BOTH the heading and
-the `aria-label` when the title is blank, and add an `aria-label`
-assertion to the vitest case (§7.2). Note for the implementer: a
-blanked row's Sign button still exists and signing it always fails
-(`commit.rs:2096`); whether to disable it on unsignable rows is part of
-the DD10 owner decision.
+REMOVED by owner ruling ② (2026-12-05): the earlier design blanked
+titles of not-live routed rows, which would have needed a
+`(title unavailable)` placeholder here; the exclusion design (DD3) drops
+those rows entirely, so QueueMode renders only live-target rows with
+real titles — no frontend change, no vitest case needed. (The
+aria-label concern from T1.5 sonnet r2 MINOR-4 applied only to blanked
+rows, which no longer exist.)
 
 ## 5. Consumer notes for the CTI follow-up lane (CTI #124)
 
@@ -608,15 +582,14 @@ the DD10 owner decision.
    presents them as "waiting for your signature", never as trusted facts
    (INTENT rule 2 context).
 
-8. **Blank-titled rows.** Rows whose routed target is soft-deleted or
-   hard-deleted have blank titles (DD3, DD10) — render them with the
-   §4.11 placeholder and treat them as informational ("a correction
-   exists against a now-archived target"). Forgotten routed targets
-   KEEP their titles (DD3; owner decision pending — see Open
-   questions): do NOT assume "blank title ⇔ archived/forgotten", and do
-   NOT rely on blank titles to keep forgotten content out of the
-   digest — forgotten targets' titles are present until the owner
-   decides otherwise.
+8. **Not-live routed rows are EXCLUDED (owner ruling ②).** Routed
+   corrections whose target is soft-deleted or hard-deleted never
+   appear in `signature_list` — so they also never enter the digest's
+   `(fact_id, proposal_id)` identity-diff set. When a target goes
+   not-live, its pending correction silently leaves the digest set;
+   the digest needs no `title === ''` heuristic. The underlying
+   proposal stays `pending` in `curated_proposals` (visible via
+   `ct proposals`) — cleanup, if wanted, is a future lane.
 
 ## 6. Out of scope
 
@@ -671,14 +644,14 @@ at least 30 GB free with `df -h "$(dirname "$CARGO_TARGET_DIR")"`.
 | Lone-cursor refusal (CLI) | `tools/tests/` | `--before-ms` without `--before-id` refused |
 | MCP dispatch (contradictions) | `tool_dispatch.rs` tests | Dispatcher runs on readonly conn, writes only via audit log |
 | MCP dispatch (signatures) | `tool_dispatch.rs` tests | Dispatcher propagates `signature_list` failure |
-| Routed-guard: `deleted_at` set | `db/queue.rs` tests | Row listed, title blank (RED-first) |
-| Routed-guard: forgotten target | `db/queue.rs` tests | Row listed, **title KEPT** (fails if a forgotten arm is re-added) |
-| Routed-guard: hard-deleted target | `db/queue.rs` tests | Row listed, title blank, list does NOT error (NULL-trap fixture) |
+| Routed-exclusion: `deleted_at` set | `db/queue.rs` tests | Row EXCLUDED (RED-first) |
+| Routed-exclusion: hard-deleted target | `db/queue.rs` tests | Row EXCLUDED, list does NOT error (RED-first) |
+| Routed-exclusion: forgotten target | `db/queue.rs` tests | Row listed WITH title (regression pin) |
+| Routed-exclusion: live target | `db/queue.rs` tests | Row listed with title (regression pin) |
 | Limit validation (CLI) | `tools/tests/` | `limit=0` refused (DD6) |
 | Limit validation (MCP) | `tool_dispatch.rs` tests | `limit=0` refused (DD6) |
 | Cursor-existence (CLI) | `tools/tests/` | `before_id` matching no row, or mismatched `created_at`, refused (report-side library function, §4.3 item 5) |
 | Cursor-existence (MCP) | `tool_dispatch.rs` tests | Same refusal, same error shape (report-side library function, §4.3 item 5) |
-| QueueMode blank-title placeholder | vitest | Blanked routed rows render `(title unavailable)`, not an empty heading |
 | Old-schema: report refusal CLI+MCP | `tools/tests/` + `tool_dispatch.rs` tests | Probe error shape, same both surfaces |
 | Old-schema: signatures auto success | `tools/tests/` + `tool_dispatch.rs` tests | No probe in auto mode |
 | Old-schema: signatures flag refusal | `tools/tests/` + `tool_dispatch.rs` tests | Probe fires in flag mode |
@@ -688,40 +661,15 @@ at least 30 GB free with `df -h "$(dirname "$CARGO_TARGET_DIR")"`.
 
 ## Open questions
 
-### OPEN-FOR-OWNER: Unsignable (not-live) routed rows (investigation §6)
-
-Scoped by the T1.5 sonnet rung and widened by the spec Fable gate r1:
-fact rows are NOT part of this question (they drop out of
-`signature_list` entirely — `queue_rows_inner` filters,
-`queue.rs:316-328`), and FORGOTTEN routed targets are signable (the
-commit path has no forgotten filter, `commit.rs:2054`). The question is
-**not-live routed targets — soft-deleted (`deleted_at` set) or
-hard-deleted (row absent)**: both sign/apply paths refuse them
-(`queue.rs:688-694`; `commit.rs:2054,2096` — an absent row and a
-`deleted_at`-set row hit the same "not found" bail), yet with DD3 they
-stay listed, blank-titled. **The spec RECOMMENDS keeping them listed**
-(informational: "a correction exists against a now-archived target";
-the digest labels them as such; no automatic cleanup), but this is an
-**owner decision, not a resolved question**: the alternative is
-dropping or flagging unsignable rows from `signature_list` with the
-predicate `e.id IS NULL OR e.deleted_at IS NOT NULL` (an app-visible
-change the #346 errata would record). **Separate owner
-decision — forgotten-title divergence:** `report` blanks forgotten
-titles (its arm) while DD3 keeps them, so the two surfaces disagree on
-forgotten content. Options: keep titles (recommended — sign UX; the
-signature list is a person-action list, not recall), blank forgotten
-titles on the agent surfaces only (costs a function split or an
-app-visible blanking), or exclude forgotten routed rows entirely (hides
-pending work). The forgotten-title question is thus an OPEN-FOR-OWNER
-decision, not settled; the owner decides both at PR review (PR #443
-body, review item 3). See DD10.
-
-### OPEN-FOR-OWNER: Benchmark-gates classification
-
-DD9 classifies this as not a recall or injection change. The owner
-confirms or rejects this classification at PR review.
+None remaining — all were resolved by the owner's 2026-12-05 rulings
+(PR #443 review): the listing amendment, the benchmark-gates
+classification, the rule-8 scoping classification, and the not-live
+routed-row exclusion are CONFIRMED; forgotten routed targets keep their
+titles. The naming choices followed §3's bounds.
 
 ## Revision history
+
+- **Rev 11 (2026-12-05):** folded the owner's six rulings (PR #443 review, 2026-12-05). ① Amendment approved as specified. ② DD3/DD10/§4.4 redesigned: not-live routed targets are EXCLUDED from `signature_list` (join filter `e.id IS NOT NULL AND e.deleted_at IS NULL`), not blank-titled — the underlying proposal stays `pending`; four fixtures (soft-deleted excluded RED, hard-deleted excluded + no error RED, forgotten kept-with-title pin, live pin); the COALESCE/CASE NULL-trap machinery is gone (excluded rows never render); §4.11 QueueMode placeholder work item REMOVED (moot); §4.9 errata records the app-visible "Your corrections" change; §5 item 8 rewritten (excluded rows leave the digest identity set). ③ Forgotten routed targets keep titles. ④ DD9 classification CONFIRMED. ⑤ Rule-8 scoping classification CONFIRMED. ⑥ Both surfaces approved. Kurt's plan pins added to plan.md: `curated_queue_list` lives only in the full server (verified in-tree); CLI non-`--json` vs `--json` stdout contract pinned against `wisdom_areas_check_cmd`.
 
 - **Rev 10 (2026-12-05):** folded the Tier-3 Opus convergence check ($0.42, session 64e67ac9 — verdict APPROVE WITH NITS; SPEC LADDER CONVERGED). Nit set: (1) §4.7 and both §7.2 cursor-existence rows still cited "DD4" (the signatures probe order — following them would re-create the M1 bug); repointed to the report-side library function (§4.3 item 5). (2) §4.2 item 3 split per tool (contradictions → report-side function; signatures → signatures-side function) — the old wording would have forced `curated_signature_list` through the report path. (3) §4.1 item 7 routes through §4.3 item 5 (and keeps the DD4 signatures-side sentence). (4) "DD2" dropped from the report-side function cites (DD2 defines the probe only; §4.3 item 5 is the operative reference).
 
