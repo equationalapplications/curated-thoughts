@@ -1,6 +1,6 @@
 # Spec: Agent-readable read-only surface for the contradiction report and pending-signature queue (issue #440)
 
-**Status:** Draft (rev 4; T1.5 r1-r3 folded, owner decisions pending at PR review)
+**Status:** Draft (rev 5; T1.5 r1-r4 folded, owner decisions pending at PR review)
 **Branch:** lane/440-digest-read-surface
 **Issue:** #440 — Agent-readable read-only surface: contradiction report + pending-signature queue (the executive digest's read half)
 **Dossier:** `specs/2026-12-05-440-digest-read-surface/investigation.md` (converged, 6-cycle review ladder: Opus r1–r2, Fable r1–r3).
@@ -123,16 +123,18 @@ One expression, four states, no forgotten arm:
 
 - **live target** (`deleted_at` NULL, no forgotten event) → title.
 - **forgotten target** (`deleted_at` NULL, forgotten backing event) →
-  **title KEPT**. These rows are signable (the commit path has no
-  forgotten filter), and the person must keep seeing what they sign —
-  blanking them would regress the app's existing sign UX
-  (`QueueMode.tsx:238`). Consequence, accepted and surfaced to the
-  owner: a forgotten routed target's title reaches agents through the
-  read. That is a pull-based person-action list, not recall; the rows
-  are unvouched agent-tier corrections, and INTENT's
-  no-superseded-fact rule governs recall paths, not this surface. The
-  owner may still choose to blank or exclude forgotten rows at PR
-  review.
+  **title KEPT, as an OWNER DECISION — not settled** (see Open
+  questions). These rows are signable (the commit path has no forgotten
+  filter), and blanking their titles would regress the app's existing
+  sign UX (`QueueMode.tsx:238`) — that is an app concern, not a
+  read-surface one, which is why DD3 does not silently absorb it. The
+  trade-off: `contradiction::report` DOES blank forgotten titles (its
+  arm), so the two surfaces diverge on forgotten content — the report
+  is an incident record, the signature list is a person-action list.
+  The owner picks at PR review: keep titles (recommended; sign UX),
+  blank forgotten titles on the agent surfaces only (costs a function
+  split or an app-visible blanking), or exclude forgotten routed rows
+  from the list (hides pending work).
 - **soft-deleted target** → blank (the proven exposure; unsignable).
 - **hard-deleted target** (row absent, `LEFT JOIN` all-NULL) → blank,
   and the list must not error.
@@ -431,10 +433,12 @@ Same hint text and error shape on both surfaces in every case.
 `ct wisdom signatures --json` with `confirmations.enabled = false`
 outputs `[]`.
 
-### 4.7 — Lone-cursor CLI test
+### 4.7 — Lone-cursor and limit validation tests
 
 `--before-ms` without `--before-id` (and vice versa) is refused on the
-CLI exactly as the MCP params struct does.
+CLI exactly as the MCP params struct does. The shared validation also
+rejects `limit` < 1 (DD6): a `limit=0` refusal test exists on BOTH
+surfaces (CLI flag and MCP params), pinning the paging-loop-hang fix.
 
 ### 4.8 — Registry exact-name pin update
 
@@ -457,25 +461,25 @@ at `:572` ("17") is fixed to "19". Same commit.
 
 ### 4.10 — Docs touch-points
 
-**App UI (DD3 fallout, T1.5 sonnet r2 MINOR-4):** `QueueMode.tsx`
-renders each signature row's title as a heading and the sign button as
-`Sign {title}` (`src/components/modes/QueueMode.tsx:232,238`). Blanked
-titles would render an empty heading and a bare "Sign " button —
-indistinguishable rows for screen-reader users. Add a placeholder title
-such as `(title unavailable)` for blanked routed rows, with a vitest case,
-so the app stays accessible.
-
-**Docs files:** `docs/config-reference.md`, README command list, and
-the README MCP tool tables — `README.md:152` (full server "read +
-write (16)") and `:157` (dev-server tools) are both stale (the
-full-server list already omits `curated_queue_list`) and gain the two
-new tools; `src-tauri/tests/mcp_integration.rs:457`'s "all 16 tools"
-comment joins the §4.8 comment fixes.
-
 1. `docs/config-reference.md` — no new config keys (none needed).
    Document the new CLI commands.
 2. README command list — add `ct wisdom contradictions` and
    `ct wisdom signatures`.
+3. README MCP tool tables — `README.md:152` (full server "read +
+   write (16)") and `:157` (dev-server tools) are both stale (the
+   full-server list already omits `curated_queue_list`) and gain the
+   two new tools; `src-tauri/tests/mcp_integration.rs:457`'s "all 16
+   tools" comment joins the §4.8 comment fixes.
+
+### 4.11 — QueueMode blank-title placeholder (frontend)
+
+`QueueMode.tsx` renders each signature row's title as a heading and the
+sign button as `Sign {title}` (`src/components/modes/QueueMode.tsx:232,238`).
+Blanked routed rows (soft-deleted targets, DD3) would render an empty
+heading and a bare "Sign " button — indistinguishable rows for
+screen-reader users. Render the placeholder `(title unavailable)` for
+blanked routed rows, with a vitest case (§7.2), so the app stays
+accessible.
 
 ## 5. Consumer notes for the CTI follow-up lane (CTI #124)
 
@@ -567,7 +571,11 @@ at least 30 GB free with `df -h "$(dirname "$CARGO_TARGET_DIR")"`.
 | MCP dispatch (contradictions) | `tool_dispatch.rs` tests | Dispatcher runs on readonly conn, writes only via audit log |
 | MCP dispatch (signatures) | `tool_dispatch.rs` tests | Dispatcher propagates `signature_list` failure |
 | Routed-guard: `deleted_at` set | `db/queue.rs` tests | Row listed, title blank (RED-first) |
-| Routed-guard: forgotten-event arm | `db/queue.rs` tests | Row listed, title blank (RED-first, carve-out-aware) |
+| Routed-guard: forgotten target | `db/queue.rs` tests | Row listed, **title KEPT** (fails if a forgotten arm is re-added) |
+| Routed-guard: hard-deleted target | `db/queue.rs` tests | Row listed, title blank, list does NOT error (NULL-trap fixture) |
+| Limit validation (CLI) | `tools/tests/` | `limit=0` refused (DD6) |
+| Limit validation (MCP) | `tool_dispatch.rs` tests | `limit=0` refused (DD6) |
+| QueueMode blank-title placeholder | vitest | Blanked routed rows render `(title unavailable)`, not an empty heading |
 | Old-schema: report refusal CLI+MCP | `tools/tests/` + `tool_dispatch.rs` tests | Probe error shape, same both surfaces |
 | Old-schema: signatures auto success | `tools/tests/` + `tool_dispatch.rs` tests | No probe in auto mode |
 | Old-schema: signatures flag refusal | `tools/tests/` + `tool_dispatch.rs` tests | Probe fires in flag mode |
@@ -590,11 +598,16 @@ listed** (informational: "a correction exists against a now-archived
 target"; the digest labels them as such; no automatic cleanup), but
 this is an **owner decision, not a resolved question**: the alternative
 is dropping or flagging unsignable rows from `signature_list` (an
-app-visible change the #346 errata would record). The forgotten-title
-question is now SETTLED in DD3 (forgotten rows keep titles — sign-UX
-preservation), with the agent-visibility consequence surfaced to the
-owner; the owner may revisit at PR review (PR #443 body, review item
-3). See DD10.
+app-visible change the #346 errata would record). **Separate owner
+decision — forgotten-title divergence:** `report` blanks forgotten
+titles (its arm) while DD3 keeps them, so the two surfaces disagree on
+forgotten content. Options: keep titles (recommended — sign UX; the
+signature list is a person-action list, not recall), blank forgotten
+titles on the agent surfaces only (costs a function split or an
+app-visible blanking), or exclude forgotten routed rows entirely (hides
+pending work). The forgotten-title question is thus an OPEN-FOR-OWNER
+decision, not settled; the owner decides both at PR review (PR #443
+body, review item 3). See DD10.
 
 ### OPEN-FOR-OWNER: Benchmark-gates classification
 
@@ -602,6 +615,8 @@ DD9 classifies this as not a recall or injection change. The owner
 confirms or rejects this classification at PR review.
 
 ## Revision history
+
+- **Rev 5 (2026-12-05):** folded the T1.5 depth-ladder r4 (haiku-medium, $0.014). Finding 1 — the forgotten-title divergence between the two surfaces is reframed from "accepted consequence" to an explicit OPEN-FOR-OWNER decision with three options (keep titles — recommended; blank on agent surfaces only — costs a function split; exclude forgotten routed rows — hides pending work), noting `report` blanks while DD3 keeps and why the purposes differ (incident record vs person-action list). Finding 2 — §7.2 gains the hard-deleted NULL-trap fixture row and the forgotten row now pins title-KEPT. Finding 3 — §4.7 + §7.2 gain the `limit=0` refusal tests on both surfaces. Finding 4 — the QueueMode placeholder moves to its own work item (§4.11) with a §7.2 vitest row.
 
 - **Rev 4 (2026-12-05):** folded the T1.5 depth-ladder r3 (haiku-medium, $0.019). MAJOR-1 — DD3 narrowed: the guard blanks ONLY soft-deleted targets (`COALESCE(CASE WHEN e.deleted_at IS NULL THEN e.title END, '')`); forgotten routed targets KEEP their titles (they are signable — blanking would regress the app's existing sign UX); the no-forgotten-arm form also simplifies the NULL trap away; fixture 2 now pins title-KEPT. The accepted consequence (forgotten routed titles reach agents via the pull-based action list, never recall) is surfaced to the owner. MAJOR-2 — §2 reworded: the errata + comment amendments land in this PR's IMPLEMENTATION commits (the PR is a draft; sequencing made explicit). MINOR-3 — already recorded in rev 2 (folder shape per lane SOP). MINOR-4 — cites reconciled (`queue.rs:508-509` comment; flag branch `546-557`) and the placeholder renamed to `(title unavailable)` (correct for both blanking causes).
 
