@@ -731,6 +731,47 @@ fn flip_queued_watcher_row(
     .map_err(|e| anyhow!("kick-state write failed: {e}"))
 }
 
+/// D5 (#396): record the outcome of a kick that lost the vault lock. A fast
+/// watcher can finish synthesis inside the retry window, before any
+/// `queued_watcher` row exists for its success flip to find — so the row is
+/// `ingested` when the watermark already certifies the bytes on disk, else
+/// `queued_watcher`. A pure watermark read: no generation-config gate, no
+/// supersession exemption. Probe and write share one `BEGIN IMMEDIATE`
+/// transaction, tried twice, then degrade to the plain `queued_watcher`
+/// write. Probe misses of any kind never error. Returns the state written.
+fn record_contended_kick(
+    conn: &rusqlite::Connection,
+    canonical_root: Option<&std::path::Path>,
+    virtual_root: Option<&std::path::Path>,
+    rel_path: &str,
+    model: &str,
+) -> Result<String> {
+    // An underivable canonical root or unreadable file reads as not current.
+    let disk_hash = canonical_root
+        .and_then(|root| std::fs::read(root.join(rel_path)).ok())
+        .map(|bytes| crate::hasher::hash_bytes(&bytes));
+    let doc_keys = deposit_doc_key_forms(canonical_root, virtual_root, rel_path);
+    let attempt = || -> Result<&'static str> {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let clean = disk_hash
+            .as_deref()
+            .is_some_and(|h| any_document_clean(&tx, &doc_keys, h, model).unwrap_or(false));
+        let state = if clean { "ingested" } else { "queued_watcher" };
+        set_kick_state(&tx, rel_path, state, None)?;
+        tx.commit()?;
+        Ok(state)
+    };
+    match attempt().or_else(|_| attempt()) {
+        Ok(state) => Ok(state.to_string()),
+        Err(e) => {
+            eprintln!("[wisdom_deposit] watermark probe skipped for {rel_path}: {e:#}");
+            set_kick_state(conn, rel_path, "queued_watcher", None)?;
+            Ok("queued_watcher".to_string())
+        }
+    }
+}
+
 fn run_kick(
     db_path: PathBuf,
     vault_dir: PathBuf,
@@ -777,8 +818,17 @@ pub(crate) fn run_kick_with(
                         )
                         .with_context(|| format!("open brain {}", db_path.display()))?;
                         conn.busy_timeout(std::time::Duration::from_secs(5)).ok();
-                        set_kick_state(&conn, &rel_path, "queued_watcher", None)?;
-                        return Ok("queued_watcher".to_string());
+                        let model = crate::librarian::active_generation_model(
+                            crate::setup::recommended_model(),
+                        );
+                        let (canonical_root, virtual_root) = deposit_root_forms(Some(&vault_dir));
+                        return record_contended_kick(
+                            &conn,
+                            canonical_root.as_deref(),
+                            virtual_root.as_deref(),
+                            &rel_path,
+                            &model,
+                        );
                     }
                     std::thread::sleep(std::time::Duration::from_millis(KICK_LOCK_RETRY_MS));
                 }
@@ -4201,6 +4251,115 @@ mod tests {
                 assert_eq!(n, 1, "stored key {stored}, worker path {doc_path}");
                 assert_eq!(ledger_row(&conn, rel).0, "ingested");
             }
+        });
+    }
+
+    /// D5 (#396): the kick-side probe+write, driven directly (no lock, no
+    /// retry wait).
+    #[test]
+    fn contended_kick_reads_ingested_only_for_a_current_watermark() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/contended.md";
+            write_deposit(&root, rel, LEDGER_BODY);
+            let key = crate::db::queue::virtual_path_key(&root.join(rel)).unwrap();
+            let conn = ctx.conn.lock().unwrap();
+            let record = |canonical: Option<&std::path::Path>| {
+                let state = record_contended_kick(&conn, canonical, Some(&root), rel, LEDGER_MODEL)
+                    .unwrap();
+                assert_eq!(ledger_row(&conn, rel), (state.clone(), None));
+                state
+            };
+
+            assert_eq!(record(Some(&root)), "queued_watcher", "no document row");
+            // The last case is the overwritten deposit: the row reads clean
+            // against its own stored hash, but the disk holds new bytes.
+            for (body, model) in [
+                (None, None),
+                (Some("predecessor bytes"), Some(LEDGER_MODEL)),
+                (Some(LEDGER_BODY), Some("another-model")),
+            ] {
+                seed_watermark(&conn, &key, body, model);
+                assert_eq!(record(Some(&root)), "queued_watcher", "{body:?} {model:?}");
+            }
+            seed_watermark(&conn, &key, Some(LEDGER_BODY), Some(LEDGER_MODEL));
+            assert_eq!(record(None), "queued_watcher", "underivable root");
+            assert_eq!(record(Some(&root)), "ingested");
+        });
+    }
+
+    /// D5 under a symlinked configured root: the watcher's virtual-form
+    /// document key is found.
+    #[cfg(unix)]
+    #[test]
+    fn contended_kick_sees_virtual_keys_under_symlinked_root() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real = tmp.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = tmp.path().join("vault-link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let link_for_env = link.clone();
+        with_brain(&link_for_env, || async move {
+            let ctx = wisdom_ctx(&link);
+            let rel = "immutable-source-files/agents/contended-link.md";
+            write_deposit(&real, rel, LEDGER_BODY);
+            let virtual_key = crate::db::queue::virtual_path_key(&link.join(rel)).unwrap();
+            let conn = ctx.conn.lock().unwrap();
+            seed_watermark(&conn, &virtual_key, Some(LEDGER_BODY), Some(LEDGER_MODEL));
+            let (canonical, virtual_root) = deposit_root_forms(Some(&link));
+            let state = record_contended_kick(
+                &conn,
+                canonical.as_deref(),
+                virtual_root.as_deref(),
+                rel,
+                LEDGER_MODEL,
+            )
+            .unwrap();
+            assert_eq!(state, "ingested");
+        });
+    }
+
+    /// D5 wiring: a real kick that exhausts the lock retries after the
+    /// watcher already synthesized the file records `ingested`. The one
+    /// lock-held case: it costs KICK_LOCK_RETRIES x KICK_LOCK_RETRY_MS, and
+    /// KICK_SERIAL serializes kicks across the whole test binary.
+    #[test]
+    fn lock_contended_kick_records_ingested_when_watcher_already_finished() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dir.path().to_owned();
+        let dir_for_env = dir.clone();
+        with_brain(&dir_for_env, || async move {
+            let ctx = wisdom_ctx(&dir);
+            let rel = "immutable-source-files/agents/raced.md";
+            let root = dir.canonicalize().unwrap();
+            write_deposit(&root, rel, LEDGER_BODY);
+            let key = crate::db::queue::virtual_path_key(&root.join(rel)).unwrap();
+            let model =
+                crate::librarian::active_generation_model(crate::setup::recommended_model());
+            seed_watermark(
+                &ctx.conn.lock().unwrap(),
+                &key,
+                Some(LEDGER_BODY),
+                Some(&model),
+            );
+
+            let _lock = crate::watcher::VaultLock::acquire(&brain_dir_of(&ctx.db_path)).unwrap();
+            let (db_path, vault, profile) = (
+                ctx.db_path.clone(),
+                ctx.vault_dir.clone().unwrap(),
+                ctx.profile.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                run_kick_with(db_path, vault, rel.to_string(), profile, None);
+            })
+            .await
+            .unwrap();
+            assert_eq!(ledger_row(&ctx.conn.lock().unwrap(), rel).0, "ingested");
         });
     }
 
