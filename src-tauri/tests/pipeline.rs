@@ -608,9 +608,11 @@ fn deposit_watcher_lane_kick_with_stale_watermark_calls_provider_and_fails() {
 #[test]
 fn deposit_watcher_lane_non_synthesis_error_leaves_ledger_untouched() {
     let out = run_wiring_case(None, false);
-    // Proof the worker really took the error arm.
+    // Proof the worker really took the error arm. Match a stable marker,
+    // not the full sentence (round-1 MINOR: wording changes must not
+    // break this test).
     assert!(
-        out.errors_log.contains("LLM provider not configured"),
+        out.errors_log.contains("provider not configured"),
         "got: {}",
         out.errors_log
     );
