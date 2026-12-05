@@ -117,6 +117,8 @@ the lane worktree (not on origin); no pull request existed then.
 
 #393 — Done — merged 2026-12-03, PR #437, spec specs/2026-12-03-strict-embed-gate/spec.md
 
+#327 — Done — merged 2026-12-05, PR #441, spec specs/2026-12-04-pty-human-verification-gate/spec.md
+
 *Why here:* INTENT rule 11 says strict privacy mode cuts all networking,
 and today outbound embedding calls and call-time text generation still
 break that. Rules 1 and 9 (agents never write facts directly; agents

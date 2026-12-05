@@ -2346,8 +2346,9 @@ pub fn evidence_reanchor_cmd(yes: bool) -> Result<i32> {
 // hvg Task 5: `ct proposals review` — the interactive review loop
 // ---------------------------------------------------------------------------
 
+use tauri_app_lib::db::commit::{log_agent_access_checked_with_summary, ResolveAudit};
 use tauri_app_lib::db::proposals_review::{
-    os_account, pending_review_queue, review_approve_with_profile, review_reject,
+    os_account, pending_review_queue, review_approve_with, review_reject_with, ReviewOptions,
 };
 
 /// Default reason recorded when a reviewer rejects without typing one.
@@ -2361,11 +2362,71 @@ pub fn cli_reviewer() -> String {
     os_account().unwrap_or_else(|| "cli-operator".to_string())
 }
 
+/// The CLI review audit record (PR #441 §7.4): every CLI resolution —
+/// approve or reject — writes ONE in-transaction `curated_agent_log` row,
+/// so an agent-tier queue drain is visible and reviewable after the fact.
+/// The `ct wisdom areas rename` single-row precedent is the sanctioned CLI
+/// writer shape; the row rides the resolution transaction.
+fn review_resolve_audit() -> ResolveAudit {
+    ResolveAudit {
+        client: "cli".to_string(),
+        tool: "proposals_review".to_string(),
+        operation: "write".to_string(),
+    }
+}
+
+/// Run one review decision through the shared resolver with the CLI audit
+/// attached. Split out of the TTY-gated loop so tests can drive a decision
+/// without a terminal: `y` approves (agent tier + reviewed_by + audit row,
+/// with the caller-preloaded embed profile), `n` rejects with the default
+/// reason (same audit row). Any other decision is a loop-contract violation.
+/// Public only for the integration tests; the interactive loop is the sole
+/// production caller and stays behind the Human Verification Gate.
+pub fn run_review_decision(
+    conn: &mut rusqlite::Connection,
+    decision: &str,
+    pid: &str,
+    reviewer: &str,
+    embed_profile: Option<tauri_app_lib::embedder::EmbedProfile>,
+) -> Result<tauri_app_lib::db::proposals_review::ReviewOutcome> {
+    let audit = review_resolve_audit();
+    match decision {
+        "y" => review_approve_with(
+            conn,
+            pid,
+            reviewer,
+            ReviewOptions {
+                embed_profile,
+                audit: Some(audit),
+                ..Default::default()
+            },
+        ),
+        "n" => review_reject_with(
+            conn,
+            pid,
+            reviewer,
+            DEFAULT_REJECT_REASON,
+            ReviewOptions {
+                audit: Some(audit),
+                ..Default::default()
+            },
+        ),
+        other => anyhow::bail!("unknown review decision {other:?} — review loop contract violation"),
+    }
+}
+
+/// The Human Verification Gate refusal — byte-identical contract (spec
+/// §9.1): tests and any message-matching depend on this exact string, and
+/// it is what the operator sees on EVERY refused path, regardless of
+/// whether the audit row could be written.
+pub(crate) const PROPOSALS_REVIEW_REFUSAL: &str = "ct proposals review requires an interactive terminal (the Human Verification Gate is human-at-keyboard); piped/redirected stdin is refused";
+
 /// `ct proposals review` — walk the pending queue oldest-first, render one
 /// compact card per proposal, and read a decision from stdin:
 ///
-/// - `y` approve  (review_approve_with_profile: entries stamp user_confirmed + reviewed_by)
-/// - `n` reject   (review_reject with the default reason)
+/// - `y` approve  (resolves at AGENT tier and stamps reviewed_by — the
+///   `user_confirmed` human stamp is app-only, spec §3.7-A)
+/// - `n` reject   (review_reject_with the default reason)
 /// - `d` show     (render the full detail card — the extended `show` render)
 /// - `s` skip     (leave pending, move to the next proposal; skipped ids are
 ///   remembered for this session so the loop cannot re-prompt on the same head)
@@ -2377,12 +2438,48 @@ pub fn cli_reviewer() -> String {
 pub fn proposals_review_cmd() -> Result<()> {
     // Human Verification Gate: human-at-keyboard by definition. Fail-closed
     // against piped stdin (`yes y | ct proposals review`). Hygiene, not
-    // authentication — a PTY-allocating agent defeats is_terminal(); the real
-    // boundary is the rule-1 sandbox plus the audit log (spec D7 threat-model).
+    // authentication — a PTY-allocating agent defeats is_terminal(); the
+    // real boundary is INTENT rule 1 (agent conduct) plus the audit trail.
+    // Bounded harm (PR #441, D12): a bypassing agent gets agent-tier
+    // resolutions attributed to the OS account — it can NEVER stamp
+    // `user_confirmed` (app-only, spec §3.7-A) and, since the guardrail-2a
+    // decoupling, can never clear the app's `signature_list`. Every refusal
+    // and every resolution below writes a `curated_agent_log` row
+    // (D12: "log refused attempts") — best-effort, with the audit failure
+    // disclosed on stderr (§7.3 as amended); routed-guard refusals are
+    // NOT logged (spec §7.6 item 5).
     if !std::io::stdin().is_terminal() {
-        anyhow::bail!(
-            "ct proposals review requires an interactive terminal (the Human Verification Gate is human-at-keyboard); piped/redirected stdin is refused"
-        );
+        let paths = retrieval::resolve_brain_paths();
+        // Precondition: never CREATE a brain from a refusal. If the DB file
+        // does not exist yet there is nothing to audit into, and opening a
+        // fresh path here would litter a brand-new brain.db (owner-approved
+        // edge case, PR #441 review note 2). An existing file opens as-is.
+        //
+        // The audit write is BEST-EFFORT with loud disclosure (spec §7.3,
+        // as amended on T1.5 rung-1 review): an unmigrated brain (no
+        // `curated_agent_log` table) or a locked DB must NOT replace the
+        // operator-facing refusal with an insert error — the GATE stays
+        // fail-closed with the byte-identical message, only the log row is
+        // lost, and the loss is named on stderr.
+        if paths.db_path.exists() {
+            let audit_result = (|| {
+                let conn = rusqlite::Connection::open(&paths.db_path)?;
+                log_agent_access_checked_with_summary(
+                    &conn,
+                    "cli",
+                    "proposals_review_gate",
+                    None,
+                    "write",
+                    Some("piped/redirected stdin refused (is_terminal=false)"),
+                )
+            })();
+            if let Err(audit_error) = audit_result {
+                eprintln!(
+                    "warning: refused-attempt audit row not written ({audit_error:#})"
+                );
+            }
+        }
+        anyhow::bail!(PROPOSALS_REVIEW_REFUSAL);
     }
     let paths = retrieval::resolve_brain_paths();
     let mut db = AppDb::open_with_config(&paths.db_path, &paths.config_path)?;
@@ -2430,21 +2527,24 @@ pub fn proposals_review_cmd() -> Result<()> {
             }
         };
         match decision.as_str() {
-            "y" => {
-                // Write-time entry embedding, best-effort and matching
-                // `approve_one_on`: without it an approved `fact_add` lands
-                // with a NULL blob and stays invisible to semantic retrieval
-                // until an unrelated sweep runs.
-                let embed_profile = retrieval::load_embed_profile(&paths.config_path).ok();
-                match review_approve_with_profile(&mut db.0, &pid, &reviewer, embed_profile) {
+            "y" | "n" => {
+                // Write-time entry embedding on approve, best-effort and
+                // matching `approve_one_on`: without it an approved `fact_add`
+                // lands with a NULL blob and stays invisible to semantic
+                // retrieval until an unrelated sweep runs.
+                let embed_profile = if decision == "y" {
+                    retrieval::load_embed_profile(&paths.config_path).ok()
+                } else {
+                    None
+                };
+                match run_review_decision(&mut db.0, &decision, &pid, &reviewer, embed_profile) {
                     Ok(outcome) => print_review_outcome(&outcome),
-                    Err(e) => report_decision_error(&pid, "approve", &e, &mut skipped),
+                    Err(e) => {
+                        let verb = if decision == "y" { "approve" } else { "reject" };
+                        report_decision_error(&pid, verb, &e, &mut skipped)
+                    }
                 }
             }
-            "n" => match review_reject(&mut db.0, &pid, &reviewer, DEFAULT_REJECT_REASON) {
-                Ok(outcome) => print_review_outcome(&outcome),
-                Err(e) => report_decision_error(&pid, "reject", &e, &mut skipped),
-            },
             "d" => match get_proposal_detail(&db.0, &pid) {
                 Ok(Some(detail)) => print_proposal_detail(&detail),
                 Ok(None) => println!("(detail unavailable)"),
@@ -2490,6 +2590,13 @@ fn report_decision_error(
 fn print_review_card(item: &tauri_app_lib::db::proposals_review::PendingReviewItem) {
     println!("================================================================");
     println!("{}\t{}\t{}", item.proposal_id, item.kind, item.created_at);
+    // PR #441 T4 review item 3: routed rows are undecidable off-app — say
+    // so BEFORE the operator presses y/n and hits the refusal.
+    if item.routed {
+        println!(
+            "ROUTED CORRECTION — a person's decision: review and sign it in the Curated Thoughts desktop app (approve/reject here will refuse)"
+        );
+    }
     println!(
         "proposed_name: {}",
         item.proposed_name.as_deref().unwrap_or("-")

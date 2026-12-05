@@ -2,12 +2,14 @@
 //!
 //! `review_approve` / `review_reject` are thin compositions over
 //! [`crate::db::commit::resolve_proposal`] with `auto_approve: false`
-//! semantics: accepted entries stamp `source_type = 'user_confirmed'`, and
-//! summary-update conflicts SURFACE in [`ReviewOutcome::conflicts`] instead of
-//! being silently skipped. This core serves the NEW review surfaces (CLI
-//! `proposals review` loop and the curated_* MCP tools); `ct approve`
-//! (`cmds.rs approve_one_on`) keeps its auto-approve semantics and does NOT
-//! route through this module.
+//! semantics: approvals resolve at AGENT tier — `source_type` is
+//! `librarian_inferred` (or `user_stated` via the app-attested arm), NEVER
+//! `user_confirmed` (spec §3.7-A: only the desktop surface confers the
+//! human stamp) — and summary-update conflicts SURFACE in
+//! [`ReviewOutcome::conflicts`] instead of being silently skipped. This
+//! core serves the CLI `proposals review` loop and internal callers; the
+//! old write-side MCP tool and `ct approve` are REMOVED (PR #201, commit
+//! `47423003`; INTENT rule 1: they must not return).
 //!
 //! Embedding posture: an approved `fact_add` that lands NULL-embedded is
 //! invisible to semantic retrieval until something re-embeds it, and the
@@ -15,8 +17,8 @@
 //! (`lib::run_embedding_sweep` takes a `DbState`). A headless `--mcp` process
 //! has no sweep at all, so "the sweep will fill it" is not an available
 //! fallback there. Both review surfaces therefore supply embeddings:
-//! [`review_approve_with_profile`] embeds inline (the CLI, which holds no
-//! lock), and [`load_review_embed_inputs`] + [`embed_review_inputs`] let the
+//! [`review_approve_with`] embeds inline (embed profile handed via
+//! `ReviewOptions::embed_profile`; the CLI holds no lock), and [`load_review_embed_inputs`] + [`embed_review_inputs`] let the
 //! MCP tool compute them OUTSIDE its write lock and hand them to
 //! [`ReviewOptions::entry_embeddings`].
 //! Both are best-effort: a failed embed still commits, leaving NULL.
@@ -61,6 +63,9 @@ pub struct PendingReviewItem {
     pub source_docs: Vec<String>,
     pub deleted_source_docs: Vec<String>,
     pub created_at: i64,
+    /// PR #441 T4 review item 3: the row is a ROUTED correction — a
+    /// person's decision, undecidable off-app (y/n will refuse).
+    pub routed: bool,
 }
 
 /// The operator's OS account — `USER`, or `USERNAME` on Windows, which has no
@@ -70,11 +75,23 @@ pub struct PendingReviewItem {
 /// Shared by every review surface so "who reviewed this" means the same thing
 /// in the CLI and over MCP.
 pub fn os_account() -> Option<String> {
-    ["USER", "USERNAME"].iter().find_map(|key| {
-        std::env::var(key)
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-    })
+    // PR #441 CodeRabbit review (MAJOR): `desktop-ui` is the RESERVED app
+    // label (`DESKTOP_REVIEWER`). An OS account literally named
+    // `desktop-ui` must never masquerade as the app — a CLI review approval
+    // stamped with it would clear the person's `signature_list` (the
+    // signing filter excludes the desktop term) and misattribute area
+    // renames. Filter it at the source, INSIDE the scan (PR #441 T4
+    // review item 7): a `USER=desktop-ui` with a valid `USERNAME` must
+    // yield the next candidate, not give up to the fallback — and the
+    // reserved label itself never becomes the account.
+    ["USER", "USERNAME"]
+        .iter()
+        .find_map(|key| {
+            std::env::var(key).ok().filter(|value| {
+                !value.trim().is_empty()
+                    && value != crate::proposals_api::DESKTOP_REVIEWER
+            })
+        })
 }
 
 /// How a review surface wants its decision resolved.
@@ -124,12 +141,53 @@ pub fn review_approve(
     review_approve_with(conn, proposal_id, reviewed_by, ReviewOptions::default())
 }
 
+/// The routed-correction refusal (PR #441 owner ruling 2026-12-04, Q3 =
+/// No): byte-shared by every off-app guard site so the message cannot
+/// drift (T3 review item 5).
+pub(crate) const ROUTED_REFUSAL: &str = "this routed correction is a person's decision: review and sign it in the Curated Thoughts desktop app — off-app review surfaces (CLI review included) cannot decide it, reject included";
+
+/// Pure routed-verdict predicate (T3 item 5 / T4 item 3): the row is a
+/// routed correction iff `model = PRECEDENCE_MODEL` and `reasoning`
+/// starts with `route/`. Single definition — `is_routed_correction`
+/// applies it to a queried row, `pending_review_queue` applies it to the
+/// fields it already selected.
+pub(crate) fn is_routed_verdict(
+    model: Option<&str>,
+    reasoning: Option<&str>,
+) -> bool {
+    model == Some(crate::librarian::supersession::PRECEDENCE_MODEL)
+        && reasoning.is_some_and(|r| r.starts_with("route/"))
+}
+
+/// True when the proposal is a ROUTED correction (the fixed rules'
+/// proposal against a human-tier fact), read from the row. Single
+/// definition for every Rust guard site (resolver + item-less early
+/// path) so the predicate cannot drift (T3 review item 5). The
+/// `signature_list` SQL site keeps its `LIKE 'route/%'` for the JOIN:
+/// LIKE is ASCII case-insensitive while `starts_with` is exact, but
+/// routed verdict strings are lowercase (`librarian/precedence.rs:67`
+/// `Self::Route => "route"` routing), so the two cannot diverge.
+pub(crate) fn is_routed_correction(
+    conn: &Connection,
+    proposal_id: &str,
+) -> rusqlite::Result<bool> {
+    let (model, reasoning): (Option<String>, Option<String>) = conn.query_row(
+        "SELECT model, reasoning FROM curated_proposals WHERE id = ?1",
+        [proposal_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(is_routed_verdict(model.as_deref(), reasoning.as_deref()))
+}
+
 /// [`review_approve`] with write-time entry embedding.
 ///
-/// `embed_profile` is forwarded to the resolver exactly as `ct approve` does:
-/// best-effort, so a failed embed still commits the proposal and leaves the
-/// NULL blob for a later re-embed. The CLI review loop passes `Some(..)` so
-/// approved facts are semantically searchable immediately.
+/// `embed_profile` is forwarded to the resolver exactly as the desktop
+/// approve does: best-effort, so a failed embed still commits the proposal
+/// and leaves the NULL blob for a later re-embed. No production caller
+/// remains — the CLI review loop resolves through `run_review_decision` →
+/// `review_approve_with`, handing the embed profile via
+/// `ReviewOptions::embed_profile` (T3 review item 3). Kept `pub` for the
+/// internal-API shape it documents; docs re-pointed, not silently stale.
 pub fn review_approve_with_profile(
     conn: &mut Connection,
     proposal_id: &str,
@@ -239,6 +297,14 @@ pub fn review_reject_with(
             bail!("proposal {proposal_id} is not pending: {status}");
         }
         if item_count == 0 {
+            // PR #441 routed guard on the early path: review_reject_with is
+            // an OFF-APP surface (human_surface: false by construction), so
+            // an item-less routed row (legacy shape; normal routed
+            // proposals carry exactly one item, W4) still cannot be
+            // rejected here. Same refusal text as the resolver-side guard.
+            if is_routed_correction(conn, proposal_id)? {
+                bail!(ROUTED_REFUSAL);
+            }
             return reject_itemless_proposal(
                 conn,
                 proposal_id,
@@ -401,7 +467,7 @@ pub fn pending_review_queue(
     limit: usize,
 ) -> Result<Vec<PendingReviewItem>> {
     let mut stmt = conn.prepare(
-        "SELECT p.id, p.proposed_name, p.kind, p.created_at,
+        "SELECT p.id, p.proposed_name, p.kind, p.created_at, p.model, p.reasoning,
                 (SELECT COUNT(*) FROM curated_proposal_items i WHERE i.proposal_id = p.id),
                 COALESCE((SELECT SUM(json_array_length(i.evidence))
                           FROM curated_proposal_items i WHERE i.proposal_id = p.id), 0)
@@ -416,18 +482,27 @@ pub fn pending_review_queue(
             r.get::<_, Option<String>>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, i64>(3)?,
-            r.get::<_, i64>(4)?,
-            r.get::<_, i64>(5)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, i64>(6)?,
+            r.get::<_, i64>(7)?,
         ))
     })?;
 
     let mut out = Vec::new();
     for row in rows {
-        let (proposal_id, proposed_name, kind, created_at, item_count, evidence_chunks) = row?;
+        let (proposal_id, proposed_name, kind, created_at, model, reasoning, item_count, evidence_chunks) = row?;
+        // PR #441 T4 review item 3: surface routed corrections on the CLI
+        // queue so the operator knows up front that y/n will refuse — the
+        // row is a person's decision, app-only. Same predicate as the
+        // resolver guard (`is_routed_verdict`, shared with
+        // `is_routed_correction`).
+        let routed = is_routed_verdict(model.as_deref(), reasoning.as_deref());
         let docs = crate::db::proposals::source_paths_for_proposal(conn, &proposal_id)?;
         let deleted_docs =
             crate::db::proposals::deleted_source_paths_for_proposal(conn, &proposal_id)?;
         out.push(PendingReviewItem {
+            routed,
             proposal_id,
             proposed_name,
             kind,
@@ -635,6 +710,32 @@ mod tests {
         );
     }
 
+    /// PR #441 CodeRabbit MAJOR: `desktop-ui` is the reserved app label —
+    /// an OS account named exactly that must NOT masquerade as the app
+    /// (a CLI approval stamped `desktop-ui` would clear `signature_list`).
+    #[test]
+    fn os_account_never_returns_the_reserved_app_label() {
+        temp_env::with_vars(
+            [
+                ("USER", Some(crate::proposals_api::DESKTOP_REVIEWER)),
+                ("USERNAME", None::<&str>),
+            ],
+            || {
+                assert_eq!(
+                    os_account(),
+                    None,
+                    "the reserved app label must not pass as an OS account"
+                );
+            },
+        );
+        temp_env::with_vars(
+            [("USER", Some("ordinary-operator")), ("USERNAME", None::<&str>)],
+            || {
+                assert_eq!(os_account().as_deref(), Some("ordinary-operator"));
+            },
+        );
+    }
+
     /// UPDATED legacy case (spec §3.7-A): an internal-API approval by an
     /// agent (`reviewed_by="tessera"`, no `human_surface` flag) resolves at
     /// AGENT tier — the reviewer stamp persists, the human stamp does not.
@@ -777,7 +878,10 @@ mod tests {
                 assert_eq!(out.status, "approved");
                 assert_eq!(
                     out.reviewed_by, "desktop-ui",
-                    "the spoofed label IS carried verbatim — and confers nothing"
+                    "the spoofed label IS carried verbatim (N1 rev 4.1: the tier \
+                     predicate is the flag, never a label) — it confers NO tier; \
+                     post-decoupling it does hide the row from the person's \
+                     signature_list (§7.6 item 7 residual)"
                 );
                 let st: i64 = conn
                     .query_row(

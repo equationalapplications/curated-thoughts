@@ -1031,10 +1031,14 @@ impl ToolDispatchContext {
 // best-effort path (log_agent_access) untouched.
 // ---------------------------------------------------------------------------
 
-// -- hvg Task 4: proposals review surface (curated_proposals_list /
-// curated_proposal_decide). Params mirror the curated_* family; the
-// `curated_` capability gate in `dispatch_tool_call` already denies these
-// for cloud-bridge sessions (issue #187), so no new auth code lives here.
+// -- hvg Task 4 (revised): the proposals MCP surface is READ-ONLY
+// (curated_proposals_list; curated_queue_list sits in the same family).
+// The write-side companion `curated_proposal_decide` was REMOVED in PR
+// #201 (commit `47423003`; INTENT rule 1 pins that it "must not return")
+// — remaining mentions of that name are historical citations, not a
+// dispatch target. The `curated_` capability gate in `dispatch_tool_call`
+// already denies this family for cloud-bridge sessions (issue #187), so
+// no new auth code lives here.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "mcp-server", derive(schemars::JsonSchema))]
 pub struct CuratedProposalsListParams {
@@ -1215,6 +1219,10 @@ pub async fn dispatch_curated_proposals_list(
     // particular `evidence_chunks`, which is a SUM over each item's stored
     // evidence array, NOT a count of items by type. Re-deriving the mapping
     // here is what let the two drift.
+    // PR #441 T3-tail item 1: the serialized shape now ALSO carries
+    // `routed: bool` (added for the CLI card hint; the field is meaningful
+    // over MCP too — it tells an agent the row is a person's decision,
+    // undecidable off-app). Spec §8 documents the addition.
     //
     // The read is synchronous SQLite (with a per-proposal source-docs query),
     // so it runs on a blocking thread rather than on the Tokio worker.
