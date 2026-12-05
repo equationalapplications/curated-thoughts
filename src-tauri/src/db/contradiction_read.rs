@@ -221,4 +221,32 @@ mod tests {
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].id, "clog_a");
     }
+
+    #[test]
+    fn report_caps_the_page_at_1000_even_when_limit_is_higher() {
+        let conn = open_in_memory().unwrap();
+        for i in 0..1005 {
+            conn.execute(
+                "INSERT INTO contradiction_log
+                    (id, created_at, verdict, reason, detector, target_id, incoming_id)
+                 VALUES (?1, ?2, 'retire', 'r', 'synthesis', 't', 'i')",
+                params![format!("clog_{i:05}"), 1_000 + i as i64],
+            )
+            .unwrap();
+        }
+        let page = run_contradictions_read(
+            &conn,
+            &ReportFilter {
+                limit: Some(5000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            page.len(),
+            1000,
+            "the 1000-row cap binds even when the caller asks for more"
+        );
+        assert_eq!(page[0].id, "clog_01004", "newest first");
+    }
 }

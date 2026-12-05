@@ -508,7 +508,7 @@ async fn call_tool(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mcp_exposes_all_17_tools_and_curated_crud_roundtrip() {
+async fn mcp_exposes_all_19_tools_and_curated_crud_roundtrip() {
     if std::env::var("CURATED_MCP_INTEGRATION_TESTS").is_err() {
         eprintln!("Skipping MCP integration test — set CURATED_MCP_INTEGRATION_TESTS=1 to run");
         return;

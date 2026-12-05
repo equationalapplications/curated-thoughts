@@ -254,7 +254,7 @@ impl VaultMcpServer {
 
     #[tool(
         name = "curated_contradictions",
-        description = "Read-only contradiction report: log rows, newest first, with fact titles and the proposal's live status. Optional since_ms and limit (at least 1; default 200, max 1000). To page, pass before_ms and before_id together, copied from the last row's created_at and id; stop when a page has fewer rows than the limit. can_reverse / can_retire_older describe desktop-app actions only: no mutation surface here."
+        description = "Read-only contradiction report: log rows, newest first, with fact titles and the proposal's live status. Optional since_ms and limit (at least 1; default 200, capped at 1000). To page, pass before_ms and before_id together, copied from the last row's created_at and id; stop when a page has fewer rows than min(limit, 1000). can_reverse / can_retire_older describe desktop-app actions only: no mutation surface here."
     )]
     async fn curated_contradictions(
         &self,

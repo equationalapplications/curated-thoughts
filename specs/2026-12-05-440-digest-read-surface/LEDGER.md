@@ -32,3 +32,10 @@ Started 2026-12-05. Executor: headless implementer (Sonnet, effort low) under co
 - A concurrent run (`impl-a2`) ran a gate sweep in this worktree while T5-T7 were being edited; its results are not a clean T8.
 - The `ct_wisdom_reads` failure noted above is fixed (test fixture only); rerun 4/4 green.
 - Commit `803703b0` (not made by impl-b) includes the T6 `queue.rs` comment rewrite along with T1-T4; the rest of T5-T7 is uncommitted.
+
+## Code-ladder T1.5 r1 adjudication (2026-12-05)
+
+- MAJOR (paging text omits 1000 cap) — FIXED: tool description + config-reference now say `min(limit, 1000)`; new unit test `report_caps_the_page_at_1000_even_when_limit_is_higher` (1005 rows, limit 5000 → 1000, newest first).
+- MINOR (MCP refusals as `internal_error` instead of `invalid_params`) — WON'T-FIX this lane: all 17 existing tools use the same `internal_error(mcp_error_hint(...))` wrap; changing 2 of 19 breaks surface consistency and the JSON refusal body passes through intact either way. Recorded as a candidate follow-up lane (repo-wide ErrorData code audit).
+- MINOR (stale test name) — FIXED: renamed to `mcp_exposes_all_19_tools_and_curated_crud_roundtrip`.
+- MINOR (folder cleanup: status → Implemented, delete plan/LEDGER) — ACCEPTED, sequenced at the closeout commit (after ladder convergence, before the merge ask). investigation.md stays per lane SOP (recorded in spec rev-2 history + PR body).

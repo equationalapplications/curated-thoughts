@@ -176,7 +176,8 @@ Neither signs nor reverses anything; that stays in the desktop app.
   [--before-ms N --before-id S]` — the contradiction report, newest first.
   `--limit` is at least 1 (default 200, at most 1000). The two cursor flags
   go together and must name an existing row of this brain. To page, pass the
-  last row's `created_at` and `id` until a page is shorter than the limit.
+  last row's `created_at` and `id` until a page has fewer rows than
+  `min(limit, 1000)` (a limit above the cap still returns at most 1000 rows).
 - `ct wisdom signatures [--json]` — corrections waiting for a signature.
   Empty when `confirmations.enabled` is `false`. In `contradiction.mode`
   `flag_unsigned` it also needs the `contradiction_log` table.
