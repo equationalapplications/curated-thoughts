@@ -1,6 +1,6 @@
 # Spec: Agent-readable read-only surface for the contradiction report and pending-signature queue (issue #440)
 
-**Status:** Draft (rev 5; T1.5 r1-r4 folded, owner decisions pending at PR review)
+**Status:** Draft (rev 6; T1.5 r1-r4 + Opus doc r1 folded, owner decisions pending at PR review)
 **Branch:** lane/440-digest-read-surface
 **Issue:** #440 — Agent-readable read-only surface: contradiction report + pending-signature queue (the executive digest's read half)
 **Dossier:** `specs/2026-12-05-440-digest-read-surface/investigation.md` (converged, 6-cycle review ladder: Opus r1–r2, Fable r1–r3).
@@ -51,7 +51,7 @@ draft):
 1. Adds a dated errata line to the #346 spec's W6.2 section noting the
    listing amendment by issue #440, and noting the app-visible routed-
    branch guard change (rows stay listed, titles blanked — see DD3).
-2. Amends the code comment at `queue.rs:508-509` from "App-only (INTENT
+2. Amends the code comment at `queue.rs:508-510` from "App-only (INTENT
    rule 2): no agent surface lists or signs" to: "Signing is app-only
    (INTENT rule 2, DD11); listing is exposed read-only to agents per
    issue #440."
@@ -119,7 +119,15 @@ The guard therefore blanks ONLY soft-deleted targets' titles:
 
 `COALESCE(CASE WHEN e.deleted_at IS NULL THEN e.title END, '')`
 
-One expression, four states, no forgotten arm:
+One expression, four states, no forgotten arm.
+
+**Terminology (INTENT rule 4 clash guard):** INTENT calls `deleted_at`
+"the engine's forgotten state" (`INTENT.md:136-137`). This spec uses
+different words: **"soft-deleted"** means `llm_wiki_entries.deleted_at`
+set (INTENT's forgotten state); **"forgotten"** means a backing
+`llm_wiki_events.forgotten_at` with no live event (the
+`temporal_arms_sql` / `entry_not_forgotten_arm_for` state). Read every
+state below with those meanings.
 
 - **live target** (`deleted_at` NULL, no forgotten event) → title.
 - **forgotten target** (`deleted_at` NULL, forgotten backing event) →
@@ -386,27 +394,34 @@ forgotten targets' titles so signable rows stay identifiable.
 
 The guard's SQL replaces the bare `COALESCE(e.title, '')` with
 `COALESCE(CASE WHEN e.deleted_at IS NULL THEN e.title END, '')`.
-**The outer COALESCE is mandatory, not cosmetic:** for a HARD-deleted
+**The outer COALESCE is mandatory, not cosmetic (a regression risk the
+wrap prevents — base code already wraps, so this is not a current bug):**
+for a HARD-deleted
 target the `LEFT JOIN` yields an all-NULL `e.*` row, on which
 `e.deleted_at IS NULL` evaluates TRUE but `e.title` is NULL — the CASE
 then returns NULL, `SignatureRow.title` is a plain `String`, and
 `r.get(2)?` fails the ENTIRE list on every surface. `report` never hits
 this because `ReportRow` titles are `Option<String>`.
 
-**Acceptance criteria (RED-first — tests committed failing, then the
-fix):**
+**Acceptance criteria (tests committed with the fix):**
 
-Three fixtures:
+Three fixtures — only the first is RED-first; the other two are
+regression pins expected GREEN on base `fa76c812` (the current code
+already has the bare `COALESCE`, so forgotten and hard-deleted targets
+already serve `''`):
 
-1. Target row present with `deleted_at` SET (archive/heal soft state) —
-   row listed, title blank.
-2. Target `deleted_at` NULL with a forgotten backing event and no live
-   event (`wisdom_match.rs:961-968` state; target avoiding carve-outs,
-   not `user_stated`) — row listed, **title KEPT** (this fixture fails
-   if anyone re-adds a forgotten arm).
-3. Target row HARD-deleted (`LEFT JOIN` all-NULL) — row listed, title
-   blank, AND the list does not error (this fixture catches the NULL
-   trap above).
+1. **RED-first.** Target row present with `deleted_at` SET
+   (archive/heal soft state) — row listed, title blank. This is the
+   only fixture that fails on base.
+2. **Regression pin (green on base).** Target `deleted_at` NULL with a
+   forgotten backing event and no live event
+   (`wisdom_match.rs:961-968` state; target avoiding carve-outs, not
+   `user_stated`) — row listed, **title KEPT** (this fixture fails if
+   anyone re-adds a forgotten arm).
+3. **Regression pin (green on base).** Target row HARD-deleted
+   (`LEFT JOIN` all-NULL) — row listed, title blank, AND the list does
+   not error (this fixture catches the NULL trap if the wrap is ever
+   dropped).
 
 ### 4.5 — Old-schema battery
 
@@ -451,7 +466,7 @@ at `:572` ("17") is fixed to "19". Same commit.
 
 ### 4.9 — Comment and errata amendments
 
-1. `queue.rs:508-509` comment → "Signing is app-only (INTENT rule 2,
+1. `queue.rs:508-510` comment → "Signing is app-only (INTENT rule 2,
    DD11); listing is exposed read-only to agents per issue #440."
 2. `queue_api.rs:38` comment → note that listing is agent-readable per
    #440.
@@ -473,13 +488,17 @@ at `:572` ("17") is fixed to "19". Same commit.
 
 ### 4.11 — QueueMode blank-title placeholder (frontend)
 
-`QueueMode.tsx` renders each signature row's title as a heading and the
-sign button as `Sign {title}` (`src/components/modes/QueueMode.tsx:232,238`).
-Blanked routed rows (soft-deleted targets, DD3) would render an empty
-heading and a bare "Sign " button — indistinguishable rows for
-screen-reader users. Render the placeholder `(title unavailable)` for
-blanked routed rows, with a vitest case (§7.2), so the app stays
-accessible.
+`QueueMode.tsx` renders the row title in an `<h3>` (`:232`) and the
+sign button's ACCESSIBLE label as `` `Sign ${row.title}` `` — the
+visible button text is the fixed word "Sign" (`:236-241`). Blanked
+routed rows (soft-deleted targets, DD3) would render an empty `<h3>`
+and a screen-reader label of just "Sign" — indistinguishable rows.
+Render the placeholder `(title unavailable)` in BOTH the heading and
+the `aria-label` when the title is blank, and add an `aria-label`
+assertion to the vitest case (§7.2). Note for the implementer: a
+blanked row's Sign button still exists and signing it always fails
+(`commit.rs:2096`); whether to disable it on unsignable rows is part of
+the DD10 owner decision.
 
 ## 5. Consumer notes for the CTI follow-up lane (CTI #124)
 
@@ -515,9 +534,15 @@ accessible.
    presents them as "waiting for your signature", never as trusted facts
    (INTENT rule 2 context).
 
-7. **Blank-titled rows.** Rows whose target is soft-deleted or forgotten
-   have blank titles (DD3, DD10). The digest should present these as
-   informational.
+7. **Blank-titled rows.** Rows whose routed target is soft-deleted or
+   hard-deleted have blank titles (DD3, DD10) — render them with the
+   §4.11 placeholder and treat them as informational ("a correction
+   exists against a now-archived target"). Forgotten routed targets
+   KEEP their titles (DD3; owner decision pending — see Open
+   questions): do NOT assume "blank title ⇔ archived/forgotten", and do
+   NOT rely on blank titles to keep forgotten content out of the
+   digest — forgotten targets' titles are present until the owner
+   decides otherwise.
 
 ## 6. Out of scope
 
@@ -616,9 +641,11 @@ confirms or rejects this classification at PR review.
 
 ## Revision history
 
+- **Rev 6 (2026-12-05):** folded the spec Opus doc review r1 ($0.75, session 92fcee8f). M1 — §5 item 7 (the CTI consumer contract) still carried the pre-narrowing 'soft-deleted or forgotten → blank titles' wording; rewritten per the reviewer's fix: only soft-deleted/hard-deleted blank, forgotten keeps titles, and the digest must not assume 'blank ⇔ archived/forgotten' nor rely on blanks to keep forgotten content out. m1 — §4.4 labels fixed: only fixture 1 is RED-first; fixtures 2/3 are regression pins expected green on base. m2 — DD3 gains a terminology note resolving the INTENT rule 4 clash (INTENT's 'forgotten state' = deleted_at; this spec's 'forgotten' = the events arm). m3 — §4.11 corrected: the visible button text is fixed 'Sign', the accessibility issue is the empty `<h3>` + 'Sign'-only aria-label; placeholder applies to both, vitest asserts the aria-label, and button-disable on unsignable rows rides the DD10 owner decision. m4 — cites standardized (`queue.rs:508-510`; `tool_dispatch.rs:1628-1642`). m5 — §4.4 NULL-trap wording marked as regression-risk prevention, not a current bug.
+
 - **Rev 5 (2026-12-05):** folded the T1.5 depth-ladder r4 (haiku-medium, $0.014). Finding 1 — the forgotten-title divergence between the two surfaces is reframed from "accepted consequence" to an explicit OPEN-FOR-OWNER decision with three options (keep titles — recommended; blank on agent surfaces only — costs a function split; exclude forgotten routed rows — hides pending work), noting `report` blanks while DD3 keeps and why the purposes differ (incident record vs person-action list). Finding 2 — §7.2 gains the hard-deleted NULL-trap fixture row and the forgotten row now pins title-KEPT. Finding 3 — §4.7 + §7.2 gain the `limit=0` refusal tests on both surfaces. Finding 4 — the QueueMode placeholder moves to its own work item (§4.11) with a §7.2 vitest row.
 
-- **Rev 4 (2026-12-05):** folded the T1.5 depth-ladder r3 (haiku-medium, $0.019). MAJOR-1 — DD3 narrowed: the guard blanks ONLY soft-deleted targets (`COALESCE(CASE WHEN e.deleted_at IS NULL THEN e.title END, '')`); forgotten routed targets KEEP their titles (they are signable — blanking would regress the app's existing sign UX); the no-forgotten-arm form also simplifies the NULL trap away; fixture 2 now pins title-KEPT. The accepted consequence (forgotten routed titles reach agents via the pull-based action list, never recall) is surfaced to the owner. MAJOR-2 — §2 reworded: the errata + comment amendments land in this PR's IMPLEMENTATION commits (the PR is a draft; sequencing made explicit). MINOR-3 — already recorded in rev 2 (folder shape per lane SOP). MINOR-4 — cites reconciled (`queue.rs:508-509` comment; flag branch `546-557`) and the placeholder renamed to `(title unavailable)` (correct for both blanking causes).
+- **Rev 4 (2026-12-05):** folded the T1.5 depth-ladder r3 (haiku-medium, $0.019). MAJOR-1 — DD3 narrowed: the guard blanks ONLY soft-deleted targets (`COALESCE(CASE WHEN e.deleted_at IS NULL THEN e.title END, '')`); forgotten routed targets KEEP their titles (they are signable — blanking would regress the app's existing sign UX); the no-forgotten-arm form also simplifies the NULL trap away; fixture 2 now pins title-KEPT. The accepted consequence (forgotten routed titles reach agents via the pull-based action list, never recall) is surfaced to the owner. MAJOR-2 — §2 reworded: the errata + comment amendments land in this PR's IMPLEMENTATION commits (the PR is a draft; sequencing made explicit). MINOR-3 — already recorded in rev 2 (folder shape per lane SOP). MINOR-4 — cites reconciled (`queue.rs:508-510` comment; flag branch `546-557`) and the placeholder renamed to `(title unavailable)` (correct for both blanking causes).
 
 - **Rev 3 (2026-12-05):** folded the T1.5 depth-ladder r2 (sonnet-high/depth-xhigh, $0.68, PR #443 scope). MAJOR-1 — DD10 corrected: fact rows DROP OUT of `signature_list` (`queue_rows_inner` filters `deleted_at IS NULL` + lifecycle + forgotten arms, `queue.rs:316-328`), they are never blank-titled; the open question is scoped to soft-deleted ROUTED targets, and forgotten routed targets are separately noted as SIGNABLE (the commit path has no forgotten filter). MAJOR-2 — the guard SQL is now `COALESCE(CASE … END, '')` with the NULL-trap explained (all-NULL LEFT-JOIN row makes an unwrapped CASE return NULL and fail the whole list via the plain-`String` title) and a THIRD fixture (hard-deleted target) added. MAJOR-3 — investigation §2/§7.3 and DD2 corrected: the shipped full MCP server (app binary `--mcp`) runs BEST-EFFORT `migrate_brain_for_mcp` at startup (`mcp_server.rs:381-383`) — the earlier "no migration on open" evidence cited the read-only DEV server; the MCP refusal is reachable only on migration failure, the probe is a dispatcher-level fallback, and the unconditional "cannot diverge" claims are narrowed to where the refusal actually fires. MINOR-4 — new frontend work item: blank-title placeholder in QueueMode + vitest. MINOR-5 — README MCP tool tables (`README.md:152/:157`, both stale at 16) and the `mcp_integration.rs:457` "all 16 tools" comment added to the docs/test work items.
 
