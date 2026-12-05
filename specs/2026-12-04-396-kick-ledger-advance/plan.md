@@ -1,15 +1,15 @@
-# Plan — #396 watcher-lane kick ledger advance (PR #439), rev 6
+# Plan — #396 watcher-lane kick ledger advance (PR #439), rev 7
 
 Base: `origin/main` `9e07a07b` · Branch: `lane/396-kick-ledger-advance` ·
 Worktree: `/mnt/kv-work/build/worktrees/curated-thoughts/ct-step2-residue`
-Spec: `specs/2026-12-04-396-kick-ledger-advance/spec.md` rev 6 (this PR)
+Spec: `specs/2026-12-04-396-kick-ledger-advance/spec.md` rev 7 (this PR)
 
-Rev 3 folds plan-review round 2 (GLM APPROVE WITH NITS N1-N3; Opus REQUEST
-CHANGES M1/M2, m1-m4). Delta from rev 2: `active_model` is an explicit
-helper parameter; D5 is ONE atomic conditional write (check-then-write race
-closed, self-heal claim deleted); degrade-not-Err rule; corrected test
-citations; the wiring test seeds its watermark from a real `ingest_file`
-pass.
+Rev 6-7 folds plan-review rounds 3-6 (Opus sole sanctioned rail; GLM tier
+suspended). Current delta (rev 7 vs rev 6): D5 probe compares against the
+hash of the BYTES ON DISK (round-6 M1 kills stored-vs-stored); never-Err
+scoped to probe+guard; :783 binding deleted; root forms in-branch; test
+matrix + runtime budget pinned.
+
 
 ## Environment facts (verified)
 
@@ -83,31 +83,44 @@ corrected ranges):
 0. RED: write the four spec §7.5 D5 cases FIRST (current watermark →
    `ingested`; missing document row → `queued_watcher`; stale watermark →
    `queued_watcher`; model mismatch → `queued_watcher`), plus the
-   symlinked-root case AND the uncanonicalizable-root case (lock held, root
+   symlinked-root case, the uncanonicalizable-root case (lock held, root
    not canonicalizable → kick returns `Ok("queued_watcher")` — round-5 M1
-   behavior pin), using the lock-holding test at `:4436` as the pattern,
-   pre-seeding the documents row for the current case. Budget per case:
+   behavior pin), and the overwritten-deposit case (stale-clean row +
+   new on-disk bytes → ends `queued_watcher`, round-6 M1), using the
+   lock-holding test at `:4436` as the pattern, pre-seeding the documents
+   row for the current case. Budget per case:
    `KICK_LOCK_RETRIES × KICK_LOCK_RETRY_MS` (defined at
    `wisdom_deposit.rs:600-601`, 5 × 500 ms = 2.5 s) — compute the wait from
    the constants in the test, so the suite doesn't silently slow if they
-   change (round-5 m3).
-1. GREEN (rev 6): HOIST ONLY THE PURE PIECES — `let model =
-   active_generation_model(recommended_model());` and
-   `deposit_root_forms(Some(&vault_dir))` (infallible, returns Options) to
-   BEFORE the lock retry loop; `:783`'s consumers keep the single binding.
-   The KEY DERIVATION STAYS WHERE IT IS (after the lock): it is fallible
-   (`?`) and hoisting it would turn today's retry-and-`queued_watcher` into
-   an early `Err` on an uncanonicalizable root (round-5 M1). Then, in the
-   lock-failure branch, derive the key forms locally and write via ONE
-   `BEGIN IMMEDIATE` transaction (INLINE — no new helper, round-4 nit):
-   probe documents by the derived key forms; `ingested` if ANY matching row
-   is clean using the hoisted `model` (round-4 M2), else `queued_watcher`;
+   change (round-5 m3). Suite note (round-6 m3): ~6 lock-holding cases ≈
+   15 s of SERIAL runtime; mark them `#[ignore]`-free but keep them in one
+   test module so their waits don't interleave.
+1. GREEN (rev 7): HOIST ONLY `let model = active_generation_model(
+   recommended_model());` to BEFORE the lock retry loop, and DELETE the
+   `:783` binding outright — its consumers use the hoisted one (no two
+   resolver calls, round-3 m2/round-6 m2). `deposit_root_forms(Some(
+   &vault_dir))` is NOT hoisted: the lock-failure branch is its only
+   consumer, so it moves INTO that branch (round-6 m2 — hoisting would
+   cost a canonicalize syscall on every successful kick for a value the
+   success path never uses). The KEY DERIVATION STAYS WHERE IT IS (after
+   the lock): it is fallible (`?`) and hoisting it would turn today's
+   retry-and-`queued_watcher` into an early `Err` on an uncanonicalizable
+   root (round-5 M1). Then, in the lock-failure branch, derive the key
+   forms locally, HASH THE BYTES ON DISK (the bytes being kicked), and
+   write via ONE `BEGIN IMMEDIATE` transaction (INLINE — no new helper):
+   probe documents by the derived key forms; `ingested` iff ANY matching
+   row has `is_doc_clean(synth_hash, synth_model, disk_hash, model)`
+   (round-6 M1 — a stored-vs-stored comparison is fooled by an
+   overwritten deposit whose predecessor row reads clean, and the failure
+   arm can never repair such a row); else `queued_watcher`;
    `set_kick_state` inside the same tx. Two-tier promise (round-4 m1):
    busy/failed BEGIN → roll back → retry once → plain
-   `set_kick_state(queued_watcher)` + one stderr note. Degration rule:
-   derivation failure, missing row, unreadable hash, model mismatch → all
-   read NOT current / degrade to the plain write — never `Err` (round-2
-   N2; round-5 M1). OWN COMMIT — decided (round-3 m4).
+   `set_kick_state(queued_watcher)` + one stderr note. Never-`Err` scope:
+   probe/guard decisions ONLY — derivation failure, missing row,
+   unreadable hash, model mismatch all degrade to the plain write; the
+   DB open (`:713`) and the final plain write (`:715`) keep their
+   pre-existing `Err` behavior, unchanged from main (round-6 M2).
+   OWN COMMIT — decided (round-3 m4).
 2. Wire: `pipeline/mod.rs:337` is `if let Err(e)` today — restructure into
    a two-arm dispatch (round-1 m1). Pull the model resolver into ONE
    `let model = active_generation_model(recommended_model());` binding
@@ -129,7 +142,10 @@ stale comments that cite `wisdom_deposit.rs:484-491` for the fallback —
 `run_kick_with`'s queued_watcher fallback BY NAME, not line numbers, so
 they cannot go stale again (round-4 m2). Commit with T2 step 2 (the wiring
 commit — round-5 m2: the docs describe the worker-owned pair, and T2 now
-has two commits, so the grouping must be explicit).
+has two commits, so the grouping must be explicit). Before editing,
+VERIFY every remaining line cite by reading the range (round-6 m4:
+`:618-631` module doc, flip tests at `:4025`/`:4151`/`:4240`, lock test
+`:4436`); where a cite is off, fix it or switch to a symbol name.
 
 **T4 — gates (controller).** Full lib suite + all four integration targets
 (see Environment facts); clippy `-D warnings` per T0's clean-base shape.

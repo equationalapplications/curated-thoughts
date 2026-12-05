@@ -1,6 +1,6 @@
 # Spec: Watcher-lane kick ledger advances on successful synthesis (#396)
 
-**Status:** Draft (rev 6 — plan-review round 5 folded)
+**Status:** Draft (rev 7 — plan-review round 6 folded)
 **Branch:** `lane/396-kick-ledger-advance`
 **Issue:** #396 — watcher-lane deposit rows stay `queued_watcher` forever after
 a successful synthesis.
@@ -41,11 +41,26 @@ forms); the fallible key derivation stays after the lock and the D5
 branch derives its own keys, degrading to a plain `queued_watcher` write
 on derivation failure — hoisting it would have turned today's
 retry-and-`queued_watcher` into an early `Err` when the root is briefly
-uncanonicalizable (M1, a contention-path behavior change). Also: the
+an uncanonicalizable root (M1, a contention-path behavior change). Also: the
 uncanonicalizable-root behavior pin test, the test budget computed from
 `KICK_LOCK_RETRIES × KICK_LOCK_RETRY_MS` (`:600-601`), T3 docs joining
 the wiring commit explicitly, and the pre-B1 legacy-row clean-read edge
 recorded in §9 (m1-m3).
+
+Round 6 (Opus only) produced rev 7: the D5 probe now compares the
+watermark against the hash of the BYTES ON DISK — a stored-vs-stored
+comparison could be fooled by an overwritten deposit whose predecessor
+row reads clean, and the failure arm's `queued_watcher`-only guard could
+never repair such a row (M1). That disk-hash comparison RETIRES the
+round-2 m4 / round-4 m4 / round-5 m1 accepted edges outright. The
+never-`Err` rule is scoped to the probe/guard decisions; the DB open and
+the final plain write keep their pre-existing `Err` behavior (M2).
+Minors folded: plan header delta refreshed (m1); `:783`'s binding is
+DELETED in favor of the hoisted one, and `deposit_root_forms` moves INTO
+the lock-failure branch — its only consumer — instead of costing a
+canonicalize per successful kick (m2); the lock-holding test suite's
+serial runtime (~6 × 2.5 s ≈ 15 s) is stated (m3); T3 verifies remaining
+line cites by reading before editing (m4).
 
 Round 3 (GLM APPROVE WITH NITS N-1/N-2; Opus REQUEST CHANGES M1/M2, m1-m4)
 produced rev 4: D5's shape is settled as a `BEGIN IMMEDIATE` transaction
@@ -169,27 +184,32 @@ lock-failure branch; if that derivation fails, D5 degrades to the plain
 the generation-config gate's state — the watermark is the success record
 even if generation config changed after the synthesis ran.
 
-The write itself: inside ONE `BEGIN IMMEDIATE` transaction, probe the
-document row using the key forms derived in the D5 branch
-(`deposit_doc_key_forms` over the root forms) — `ingested` if ANY matching
-row is clean, `queued_watcher` otherwise — and `set_kick_state` in the
-same transaction. Implemented INLINE in the lock-failure branch (review rail
-N-2: single site, no new helper). Two-tier write promise (round-4 m1
-N-1): if `BEGIN IMMEDIATE` fails or times out busy (past the 5 s
+The write itself (rev 7): the D5 probe hashes the BYTES ON DISK — the
+bytes this kick is depositing — and requires `is_doc_clean(synth_hash,
+synth_model, disk_hash, model)`: `ingested` only when the stored
+watermark certifies exactly the on-disk content, under the current model.
+A stored-vs-stored comparison (rev ≤6) could be fooled: a deposit that
+overwrites an already-synthesized note reads its predecessor's clean
+watermark while the new bytes were never synthesized — and once the row
+reads `ingested`, the failure arm's `WHERE state = 'queued_watcher'` guard
+can never repair it (round-6 M1). Disk-hash comparison closes that and the
+earlier accepted edges (round-4 m4, round-5 m1, both now RETIRED from §9)
+in one stroke, and matches the watermark gate's own semantics once ingest
+catches up. Probe results: any matching row clean → `ingested`; no match,
+mismatch, or a hashing failure → `queued_watcher`. `set_kick_state` in the
+same `BEGIN IMMEDIATE` transaction. Implemented INLINE in the lock-failure
+branch (single site, no new helper). Two-tier write promise (round-4 m1):
+if `BEGIN IMMEDIATE` fails or times out busy (past the 5 s
 `busy_timeout`), roll back, retry once, then fall back to the pre-existing
 plain `set_kick_state(..., "queued_watcher", None)` with one stderr note —
 the atomic path is best-effort with a defined degraded fallback, and the
-degraded path is exactly rev-1 behavior. Failure modes degrade safely: a
-missing document row, an unreadable hash, or an unresolvable model all
-read as NOT current — never `Err` (an `Err` here would fall into the
-kick's `failed` arm at `:815` and lie about a synthesis that never ran;
-round-2 N2).
-
-Known accepted edge (round-2 m4): the currency check compares the STORED
-`documents.hash`, not a hash of the disk file. A deposit path deleted and
-re-deposited before the watcher re-ingests could read its predecessor's
-watermark as current. `create_new(true)` makes this rare; accepted and
-recorded in §9.
+degraded path is exactly rev-1 behavior. Degrade scope (round-6 M2): the
+never-`Err` rule covers the PROBE and GUARD decisions only — derivation
+failure, missing document row, unreadable hash, or model mismatch all read
+as NOT current and write `queued_watcher`. Pre-existing failure paths are
+unchanged: the DB open (`:713`) and the final plain write (`:715`) keep
+returning `Err` today exactly as they do on main; this lane does not
+promise away those errors.
 
 Worker-side mirror details (round-3 m1/m2): the model resolver call is
 pulled into ONE `let` binding before the two-arm dispatch, and the same
@@ -320,25 +340,21 @@ note (D2), follow-up issue link for the honest skip state.
   ledger rows derive the same doc key and only the second is
   `queued_watcher`. The flipped row is still the right one (the guard
   requires the state); accepted.
-- Accepted edge (round-2 m4): D5's currency check uses the STORED
-  `documents.hash`, so a delete-and-redeposit of the same path before the
-  watcher re-ingests could read the predecessor's watermark as current and
-  write `ingested` for never-synthesized content. `create_new(true)`
-  append-only deposits make this rare; accepted for this lane.
-- Accepted edge (round-5 m1), same family: a pre-B1 legacy row (relative
-  path key) synthesized for old content can read as clean while the
-  current canonical-keyed row is unsynthesized, so the kick-side guard
-  writes `ingested` for v2 content that never synthesized. The
-  worker-side success flip — which runs immediately after a real
-  synthesis pass — is the authoritative advance; the kick-side guard is
-  best-effort. Accepted for this lane; recorded here so the follow-up
-  issue (skip-class ledger honesty) can absorb it.
+- Accepted edges RETIRED (round-6 M1): the round-2 m4, round-4 m4 and
+  round-5 m1 stored-hash edges no longer exist — rev 7 compares the
+  watermark against the hash of the BYTES ON DISK, so a stale-clean row
+  for predecessor content can never read as current for new bytes. The
+  disk hash is computed inside the D5 branch from the file being kicked;
+  a hashing failure degrades to `queued_watcher`.
 - Two-tier write promise (round-4 m1): the atomic `BEGIN IMMEDIATE` path
   is best-effort — busy or failed (past the 5 s `busy_timeout`) rolls
   back, retries once, then falls back to the plain `queued_watcher` write
-  with one stderr note; derivation failure inside the D5 branch degrades
-  the same way (round-5 M1). The degraded path is exactly pre-lane
-  behavior, so no failure mode makes the ledger less honest than main.
+  with one stderr note; derivation or hashing failure inside the D5
+  branch degrades the same way (round-5 M1). The degraded path is exactly
+  pre-lane behavior, so no failure mode makes the ledger less honest than
+  main. Never-`Err` scope (round-6 M2): probe and guard decisions only;
+  the DB open and the final plain write keep their pre-existing `Err`
+  behavior.
 - Rev 2's "healed by the next kick or pass" claim is DELETED (round-2 M2):
   no heal trigger exists. The atomic D5 step is what closes the window;
   no other mechanism is claimed.

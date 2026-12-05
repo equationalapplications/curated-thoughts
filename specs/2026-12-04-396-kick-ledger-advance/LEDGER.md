@@ -25,6 +25,8 @@ every controller-side verification with its evidence.
 | 17 | 12-04 22:0x | Spec rev 5 + plan rev 5 committed (hoist, any-row probe, two-tier busy fallback, inline, both stale comments, placement) | $0 | round-5 convergence check next |
 | 18 | 12-04 22:1x | Plan-review round 5, Opus rail ONLY (opus-review --doc, cap $0.50; GLM tier suspended) | $0.3732 | REQUEST CHANGES: M1 hoisting the fallible key derivation changes contention-path behavior (early Err vs queued_watcher) → hoist only model + root forms, D5 derives keys in-branch with degrade; m1 legacy-row clean reads → §9 known gap; m2 T3 joins wiring commit; m3 budget from constants :600-601 |
 | 19 | 12-04 22:2x | Spec rev 6 + plan rev 6 committed (narrowed hoist, in-branch derivation + degrade, uncanonicalizable-root test, constants-derived budget, commit grouping, §9 legacy-row gap) | $0 | round-6 convergence check (Opus-only) next |
+| 20 | 12-04 22:2x | Plan-review round 6, Opus rail ONLY (opus-review --doc, cap $0.40) | $0.3590 | REQUEST CHANGES: M1 stored-vs-stored probe fooled by overwritten deposit (failure arm can't repair ingested rows) → hash bytes on disk; M2 never-Err overpromises (DB open + final write still Err) → scope the rule; m1 stale plan header; m2 :783 deleted + root forms in-branch; m3 ~15s serial test budget; m4 verify remaining cites |
+| 21 | 12-04 22:3x | Spec rev 7 + plan rev 7 committed (disk-hash probe; edges RETIRED; never-Err scoped; header refreshed; runtime note; cite verification step) | $0 | round-7 convergence check (Opus-only) next |
 
 **CONTROLLER CORRECTION (2026-12-04 ~22:05, Kurt flag):** the Tier-2 GLM
 review tier has been SUSPENDED since 2026-10-28 (Kurt, conserve zai plan
