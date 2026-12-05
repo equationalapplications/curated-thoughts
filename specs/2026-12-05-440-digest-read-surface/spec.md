@@ -56,7 +56,8 @@ draft):
 
 1. Adds a dated errata line to the #346 spec's W6.2 section noting the
    listing amendment by issue #440, and noting the app-visible routed-
-   branch guard change (rows stay listed, titles blanked — see DD3).
+   branch change (DD3, owner ruling ②): not-live routed targets are
+   EXCLUDED from "Your corrections" / `signature_list`.
 2. Amends the code comment at `queue.rs:509-510` from "App-only (INTENT
    rule 2): no agent surface lists or signs" to: "Signing is app-only
    (INTENT rule 2, DD11); listing is exposed read-only to agents per

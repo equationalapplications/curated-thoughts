@@ -454,7 +454,7 @@ async fn mcp_write_note_and_index_roundtrip_over_real_surface() {
 }
 
 // ============================================================================
-// Curated memory CRUD — all 16 tools on the main MCP server (spec §2/§8).
+// Curated memory CRUD — all 19 tools on the main MCP server (spec §2/§8).
 // Proves tools/list exposes the six curated names alongside the eight
 // existing ones, and round-trips add -> recall -> get -> search -> update
 // -> archive through the shipping stdio surface with fail-closed audit.
@@ -544,16 +544,18 @@ async fn mcp_exposes_all_17_tools_and_curated_crud_roundtrip() {
 
     let client = spawn_mcp(&brain).await.expect("mcp handshake");
 
-    // -- tools/list: exactly the 16 spec'd names -----------------------------
+    // -- tools/list: exactly the 19 spec'd names -----------------------------
     let tools = client.list_all_tools().await.expect("list_all_tools");
     let mut names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     names.sort();
     let expected = [
+        "curated_contradictions",
         "curated_get_wiki_entry",
         "curated_proposals_list",
         "curated_queue_list",
         "curated_recall_context",
         "curated_search_code",
+        "curated_signature_list",
         "vault_related_chunks",
         "vault_semantic_search",
         "vault_upsert_index_entry",
@@ -569,7 +571,7 @@ async fn mcp_exposes_all_17_tools_and_curated_crud_roundtrip() {
         "wisdom_pending",
         "wisdom_propose_supersession",
     ];
-    assert_eq!(names, expected, "tools/list must expose all 17 names");
+    assert_eq!(names, expected, "tools/list must expose all 19 names");
 
     // -- INTENT rule 1: the direct-insert write tools are GONE ---------------
     for removed in [

@@ -9,6 +9,7 @@ pub mod commit;
 pub mod connection;
 pub mod connections;
 pub mod contradiction;
+pub mod contradiction_read;
 pub mod ddl_compat;
 pub mod drafts;
 pub mod edge_purge;

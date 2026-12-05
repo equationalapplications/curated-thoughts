@@ -23,6 +23,7 @@
 //! Pre-#204, the watcher stored canonical, which diverged from the walker
 //! under approved `documents/` trusted links and created phantom rows.
 
+use super::contradiction_read::{require_contradiction_log, ReadError};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -506,8 +507,9 @@ pub struct SignatureRow {
     pub source_document: Option<String>,
 }
 
-/// A person's own corrections that wait for a signature. App-only (INTENT
-/// rule 2): no agent surface lists or signs.
+/// A person's own corrections that wait for a signature. Signing is app-only
+/// (INTENT rule 2, DD11); listing is exposed read-only to agents per issue
+/// #440.
 ///
 /// Empty when `confirmations.enabled` is false (DD9).
 pub fn signature_list(conn: &Connection) -> anyhow::Result<Vec<SignatureRow>> {
@@ -594,15 +596,19 @@ pub fn signature_list(conn: &Connection) -> anyhow::Result<Vec<SignatureRow>> {
     // routed verdict strings are lowercase
     // (`librarian/precedence.rs:67`, `Self::Route => "route"`), so the
     // two cannot diverge.
+    // Not-live targets (soft-deleted or absent) are unsignable, so their rows
+    // are left out (issue #440); the proposal itself stays pending. Forgotten
+    // targets are signable and stay listed.
     let mut stmt = conn.prepare(
-        "SELECT p.id, i.id, COALESCE(e.title, ''), i.payload, da.speaker, d.path
+        "SELECT p.id, i.id, e.title, i.payload, da.speaker, d.path
            FROM curated_proposals p
            JOIN curated_proposal_items i ON i.proposal_id = p.id
            JOIN curated_proposal_sources s ON s.proposal_id = p.id AND s.role = 'trigger'
            JOIN documents d ON d.id = s.doc_id
            JOIN deposit_attribution da ON da.document_path = d.path
-           LEFT JOIN llm_wiki_entries e ON e.id = i.target_id
+           LEFT JOIN llm_wiki_entries e ON e.id = i.target_id AND e.deleted_at IS NULL
           WHERE p.status = 'pending' AND p.model = ?1 AND p.reasoning LIKE 'route/%'
+            AND e.id IS NOT NULL
           ORDER BY p.created_at, p.id",
     )?;
     let routed = stmt.query_map([precedence], |r| {
@@ -626,6 +632,21 @@ pub fn signature_list(conn: &Connection) -> anyhow::Result<Vec<SignatureRow>> {
         out.push(row?);
     }
     Ok(out)
+}
+
+/// The read-only front door of [`signature_list`] for the agent surfaces
+/// (issue #440): the DD9 gate, then the mode, then (in `flag_unsigned` mode
+/// only, the one that reads `contradiction_log`) the table probe, then the
+/// list. Writes and migrates nothing.
+pub fn run_signatures_read(conn: &Connection) -> std::result::Result<Vec<SignatureRow>, ReadError> {
+    if !crate::config::confirmation_enabled_for_db(conn.path()) {
+        return Ok(Vec::new());
+    }
+    let mode = crate::config::contradiction_config_for_db(conn.path()).mode;
+    if mode == crate::config::ContradictionMode::FlagUnsigned {
+        require_contradiction_log(conn)?;
+    }
+    Ok(signature_list(conn)?)
 }
 
 // ---------------------------------------------------------------------------
@@ -1959,9 +1980,10 @@ mod tests {
 
 #[cfg(test)]
 mod signature_list_tests {
-    use super::{confirm_fact_at, signature_list, SignatureRow};
+    use super::{confirm_fact_at, run_signatures_read, signature_list, SignatureRow};
     use crate::chunker::{Chunk, ChunkStrategyTag};
     use crate::db::connection::{open_app_db, open_in_memory};
+    use crate::db::contradiction_read::ReadError;
     use crate::db::proposals::{
         insert_proposal, NewProposal, NewProposalItem, NewProposalSource, ProposalKind,
         ProposalSourceRole, StoredEvidenceChunk,
@@ -2453,6 +2475,148 @@ mod signature_list_tests {
             )
             .unwrap();
             assert_eq!(fact_ids(&signature_list(conn).unwrap()), ["fact_auto"]);
+        });
+    }
+
+    /// A routed correction against `fact_t` (not `user_stated`, so no
+    /// forgotten carve-out applies).
+    fn seed_routed(conn: &Connection) {
+        conn.execute(
+            "INSERT INTO llm_wiki_entries
+                (id, entity_id, title, body, source_type, created_at, updated_at)
+             VALUES ('fact_t', 'ent', 'Port', 'old', 'user_confirmed', 1, 1)",
+            [],
+        )
+        .unwrap();
+        seed_proposal(
+            conn,
+            "prop_r",
+            "precedence-rules",
+            "pending",
+            "route/human_target: r",
+            "/v/r.md",
+            true,
+        );
+        conn.execute(
+            "INSERT INTO curated_proposal_items (id, proposal_id, item_type, target_id, payload)
+             VALUES ('item_r', 'prop_r', 'fact_update', 'fact_t', '{\"body\":\"9090\"}')",
+            [],
+        )
+        .unwrap();
+    }
+
+    /// The not-live exclusion hides the row and leaves the proposal alone.
+    fn assert_excluded_and_proposal_pending(conn: &Connection) {
+        let got = signature_list(conn).expect("the list must not error");
+        assert!(got.is_empty(), "{got:?}");
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM curated_proposals WHERE id = 'prop_r'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "pending");
+    }
+
+    #[test]
+    fn routed_soft_deleted_target_is_excluded() {
+        let conn = open_in_memory().unwrap();
+        seed_routed(&conn);
+        conn.execute(
+            "UPDATE llm_wiki_entries SET deleted_at = 5 WHERE id = 'fact_t'",
+            [],
+        )
+        .unwrap();
+        assert_excluded_and_proposal_pending(&conn);
+    }
+
+    #[test]
+    fn routed_hard_deleted_target_is_excluded_without_error() {
+        let conn = open_in_memory().unwrap();
+        seed_routed(&conn);
+        conn.execute("DELETE FROM llm_wiki_entries WHERE id = 'fact_t'", [])
+            .unwrap();
+        assert_excluded_and_proposal_pending(&conn);
+    }
+
+    #[test]
+    fn routed_forgotten_target_stays_listed_with_title() {
+        let conn = open_in_memory().unwrap();
+        seed_routed(&conn);
+        // `user_confirmed` is not carved out; only `user_stated` is.
+        conn.execute(
+            "INSERT INTO llm_wiki_events
+                (id, entity_id, event_type, summary, related_entry_id, created_at, forgotten_at)
+             VALUES ('ev_f', 'ent', 'forgotten', 'f', 'fact_t', 0, 5)",
+            [],
+        )
+        .unwrap();
+        // The fixture really is in the forgotten state.
+        let arm = crate::wisdom_match::entry_not_forgotten_arm(&conn).unwrap();
+        let visible: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM llm_wiki_entries e WHERE e.id = 'fact_t'{arm}"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(visible, 0);
+        let got = signature_list(&conn).unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].title, "Port");
+    }
+
+    #[test]
+    fn routed_live_target_is_listed_with_title() {
+        let conn = open_in_memory().unwrap();
+        seed_routed(&conn);
+        let got = signature_list(&conn).unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].proposal_id.as_deref(), Some("prop_r"));
+        assert_eq!(got[0].title, "Port");
+    }
+
+    /// A brain that predates `contradiction_log`, under `config`.
+    fn with_old_brain(config: &str, f: impl FnOnce(&Connection)) {
+        with_file_brain(config, |conn| {
+            seed_correction(conn, "fact_mine", "precedence-rules", "/v/a.md", true);
+            conn.execute_batch("DROP TABLE contradiction_log").unwrap();
+            f(conn)
+        });
+    }
+
+    #[test]
+    fn signatures_read_gate_wins_over_the_probe() {
+        let config = r#"{"confirmations":{"enabled":false},
+                         "contradiction":{"mode":"flag_unsigned"}}"#;
+        with_old_brain(config, |conn| {
+            assert!(run_signatures_read(conn).unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn signatures_read_is_empty_when_confirmations_disabled() {
+        with_file_brain(r#"{"confirmations":{"enabled":false}}"#, |conn| {
+            seed_correction(conn, "fact_mine", "precedence-rules", "/v/a.md", true);
+            assert!(run_signatures_read(conn).unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn signatures_read_auto_mode_serves_an_old_brain() {
+        with_old_brain("{}", |conn| {
+            assert_eq!(fact_ids(&run_signatures_read(conn).unwrap()), ["fact_mine"]);
+        });
+    }
+
+    #[test]
+    fn signatures_read_flag_mode_refuses_an_old_brain() {
+        with_old_brain(r#"{"contradiction":{"mode":"flag_unsigned"}}"#, |conn| {
+            match run_signatures_read(conn) {
+                Err(ReadError::Refused(r)) => assert_eq!(r.code, "schema_too_old"),
+                other => panic!("expected the probe refusal, got {other:?}"),
+            }
         });
     }
 
