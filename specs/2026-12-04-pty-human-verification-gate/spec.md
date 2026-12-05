@@ -181,7 +181,10 @@ Two OS facts matter for §7:
 - **C2 (D12).** Human sessions over `tmux`, `ssh`, and standard terminal
   emulators must keep working. Hardware-console-only checks are ruled out.
 - **C3 (D12).** Refused attempts must be logged, preserving the audit
-  trail. The audit table `curated_agent_log` and its fail-closed writer
+  trail — as amended by §7.3: the log write is best-effort with the
+  failure disclosed on stderr (T4 review item 5: aligned with §7.3; a
+  hard-fail log would contradict the byte-identical refusal contract).
+  The audit table `curated_agent_log` and its fail-closed writer
   `log_agent_access_checked_with_summary` (`src-tauri/src/db/commit.rs`)
   exist; the `ct wisdom areas rename` command already writes one
   in-transaction row through it (the sole sanctioned CLI precedent).
@@ -470,6 +473,21 @@ is the ONLY consumer of the CLI-counts-as-confirmation coupling):
    is now pinned by `itemless_routed_reject_refuses_and_row_stays_pending`
    (T3 review item 1); the theoretical stuck-pending state is named here
    rather than silently traded away.
+7. **A library-level caller can still stamp the reserved label verbatim
+   (T4 fold, owner-flagged).** The CodeRabbit fix filters
+   `DESKTOP_REVIEWER` in `os_account()` — the CLI's attribution source —
+   but `review_approve(conn, pid, "desktop-ui")` remains a valid
+   library call: §5 gate N1 (rev 4.1) PINS verbatim carriage ("the
+   predicate is the boolean flag set by app code, never a label"), so
+   resolver-side refusal/normalization of the label would need a spec
+   amendment, not a drive-by fold. Post-decoupling the label DOES buy
+   concealment the N1 docstring's "confers nothing" no longer describes:
+   a `desktop-ui`-stamped agent-tier approval drops out of the person's
+   `signature_list` unsigned. Latent only — no production surface passes
+   a caller-chosen reviewer label (the CLI resolves via
+   `os_account()`; the write-side MCP tool is removed, PR #201; the
+   `review_shim` desk shims have no live callers). Owner decision
+   flagged, not taken; the N1 test message now points here.
 
 ## 8. Files touched (ruled design)
 
@@ -542,10 +560,12 @@ No schema migration. No new table. No config key. No app/UI change.
   confirmation for `signature_list`. Clearing/signing the list is
   app-only, matching DD11 and the app-only signing boundary (§7.1).
 - **Side-effect sweep — delivered (§7.6).** All residual effects are
-  visible and auditable after §7.4; the named residuals (checkpoint skip,
-  final-per-row rejects recoverable by re-proposal, spoofable
-  attribution) are accepted by the ruling unless the owner objects at
-  delta sign-off.
+  visible after §7.4 and auditable within the §7.6 limits (the 90-day
+  `curated_agent_log` prune, item 4, and the unlogged routed-guard
+  refusals, item 5 — T4 review item 5 wording fix); the named residuals
+  (checkpoint skip, final-per-row rejects recoverable by re-proposal,
+  spoofable attribution) are accepted by the ruling unless the owner
+  objects at delta sign-off.
 
 ## 11. Rejected alternatives
 
@@ -573,7 +593,11 @@ No schema migration. No new table. No config key. No app/UI change.
 - Enforcing against agents that write `brain.db` directly (§3: impossible
   in-process; audit log is the detection surface).
 - Hardening `os_account()` attribution (spoofable env is a labeling
-  caveat, not this lane).
+  caveat, not this lane — **amended by the CodeRabbit fold (T4 review
+  item 5)**: the RESERVED-label half DID ship in this lane — `os_account()`
+  filters `desktop-ui` at the source so it can never masquerade as the
+  app label; general env-spoofable attribution hardening stays out of
+  scope, §7.6 item 3).
 - The stale-comment cleanups are IN scope (§7.5) because the touched
   files carry them; everything else in the hvg comment cluster is not.
 - CTI-side guidance changes (no integration surface changes here).

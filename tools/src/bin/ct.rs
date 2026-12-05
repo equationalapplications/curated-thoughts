@@ -291,9 +291,10 @@ enum ProposalsCmd {
     /// Interactive review of the pending queue (hvg): y approve / n reject /
     /// d detail / s skip / q quit. Approvals resolve at AGENT tier and stamp
     /// reviewed_by (the `user_confirmed` human stamp is app-only, spec
-    /// §3.7-A); rejects record a reason. Refusals and resolutions log to
-    /// `curated_agent_log`. Nothing commits without an explicit y — the
-    /// human verification gate.
+    /// §3.7-A); rejects record a reason. Gate refusals and resolutions log
+    /// best-effort to `curated_agent_log` (routed-guard refusals are not
+    /// logged — spec §7.6 item 5). Nothing commits without an explicit y —
+    /// the human verification gate.
     Review,
     /// Export resolved proposals (status rejected or partial) as label packs.
     /// Read-only: opens brain.db with SQLITE_OPEN_READ_ONLY, never migrates.

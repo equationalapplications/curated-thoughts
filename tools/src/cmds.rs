@@ -2445,7 +2445,9 @@ pub fn proposals_review_cmd() -> Result<()> {
     // `user_confirmed` (app-only, spec §3.7-A) and, since the guardrail-2a
     // decoupling, can never clear the app's `signature_list`. Every refusal
     // and every resolution below writes a `curated_agent_log` row
-    // (D12: "log refused attempts").
+    // (D12: "log refused attempts") — best-effort, with the audit failure
+    // disclosed on stderr (§7.3 as amended); routed-guard refusals are
+    // NOT logged (spec §7.6 item 5).
     if !std::io::stdin().is_terminal() {
         let paths = retrieval::resolve_brain_paths();
         // Precondition: never CREATE a brain from a refusal. If the DB file
@@ -2588,6 +2590,13 @@ fn report_decision_error(
 fn print_review_card(item: &tauri_app_lib::db::proposals_review::PendingReviewItem) {
     println!("================================================================");
     println!("{}\t{}\t{}", item.proposal_id, item.kind, item.created_at);
+    // PR #441 T4 review item 3: routed rows are undecidable off-app — say
+    // so BEFORE the operator presses y/n and hits the refusal.
+    if item.routed {
+        println!(
+            "ROUTED CORRECTION — a person's decision: review and sign it in the Curated Thoughts desktop app (approve/reject here will refuse)"
+        );
+    }
     println!(
         "proposed_name: {}",
         item.proposed_name.as_deref().unwrap_or("-")

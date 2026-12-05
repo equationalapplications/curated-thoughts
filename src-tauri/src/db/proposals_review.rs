@@ -63,6 +63,9 @@ pub struct PendingReviewItem {
     pub source_docs: Vec<String>,
     pub deleted_source_docs: Vec<String>,
     pub created_at: i64,
+    /// PR #441 T4 review item 3: the row is a ROUTED correction — a
+    /// person's decision, undecidable off-app (y/n will refuse).
+    pub routed: bool,
 }
 
 /// The operator's OS account — `USER`, or `USERNAME` on Windows, which has no
@@ -77,16 +80,18 @@ pub fn os_account() -> Option<String> {
     // `desktop-ui` must never masquerade as the app — a CLI review approval
     // stamped with it would clear the person's `signature_list` (the
     // signing filter excludes the desktop term) and misattribute area
-    // renames. Filter it at the source: such an environment yields None and
-    // callers fall back ("cli-operator"), keeping ordinary attribution.
+    // renames. Filter it at the source, INSIDE the scan (PR #441 T4
+    // review item 7): a `USER=desktop-ui` with a valid `USERNAME` must
+    // yield the next candidate, not give up to the fallback — and the
+    // reserved label itself never becomes the account.
     ["USER", "USERNAME"]
         .iter()
         .find_map(|key| {
-            std::env::var(key)
-                .ok()
-                .filter(|value| !value.trim().is_empty())
+            std::env::var(key).ok().filter(|value| {
+                !value.trim().is_empty()
+                    && value != crate::proposals_api::DESKTOP_REVIEWER
+            })
         })
-        .filter(|value| value != crate::proposals_api::DESKTOP_REVIEWER)
 }
 
 /// How a review surface wants its decision resolved.
@@ -148,7 +153,21 @@ pub(crate) const ROUTED_REFUSAL: &str = "this routed correction is a person's de
 /// drift (T3 review item 5). The `signature_list` SQL site keeps its
 /// `LIKE 'route/%'` for the JOIN: LIKE is ASCII case-insensitive while
 /// `starts_with` is exact, but routed verdict strings are lowercase
-/// (`supersession.rs` routing), so the two cannot diverge.
+/// (`librarian/precedence.rs:67` `Self::Route => "route"` routing), so
+/// the two cannot diverge.
+/// Pure routed-verdict predicate (T3 item 5 / T4 item 3): the row is a
+/// routed correction iff `model = PRECEDENCE_MODEL` and `reasoning`
+/// starts with `route/`. Single definition — `is_routed_correction`
+/// applies it to a queried row, `pending_review_queue` applies it to the
+/// fields it already selected.
+pub(crate) fn is_routed_verdict(
+    model: Option<&str>,
+    reasoning: Option<&str>,
+) -> bool {
+    model == Some(crate::librarian::supersession::PRECEDENCE_MODEL)
+        && reasoning.is_some_and(|r| r.starts_with("route/"))
+}
+
 pub(crate) fn is_routed_correction(
     conn: &Connection,
     proposal_id: &str,
@@ -158,8 +177,7 @@ pub(crate) fn is_routed_correction(
         [proposal_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    Ok(model.as_deref() == Some(crate::librarian::supersession::PRECEDENCE_MODEL)
-        && reasoning.as_deref().is_some_and(|r| r.starts_with("route/")))
+    Ok(is_routed_verdict(model.as_deref(), reasoning.as_deref()))
 }
 
 /// [`review_approve`] with write-time entry embedding.
@@ -450,7 +468,7 @@ pub fn pending_review_queue(
     limit: usize,
 ) -> Result<Vec<PendingReviewItem>> {
     let mut stmt = conn.prepare(
-        "SELECT p.id, p.proposed_name, p.kind, p.created_at,
+        "SELECT p.id, p.proposed_name, p.kind, p.created_at, p.model, p.reasoning,
                 (SELECT COUNT(*) FROM curated_proposal_items i WHERE i.proposal_id = p.id),
                 COALESCE((SELECT SUM(json_array_length(i.evidence))
                           FROM curated_proposal_items i WHERE i.proposal_id = p.id), 0)
@@ -465,18 +483,27 @@ pub fn pending_review_queue(
             r.get::<_, Option<String>>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, i64>(3)?,
-            r.get::<_, i64>(4)?,
-            r.get::<_, i64>(5)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, i64>(6)?,
+            r.get::<_, i64>(7)?,
         ))
     })?;
 
     let mut out = Vec::new();
     for row in rows {
-        let (proposal_id, proposed_name, kind, created_at, item_count, evidence_chunks) = row?;
+        let (proposal_id, proposed_name, kind, created_at, model, reasoning, item_count, evidence_chunks) = row?;
+        // PR #441 T4 review item 3: surface routed corrections on the CLI
+        // queue so the operator knows up front that y/n will refuse — the
+        // row is a person's decision, app-only. Same predicate as the
+        // resolver guard (`is_routed_verdict`, shared with
+        // `is_routed_correction`).
+        let routed = is_routed_verdict(model.as_deref(), reasoning.as_deref());
         let docs = crate::db::proposals::source_paths_for_proposal(conn, &proposal_id)?;
         let deleted_docs =
             crate::db::proposals::deleted_source_paths_for_proposal(conn, &proposal_id)?;
         out.push(PendingReviewItem {
+            routed,
             proposal_id,
             proposed_name,
             kind,
@@ -852,7 +879,10 @@ mod tests {
                 assert_eq!(out.status, "approved");
                 assert_eq!(
                     out.reviewed_by, "desktop-ui",
-                    "the spoofed label IS carried verbatim — and confers nothing"
+                    "the spoofed label IS carried verbatim (N1 rev 4.1: the tier \
+                     predicate is the flag, never a label) — it confers NO tier; \
+                     post-decoupling it does hide the row from the person's \
+                     signature_list (§7.6 item 7 residual)"
                 );
                 let st: i64 = conn
                     .query_row(

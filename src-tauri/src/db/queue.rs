@@ -591,7 +591,8 @@ pub fn signature_list(conn: &Connection) -> anyhow::Result<Vec<SignatureRow>> {
     // `LIKE 'route/%'`; the Rust guard sites share
     // `proposals_review::is_routed_correction` (`starts_with("route/")`).
     // LIKE is ASCII case-insensitive where starts_with is exact, but
-    // routed verdict strings are lowercase (`supersession.rs`), so the
+    // routed verdict strings are lowercase
+    // (`librarian/precedence.rs:67`, `Self::Route => "route"`), so the
     // two cannot diverge.
     let mut stmt = conn.prepare(
         "SELECT p.id, i.id, COALESCE(e.title, ''), i.payload, da.speaker, d.path

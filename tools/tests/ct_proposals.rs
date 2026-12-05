@@ -466,6 +466,14 @@ fn review_gate_refusal_writes_audit_row_and_keeps_message() {
             )
             .unwrap();
         assert_eq!(extra, 0, "no resolution rows on a refused session");
+        let gate_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM curated_agent_log WHERE tool = 'proposals_review_gate'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(gate_rows, 1, "EXACTLY one refusal row (T4 review item 9)");
     })
 }
 
