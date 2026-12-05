@@ -1,14 +1,14 @@
-# Plan — #396 watcher-lane kick ledger advance (PR #439), rev 7
+# Plan — #396 watcher-lane kick ledger advance (PR #439), rev 8
 
 Base: `origin/main` `9e07a07b` · Branch: `lane/396-kick-ledger-advance` ·
 Worktree: `/mnt/kv-work/build/worktrees/curated-thoughts/ct-step2-residue`
-Spec: `specs/2026-12-04-396-kick-ledger-advance/spec.md` rev 7 (this PR)
+Spec: `specs/2026-12-04-396-kick-ledger-advance/spec.md` rev 8 (this PR)
 
-Rev 6-7 folds plan-review rounds 3-6 (Opus sole sanctioned rail; GLM tier
-suspended). Current delta (rev 7 vs rev 6): D5 probe compares against the
-hash of the BYTES ON DISK (round-6 M1 kills stored-vs-stored); never-Err
-scoped to probe+guard; :783 binding deleted; root forms in-branch; test
-matrix + runtime budget pinned.
+Rev 3-8 fold plan-review rounds 2-7 (Opus sole sanctioned rail; GLM tier
+suspended). Current delta (rev 8 vs rev 7): the disk-hash probe NAMES the
+hasher (crate::hasher::hash_bytes, pipeline/mod.rs:943) and the worker-side
+flip uses it too (no stored-vs-stored anywhere); per-case tempdirs; never-Err
+scoped to probe+guard; shadowing grep after hoist.
 
 
 ## Environment facts (verified)
@@ -61,13 +61,18 @@ corrected ranges):
    active_model: &str)` with an `unimplemented!()` body so the new tests
    compile and FAIL, not fail-to-compile. Tests:
    (a) success + CURRENT watermark flips `queued_watcher` → `ingested`,
-   error NULL; (b) success + stale/NULL watermark (skip class) writes
+   error NULL — currency seeded by hashing the written bytes with
+   `crate::hasher::hash_bytes` (the indexer's function, round-7 M1: tests
+   that seed `synth_hash` with any ad-hoc digest would pass for the wrong
+   reason); (b) success + stale/NULL watermark (skip class) writes
    nothing (spec D2); (c) does not clobber a `pending` row; (d)
    non-deposit key matches 0 rows; (e) `SynthesisFailure` through the
    shared helper still flips to `failed`; (f) key-form mirrors for success:
    canonical, virtual, symlinked-root, legacy-key; (g) model-mismatch:
    watermark stamped for another model string → no write (spec D2 via
-   `is_doc_clean`'s model leg).
+   `is_doc_clean`'s model leg). The wrapper's currency check uses the
+   DISK hash (`hash_bytes` over the file at `doc_path`) — symmetry with
+   D5, no stored-vs-stored comparison anywhere (round-7 m1).
 2. GREEN: extract the shared row-match + guarded flip into one private
    helper taking `(state, error)`, its `SELECT` filtered
    `WHERE state = 'queued_watcher'` (round-1 M3 — safe: the UPDATE guard
@@ -86,31 +91,38 @@ corrected ranges):
    symlinked-root case, the uncanonicalizable-root case (lock held, root
    not canonicalizable → kick returns `Ok("queued_watcher")` — round-5 M1
    behavior pin), and the overwritten-deposit case (stale-clean row +
-   new on-disk bytes → ends `queued_watcher`, round-6 M1), using the
-   lock-holding test at `:4436` as the pattern, pre-seeding the documents
-   row for the current case. Budget per case:
+   new on-disk bytes → ends `queued_watcher`, round-6 M1). Each case gets
+   its OWN tempdir vault and lock — independent lock paths, so the ~2.5 s
+   waits run in parallel under libtest instead of contending (round-7 m2;
+   wall estimate ≈ 2.5 s with independent tempdirs), and they are NOT
+   `#[ignore]`d. `synth_hash` seeds come from `crate::hasher::hash_bytes`
+   over the exact written bytes (round-7 M1 — never an ad-hoc digest).
+   The lock-holding pattern to mirror is the test at `:4436`, with the
+   documents row pre-seeded for the current case. Budget per case:
    `KICK_LOCK_RETRIES × KICK_LOCK_RETRY_MS` (defined at
    `wisdom_deposit.rs:600-601`, 5 × 500 ms = 2.5 s) — compute the wait from
    the constants in the test, so the suite doesn't silently slow if they
-   change (round-5 m3). Suite note (round-6 m3): ~6 lock-holding cases ≈
-   15 s of SERIAL runtime; mark them `#[ignore]`-free but keep them in one
-   test module so their waits don't interleave.
-1. GREEN (rev 7): HOIST ONLY `let model = active_generation_model(
+   change (round-5 m3).
+1. GREEN (rev 8): HOIST ONLY `let model = active_generation_model(
    recommended_model());` to BEFORE the lock retry loop, and DELETE the
    `:783` binding outright — its consumers use the hoisted one (no two
-   resolver calls, round-3 m2/round-6 m2). `deposit_root_forms(Some(
-   &vault_dir))` is NOT hoisted: the lock-failure branch is its only
-   consumer, so it moves INTO that branch (round-6 m2 — hoisting would
-   cost a canonicalize syscall on every successful kick for a value the
-   success path never uses). The KEY DERIVATION STAYS WHERE IT IS (after
-   the lock): it is fallible (`?`) and hoisting it would turn today's
-   retry-and-`queued_watcher` into an early `Err` on an uncanonicalizable
-   root (round-5 M1). Then, in the lock-failure branch, derive the key
-   forms locally, HASH THE BYTES ON DISK (the bytes being kicked), and
-   write via ONE `BEGIN IMMEDIATE` transaction (INLINE — no new helper):
-   probe documents by the derived key forms; `ingested` iff ANY matching
-   row has `is_doc_clean(synth_hash, synth_model, disk_hash, model)`
-   (round-6 M1 — a stored-vs-stored comparison is fooled by an
+   resolver calls, round-3 m2/round-6 m2). After the hoist, GREP the whole
+   of `run_kick_with` for other `model` bindings between the loop and the
+   old site — widened scope can expose shadowing clippy won't catch
+   (round-7 m3). `deposit_root_forms(Some(&vault_dir))` is NOT hoisted:
+   the lock-failure branch is its only consumer, so it moves INTO that
+   branch (round-6 m2 — hoisting would cost a canonicalize syscall on
+   every successful kick for a value the success path never uses). The
+   KEY DERIVATION STAYS WHERE IT IS (after the lock): it is fallible
+   (`?`) and hoisting it would turn today's retry-and-`queued_watcher`
+   into an early `Err` on an uncanonicalizable root (round-5 M1). Then,
+   in the lock-failure branch, derive the key forms locally, HASH THE
+   BYTES ON DISK with `crate::hasher::hash_bytes` (the indexer's exact
+   function — SHA-256 hex of raw bytes, `pipeline/mod.rs:943`; round-7
+   M1), and write via ONE `BEGIN IMMEDIATE` transaction (INLINE — no new
+   helper): probe documents by the derived key forms; `ingested` iff ANY
+   matching row has `is_doc_clean(synth_hash, synth_model, disk_hash,
+   model)` (round-6 M1 — a stored-vs-stored comparison is fooled by an
    overwritten deposit whose predecessor row reads clean, and the failure
    arm can never repair such a row); else `queued_watcher`;
    `set_kick_state` inside the same tx. Two-tier promise (round-4 m1):

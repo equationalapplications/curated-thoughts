@@ -1,6 +1,6 @@
 # Spec: Watcher-lane kick ledger advances on successful synthesis (#396)
 
-**Status:** Draft (rev 7 — plan-review round 6 folded)
+**Status:** Draft (rev 8 — plan-review round 7 folded)
 **Branch:** `lane/396-kick-ledger-advance`
 **Issue:** #396 — watcher-lane deposit rows stay `queued_watcher` forever after
 a successful synthesis.
@@ -62,6 +62,18 @@ canonicalize per successful kick (m2); the lock-holding test suite's
 serial runtime (~6 × 2.5 s ≈ 15 s) is stated (m3); T3 verifies remaining
 line cites by reading before editing (m4).
 
+Round 7 (Opus only) produced rev 8: the disk-hash probe NAMES the hasher —
+`crate::hasher::hash_bytes`, the SHA-256-hex of raw file bytes the ingest
+path itself applies (`pipeline/mod.rs:943`); `is_doc_clean` is strict
+string equality, so any other digest silently no-ops the feature (M1,
+fails safe). The worker-side success wrapper switches to the SAME
+disk-hash comparison — no stored-vs-stored comparison remains in the lane
+(m1). Minors folded: each D5 test case gets its own tempdir vault + lock,
+so the ~2.5 s waits run in parallel rather than contending on a shared
+lock path (m2); the implementer greps for other `model` bindings after the
+hoist, since widening scope can expose shadowing clippy won't catch (m3);
+"not `#[ignore]`d" wording (nit).
+
 Round 3 (GLM APPROVE WITH NITS N-1/N-2; Opus REQUEST CHANGES M1/M2, m1-m4)
 produced rev 4: D5's shape is settled as a `BEGIN IMMEDIATE` transaction
 with a Rust-side read — a single `INSERT … SELECT` both inserts zero rows
@@ -117,25 +129,27 @@ flip: only while the row still reads `queued_watcher`, matched through
 Non-deposit documents match no ledger row and update 0 rows.
 
 The flip fires only when the document's watermark is CURRENT —
-`is_doc_clean(synth_hash, synth_model, hash, active_model)`
+`is_doc_clean(synth_hash, synth_model, disk_hash, active_model)`
 (`src-tauri/src/librarian/synthesis.rs` helper re-exported at
-`librarian/mod.rs:255`) with the document's stored `hash`, the same test
-the watermark gate uses to skip re-synthesis
-(`synthesis.rs:1769-1786`). `active_model` is a parameter, not a hidden
-lookup (round-2 M1/N1): the worker passes the exact string it hands
-`generate_summary` — the `active_generation_model(recommended_model())`
-expression at `pipeline/mod.rs:340-343`; the D5 kick side resolves it the
-same way. The resolver is deterministic per brain config
-(`synthesis.rs:303-306`: unconfigured generation returns the same fallback
-string on both sides), so worker and kick cannot drift apart. A current
-watermark is the issue's own authoritative success record: it exists
-exactly when a real synthesis pass completed (zero-proposal synthesis
-stamps it too — the #298 D4 pin). Skip paths leave it stale or NULL, so
-they can never read as success. The two flips share one helper; its row
-`SELECT` gains `WHERE state = 'queued_watcher'` (round-1 finding M3: the
-failure arm's select is an unfiltered full scan, and the success arm would
-run per file — the filter is safe because the `UPDATE` guard already
-requires that state).
+`librarian/mod.rs:255`) with the DISK hash of the file being processed
+(`crate::hasher::hash_bytes` over its raw bytes — the indexer's own
+function, `pipeline/mod.rs:943`), the same currency test the watermark
+gate uses to skip re-synthesis (`synthesis.rs:1769-1786`).
+`active_model` is a parameter, not a hidden lookup (round-2 M1/N1): the
+worker passes the exact string it hands `generate_summary` — the
+`active_generation_model(recommended_model())` expression at
+`pipeline/mod.rs:340-343`; the D5 kick side resolves it the same way. The
+resolver is deterministic per brain config (`synthesis.rs:303-306`:
+unconfigured generation returns the same fallback string on both sides),
+so worker and kick cannot drift apart. A current watermark is the issue's
+own authoritative success record: it exists exactly when a real synthesis
+pass completed (zero-proposal synthesis stamps it too — the #298 D4 pin).
+Skip paths leave it stale or NULL, so they can never read as success. The
+two flips share one helper; its row `SELECT` gains
+`WHERE state = 'queued_watcher'` (round-1 finding M3: the failure arm's
+select is an unfiltered full scan, and the success arm would run per file
+— the filter is safe because the `UPDATE` guard already requires that
+state).
 
 **D2 — skips are not success.** An `Ok` without a current watermark is a
 skip path. The helper writes nothing. Skip-class deposits keep reading
@@ -184,32 +198,41 @@ lock-failure branch; if that derivation fails, D5 degrades to the plain
 the generation-config gate's state — the watermark is the success record
 even if generation config changed after the synthesis ran.
 
-The write itself (rev 7): the D5 probe hashes the BYTES ON DISK — the
-bytes this kick is depositing — and requires `is_doc_clean(synth_hash,
+The write itself (rev 8): the D5 probe hashes the BYTES ON DISK with the
+indexer's own hasher — `crate::hasher::hash_bytes`, the SHA-256-hex of
+raw file bytes that `pipeline/mod.rs:943` applies at ingest when it
+writes `documents.hash` — and requires `is_doc_clean(synth_hash,
 synth_model, disk_hash, model)`: `ingested` only when the stored
 watermark certifies exactly the on-disk content, under the current model.
-A stored-vs-stored comparison (rev ≤6) could be fooled: a deposit that
+`is_doc_clean` is strict string equality, so the probe MUST reuse this
+exact function over the same raw bytes; any other digest silently misses
+every probe and turns D5 into a no-op that fails safe (round-7 M1). A
+stored-vs-stored comparison (rev ≤6) could be fooled: a deposit that
 overwrites an already-synthesized note reads its predecessor's clean
 watermark while the new bytes were never synthesized — and once the row
 reads `ingested`, the failure arm's `WHERE state = 'queued_watcher'` guard
 can never repair it (round-6 M1). Disk-hash comparison closes that and the
 earlier accepted edges (round-4 m4, round-5 m1, both now RETIRED from §9)
 in one stroke, and matches the watermark gate's own semantics once ingest
-catches up. Probe results: any matching row clean → `ingested`; no match,
-mismatch, or a hashing failure → `queued_watcher`. `set_kick_state` in the
-same `BEGIN IMMEDIATE` transaction. Implemented INLINE in the lock-failure
-branch (single site, no new helper). Two-tier write promise (round-4 m1):
-if `BEGIN IMMEDIATE` fails or times out busy (past the 5 s
-`busy_timeout`), roll back, retry once, then fall back to the pre-existing
-plain `set_kick_state(..., "queued_watcher", None)` with one stderr note —
-the atomic path is best-effort with a defined degraded fallback, and the
-degraded path is exactly rev-1 behavior. Degrade scope (round-6 M2): the
-never-`Err` rule covers the PROBE and GUARD decisions only — derivation
-failure, missing document row, unreadable hash, or model mismatch all read
-as NOT current and write `queued_watcher`. Pre-existing failure paths are
-unchanged: the DB open (`:713`) and the final plain write (`:715`) keep
-returning `Err` today exactly as they do on main; this lane does not
-promise away those errors.
+catches up. The worker-side success wrapper uses the SAME disk-hash
+comparison (round-7 m1: symmetry — no stored-vs-stored comparison remains
+anywhere in the lane; the flip runs right after synthesis so it almost
+always matches, and when it does not, degrading to `queued_watcher` is
+the honest answer). Probe results: any matching row clean → `ingested`;
+no match, mismatch, or a hashing failure → `queued_watcher`.
+`set_kick_state` in the same `BEGIN IMMEDIATE` transaction. Implemented
+INLINE in the lock-failure branch (single site, no new helper). Two-tier
+write promise (round-4 m1): if `BEGIN IMMEDIATE` fails or times out busy
+(past the 5 s `busy_timeout`), roll back, retry once, then fall back to
+the pre-existing plain `set_kick_state(..., "queued_watcher", None)` with
+one stderr note — the atomic path is best-effort with a defined degraded
+fallback, and the degraded path is exactly rev-1 behavior. Degrade scope
+(round-6 M2): the never-`Err` rule covers the PROBE and GUARD decisions
+only — derivation failure, missing document row, unreadable hash, or
+model mismatch all read as NOT current and write `queued_watcher`.
+Pre-existing failure paths are unchanged: the DB open (`:713`) and the
+final plain write (`:715`) keep returning `Err` today exactly as they do
+on main; this lane does not promise away those errors.
 
 Worker-side mirror details (round-3 m1/m2): the model resolver call is
 pulled into ONE `let` binding before the two-arm dispatch, and the same

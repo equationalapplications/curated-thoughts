@@ -27,6 +27,8 @@ every controller-side verification with its evidence.
 | 19 | 12-04 22:2x | Spec rev 6 + plan rev 6 committed (narrowed hoist, in-branch derivation + degrade, uncanonicalizable-root test, constants-derived budget, commit grouping, §9 legacy-row gap) | $0 | round-6 convergence check (Opus-only) next |
 | 20 | 12-04 22:2x | Plan-review round 6, Opus rail ONLY (opus-review --doc, cap $0.40) | $0.3590 | REQUEST CHANGES: M1 stored-vs-stored probe fooled by overwritten deposit (failure arm can't repair ingested rows) → hash bytes on disk; M2 never-Err overpromises (DB open + final write still Err) → scope the rule; m1 stale plan header; m2 :783 deleted + root forms in-branch; m3 ~15s serial test budget; m4 verify remaining cites |
 | 21 | 12-04 22:3x | Spec rev 7 + plan rev 7 committed (disk-hash probe; edges RETIRED; never-Err scoped; header refreshed; runtime note; cite verification step) | $0 | round-7 convergence check (Opus-only) next |
+| 22 | 12-04 22:4x | Plan-review round 7, Opus rail ONLY (opus-review --doc, cap $0.35; review stopped at plan L120, follow-up owed) | $0.3164 | REQUEST CHANGES: M1 hash function unnamed (is_doc_clean = strict equality; wrong digest silently no-ops D5) → name hash_bytes (pipeline/mod.rs:943); m1 worker wrapper still stored-vs-stored → symmetry switch; m2 per-case tempdirs (libtest parallel); m3 shadowing grep; nit wording |
+| 23 | 12-04 22:5x | Spec rev 8 + plan rev 8 committed (hash_bytes named; worker-side symmetry; per-case tempdirs; shadowing grep; header) | $0 | round-8 convergence check (Opus-only, FULL plan pass) next |
 
 **CONTROLLER CORRECTION (2026-12-04 ~22:05, Kurt flag):** the Tier-2 GLM
 review tier has been SUSPENDED since 2026-10-28 (Kurt, conserve zai plan
