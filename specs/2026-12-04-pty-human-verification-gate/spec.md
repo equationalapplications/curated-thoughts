@@ -383,7 +383,8 @@ every resolution visible:
 
 - `proposals_review_cmd` passes a `ResolveAudit` through
   `ReviewOptions.audit` on BOTH decision paths (approve via
-  `review_approve_with_profile`, reject via `review_reject_with`):
+  `run_review_decision` → `review_approve_with`, embed profile handed
+  through `ReviewOptions::embed_profile`; reject via `review_reject_with`):
   `client = "cli"`, `tool = "proposals_review"`, `operation = "write"`.
 - The audit row writes INSIDE the resolution transaction (the existing
   `ResolveOptions::audit` mechanism), so the decision and its record
@@ -457,17 +458,43 @@ is the ONLY consumer of the CLI-counts-as-confirmation coupling):
    exposure is bounded to "the attempt itself is not recorded".
    Extending refusal logging to routed refusals is an owner decision —
    flagged, not taken.
+6. **An item-less routed row, if one ever existed, could not be decided
+   anywhere (T3 fold).** The routed early-path guard (rung 2) refuses
+   off-app decisions on it; the desktop resolver bails on empty items
+   ("proposal has no items"); the routed `signature_list` JOIN skips
+   item-less rows, so it would never surface for signing. The shape is
+   effectively unreachable — routed rows are written by the fixed rules
+   and always carry exactly one `fact_update` item (W4), and the
+   insert-time item guard predates routed routing. The guard is KEPT
+   (rung-2 fold: the human checkpoint must not be clearable off-app) and
+   is now pinned by `itemless_routed_reject_refuses_and_row_stays_pending`
+   (T3 review item 1); the theoretical stuck-pending state is named here
+   rather than silently traded away.
 
 ## 8. Files touched (ruled design)
 
 - `src-tauri/src/db/queue.rs` — `signature_list` filter decoupling
-  (§7.1), guardrail-2a comment rewrite, exclusion-test flip (line ~2060).
+  (§7.1), guardrail-2a comment rewrite, exclusion-test flip (line ~2060),
+  routed-queue LIKE cross-reference comment (T3).
+- `src-tauri/src/db/commit.rs` — `ResolveAudit` in-transaction mechanism
+  (§7.4), routed-correction resolver guard (§7.6 item 0, via the shared
+  `is_routed_correction` helper + `ROUTED_REFUSAL` const — T3
+  de-duplication), `ResolveOptions::audit`/`ResolveAudit` doc updates
+  (T3).
+- `src-tauri/src/db/proposals_review.rs` — module doc de-staled (§7.5),
+  routed item-less early-path guard (§7.6 item 0), `os_account`
+  reserved-label filter (§7.6 attribution), shared
+  `is_routed_correction`/`ROUTED_REFUSAL` definitions (T3),
+  `review_approve_with_profile` docs re-pointed (T3, no production
+  caller remains).
 - `tools/src/cmds.rs` — refusal logging (§7.3), `ResolveAudit` plumbing
-  into both decision paths (§7.4), gate comment rewrite, stale comment
-  fix (line 2367).
+  into both decision paths via the new `pub` `run_review_decision`
+  (§7.4), gate comment rewrite, stale comment fix (line 2367).
 - `tools/src/bin/ct.rs` — `Review` variant doc fix (lines ~292–295).
 - `src-tauri/src/mcp_server.rs`, `src-tauri/src/tool_dispatch.rs` —
   stale `curated_proposal_decide` comment cleanups (§7.5).
+- Review artifacts: `reviews/` — ledger + verbatim rung verdicts
+  (archived at fold time; disposition in the cleanup commit).
 - Tests: `src-tauri` — `signature_list` includes CLI-reviewed proposals
   and excludes only desktop/auto (new pin); resolve-with-audit row
   assertions for the CLI audit shape (mirror the areas-rename row

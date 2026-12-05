@@ -587,6 +587,12 @@ pub fn signature_list(conn: &Connection) -> anyhow::Result<Vec<SignatureRow>> {
         .collect();
 
     // Routed corrections still waiting for a person.
+    // (T3 review item 5): the routed predicate here is SQL
+    // `LIKE 'route/%'`; the Rust guard sites share
+    // `proposals_review::is_routed_correction` (`starts_with("route/")`).
+    // LIKE is ASCII case-insensitive where starts_with is exact, but
+    // routed verdict strings are lowercase (`supersession.rs`), so the
+    // two cannot diverge.
     let mut stmt = conn.prepare(
         "SELECT p.id, i.id, COALESCE(e.title, ''), i.payload, da.speaker, d.path
            FROM curated_proposals p
@@ -2271,6 +2277,62 @@ mod signature_list_tests {
         let listed = signature_list(&conn).unwrap();
         assert_eq!(listed.len(), 1, "the routed row must stay listed: {listed:?}");
         assert_eq!(listed[0].proposal_id.as_deref(), Some("prop_routed_reject"));
+    }
+
+    /// PR #441 T3 review item 1: the item-less ROUTED early guard. A routed
+    /// proposal with NO items (legacy shape; routed rows are written by the
+    /// fixed rules and always carry exactly one fact_update item — W4) also
+    /// refuses off-app rejection via the item-less early path in
+    /// `review_reject_with`. Documented residual (spec §7.6 item 6): such a
+    /// row, if it ever existed, would stay pending forever — it cannot be
+    /// signed anywhere (the resolver bails on empty items; the routed
+    /// `signature_list` JOIN skips item-less rows) — and the guard keeps
+    /// the human checkpoint rather than letting a CLI silently clear it.
+    #[test]
+    fn itemless_routed_reject_refuses_and_row_stays_pending() {
+        let mut conn = open_in_memory().unwrap();
+        // Routed pending proposal with NO curated_proposal_items row.
+        seed_proposal(
+            &conn,
+            "prop_routed_itemless",
+            "precedence-rules",
+            "pending",
+            "route/human_target: r",
+            "/v/routed.md",
+            true,
+        );
+
+        let brain_dir = tempfile::TempDir::new().unwrap();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain_dir.path().to_str().unwrap())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+            ],
+            || {
+                let err = crate::db::proposals_review::review_reject(
+                    &mut conn,
+                    "prop_routed_itemless",
+                    "cli-operator",
+                    "test reject",
+                )
+                .expect_err("an off-app REJECT of an item-less routed correction must refuse");
+                assert!(
+                    format!("{err:#}").contains("desktop app"),
+                    "refusal names the app-only surface: {err:#}"
+                );
+            },
+        );
+
+        // The row stays pending — nothing may clear it off-app.
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM curated_proposals WHERE id = 'prop_routed_itemless'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "pending", "no off-app decision may be recorded");
     }
 
     #[test]

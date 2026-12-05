@@ -522,6 +522,10 @@ fn review_gate_refusal_message_survives_unmigrated_brain() {
             stderr.contains(refusal_message),
             "the operator-facing refusal must stay byte-identical even when the audit insert cannot run: {stderr}"
         );
+        assert!(
+            stderr.contains("refused-attempt audit row not written"),
+            "the audit failure must be disclosed on stderr (spec §9.1): {stderr}"
+        );
     })
 }
 

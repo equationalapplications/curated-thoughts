@@ -53,11 +53,12 @@ pub struct ResolveOptions {
     /// (spec §7 fail-closed audit). The `curated_*` write tools each log inside
     /// their own transaction; a resolve reached from one of them must do the
     /// same, or a crash between the two writes leaves a durable decision with
-    /// no record of who made it. `None` on paths that are not curated tool
-    /// calls (the desk, the CLI, the librarian) and log elsewhere or not at
-    /// all — SOLE exception (spec §12.5 rev 12): `ct wisdom areas rename`
-    /// writes ONE in-transaction `curated_agent_log` row via
-    /// [`log_agent_access_checked_with_summary`].
+    /// no record of who made it. `None` on paths that log elsewhere or not at
+    /// all (the desk, the librarian, the MCP read family). CLI surfaces that
+    /// resolve proposals attach their own row (T3 review item 2):
+    /// `ct proposals review` (`proposals_review`, both decision paths) and,
+    /// per the areas-rename precedent (spec §12.5 rev 12), `ct wisdom areas
+    /// rename`.
     pub audit: Option<ResolveAudit>,
 }
 
@@ -69,7 +70,8 @@ pub struct ResolveOptions {
 pub struct ResolveAudit {
     /// Calling client label (`ToolDispatchContext::client`).
     pub client: String,
-    /// Tool name recorded in the log (e.g. `curated_proposal_decide`).
+    /// Tool name recorded in the log (e.g. `proposals_review`,
+    /// `wisdom_areas_rename`).
     pub tool: String,
     /// `read` or `write` — the audit table CHECKs this.
     pub operation: String,
@@ -3517,7 +3519,7 @@ pub(crate) fn resolve_proposal_with(
     // CR-1 (spec §3.7-A): the Path B arm fires ONLY when no accepted decision
     // carries an edit — caller-supplied on the decision OR stored on the
     // proposal item row. The production review paths (`review_approve`,
-    // `review_approve_with_profile`) build decision sets with
+    // `review_approve_with`) build decision sets with
     // `edited_payload: None`, so the stored `curated_proposal_items
     // .edited_payload` is what the commit applies via `effective_payload`;
     // both carriers must gate. Edited text was never seen by the person whose
@@ -3624,23 +3626,10 @@ pub(crate) fn resolve_proposal_with(
         // refused by the W2 guard below; this closes the reject side and
         // any other item shape). The check rides this resolution
         // transaction.
-        if !options.auto_approve {
-            let (model, reasoning): (Option<String>, Option<String>) = tx
-                .query_row(
-                    "SELECT model, reasoning FROM curated_proposals WHERE id = ?1",
-                    [proposal_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
-            let is_routed = model.as_deref()
-                == Some(crate::librarian::supersession::PRECEDENCE_MODEL)
-                && reasoning
-                    .as_deref()
-                    .is_some_and(|r| r.starts_with("route/"));
-            if is_routed {
-                bail!(
-                    "this routed correction is a person's decision: review and sign it in the Curated Thoughts desktop app — off-app review surfaces (CLI review included) cannot decide it, reject included"
-                );
-            }
+        if !options.auto_approve
+            && crate::db::proposals_review::is_routed_correction(&tx, proposal_id)?
+        {
+            bail!(crate::db::proposals_review::ROUTED_REFUSAL);
         }
         for item in &items {
             let accepted = decisions_by_id

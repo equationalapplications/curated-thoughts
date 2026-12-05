@@ -17,8 +17,8 @@
 //! (`lib::run_embedding_sweep` takes a `DbState`). A headless `--mcp` process
 //! has no sweep at all, so "the sweep will fill it" is not an available
 //! fallback there. Both review surfaces therefore supply embeddings:
-//! [`review_approve_with_profile`] embeds inline (the CLI, which holds no
-//! lock), and [`load_review_embed_inputs`] + [`embed_review_inputs`] let the
+//! [`review_approve_with`] embeds inline (embed profile handed via
+//! `ReviewOptions::embed_profile`; the CLI holds no lock), and [`load_review_embed_inputs`] + [`embed_review_inputs`] let the
 //! MCP tool compute them OUTSIDE its write lock and hand them to
 //! [`ReviewOptions::entry_embeddings`].
 //! Both are best-effort: a failed embed still commits, leaving NULL.
@@ -136,12 +136,41 @@ pub fn review_approve(
     review_approve_with(conn, proposal_id, reviewed_by, ReviewOptions::default())
 }
 
+/// The routed-correction refusal (PR #441 owner ruling 2026-12-04, Q3 =
+/// No): byte-shared by every off-app guard site so the message cannot
+/// drift (T3 review item 5).
+pub(crate) const ROUTED_REFUSAL: &str = "this routed correction is a person's decision: review and sign it in the Curated Thoughts desktop app — off-app review surfaces (CLI review included) cannot decide it, reject included";
+
+/// True when the proposal is a ROUTED correction (the fixed rules'
+/// proposal against a human-tier fact): `model = PRECEDENCE_MODEL` and
+/// `reasoning` starts with `route/`. Single definition for every Rust
+/// guard site (resolver + item-less early path) so the predicate cannot
+/// drift (T3 review item 5). The `signature_list` SQL site keeps its
+/// `LIKE 'route/%'` for the JOIN: LIKE is ASCII case-insensitive while
+/// `starts_with` is exact, but routed verdict strings are lowercase
+/// (`supersession.rs` routing), so the two cannot diverge.
+pub(crate) fn is_routed_correction(
+    conn: &Connection,
+    proposal_id: &str,
+) -> rusqlite::Result<bool> {
+    let (model, reasoning): (Option<String>, Option<String>) = conn.query_row(
+        "SELECT model, reasoning FROM curated_proposals WHERE id = ?1",
+        [proposal_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(model.as_deref() == Some(crate::librarian::supersession::PRECEDENCE_MODEL)
+        && reasoning.as_deref().is_some_and(|r| r.starts_with("route/")))
+}
+
 /// [`review_approve`] with write-time entry embedding.
 ///
-/// `embed_profile` is forwarded to the resolver exactly as `ct approve` does:
-/// best-effort, so a failed embed still commits the proposal and leaves the
-/// NULL blob for a later re-embed. The CLI review loop passes `Some(..)` so
-/// approved facts are semantically searchable immediately.
+/// `embed_profile` is forwarded to the resolver exactly as the desktop
+/// approve does: best-effort, so a failed embed still commits the proposal
+/// and leaves the NULL blob for a later re-embed. No production caller
+/// remains — the CLI review loop resolves through `run_review_decision` →
+/// `review_approve_with`, handing the embed profile via
+/// `ReviewOptions::embed_profile` (T3 review item 3). Kept `pub` for the
+/// internal-API shape it documents; docs re-pointed, not silently stale.
 pub fn review_approve_with_profile(
     conn: &mut Connection,
     proposal_id: &str,
@@ -256,21 +285,8 @@ pub fn review_reject_with(
             // an item-less routed row (legacy shape; normal routed
             // proposals carry exactly one item, W4) still cannot be
             // rejected here. Same refusal text as the resolver-side guard.
-            let (model, reasoning): (Option<String>, Option<String>) = conn
-                .query_row(
-                    "SELECT model, reasoning FROM curated_proposals WHERE id = ?1",
-                    [proposal_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
-            let is_routed = model.as_deref()
-                == Some(crate::librarian::supersession::PRECEDENCE_MODEL)
-                && reasoning
-                    .as_deref()
-                    .is_some_and(|r| r.starts_with("route/"));
-            if is_routed {
-                bail!(
-                    "this routed correction is a person's decision: review and sign it in the Curated Thoughts desktop app — off-app review surfaces (CLI review included) cannot decide it, reject included"
-                );
+            if is_routed_correction(conn, proposal_id)? {
+                bail!(ROUTED_REFUSAL);
             }
             return reject_itemless_proposal(
                 conn,
