@@ -146,15 +146,6 @@ pub fn review_approve(
 /// drift (T3 review item 5).
 pub(crate) const ROUTED_REFUSAL: &str = "this routed correction is a person's decision: review and sign it in the Curated Thoughts desktop app — off-app review surfaces (CLI review included) cannot decide it, reject included";
 
-/// True when the proposal is a ROUTED correction (the fixed rules'
-/// proposal against a human-tier fact): `model = PRECEDENCE_MODEL` and
-/// `reasoning` starts with `route/`. Single definition for every Rust
-/// guard site (resolver + item-less early path) so the predicate cannot
-/// drift (T3 review item 5). The `signature_list` SQL site keeps its
-/// `LIKE 'route/%'` for the JOIN: LIKE is ASCII case-insensitive while
-/// `starts_with` is exact, but routed verdict strings are lowercase
-/// (`librarian/precedence.rs:67` `Self::Route => "route"` routing), so
-/// the two cannot diverge.
 /// Pure routed-verdict predicate (T3 item 5 / T4 item 3): the row is a
 /// routed correction iff `model = PRECEDENCE_MODEL` and `reasoning`
 /// starts with `route/`. Single definition — `is_routed_correction`
@@ -168,6 +159,14 @@ pub(crate) fn is_routed_verdict(
         && reasoning.is_some_and(|r| r.starts_with("route/"))
 }
 
+/// True when the proposal is a ROUTED correction (the fixed rules'
+/// proposal against a human-tier fact), read from the row. Single
+/// definition for every Rust guard site (resolver + item-less early
+/// path) so the predicate cannot drift (T3 review item 5). The
+/// `signature_list` SQL site keeps its `LIKE 'route/%'` for the JOIN:
+/// LIKE is ASCII case-insensitive while `starts_with` is exact, but
+/// routed verdict strings are lowercase (`librarian/precedence.rs:67`
+/// `Self::Route => "route"` routing), so the two cannot diverge.
 pub(crate) fn is_routed_correction(
     conn: &Connection,
     proposal_id: &str,

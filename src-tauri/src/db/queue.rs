@@ -2278,6 +2278,36 @@ mod signature_list_tests {
         let listed = signature_list(&conn).unwrap();
         assert_eq!(listed.len(), 1, "the routed row must stay listed: {listed:?}");
         assert_eq!(listed[0].proposal_id.as_deref(), Some("prop_routed_reject"));
+
+        // PR #441 T3-tail item 2: the queue must flag the routed row for the
+        // card hint (SELECT column indices moved when model/reasoning were
+        // added — a mis-index would silently read false while the resolver
+        // guard still refuses, hiding the bug).
+        seed_proposal(
+            &conn,
+            "prop_plain_pending",
+            "some-model",
+            "pending",
+            "plain reasoning",
+            "/v/plain.md",
+            true,
+        );
+        let queue = crate::db::proposals_review::pending_review_queue(
+            &conn,
+            "pending",
+            10,
+        )
+        .unwrap();
+        let routed_row = queue
+            .iter()
+            .find(|q| q.proposal_id == "prop_routed_reject")
+            .expect("routed row pending in the review queue");
+        assert!(routed_row.routed, "routed row must be flagged routed");
+        let plain_row = queue
+            .iter()
+            .find(|q| q.proposal_id == "prop_plain_pending")
+            .expect("plain row pending in the review queue");
+        assert!(!plain_row.routed, "plain row must NOT be flagged routed");
     }
 
     /// PR #441 T3 review item 1: the item-less ROUTED early guard. A routed

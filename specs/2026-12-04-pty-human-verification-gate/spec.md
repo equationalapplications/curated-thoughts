@@ -520,7 +520,11 @@ is the ONLY consumer of the CLI-counts-as-confirmation coupling):
   byte-identical AND now accompanied by the audit row; approve/reject
   success paths unchanged apart from the audit row.
 
-No schema migration. No new table. No config key. No app/UI change.
+No schema migration. No new table. No config key. No app/UI change —
+the CLI review card gains a routed-correction hint line, and the
+`PendingReviewItem` shape (shared by the CLI queue and the MCP
+`curated_proposals_list` output) gains a `routed: bool` field (T3-tail
+item 1).
 
 ## 9. Test plan
 
