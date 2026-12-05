@@ -11,7 +11,7 @@ Started 2026-12-05. Executor: headless implementer (Sonnet, effort low) under co
 | T5 CLI | done | `tools/tests/ct_wisdom_reads.rs` 4/4 green; tools clippy `-D warnings` clean. Missing db / open / read failures use code `read_failed`. |
 | T6 comments+errata | done | Errata follows DD3 (exclusion), see notes. |
 | T7 docs | done | |
-| T8 gate sweep | pending | |
+| T8 gate sweep | done | Full sweep green (2 OOM kills survived with CARGO_PROFILE_TEST_DEBUG=0 + BUILD_JOBS=2): clippy ×2 clean, src-tauri 2755 passed/0 failed, tools 549 passed/0 failed (incl. fixed T5 fixture), vitest 665 passed. Shared target cargo-cleaned (82.4GiB reclaimed) post-sweep. |
 
 ## Notes
 
