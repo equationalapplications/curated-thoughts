@@ -1,6 +1,6 @@
 # Spec: Watcher-lane kick ledger advances on successful synthesis (#396)
 
-**Status:** Draft (rev 8 — plan-review round 7 folded)
+**Status:** Draft (rev 9 — plan-review round 8 folded)
 **Branch:** `lane/396-kick-ledger-advance`
 **Issue:** #396 — watcher-lane deposit rows stay `queued_watcher` forever after
 a successful synthesis.
@@ -73,6 +73,20 @@ so the ~2.5 s waits run in parallel rather than contending on a shared
 lock path (m2); the implementer greps for other `model` bindings after the
 hoist, since widening scope can expose shadowing clippy won't catch (m3);
 "not `#[ignore]`d" wording (nit).
+
+Round 8 (Opus only, full plan pass with pipeline/mod.rs in context)
+produced rev 9: the lock-held tests CANNOT parallelize — `KICK_SERIAL`
+(`:608`) is a process-wide mutex held through the whole retry loop, so
+the probe+write is extracted as a standalone function tests drive
+directly, with exactly ONE lock-held end-to-end case pinning the retry
+wiring (MAJOR-1); the kick-side `model` hoist is REVERTED to a local
+binding inside the branch — the branch always returns, so `:783` can
+never double-run, and the hoist only changed resolver timing and added
+shadowing risk (MINOR-1); the D5 branch applies no generation gate and
+no supersession exemption, recorded with the supersession-class known
+gap (MINOR-2); the hasher cite names its definition site
+(`hasher.rs:3`) with `pipeline/mod.rs:943` as the ingest call site
+(MINOR-3).
 
 Round 3 (GLM APPROVE WITH NITS N-1/N-2; Opus REQUEST CHANGES M1/M2, m1-m4)
 produced rev 4: D5's shape is settled as a `BEGIN IMMEDIATE` transaction
@@ -198,41 +212,55 @@ lock-failure branch; if that derivation fails, D5 degrades to the plain
 the generation-config gate's state — the watermark is the success record
 even if generation config changed after the synthesis ran.
 
-The write itself (rev 8): the D5 probe hashes the BYTES ON DISK with the
-indexer's own hasher — `crate::hasher::hash_bytes`, the SHA-256-hex of
-raw file bytes that `pipeline/mod.rs:943` applies at ingest when it
-writes `documents.hash` — and requires `is_doc_clean(synth_hash,
+The write itself (rev 9). Bindings: the D5 branch resolves its OWN `let
+model = active_generation_model(recommended_model());` locally — the
+resolver is pure and cheap, the branch always returns (`:716`) so `:783`
+can never double-run in one kick, and leaving `:783` untouched avoids
+both the timing change and the shadowing risk a hoist creates
+(round-8 MINOR-1). Root forms and key derivation happen in-branch
+(fallible → degrade; round-5 M1). The probe+write is a STANDALONE
+function taking `(conn, canonical_root, virtual_root, rel_path, model)`
+so unit tests drive it directly on a scratch connection — the
+`KICK_SERIAL` mutex (`:608`, held through the whole retry loop)
+serializes ALL kick calls in a test binary regardless of tempdirs, so
+lock-held tests cannot parallelize (round-8 MAJOR-1); exactly ONE
+lock-held end-to-end case drives `run_kick_with` through the retry loop
+to pin the wiring, and the budget is
+`N_lock_held_cases × KICK_LOCK_RETRIES × KICK_LOCK_RETRY_MS`
+(`:600-601`; 5 × 500 ms per case). Inside the function: hash the BYTES
+ON DISK with the indexer's own hasher — `crate::hasher::hash_bytes`
+(defined `src-tauri/src/hasher.rs:3`; the ingest path applies it at
+`pipeline/mod.rs:943`) — and require `is_doc_clean(synth_hash,
 synth_model, disk_hash, model)`: `ingested` only when the stored
-watermark certifies exactly the on-disk content, under the current model.
-`is_doc_clean` is strict string equality, so the probe MUST reuse this
-exact function over the same raw bytes; any other digest silently misses
-every probe and turns D5 into a no-op that fails safe (round-7 M1). A
-stored-vs-stored comparison (rev ≤6) could be fooled: a deposit that
-overwrites an already-synthesized note reads its predecessor's clean
-watermark while the new bytes were never synthesized — and once the row
-reads `ingested`, the failure arm's `WHERE state = 'queued_watcher'` guard
-can never repair it (round-6 M1). Disk-hash comparison closes that and the
-earlier accepted edges (round-4 m4, round-5 m1, both now RETIRED from §9)
-in one stroke, and matches the watermark gate's own semantics once ingest
-catches up. The worker-side success wrapper uses the SAME disk-hash
-comparison (round-7 m1: symmetry — no stored-vs-stored comparison remains
-anywhere in the lane; the flip runs right after synthesis so it almost
-always matches, and when it does not, degrading to `queued_watcher` is
-the honest answer). Probe results: any matching row clean → `ingested`;
-no match, mismatch, or a hashing failure → `queued_watcher`.
-`set_kick_state` in the same `BEGIN IMMEDIATE` transaction. Implemented
-INLINE in the lock-failure branch (single site, no new helper). Two-tier
-write promise (round-4 m1): if `BEGIN IMMEDIATE` fails or times out busy
-(past the 5 s `busy_timeout`), roll back, retry once, then fall back to
-the pre-existing plain `set_kick_state(..., "queued_watcher", None)` with
-one stderr note — the atomic path is best-effort with a defined degraded
-fallback, and the degraded path is exactly rev-1 behavior. Degrade scope
-(round-6 M2): the never-`Err` rule covers the PROBE and GUARD decisions
-only — derivation failure, missing document row, unreadable hash, or
-model mismatch all read as NOT current and write `queued_watcher`.
-Pre-existing failure paths are unchanged: the DB open (`:713`) and the
-final plain write (`:715`) keep returning `Err` today exactly as they do
-on main; this lane does not promise away those errors.
+watermark certifies exactly the on-disk content, under the current
+model. `is_doc_clean` is strict string equality, so the probe MUST reuse
+this exact function over the same raw bytes; any other digest silently
+misses every probe and turns D5 into a no-op that fails safe (round-7
+M1). A stored-vs-stored comparison (rev ≤6) could be fooled by an
+overwritten deposit whose predecessor row reads clean — unrecoverable,
+since the failure arm's `WHERE state = 'queued_watcher'` guard can never
+repair an `ingested` row (round-6 M1). The worker-side success wrapper
+uses the SAME disk-hash comparison (round-7 m1: symmetry — no
+stored-vs-stored comparison remains anywhere in the lane). Probe
+results: any matching row clean → `ingested`; no match, mismatch, or a
+hashing failure → `queued_watcher`. `set_kick_state` in the same `BEGIN
+IMMEDIATE` transaction. Two-tier write promise (round-4 m1): if `BEGIN
+IMMEDIATE` fails or times out busy (past the 5 s `busy_timeout`), roll
+back, retry once, then fall back to the pre-existing plain
+`set_kick_state(..., "queued_watcher", None)` with one stderr note — the
+atomic path is best-effort with a defined degraded fallback, and the
+degraded path is exactly rev-1 behavior. Degrade scope (round-6 M2): the
+never-`Err` rule covers the PROBE and GUARD decisions only — derivation
+failure, missing document row, unreadable hash, or model mismatch all
+read as NOT current and write `queued_watcher`. Pre-existing failure
+paths are unchanged: the DB open (`:713`) and the final plain write
+(`:715`) keep returning `Err` today exactly as they do on main; this
+lane does not promise away those errors. The D5 branch applies NO
+generation-config gate and NO supersession-prefix exemption (round-8
+MINOR-2): it is a pure watermark read, and supersession-class deposits —
+which the supersession applier processes without synthesis — keep
+`queued_watcher`, a documented member of the D2 skip-class known gap
+absorbed by the follow-up issue.
 
 Worker-side mirror details (round-3 m1/m2): the model resolver call is
 pulled into ONE `let` binding before the two-arm dispatch, and the same
@@ -302,15 +330,19 @@ it never invents a root.
    This pins that a real, successful, zero-proposal synthesis counts.
    Model-string pin: the completer's watermark stamp and the helper's
    `active_model` argument use the SAME string in every test (round-2 M1).
-5. **D5 pin (kick-side):** the atomic conditional write picks `ingested`
-   when the watermark is current for the resolved model and
-   `queued_watcher` in every degrade case: missing document row, stale
-   watermark, model mismatch. Harness: the lock-holding test at
-   `:4436` (`deposit_attribution_surfaces_through_watcher_ingest`) is the
-   shape — it rides the full ≈2.5 s `KICK_LOCK_RETRIES` retry loop, and the
-   current-watermark variant must PRE-SEED the documents row (a fresh
-   deposit never has one); cost note: each lock-held run pays the retry
-   wait (round-2 m1 — rev 2's `:4298` cite was a plain seed, no lock).
+5. **D5 pins (kick-side):** the standalone probe+write function is tested
+   DIRECTLY on scratch connections (no lock, no retry wait — fast):
+   current watermark → `ingested`; missing document row → `queued_watcher`;
+   stale watermark → `queued_watcher`; model mismatch → `queued_watcher`;
+   symlinked-root key forms → `ingested`; overwritten deposit (stale-clean
+   row + new disk bytes) → `queued_watcher` (round-6 M1). Exactly ONE
+   lock-held end-to-end case (the `:4436` `deposit_attribution_surfaces_
+   through_watcher_ingest` pattern, documents row pre-seeded) drives
+   `run_kick_with` through the retry loop to pin the real wiring; budget:
+   `N_lock_held × KICK_LOCK_RETRIES × KICK_LOCK_RETRY_MS` (`:600-601`,
+   5 × 500 ms per case — round-8 MAJOR-1: `KICK_SERIAL` (`:608`)
+   serializes all kick calls in a test binary, so lock-held cases cannot
+   parallelize and the count is kept to one or two).
 6. **Worker-level wiring test (integration, `tests/pipeline.rs`):** run the
    real `ingest_file` first (the worker does, at `pipeline/mod.rs:325`,
    before `generate_summary`), then stamp `synth_hash` FROM the row's

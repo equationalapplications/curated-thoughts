@@ -1,14 +1,14 @@
-# Plan — #396 watcher-lane kick ledger advance (PR #439), rev 8
+# Plan — #396 watcher-lane kick ledger advance (PR #439), rev 9
 
 Base: `origin/main` `9e07a07b` · Branch: `lane/396-kick-ledger-advance` ·
 Worktree: `/mnt/kv-work/build/worktrees/curated-thoughts/ct-step2-residue`
-Spec: `specs/2026-12-04-396-kick-ledger-advance/spec.md` rev 8 (this PR)
+Spec: `specs/2026-12-04-396-kick-ledger-advance/spec.md` rev 9 (this PR)
 
-Rev 3-8 fold plan-review rounds 2-7 (Opus sole sanctioned rail; GLM tier
-suspended). Current delta (rev 8 vs rev 7): the disk-hash probe NAMES the
-hasher (crate::hasher::hash_bytes, pipeline/mod.rs:943) and the worker-side
-flip uses it too (no stored-vs-stored anywhere); per-case tempdirs; never-Err
-scoped to probe+guard; shadowing grep after hoist.
+Rev 3-9 fold plan-review rounds 2-8 (Opus sole sanctioned rail; GLM tier
+suspended). Current delta (rev 9 vs rev 8): D5 probe+write extracted as a
+standalone directly-tested function (KICK_SERIAL forbids parallel lock-held
+tests; kick-side hoist reverted to a branch-local model binding; no gate,
+no supersession exemption in D5; hasher cite names hasher.rs:3.
 
 
 ## Environment facts (verified)
@@ -84,55 +84,37 @@ corrected ranges):
    must pass untouched (if any changes, STOP and redesign).
 3. Run lib suite; commit.
 
-**T2 — D5 atomic kick-side write + wire the success arm (TEST-FIRST).**
-0. RED: write the four spec §7.5 D5 cases FIRST (current watermark →
-   `ingested`; missing document row → `queued_watcher`; stale watermark →
-   `queued_watcher`; model mismatch → `queued_watcher`), plus the
-   symlinked-root case, the uncanonicalizable-root case (lock held, root
-   not canonicalizable → kick returns `Ok("queued_watcher")` — round-5 M1
-   behavior pin), and the overwritten-deposit case (stale-clean row +
-   new on-disk bytes → ends `queued_watcher`, round-6 M1). Each case gets
-   its OWN tempdir vault and lock — independent lock paths, so the ~2.5 s
-   waits run in parallel under libtest instead of contending (round-7 m2;
-   wall estimate ≈ 2.5 s with independent tempdirs), and they are NOT
-   `#[ignore]`d. `synth_hash` seeds come from `crate::hasher::hash_bytes`
-   over the exact written bytes (round-7 M1 — never an ad-hoc digest).
-   The lock-holding pattern to mirror is the test at `:4436`, with the
-   documents row pre-seeded for the current case. Budget per case:
-   `KICK_LOCK_RETRIES × KICK_LOCK_RETRY_MS` (defined at
-   `wisdom_deposit.rs:600-601`, 5 × 500 ms = 2.5 s) — compute the wait from
-   the constants in the test, so the suite doesn't silently slow if they
-   change (round-5 m3).
-1. GREEN (rev 8): HOIST ONLY `let model = active_generation_model(
-   recommended_model());` to BEFORE the lock retry loop, and DELETE the
-   `:783` binding outright — its consumers use the hoisted one (no two
-   resolver calls, round-3 m2/round-6 m2). After the hoist, GREP the whole
-   of `run_kick_with` for other `model` bindings between the loop and the
-   old site — widened scope can expose shadowing clippy won't catch
-   (round-7 m3). `deposit_root_forms(Some(&vault_dir))` is NOT hoisted:
-   the lock-failure branch is its only consumer, so it moves INTO that
-   branch (round-6 m2 — hoisting would cost a canonicalize syscall on
-   every successful kick for a value the success path never uses). The
-   KEY DERIVATION STAYS WHERE IT IS (after the lock): it is fallible
-   (`?`) and hoisting it would turn today's retry-and-`queued_watcher`
-   into an early `Err` on an uncanonicalizable root (round-5 M1). Then,
-   in the lock-failure branch, derive the key forms locally, HASH THE
-   BYTES ON DISK with `crate::hasher::hash_bytes` (the indexer's exact
-   function — SHA-256 hex of raw bytes, `pipeline/mod.rs:943`; round-7
-   M1), and write via ONE `BEGIN IMMEDIATE` transaction (INLINE — no new
-   helper): probe documents by the derived key forms; `ingested` iff ANY
-   matching row has `is_doc_clean(synth_hash, synth_model, disk_hash,
-   model)` (round-6 M1 — a stored-vs-stored comparison is fooled by an
-   overwritten deposit whose predecessor row reads clean, and the failure
-   arm can never repair such a row); else `queued_watcher`;
-   `set_kick_state` inside the same tx. Two-tier promise (round-4 m1):
-   busy/failed BEGIN → roll back → retry once → plain
-   `set_kick_state(queued_watcher)` + one stderr note. Never-`Err` scope:
-   probe/guard decisions ONLY — derivation failure, missing row,
-   unreadable hash, model mismatch all degrade to the plain write; the
-   DB open (`:713`) and the final plain write (`:715`) keep their
-   pre-existing `Err` behavior, unchanged from main (round-6 M2).
-   OWN COMMIT — decided (round-3 m4).
+**T2 — D5 probe+write function + wire the success arm (TEST-FIRST).**
+0. RED: write the D5 cases FIRST against the STANDALONE function
+   (spec §7.5 — extracted so tests drive it directly on scratch
+   connections; round-8 MAJOR-1: `KICK_SERIAL` (`:608`) serializes every
+   kick call in a test binary, so lock-held tests can't parallelize and
+   the count stays at 1-2): current watermark → `ingested`; missing
+   document row → `queued_watcher`; stale watermark → `queued_watcher`;
+   model mismatch → `queued_watcher`; symlinked-root key forms →
+   `ingested`; overwritten deposit (stale-clean row + new disk bytes) →
+   `queued_watcher` (round-6 M1). `synth_hash` seeds come from
+   `crate::hasher::hash_bytes` over the exact written bytes (round-7 M1).
+1. GREEN (rev 9): implement the standalone probe+write function
+   `(conn, canonical_root, virtual_root, rel_path, model)`:
+   derive key forms in-function (fallible → degrade), hash the bytes on
+   disk with `crate::hasher::hash_bytes` (defined `hasher.rs:3`; ingest
+   applies it at `pipeline/mod.rs:943`), probe documents by the derived
+   key forms, `is_doc_clean(synth_hash, synth_model, disk_hash, model)`
+   — `ingested` iff ANY matching row is clean — and ONE `BEGIN IMMEDIATE`
+   transaction wrapping the `set_kick_state` call (round-4 m1 two-tier
+   promise: busy → roll back → retry once → plain `queued_watcher` +
+   stderr note; never-`Err` scope = probe/guard only, round-6 M2). The
+   lock-failure branch in `run_kick_with` (`:705-716`) resolves its OWN
+   local `let model = active_generation_model(recommended_model());`
+   (round-8 MINOR-1: the branch always returns, so `:783` can never
+   double-run — NO hoist, `:783` stays untouched) and calls the function.
+   The D5 branch applies NO generation gate and NO supersession exemption
+   (round-8 MINOR-2; supersession-class rows keep `queued_watcher` — D2
+   known gap). Symlinked-root case rides the in-branch key forms. Exactly
+   ONE lock-held end-to-end case (the `:4436` pattern) pins the retry
+   wiring; budget `N × 5 × 500 ms` from the constants. OWN COMMIT —
+   decided (round-3 m4).
 2. Wire: `pipeline/mod.rs:337` is `if let Err(e)` today — restructure into
    a two-arm dispatch (round-1 m1). Pull the model resolver into ONE
    `let model = active_generation_model(recommended_model());` binding

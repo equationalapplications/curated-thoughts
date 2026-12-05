@@ -29,6 +29,8 @@ every controller-side verification with its evidence.
 | 21 | 12-04 22:3x | Spec rev 7 + plan rev 7 committed (disk-hash probe; edges RETIRED; never-Err scoped; header refreshed; runtime note; cite verification step) | $0 | round-7 convergence check (Opus-only) next |
 | 22 | 12-04 22:4x | Plan-review round 7, Opus rail ONLY (opus-review --doc, cap $0.35; review stopped at plan L120, follow-up owed) | $0.3164 | REQUEST CHANGES: M1 hash function unnamed (is_doc_clean = strict equality; wrong digest silently no-ops D5) → name hash_bytes (pipeline/mod.rs:943); m1 worker wrapper still stored-vs-stored → symmetry switch; m2 per-case tempdirs (libtest parallel); m3 shadowing grep; nit wording |
 | 23 | 12-04 22:5x | Spec rev 8 + plan rev 8 committed (hash_bytes named; worker-side symmetry; per-case tempdirs; shadowing grep; header) | $0 | round-8 convergence check (Opus-only, FULL plan pass) next |
+| 24 | 12-04 23:0x | Plan-review round 8, Opus rail ONLY (opus-review --doc, cap $0.60, FULL pass w/ pipeline context) | $0.4874 | REQUEST CHANGES: MAJOR-1 KICK_SERIAL (:608) serializes all kick calls — parallel lock-held claim false, 7×2.5s; → extract standalone probe+write fn + 1 lock-held case. MINOR-1 hoist unneeded (branch always returns); MINOR-2 D5 gate/exemption question → no gate, supersession gap documented; MINOR-3 hasher cite → hasher.rs:3 |
+| 25 | 12-04 23:1x | Spec rev 9 + plan rev 9 committed (standalone probe+write fn; 1 lock-held case; no hoist; no-gate adjudication; cites) | $0 | round-9 convergence check (Opus-only, full pass) next |
 
 **CONTROLLER CORRECTION (2026-12-04 ~22:05, Kurt flag):** the Tier-2 GLM
 review tier has been SUSPENDED since 2026-10-28 (Kurt, conserve zai plan
