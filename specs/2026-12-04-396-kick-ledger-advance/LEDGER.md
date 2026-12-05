@@ -17,6 +17,9 @@ every controller-side verification with its evidence.
 | 9 | 12-04 21:1x | Plan-review round 2, GLM rail (delegate child, watched) | (GLM) | APPROVE WITH NITS: N1 model threading (= Opus M1); N2 missing-doc-row must degrade to queued_watcher never Err; N3 healing wording (= Opus M2). Rev-2 fold verified exerciseable |
 | 10 | 12-04 21:2x | Controller verification of round-2 cites | $0 | active_generation_model synthesis.rs:276/:303-306 deterministic fallback; create_new(true) :1185-1190; lock-holding test :4446; all confirmed |
 | 11 | 12-04 21:2x | Spec rev 3 + plan rev 3 committed (atomic D5, active_model param, degrade-not-Err, corrected cites, hardened wiring test) | $0 | round-3 convergence check next |
+| 12 | 12-04 21:3x | Plan-review round 3, Opus rail (opus-review --doc, cap $0.80) | $0.5398 | REQUEST CHANGES: M1 plan omits spec-required tests (§7.4, §7.5×4); M2 INSERT…SELECT breaks fallback rule + canonical-key misses symlinked rows; m1 root-None skip; m2 one let-binding; m3 spec cites stale (:4436); m4 pick commit strategy |
+| 13 | 12-04 21:3x | Plan-review round 3, GLM rail (delegate child, watched) | (GLM) | APPROVE WITH NITS: N-1 INSERT…SELECT zero-row trap (= Opus M2); N-2 name the key form (virtual_path_key_at_root, :736-738). Delta otherwise sound |
+| 14 | 12-04 21:4x | Spec rev 4 + plan rev 4 committed (D5 = BEGIN IMMEDIATE + Rust read + always-write; T2 test-first; let-binding; root-None skip; cites; own-commit decision) | $0 | round-4 convergence check next |
 
 ## Working notes
 

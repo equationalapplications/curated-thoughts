@@ -1,6 +1,6 @@
 # Spec: Watcher-lane kick ledger advances on successful synthesis (#396)
 
-**Status:** Draft (rev 3 — plan-review round 2 folded)
+**Status:** Draft (rev 4 — plan-review round 3 folded)
 **Branch:** `lane/396-kick-ledger-advance`
 **Issue:** #396 — watcher-lane deposit rows stay `queued_watcher` forever after
 a successful synthesis.
@@ -28,6 +28,18 @@ heal trigger exists — deposits are append-only and nothing reschedules an
 unchanged file (M2/N3); a missing document row degrades to `queued_watcher`,
 never `Err` (N2); test citations corrected and the wiring test now seeds
 its watermark from a real `ingest_file` pass (m1-m3).
+
+Round 3 (GLM APPROVE WITH NITS N-1/N-2; Opus REQUEST CHANGES M1/M2, m1-m4)
+produced rev 4: D5's shape is settled as a `BEGIN IMMEDIATE` transaction
+with a Rust-side read — a single `INSERT … SELECT` both inserts zero rows
+when the document row is absent and misses watcher-staged rows under
+symlinked roots (GLM N-1, Opus M2); the key form is named
+(`virtual_path_key_at_root`, the kick's own ingest form, `:736-738`); the
+plan now carries every test the spec requires (§7.4 zero-proposal, §7.5's
+four D5 cases, T2 test-first at `:4436`'s lock-holding pattern, M1/m1);
+the model resolver is one `let` binding per side (m2); the success arm is
+explicitly skipped when `worker_vault_root` is `None` (m1); remaining
+stale cites fixed (m3); D5 is its own commit (m4).
 
 ## 1. Problem
 
@@ -123,25 +135,41 @@ had no mechanism behind it: deposits are `create_new(true)` and
 append-only (`wisdom_deposit.rs:1185-1190`), so the same path never gets a
 second kick, and nothing schedules a reprocess of an unchanged file.
 
-Fix at the write site: the watermark read and the ledger write are ONE
-atomic step — a single conditional statement (or a `BEGIN IMMEDIATE`
-transaction) that writes `ingested` when the watermark is current for
-`active_model` and `queued_watcher` otherwise. SQLite serializes the step
-against the watcher's stamp and flip, so exactly one ordering happens: the
-kick's write lands before the stamp (the success flip later finds the
-`queued_watcher` row and advances it) or after it (the kick sees the
-current watermark and writes `ingested` directly). No interleaving leaves
-a stuck row. Failure modes degrade safely: a missing document row, an
-unreadable hash, or an unresolvable model all read as NOT current — the
-step writes `queued_watcher` and never errors (an `Err` here would fall
-into the kick's `failed` arm at `:815` and lie about a synthesis that
-never ran; round-2 N2).
+Fix at the write site (rev 4 shape, choosing round-3 M2's transaction
+form over the single-statement form): inside ONE `BEGIN IMMEDIATE`
+transaction, read the document row by the kick's own ingest key form
+(`virtual_path_key_at_root`, as used at `wisdom_deposit.rs:736-738`,
+matched through `deposit_doc_key_forms` so symlinked roots hit the
+watcher-staged row), run `is_doc_clean` in Rust with the kick's own
+`model` binding (`:783` — the same resolver the worker uses), and call
+`set_kick_state` in the same transaction: `ingested` when current,
+`queued_watcher` otherwise. A Rust-side read (not `INSERT … SELECT`) is
+required twice over: the row may be absent (a plain SELECT-INSERT writes
+nothing and silently leaves NO ledger row — round-3 GLM N-1), and a
+canonical-only SQL key would miss watcher-staged rows under symlinked
+roots (round-3 Opus M2). The transaction serializes against the watcher's
+stamp and flip, so exactly one ordering happens: the kick's write lands
+before the stamp (the success flip later finds the `queued_watcher` row
+and advances it) or after it (the kick sees the current watermark and
+writes `ingested` directly). No interleaving leaves a stuck row, and a
+ledger row is ALWAYS written. Failure modes degrade safely: a missing
+document row, an unreadable hash, or an unresolvable model all read as NOT
+current — the step writes `queued_watcher` and never errors (an `Err` here
+would fall into the kick's `failed` arm at `:815` and lie about a
+synthesis that never ran; round-2 N2).
 
 Known accepted edge (round-2 m4): the currency check compares the STORED
 `documents.hash`, not a hash of the disk file. A deposit path deleted and
 re-deposited before the watcher re-ingests could read its predecessor's
 watermark as current. `create_new(true)` makes this rare; accepted and
 recorded in §9.
+
+Worker-side mirror details (round-3 m1/m2): the model resolver call is
+pulled into ONE `let` binding before the two-arm dispatch, and the same
+binding feeds both `generate_summary` and the success wrapper — the
+resolver is never called twice. When `worker_vault_root` is `None` the
+success arm is SKIPPED (mirroring the failure arm's `if let Some(root)`);
+it never invents a root.
 
 ## 4. Non-goals
 
@@ -208,7 +236,7 @@ recorded in §9.
    when the watermark is current for the resolved model and
    `queued_watcher` in every degrade case: missing document row, stale
    watermark, model mismatch. Harness: the lock-holding test at
-   `:4446` (`deposit_attribution_surfaces_through_watcher_ingest`) is the
+   `:4436` (`deposit_attribution_surfaces_through_watcher_ingest`) is the
    shape — it rides the full ≈2.5 s `KICK_LOCK_RETRIES` retry loop, and the
    current-watermark variant must PRE-SEED the documents row (a fresh
    deposit never has one); cost note: each lock-held run pays the retry

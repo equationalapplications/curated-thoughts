@@ -1,8 +1,8 @@
-# Plan — #396 watcher-lane kick ledger advance (PR #439), rev 3
+# Plan — #396 watcher-lane kick ledger advance (PR #439), rev 4
 
 Base: `origin/main` `9e07a07b` · Branch: `lane/396-kick-ledger-advance` ·
 Worktree: `/mnt/kv-work/build/worktrees/curated-thoughts/ct-step2-residue`
-Spec: `specs/2026-12-04-396-kick-ledger-advance/spec.md` rev 3 (this PR)
+Spec: `specs/2026-12-04-396-kick-ledger-advance/spec.md` rev 4 (this PR)
 
 Rev 3 folds plan-review round 2 (GLM APPROVE WITH NITS N1-N3; Opus REQUEST
 CHANGES M1/M2, m1-m4). Delta from rev 2: `active_model` is an explicit
@@ -77,24 +77,35 @@ corrected ranges):
    must pass untouched (if any changes, STOP and redesign).
 3. Run lib suite; commit.
 
-**T2 — D5 atomic kick-side write + wire the success arm.**
-1. D5 (rev 3): replace the `queued_watcher` write at
-   `wisdom_deposit.rs:709-716` with ONE atomic conditional step — a single
-   `INSERT … SELECT` (or `BEGIN IMMEDIATE` pair) that writes `ingested`
-   when the watermark is current for the model resolved by the SAME
-   `active_generation_model(recommended_model())` call the worker uses
-   (deterministic per brain config, `synthesis.rs:303-306`), and
-   `queued_watcher` otherwise. Degrade rule (round-2 N2): missing
-   document row / unreadable hash / unresolvable model all read as NOT
-   current — never `Err` (an `Err` falls into the kick's `failed` arm at
-   `:815` and lies). Commit with T1 if seams allow; else its own commit.
+**T2 — D5 atomic kick-side write + wire the success arm (TEST-FIRST).**
+0. RED: write the four spec §7.5 D5 cases FIRST (current watermark →
+   `ingested`; missing document row → `queued_watcher`; stale watermark →
+   `queued_watcher`; model mismatch → `queued_watcher`), using the
+   lock-holding test at `:4436` as the pattern, pre-seeding the documents
+   row for the current case; budget ≈2.5 s retry wait per case (round-3
+   M1: these were spec-required but plan-absent).
+1. GREEN: replace the `queued_watcher` write at
+   `wisdom_deposit.rs:709-716` with ONE `BEGIN IMMEDIATE` transaction:
+   read the document row via `deposit_doc_key_forms`/the kick's own
+   `virtual_path_key_at_root` key form (`:736-738`, round-3 N-2), run
+   `is_doc_clean` in Rust with the kick's EXISTING `model` binding
+   (`:783` — never a second resolver call), and `set_kick_state` inside
+   the same transaction (`ingested` iff current). A ledger row is ALWAYS
+   written; every miss degrades to `queued_watcher`, never `Err`
+   (round-2 N2; round-3 M2/N-1 killed the INSERT…SELECT shape: zero-row
+   inserts + canonical-only key misses). Symlinked-root case included in
+   the tests (round-3 M2). OWN COMMIT — decided, not conditional
+   (round-3 m4); recorded in LEDGER.
 2. Wire: `pipeline/mod.rs:337` is `if let Err(e)` today — restructure into
-   a two-arm dispatch (round-1 m1). Success arm calls
-   `mark_watcher_lane_synthesis_succeeded` with `worker_vault_root` +
-   `path` + the SAME model string the arm hands `generate_summary`
-   (`active_generation_model(recommended_model())`, `:340-343` — one
-   binding, used twice, round-2 M1). Ledger write errors print one stderr
-   line, never fail the worker.
+   a two-arm dispatch (round-1 m1). Pull the model resolver into ONE
+   `let model = active_generation_model(recommended_model());` binding
+   BEFORE the dispatch; the same binding feeds `generate_summary` and the
+   success wrapper (round-3 m2 — never two resolver calls). The success
+   arm calls `mark_watcher_lane_synthesis_succeeded` with
+   `worker_vault_root` + `path` + `model`, SKIPPED entirely when
+   `worker_vault_root` is `None` (mirroring the failure arm's
+   `if let Some(root)`; never invent a root — round-3 m1). Ledger write
+   errors print one stderr line, never fail the worker.
 
 **T3 — docs.** `mcp_server.rs:275` description gains the transience
 sentence (worded per spec D4); reword the module doc at
