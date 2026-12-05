@@ -1,6 +1,6 @@
 # Spec: Watcher-lane kick ledger advances on successful synthesis (#396)
 
-**Status:** Draft (rev 9 — plan-review round 8 folded)
+**Status:** Draft (rev 10 — round 9 APPROVE WITH NITS; nits folded)
 **Branch:** `lane/396-kick-ledger-advance`
 **Issue:** #396 — watcher-lane deposit rows stay `queued_watcher` forever after
 a successful synthesis.
@@ -260,7 +260,14 @@ generation-config gate and NO supersession-prefix exemption (round-8
 MINOR-2): it is a pure watermark read, and supersession-class deposits —
 which the supersession applier processes without synthesis — keep
 `queued_watcher`, a documented member of the D2 skip-class known gap
-absorbed by the follow-up issue.
+absorbed by the follow-up issue. Lane asymmetry, deliberate (round-9
+MINOR-1): the kick-owned lane writes `ingested` for ANY `Ok` from
+`generate_summary` (`:794-797`), including skip classes; the worker lane
+(this lane) writes only on watermark currency. A skip-class deposit can
+therefore read `ingested` when its kick held the lock and
+`queued_watcher` when the watcher lane handled it — recorded here and in
+the follow-up issue; aligning the kick-owned lane is a follow-up
+candidate, not this lane.
 
 Worker-side mirror details (round-3 m1/m2): the model resolver call is
 pulled into ONE `let` binding before the two-arm dispatch, and the same
@@ -339,21 +346,28 @@ it never invents a root.
    lock-held end-to-end case (the `:4436` `deposit_attribution_surfaces_
    through_watcher_ingest` pattern, documents row pre-seeded) drives
    `run_kick_with` through the retry loop to pin the real wiring; budget:
-   `N_lock_held × KICK_LOCK_RETRIES × KICK_LOCK_RETRY_MS` (`:600-601`,
-   5 × 500 ms per case — round-8 MAJOR-1: `KICK_SERIAL` (`:608`)
-   serializes all kick calls in a test binary, so lock-held cases cannot
-   parallelize and the count is kept to one or two).
+   `N_lock_held × KICK_LOCK_RETRIES × KICK_LOCK_RETRY_MS`, written
+   symbolically (`:600-601`; the `0..=RETRIES` loop sleeps only RETRIES
+   times — the last attempt returns before sleeping, round-9 nit 3;
+   round-8 MAJOR-1: `KICK_SERIAL` (`:608`) serializes all kick calls in
+   a test binary, so lock-held cases cannot parallelize and the count is
+   kept to one or two).
 6. **Worker-level wiring test (integration, `tests/pipeline.rs`):** run the
    real `ingest_file` first (the worker does, at `pipeline/mod.rs:325`,
    before `generate_summary`), then stamp `synth_hash` FROM the row's
    stored `hash` and set `synth_model` to the exact model string the
    worker computes under the test's pinned env, seed the `queued_watcher`
    row, and run the real `PipelineWorker` (`new_with_vault` harness, stub
-   embed env); assert the row ends `ingested` AND that no completer was
-   called (round-2 m2: an SQL-seeded hash that disagrees with
-   `ingest_file`'s hashing makes the watermark stale and the test passes
-   or fails for the wrong reason). Closes round-1 M2: the production call
-   site is exercised end-to-end.
+   embed env); assert the row ends `ingested`. Proof there is no LLM call
+   (round-9 MINOR-2: an integration test has no completer counter to
+   read — the worker calls `generate_summary` directly, `pipeline/
+   mod.rs:337`): run with NO generation provider configured — if the
+   watermark gate were bypassed, `generate_summary` would error and the
+   row would stay `queued_watcher`; `ingested` proves the short-circuit
+   held. The seeding discipline still applies (round-2 m2: an SQL-seeded
+   hash that disagrees with `ingest_file`'s hashing makes the watermark
+   stale and the test passes or fails for the wrong reason). Closes
+   round-1 M2: the production call site is exercised end-to-end.
 7. **Gates (canonical = CI's own, ci.yml:102):** `cargo clippy
    --manifest-path src-tauri/Cargo.toml --all-targets --features
    test-utils -- -D warnings` (the feature is required for --all-targets;

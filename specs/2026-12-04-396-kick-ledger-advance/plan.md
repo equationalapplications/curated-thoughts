@@ -8,7 +8,7 @@ Rev 3-9 fold plan-review rounds 2-8 (Opus sole sanctioned rail; GLM tier
 suspended). Current delta (rev 9 vs rev 8): D5 probe+write extracted as a
 standalone directly-tested function (KICK_SERIAL forbids parallel lock-held
 tests; kick-side hoist reverted to a branch-local model binding; no gate,
-no supersession exemption in D5; hasher cite names hasher.rs:3.
+no supersession exemption in D5; hasher cite names hasher.rs:3).
 
 
 ## Environment facts (verified)
@@ -113,14 +113,19 @@ corrected ranges):
    (round-8 MINOR-2; supersession-class rows keep `queued_watcher` — D2
    known gap). Symlinked-root case rides the in-branch key forms. Exactly
    ONE lock-held end-to-end case (the `:4436` pattern) pins the retry
-   wiring; budget `N × 5 × 500 ms` from the constants. OWN COMMIT —
-   decided (round-3 m4).
+   wiring; budget written symbolically: `N_lock_held × KICK_LOCK_RETRIES
+   × KICK_LOCK_RETRY_MS` (`:600-601` — the `0..=RETRIES` loop sleeps only
+   RETRIES times, the last attempt returns before sleeping; round-9
+   nit 3). OWN COMMIT — decided (round-3 m4).
 2. Wire: `pipeline/mod.rs:337` is `if let Err(e)` today — restructure into
    a two-arm dispatch (round-1 m1). Pull the model resolver into ONE
    `let model = active_generation_model(recommended_model());` binding
-   immediately BEFORE the `generate_summary` call block, OUTSIDE the
-   `if let` (round-4 m3 — borrow-order note: this only reorders a pure
-   call); the same binding feeds `generate_summary` and the success
+   positioned BETWEEN the `self.enter(Stage::Summarizing, …)` early
+   return (`:334-336`) and the `generate_summary` call (`:337`), OUTSIDE
+   the `if let` (round-4 m3 borrow-order note: this only reorders a pure
+   call; round-9 nit 4: after the Summarizing enter, so the resolver's
+   time is attributed to the Summarizing stage, not the previous one);
+   the same binding feeds `generate_summary` and the success
    wrapper (round-3 m2 — never two resolver calls). The success arm calls
    `mark_watcher_lane_synthesis_succeeded` with `worker_vault_root` +
    `path` + `model`, SKIPPED entirely when `worker_vault_root` is `None`
@@ -132,7 +137,8 @@ corrected ranges):
 sentence (worded per spec D4); reword the module doc at
 `wisdom_deposit.rs:618-631` to describe the worker-owned pair; fix BOTH
 stale comments that cite `wisdom_deposit.rs:484-491` for the fallback —
-`wisdom_deposit.rs:4444-4445` AND `db/wisdom.rs:1396-1397` — citing
+`wisdom_deposit.rs:4445` (single line — round-9 nit 5) AND
+`db/wisdom.rs:1396-1397` — citing
 `run_kick_with`'s queued_watcher fallback BY NAME, not line numbers, so
 they cannot go stale again (round-4 m2). Commit with T2 step 2 (the wiring
 commit — round-5 m2: the docs describe the worker-owned pair, and T2 now

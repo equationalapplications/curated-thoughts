@@ -31,6 +31,8 @@ every controller-side verification with its evidence.
 | 23 | 12-04 22:5x | Spec rev 8 + plan rev 8 committed (hash_bytes named; worker-side symmetry; per-case tempdirs; shadowing grep; header) | $0 | round-8 convergence check (Opus-only, FULL plan pass) next |
 | 24 | 12-04 23:0x | Plan-review round 8, Opus rail ONLY (opus-review --doc, cap $0.60, FULL pass w/ pipeline context) | $0.4874 | REQUEST CHANGES: MAJOR-1 KICK_SERIAL (:608) serializes all kick calls — parallel lock-held claim false, 7×2.5s; → extract standalone probe+write fn + 1 lock-held case. MINOR-1 hoist unneeded (branch always returns); MINOR-2 D5 gate/exemption question → no gate, supersession gap documented; MINOR-3 hasher cite → hasher.rs:3 |
 | 25 | 12-04 23:1x | Spec rev 9 + plan rev 9 committed (standalone probe+write fn; 1 lock-held case; no hoist; no-gate adjudication; cites) | $0 | round-9 convergence check (Opus-only, full pass) next |
+| 26 | 12-04 23:2x | Plan-review round 9, Opus rail ONLY (opus-review --doc, cap $0.60) | $0.4186 | **APPROVE WITH NITS — CONVERGED.** No BLOCKER, no MAJOR. 6 nits folded (rev 10): lane asymmetry documented in §9; wiring-test proof via no-provider config; symbolic budget + sleep-count; binding position between :336-:337; cite :4445; header paren |
+| 27 | 12-04 23:3x | Spec rev 10 + plan rev 10 committed — PLAN CONVERGED under Tier-3 Opus (9 rounds, Opus spend ≈ $3.90) | $0 | Dispatch implementer (Claude Code print-mode Sonnet, watched) |
 
 **CONTROLLER CORRECTION (2026-12-04 ~22:05, Kurt flag):** the Tier-2 GLM
 review tier has been SUSPENDED since 2026-10-28 (Kurt, conserve zai plan
