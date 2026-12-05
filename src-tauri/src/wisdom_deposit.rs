@@ -4398,9 +4398,6 @@ mod tests {
                 Some(LEDGER_MODEL),
             );
             let scratch = rusqlite::Connection::open(&ctx.db_path).unwrap();
-            scratch
-                .busy_timeout(std::time::Duration::from_millis(100))
-                .unwrap();
             let record = || {
                 record_contended_kick(&scratch, Some(&root), Some(&root), rel, LEDGER_MODEL)
                     .unwrap()
@@ -4409,15 +4406,22 @@ mod tests {
             assert_eq!(record(), "ingested");
             set_kick_state(&scratch, rel, "queued_watcher", None).unwrap();
 
-            // Hold the write lock past both 100 ms attempts, then release it
-            // inside the degrade write's own busy wait.
+            // Hold the write lock well past both 1 s attempts (they total
+            // 2 s < 2.5 s hold), then release it inside the degrade write's
+            // own busy wait. The wide margins absorb slow/loaded CI runners:
+            // the record() call must merely START within the 2 s hold, and
+            // macOS runners have stalled the test thread for hundreds of
+            // milliseconds after the lock-acquired signal.
+            scratch
+                .busy_timeout(std::time::Duration::from_secs(1))
+                .unwrap();
             let db_path = ctx.db_path.clone();
             let (held_tx, held_rx) = std::sync::mpsc::channel();
             let holder = std::thread::spawn(move || {
                 let blocker = rusqlite::Connection::open(db_path).unwrap();
                 blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
                 held_tx.send(()).unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                std::thread::sleep(std::time::Duration::from_millis(2500));
                 blocker.execute_batch("COMMIT").unwrap();
             });
             held_rx.recv().unwrap();
