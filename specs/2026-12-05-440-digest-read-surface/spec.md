@@ -1,6 +1,6 @@
 # Spec: Agent-readable read-only surface for the contradiction report and pending-signature queue (issue #440)
 
-**Status:** Draft (rev 1)
+**Status:** Draft (rev 2; T1.5 r1 folded, owner decisions pending at PR review)
 **Branch:** lane/440-digest-read-surface
 **Issue:** #440 — Agent-readable read-only surface: contradiction report + pending-signature queue (the executive digest's read half)
 **Dossier:** `specs/2026-12-05-440-digest-read-surface/investigation.md` (converged, 6-cycle review ladder: Opus r1–r2, Fable r1–r3).
@@ -30,12 +30,20 @@ This spec **supersedes the *listing* half of #346 W6.2 item 5**
 The owner's #440 ruling (issue #440, 2026-12-04, folded into CTI #98 /
 CTI PR #123) amends the listing half: agents may read the pending-
 signature queue under a binding strictly-read-only scope guard. The
+ruling text, quoted verbatim from the issue (equationalapplications/
+curated-thoughts#440): "Give agents a **strictly read-only** surface
+over the contradiction report (#346 W8.2) and the pending-signature
+queue (W6.2)"; scope guard: "strictly read-only. Reversal … and human
+signing stay app-only — only the read half crosses to agents." The
 signing half is unchanged: signing stays app-only (DD11, D2 at
 `queue.rs:632-635`).
 
-INTENT rule 2 (`INTENT.md:90`) governs human trust via app-written
-attestations and confirmations — a write property. Reading the signature
-queue writes no trust.
+INTENT.md is unchanged by this spec. INTENT rule 2 (`INTENT.md:90`)
+governs human trust via app-written attestations and confirmations — a
+write property. Reading the signature queue writes no trust, so the
+listing amendment is not an INTENT rule-2 violation; the binding rule
+amended is the #346 spec's W6.2 item 5, which the owner's issue ruling
+supersedes for the listing half.
 
 The same PR that lands this spec:
 
@@ -137,6 +145,9 @@ than `before_ms`"). The agent surfaces are DELIBERATELY narrower: the
 params struct rejects a lone `before_ms` without `before_id` (and vice
 versa). One shared validation function enforces this on both CLI (via
 clap `requires` in both directions) and MCP (via the params struct).
+The same validation rejects `limit` < 1 on both surfaces: a `limit` of
+0 returns zero rows and would hang a consumer that reads the paging
+stop condition literally (§5).
 
 This deliberate asymmetry is stated so nobody "fixes" `report` to match
 the agent restriction.
@@ -171,25 +182,29 @@ This is a **classification, to be confirmed by the owner at PR review**
 — not a waiver, not yet confirmed. The spec records it so the
 verification section stays complete.
 
-### DD10 — Digest-visible behavior for unsignable rows (resolves investigation §6)
+### DD10 — Digest-visible behavior for unsignable rows (owner decision pending; investigation §6)
 
 **Fact branch:** `confirm_fact_at` selects `WHERE id = ?1 AND
 deleted_at IS NULL` (`queue.rs:688-694`) and bails "fact not found or
-already archived." A soft-deleted target cannot be signed. The blank-
-titled row persists in the signature list.
+already archived." A soft-deleted target cannot be signed.
 
-**Routed branch:** the apply path refuses non-review commits via
-`ROUTED_REFUSAL` (`commit.rs:3629-3633`), but its target-liveness
-behavior on apply is not traced to a cite for routed corrections
-specifically. The pending proposal stays listed with a blanked title
-(DD3).
+**Routed branch:** the apply path also refuses a soft-deleted target:
+`commit_fact_update` selects the target with the same
+`deleted_at IS NULL` filter (`commit.rs:2054`) and bails "fact_update
+target not found" (`commit.rs:2096`). (Non-review commits of routed
+corrections are refused outright via `ROUTED_REFUSAL`,
+`commit.rs:3629-3633`.)
 
-**Pinned behavior:** rows whose target is soft-deleted or forgotten stay
-listed with blanked titles on both branches. The digest consumer treats
-blank-titled rows as informational ("a correction exists against a now-
-archived target"). No automatic cleanup — manual cleanup, if wanted,
-belongs to a future lane. The routed-branch guard (DD3) is the in-lane
-fix; the fact-branch behavior is pre-existing and unchanged.
+**Recommended behavior (OWNER DECISION pending — see Open questions):**
+rows whose target is soft-deleted or forgotten stay listed with blanked
+titles on both branches. The digest consumer treats blank-titled rows
+as informational ("a correction exists against a now-archived target").
+No automatic cleanup — manual cleanup, if wanted, belongs to a future
+lane. The routed-branch guard (DD3) is the in-lane fix; the
+fact-branch behavior is pre-existing and unchanged. The alternative —
+dropping or flagging unsignable rows from `signature_list` — is an
+app-visible change the #346 errata would record; the owner chooses at
+PR review.
 
 ## 4. Work items
 
@@ -395,8 +410,10 @@ at `:572` ("17") is fixed to "19". Same commit.
 3. **Report paging.** `report` defaults `limit` to 200 and caps at 1000
    (`contradiction.rs:165`). It returns no `has_more` marker. A digest
    that calls once with `since_ms` silently truncates and must page
-   (keyset cursor) until a page shorter than `min(limit, 1000)`. A
-   `limit` above the cap still returns at most 1000 rows.
+   (keyset cursor) until the page has ZERO rows or fewer rows than the
+   effective limit `min(limit, 1000)` (a `limit` above the cap still
+   returns at most 1000 rows; the shared validation rejects `limit` < 1,
+   DD6).
 
 4. **Cursor fields travel together.** `before_ms` without `before_id`
    makes the tie-break subquery NULL (`contradiction.rs:159-161`) and
@@ -477,15 +494,21 @@ at least 30 GB free with `df -h "$(dirname "$CARGO_TARGET_DIR")"`.
 
 ## Open questions
 
-### RESOLVED-BY-SPEC: Sign path vs soft-deleted target (investigation §6)
+### OPEN-FOR-OWNER: Sign path vs soft-deleted target (investigation §6)
 
-The fact-branch sign path fails on soft-deleted targets: `confirm_fact_at`
-selects `WHERE id = ?1 AND deleted_at IS NULL` (`queue.rs:688-694`).
-The routed-branch apply path's target-liveness behavior is not traced to
-a cite for routed corrections specifically. Both branches produce blank-
-titled rows via DD3 and pre-existing behavior. The spec pins: such rows
-stay listed, blank-titled, as informational. No automatic cleanup. See
-DD10.
+Both sign/apply paths verifiably refuse a soft-deleted target: the fact
+branch bails "fact not found or already archived" (`confirm_fact_at`,
+`queue.rs:688-694` selects `WHERE id = ?1 AND deleted_at IS NULL`), and
+the routed apply path bails "fact_update target not found"
+(`commit_fact_update`, `commit.rs:2054` + `:2096` — same
+`deleted_at IS NULL` filter). With DD3's guard, such rows remain listed
+with blanked titles. **The spec RECOMMENDS keeping them listed**
+(informational: "a correction exists against a now-archived target";
+the digest labels them as such; no automatic cleanup), but this is an
+**owner decision, not a resolved question**: the alternative is
+dropping or flagging unsignable rows from `signature_list` (an
+app-visible change the #346 errata would record). The owner decides at
+PR review (PR #443 body, review item 3). See DD10.
 
 ### OPEN-FOR-OWNER: Benchmark-gates classification
 
@@ -494,6 +517,7 @@ confirms or rejects this classification at PR review.
 
 ## Revision history
 
+- **Rev 2 (2026-12-05):** folded the spec T1.5 depth-ladder r1 ($0.014, haiku-medium, PR #443 scope). MAJOR-1 — DD10 reframed from "RESOLVED-BY-SPEC" to an explicit OWNER DECISION with a recommendation; the routed-branch apply-path liveness gap closed with fresh in-tree cites (`commit.rs:2054,2096` — both branches verifiably refuse soft-deleted targets). MAJOR-2 — §2 now quotes the owner ruling verbatim with the issue link, states INTENT.md is unchanged, and explains why the listing amendment is not an INTENT rule-2 violation. MINOR — zero-limit loop hazard: DD6 rejects `limit` < 1; §5 paging stop condition restated as "zero rows or fewer rows than the effective limit". MINOR (scaffolding) — plan.md/LEDGER.md arrive with the implementation commits per the lane SOP; investigation.md rides the branch pre-authoring by design (lane-gate SOP), not an accident to clean up. MINOR (cite drift) — deferred to the implementation closeout re-cite. MINOR (out-of-repo ruling unverifiable by the reviewer) — resolved by the §2 verbatim quote; the reviewer's `gh` access was blocked.
 - **Rev 1 (2026-12-05):** initial spec, authored by Opus. Converges the
   investigation's 6-cycle review ladder (Opus r1–r2, Fable r1–r3).
   Resolves investigation §6 (sign path vs soft-deleted target) as DD10.
