@@ -4435,11 +4435,12 @@ mod tests {
     /// D5 two-tier write: when both `BEGIN IMMEDIATE` attempts fail busy,
     /// the plain degrade write records `queued_watcher` even though the
     /// watermark is clean. The mid-call release needs a holder thread with
-    /// timing margins, which macOS CI runners have empirically broken twice
-    /// (2026-12-05: the test thread stalled past even a 2 s hold, attempt 1
-    /// ran unlocked and read `ingested`) — so the full degrade behavior is
-    /// pinned on Linux CI only; every other platform gets the portable
-    /// honest-failure pin above.
+    /// timing margins, which CI runners have broken twice (2026-12-05: a
+    /// hosted macOS runner stalled the test thread past the first version's
+    /// 250 ms hold; the widened 1 s/2.5 s version still had only a 500 ms
+    /// start window — CodeRabbit round-2 caught the bad margin math) — so
+    /// the full degrade behavior is pinned on Linux CI only; every other
+    /// platform gets the portable honest-failure pin above.
     #[cfg(target_os = "linux")]
     #[test]
     fn contended_kick_degrades_to_plain_queued_write_when_immediate_stays_busy() {
@@ -4468,12 +4469,15 @@ mod tests {
             assert_eq!(record(), "ingested");
             set_kick_state(&scratch, rel, "queued_watcher", None).unwrap();
 
-            // Hold the write lock well past both 1 s attempts (they total
-            // 2 s < 2.5 s hold), then release it inside the degrade write's
-            // own busy wait. The wide margins absorb slow/loaded CI runners:
-            // the record() call must merely START within the 2 s hold.
+            // Hold the write lock past both 5 s attempts (they total 10 s <
+            // 10.1 s hold), then release it just after the attempts end so
+            // the degrade write's own 5 s busy wait acquires the freed lock.
+            // The record() call must merely START within the hold: the start
+            // window is H − 2B = 5.1 s, an order of magnitude over any
+            // plausible runner stall. (An earlier 1 s/2.5 s version had only
+            // a 500 ms window — CodeRabbit round-2 caught the bad math.)
             scratch
-                .busy_timeout(std::time::Duration::from_secs(1))
+                .busy_timeout(std::time::Duration::from_secs(5))
                 .unwrap();
             let db_path = ctx.db_path.clone();
             let (held_tx, held_rx) = std::sync::mpsc::channel();
@@ -4481,7 +4485,7 @@ mod tests {
                 let blocker = rusqlite::Connection::open(db_path).unwrap();
                 blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
                 held_tx.send(()).unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(2500));
+                std::thread::sleep(std::time::Duration::from_millis(10_100));
                 blocker.execute_batch("COMMIT").unwrap();
             });
             held_rx.recv().unwrap();
