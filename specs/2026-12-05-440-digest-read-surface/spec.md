@@ -1,0 +1,499 @@
+# Spec: Agent-readable read-only surface for the contradiction report and pending-signature queue (issue #440)
+
+**Status:** Draft (rev 1)
+**Branch:** lane/440-digest-read-surface
+**Issue:** #440 — Agent-readable read-only surface: contradiction report + pending-signature queue (the executive digest's read half)
+**Dossier:** `specs/2026-12-05-440-digest-read-surface/investigation.md` (converged, 6-cycle review ladder: Opus r1–r2, Fable r1–r3).
+**Base:** `fa76c812` (release 3.31.0).
+
+## 1. Summary
+
+This spec adds a strictly read-only agent surface over two #346 data sets:
+
+- the **contradiction report** (#346 W8.2, `contradiction::report`),
+- the **pending-signature queue** (#346 W6.2, `queue::signature_list`).
+
+Both surfaces are thin shells over those existing database functions. No
+brain-content mutation occurs. The only write on the MCP path is each
+tool's fail-closed access-audit row (`log_curated_access_rw`,
+`tool_dispatch.rs:1628-1642`).
+
+Consumer: the CTI executive digest skill (CTI #124), gated on this issue.
+
+## 2. The amendment
+
+This spec **supersedes the *listing* half of #346 W6.2 item 5**
+(`specs/2026-12-03-contradiction-precedence/spec.md:836`):
+
+> "No agent surface lists or signs (INTENT rule 2)."
+
+The owner's #440 ruling (issue #440, 2026-12-04, folded into CTI #98 /
+CTI PR #123) amends the listing half: agents may read the pending-
+signature queue under a binding strictly-read-only scope guard. The
+signing half is unchanged: signing stays app-only (DD11, D2 at
+`queue.rs:632-635`).
+
+INTENT rule 2 (`INTENT.md:90`) governs human trust via app-written
+attestations and confirmations — a write property. Reading the signature
+queue writes no trust.
+
+The same PR that lands this spec:
+
+1. Adds a dated errata line to the #346 spec's W6.2 section noting the
+   listing amendment by issue #440, and noting the app-visible routed-
+   branch guard change (rows stay listed, titles blanked — see DD3).
+2. Amends the code comment at `queue.rs:509-511` from "App-only (INTENT
+   rule 2): no agent surface lists or signs" to: "Signing is app-only
+   (INTENT rule 2, DD11); listing is exposed read-only to agents per
+   issue #440."
+3. Amends the code comment at `queue_api.rs:38` ("App-only") to note
+   that listing is now agent-readable per #440.
+
+## 3. Design decisions
+
+### DD1 — Both surfaces (CLI and MCP)
+
+INTENT defines "agent tools" as both the MCP sidecar and the `ct`
+command line (`INTENT.md:30-32`: "agent tools always means both"). A
+single-surface read strands the other half. Both are thin shells over
+the same db functions — zero duplication, zero divergence risk.
+
+### DD2 — Shared `contradiction_log` existence probe
+
+The contradiction report and the signature queue (in `flag_unsigned`
+mode) both depend on the `contradiction_log` table, created by ungated,
+unstamped DDL (`connection.rs:896-897`). A brain that predates the table
+cannot serve these reads.
+
+The spec defines one shared **table-existence probe for
+`contradiction_log`** — a PRAGMA-based, read-only check that never
+migrates. The probe is new code with its own hint text and its own JSON
+error-object shape; it does NOT reuse the areas-check constant
+`UPGRADE_HINT` (a private, areas-specific `const` at
+`areas_check.rs:372`). Areas' refusal is cited as the pattern only.
+
+Both CLI and MCP emit the same hint text and the same error-object
+shape:
+
+- **CLI:** hint printed + JSON error object on stdout, exit `Ok(1)`.
+- **MCP:** tool error carrying the hint.
+
+This ensures CLI and MCP cannot diverge on refusal presentation.
+
+### DD3 — Routed-branch live-target guard
+
+The investigation's exposure audit (§2, §7.4) proved that
+`signature_list`'s routed-proposal branch (`queue.rs:597-607`) lacks the
+forgotten/archived guard that `report` has (`contradiction.rs:140-142`,
+via `entry_not_forgotten_arm_for`). Soft states that leave the row
+present (app archive via `commit.rs:2431`, `ct heal` ungrounded soft-
+delete via `heal.rs:145`) set `deleted_at` on `llm_wiki_entries` without
+closing the routed proposal, so the unfiltered `LEFT JOIN` serves a
+soft-deleted target's title.
+
+This lane adds the live-target guard to the routed branch, mirroring
+`report`'s arm via the same `wisdom_match::entry_not_forgotten_arm_for`
+helper. Semantics: **the row stays (the pending correction remains
+listed); only its title is blanked.** This is a small shared-logic
+change inside `signature_list` that fixes the app surface too. The app-
+visible change is recorded in the #346 errata alongside the listing
+amendment (§2 item 1).
+
+### DD4 — Probe order for signatures
+
+The DD9 gate (`confirmations.enabled`) is checked FIRST.
+`signature_list` returns `[]` at `queue.rs:514-516` before resolving
+the mode, so a confirmations-off surface answers `[]`, never an upgrade
+refusal.
+
+The `contradiction_log` probe fires only when BOTH:
+
+1. the DD9 gate is satisfied (confirmations on), AND
+2. the mode resolves to `flag_unsigned` — the only mode where
+   `signature_list` touches `contradiction_log` (`queue.rs:548-557`).
+
+In default `auto` mode the signatures read succeeds on a brain that has
+the older tables it touches (`deposit_attribution` at `queue.rs:536`,
+`queue_denials` at `queue.rs:366`) but lacks `contradiction_log`.
+
+Note: an unreadable config fail-closes to `flag_unsigned`
+(`config/mod.rs:1405-1412`), which flips the signatures probe outcome.
+Test fixtures pin the exact shape (old brain minus `contradiction_log`,
+readable config, `auto` mode).
+
+### DD5 — MCP params as own schema structs
+
+MCP parameter structs are per-tool, mirroring `CuratedQueueListParams`
+(`tool_dispatch.rs:1057-1059`). `ReportFilter` derives only `Debug,
+Default, Deserialize` (`contradiction.rs:49`) and is not reused for the
+MCP schema (which needs `schemars::JsonSchema`). The MCP params struct
+maps to `ReportFilter` in the dispatcher.
+
+### DD6 — Cursor pair rule on both surfaces
+
+The `ReportFilter` doc comment (`contradiction.rs:53-54`) documents the
+lone-`before_ms` form as legal for the app path ("rows strictly older
+than `before_ms`"). The agent surfaces are DELIBERATELY narrower: the
+params struct rejects a lone `before_ms` without `before_id` (and vice
+versa). One shared validation function enforces this on both CLI (via
+clap `requires` in both directions) and MCP (via the params struct).
+
+This deliberate asymmetry is stated so nobody "fixes" `report` to match
+the agent restriction.
+
+### DD7 — Fallible `signature_list` propagation
+
+Unlike the infallible `queue_rows` (degrades to `[]`,
+`queue.rs:296-303`), `signature_list` is deliberately fallible
+(`queue.rs:571-573`). The new MCP dispatcher propagates that failure —
+it does NOT swallow it into an empty list.
+
+### DD8 — Access-audit row as the only write
+
+Both MCP reads, like every curated read tool, write one fail-closed
+access-audit row (`log_curated_access_rw`, `tool_dispatch.rs:1625-1642`
+— routed through the lazy RW connection because the readonly connection
+cannot INSERT; a failed log write fails the tool call). "Read-only" for
+these surfaces means no brain-content mutation; the audit row is by-
+design and desirable (the digest's reads are visible in the agent-access
+audit).
+
+### DD9 — Benchmark-gates classification
+
+The read surface is not a recall or injection change. Nothing enters the
+recall pipeline; the digest makes an explicit pull and presents rows it
+fetched. `report` serves retired facts' titles by design (that is what a
+contradiction log is). No LongMemEval/abstention/paraphrase gate
+applies; the no-superseded-fact-injection rule governs recall paths, not
+explicit reads.
+
+This is a **classification, to be confirmed by the owner at PR review**
+— not a waiver, not yet confirmed. The spec records it so the
+verification section stays complete.
+
+### DD10 — Digest-visible behavior for unsignable rows (resolves investigation §6)
+
+**Fact branch:** `confirm_fact_at` selects `WHERE id = ?1 AND
+deleted_at IS NULL` (`queue.rs:688-694`) and bails "fact not found or
+already archived." A soft-deleted target cannot be signed. The blank-
+titled row persists in the signature list.
+
+**Routed branch:** the apply path refuses non-review commits via
+`ROUTED_REFUSAL` (`commit.rs:3629-3633`), but its target-liveness
+behavior on apply is not traced to a cite for routed corrections
+specifically. The pending proposal stays listed with a blanked title
+(DD3).
+
+**Pinned behavior:** rows whose target is soft-deleted or forgotten stay
+listed with blanked titles on both branches. The digest consumer treats
+blank-titled rows as informational ("a correction exists against a now-
+archived target"). No automatic cleanup — manual cleanup, if wanted,
+belongs to a future lane. The routed-branch guard (DD3) is the in-lane
+fix; the fact-branch behavior is pre-existing and unchanged.
+
+## 4. Work items
+
+### 4.1 — CLI commands
+
+New read-only commands in `tools/src/`:
+
+- `ct wisdom contradictions [--json] [--since-ms N] [--limit N] [--before-ms N] [--before-id S]`
+- `ct wisdom signatures [--json]`
+
+Properties:
+
+1. Read-only DB open: `SQLITE_OPEN_READ_ONLY`, never migrates. Follows
+   the `wisdom_areas_check_cmd` precedent (`cmds.rs:3035-3078`).
+2. Canonical `brain.db` path from config, so the DD9 gate and flag-
+   unsigned mode read real config: `signature_list` reads
+   `confirmation_enabled_for_db(conn.path())` and
+   `contradiction_config_for_db(conn.path())` (`queue.rs:514,546`).
+3. Cursor flags enforce the pair rule via ONE shared validation both
+   surfaces call. Clap `requires` in both directions on `--before-ms`
+   and `--before-id`.
+4. No `--yes` anywhere. No write path.
+5. `ct wisdom contradictions --json` outputs the `ReportRow` array
+   (15 fields per `contradiction.rs:60-77`). The `reason` field is
+   reduced to its code only (`contradiction.rs:81,173`).
+6. `ct wisdom signatures --json` outputs the `SignatureRow` array.
+   With `confirmations.enabled = false`, outputs `[]` (DD4).
+7. The `contradiction_log` probe runs before `report` on the
+   contradictions command. On the signatures command the probe fires
+   only under the DD4 conditions.
+
+**Acceptance criteria:**
+
+- `ct wisdom contradictions --json` returns the report rows, newest
+  first, with the same content as the app's `contradiction_report_cmd`.
+- `ct wisdom signatures --json` returns the signature list, same content
+  as the app's `signature_list_cmd`.
+- `ct wisdom signatures --json` outputs `[]` when `confirmations.enabled`
+  is false.
+- `--before-ms` without `--before-id` (and vice versa) is refused on
+  the CLI.
+- A pre-`contradiction_log` brain produces the JSON error object and
+  exit code 1, not a crash.
+
+### 4.2 — MCP tools and registry/dispatch
+
+New MCP read tools registered in `mcp_server.rs` and dispatched in
+`tool_dispatch.rs`:
+
+- `curated_contradictions` — params: optional `since_ms`, `limit`,
+  `before_ms`, `before_id`. Delegates to `contradiction::report`
+  verbatim.
+- `curated_signature_list` — no params. Calls `signature_list` (with the
+  routed-branch live-target guard added in-lane, DD3).
+
+Pattern: follow `curated_queue_list` end-to-end
+(`tool_dispatch.rs:1057-1059,1246-1257,1581-1586`) with these carve-
+outs:
+
+- The signature dispatcher propagates `signature_list`'s fallible errors
+  (DD7), unlike `curated_queue_list` which calls the infallible
+  `queue_rows` and degrades to `[]`.
+- `curated_queue_list` has no `confirmations.enabled` gate (the gate
+  lives only in the app command, `queue_api.rs:32-34`); with
+  confirmations off the new signature tool returns `[]` while
+  `curated_queue_list` still lists. That divergence is pre-existing app
+  behavior.
+
+Each tool:
+
+1. Has its own params struct deriving `JsonSchema` (DD5).
+2. The contradictions params struct rejects a lone `before_ms` or
+   `before_id` (DD6).
+3. Runs the `contradiction_log` probe where required (DD2, DD4).
+4. Runs on the readonly `ctx.conn`.
+5. Writes only via `log_curated_access_rw` (DD8).
+
+The MCP tool count moves 17 → 19 (curated ×5 → ×7; vault/wiki/wisdom
+unchanged at 4/4/4).
+
+**Acceptance criteria:**
+
+- `curated_contradictions` returns the same rows as
+  `ct wisdom contradictions --json`.
+- `curated_signature_list` returns the same rows as
+  `ct wisdom signatures --json`.
+- Both tools write exactly one `curated_agent_log` row per call.
+- A pre-`contradiction_log` brain returns a tool error with the shared
+  hint text, not a crash.
+- The params struct for `curated_contradictions` rejects `before_ms`
+  without `before_id`.
+
+### 4.3 — Probe and refusal paths
+
+One shared `contradiction_log` existence probe (DD2):
+
+1. PRAGMA-based (`table_info('contradiction_log')` returning rows).
+2. Read-only. No migration.
+3. Own hint text (not areas-check's `UPGRADE_HINT`).
+4. Own JSON error-object shape (consistent across CLI and MCP).
+5. The report surface calls it before `report`.
+6. The signatures surface calls it only under DD4 conditions.
+
+**Acceptance criteria:**
+
+- On a brain without `contradiction_log`: the contradictions command/tool
+  returns the probe's error shape; the signatures command/tool in `auto`
+  mode succeeds; the signatures command/tool in `flag_unsigned` mode
+  returns the probe's error shape.
+- The probe never writes.
+
+### 4.4 — Routed-branch guard
+
+The routed-proposal branch of `signature_list` (`queue.rs:597-607`)
+gains the `entry_not_forgotten_arm_for` guard (DD3), mirroring
+`report`'s approach (`contradiction.rs:141`).
+
+The guard's SQL replaces the bare `COALESCE(e.title, '')` with a CASE
+expression: title is served only when `e.deleted_at IS NULL` and the
+forgotten-arm check passes; otherwise the title is blank.
+
+**Acceptance criteria (RED-first — tests committed failing, then the
+fix):**
+
+Two fixtures:
+
+1. Target row present with `deleted_at` SET (archive/heal soft state) —
+   row listed, title blank.
+2. Target `deleted_at` NULL with a forgotten backing event and no live
+   event (the `entry_not_forgotten_arm_for` state,
+   `wisdom_match.rs:961-968`) — row listed, title blank. The fixture
+   target avoids the arm's carve-outs (not `user_stated`).
+
+### 4.5 — Old-schema battery
+
+Test battery covering the probe and mode interactions:
+
+1. Report refusal — CLI: pre-`contradiction_log` brain →
+   `ct wisdom contradictions --json` outputs the error object, exit 1.
+2. Report refusal — MCP: same brain → `curated_contradictions` returns
+   tool error with the hint text.
+3. Signatures `auto` mode success: pre-`contradiction_log` brain,
+   `auto` mode → `ct wisdom signatures --json` outputs `[]` or the
+   non-flag rows (the probe does not fire).
+4. Signatures `flag_unsigned` mode refusal: pre-`contradiction_log`
+   brain, `flag_unsigned` mode → `ct wisdom signatures --json` outputs
+   the error object, exit 1; `curated_signature_list` returns tool error.
+5. DD9×old-brain: confirmations off + `flag_unsigned` +
+   pre-`contradiction_log` brain → signatures surfaces output `[]`, NOT
+   an upgrade refusal (the DD9 gate fires first).
+
+Same hint text and error shape on both surfaces in every case.
+
+### 4.6 — DD9-empty test
+
+`ct wisdom signatures --json` with `confirmations.enabled = false`
+outputs `[]`.
+
+### 4.7 — Lone-cursor CLI test
+
+`--before-ms` without `--before-id` (and vice versa) is refused on the
+CLI exactly as the MCP params struct does.
+
+### 4.8 — Registry exact-name pin update
+
+`src-tauri/tests/mcp_integration.rs:551-571` — the sorted expected-name
+list updated to 19 names (adding `curated_contradictions` and
+`curated_signature_list`).
+
+The stale comment at `:547` ("16") is fixed to "19". The assert message
+at `:572` ("17") is fixed to "19". Same commit.
+
+### 4.9 — Comment and errata amendments
+
+1. `queue.rs:509-511` comment → "Signing is app-only (INTENT rule 2,
+   DD11); listing is exposed read-only to agents per issue #440."
+2. `queue_api.rs:38` comment → note that listing is agent-readable per
+   #440.
+3. Dated errata line in `specs/2026-12-03-contradiction-precedence/
+   spec.md` W6.2 section, noting: (a) the listing amendment by issue
+   #440, and (b) the app-visible routed-branch guard change (DD3).
+
+### 4.10 — Docs touch-points
+
+1. `docs/config-reference.md` — no new config keys (none needed).
+   Document the new CLI commands.
+2. README command list — add `ct wisdom contradictions` and
+   `ct wisdom signatures`.
+
+## 5. Consumer notes for the CTI follow-up lane (CTI #124)
+
+1. **Tool count:** 17 → 19 (curated ×7). The CTI-side compatibility
+   mechanism is tier-minimum based: `curated-thoughts-integrations/
+   shared/compat.yaml` tier `v2.5-full` sets `tools: 14` as the minimum;
+   19 ≥ 14 stays green. The CTI lane should update `compat.yaml` notes
+   to reflect the new count.
+
+2. **Signature rows carry no timestamp.** "Nothing changed since
+   yesterday" detection must diff the identity set (`fact_id` +
+   `proposal_id`), not timestamps. `ReportRow.id` + `created_at` + the
+   cursor filter cover the report side.
+
+3. **Report paging.** `report` defaults `limit` to 200 and caps at 1000
+   (`contradiction.rs:165`). It returns no `has_more` marker. A digest
+   that calls once with `since_ms` silently truncates and must page
+   (keyset cursor) until a page shorter than `min(limit, 1000)`. A
+   `limit` above the cap still returns at most 1000 rows.
+
+4. **Cursor fields travel together.** `before_ms` without `before_id`
+   makes the tie-break subquery NULL (`contradiction.rs:159-161`) and
+   silently drops rows sharing the boundary millisecond. The agent
+   params struct rejects one without the other.
+
+5. **The audit row makes digest reads visible.** Both MCP reads write a
+   fail-closed access-audit row (DD8). The digest's reads appear in the
+   agent-access audit.
+
+6. **`SignatureRow` content is unvouched corrections.** The digest
+   presents them as "waiting for your signature", never as trusted facts
+   (INTENT rule 2 context).
+
+7. **Blank-titled rows.** Rows whose target is soft-deleted or forgotten
+   have blank titles (DD3, DD10). The digest should present these as
+   informational.
+
+## 6. Out of scope
+
+- Reversal / `retire_older` (stay app-only, DD11).
+- Signing / confirm / deny (app-only, D2 at `queue.rs:632-635`).
+- The CTI digest skill itself (CTI #124).
+- New config keys.
+- Schema changes (none needed — both reads sit on existing tables).
+- Any brain-content write path on the new surfaces (no `--yes`; the
+  access-audit row per DD8 is the only write).
+
+## 7. Verification
+
+### 7.1 Gate recipes
+
+Before any cargo command, export
+`CARGO_TARGET_DIR=<absolute repo root>/.cargo-shared-target`. Confirm
+at least 30 GB free with `df -h "$(dirname "$CARGO_TARGET_DIR")"`.
+
+1. **Clippy (src-tauri):**
+   `cargo clippy --all-targets --features test-utils -- -D warnings`
+   (from `src-tauri/`).
+
+2. **Clippy (tools):**
+   `cargo clippy --manifest-path tools/Cargo.toml --all-targets -- -D warnings`
+   (`.github/workflows/ci.yml:109`).
+
+3. **Library and integration tests (src-tauri):**
+   `cargo test --manifest-path src-tauri/Cargo.toml --features test-utils,mcp-server -- --test-threads=1`
+   (`.github/workflows/ci.yml:112`).
+
+4. **Tools tests:**
+   `cargo test --manifest-path tools/Cargo.toml -- --test-threads=1`
+   (`.github/workflows/ci.yml:127`).
+
+5. **Frontend:**
+   `npx vitest run`.
+
+6. **Benchmark gate:** DD9 classification — not recall/injection, to be
+   confirmed by the owner at PR review. No LongMemEval, abstention or
+   paraphrase run.
+
+### 7.2 New test inventory
+
+| Test | Location | What it pins |
+|---|---|---|
+| Contradictions CLI `--json` shape | `tools/tests/` | 15-field `ReportRow` output matches the app command |
+| Signatures CLI `--json` shape | `tools/tests/` | `SignatureRow` output matches the app command |
+| DD9-empty (CLI) | `tools/tests/` | `confirmations.enabled=false` → `[]` |
+| Lone-cursor refusal (CLI) | `tools/tests/` | `--before-ms` without `--before-id` refused |
+| MCP dispatch (contradictions) | `tool_dispatch.rs` tests | Dispatcher runs on readonly conn, writes only via audit log |
+| MCP dispatch (signatures) | `tool_dispatch.rs` tests | Dispatcher propagates `signature_list` failure |
+| Routed-guard: `deleted_at` set | `db/queue.rs` tests | Row listed, title blank (RED-first) |
+| Routed-guard: forgotten-event arm | `db/queue.rs` tests | Row listed, title blank (RED-first, carve-out-aware) |
+| Old-schema: report refusal CLI+MCP | `tools/tests/` + `tool_dispatch.rs` tests | Probe error shape, same both surfaces |
+| Old-schema: signatures auto success | `tools/tests/` + `tool_dispatch.rs` tests | No probe in auto mode |
+| Old-schema: signatures flag refusal | `tools/tests/` + `tool_dispatch.rs` tests | Probe fires in flag mode |
+| DD9×old-brain | `tools/tests/` + `tool_dispatch.rs` tests | Confirmations off → `[]`, not upgrade refusal |
+| Registry exact-name pin | `mcp_integration.rs:551-572` | 19 sorted names |
+| Access-audit pin | `tool_dispatch.rs` tests | Each read writes exactly one audit row |
+
+## Open questions
+
+### RESOLVED-BY-SPEC: Sign path vs soft-deleted target (investigation §6)
+
+The fact-branch sign path fails on soft-deleted targets: `confirm_fact_at`
+selects `WHERE id = ?1 AND deleted_at IS NULL` (`queue.rs:688-694`).
+The routed-branch apply path's target-liveness behavior is not traced to
+a cite for routed corrections specifically. Both branches produce blank-
+titled rows via DD3 and pre-existing behavior. The spec pins: such rows
+stay listed, blank-titled, as informational. No automatic cleanup. See
+DD10.
+
+### OPEN-FOR-OWNER: Benchmark-gates classification
+
+DD9 classifies this as not a recall or injection change. The owner
+confirms or rejects this classification at PR review.
+
+## Revision history
+
+- **Rev 1 (2026-12-05):** initial spec, authored by Opus. Converges the
+  investigation's 6-cycle review ladder (Opus r1–r2, Fable r1–r3).
+  Resolves investigation §6 (sign path vs soft-deleted target) as DD10.
