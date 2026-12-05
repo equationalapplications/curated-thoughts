@@ -1,3 +1,18 @@
+## [3.30.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.29.0...v3.30.0) (2026-12-05)
+
+### Features
+
+* **gate:** D12 closeout — decouple signature_list from CLI review, log refusals + resolutions ([e1ac8de](https://github.com/equationalapplications/curated-thoughts/commit/e1ac8dea618ae13acc93e49859577de5db959222)), closes [#327](https://github.com/equationalapplications/curated-thoughts/issues/327) [#441](https://github.com/equationalapplications/curated-thoughts/issues/441) [#201](https://github.com/equationalapplications/curated-thoughts/issues/201)
+
+### Bug Fixes
+
+* **gate:** refusal message byte-identical on audit-insert failure paths (T1.5 rung-1 fold) ([d97c6e9](https://github.com/equationalapplications/curated-thoughts/commit/d97c6e9a160df6d6122fa2b77c33a045c21b5351)), closes [#201](https://github.com/equationalapplications/curated-thoughts/issues/201)
+* **gate:** routed corrections undecidable off-app + reserved-label guard (T1.5 rung-2 + CodeRabbit folds) ([8282dd7](https://github.com/equationalapplications/curated-thoughts/commit/8282dd7f3a447ab41e1029f4f9bcad5eb9947c44))
+* **gate:** T1.5 rung-3 nits — TempDir brain dir in routed-reject test, routed-refusal audit exclusion documented (§7.6 item 5); review ledger + rung verdicts archived in-repo ([9acc383](https://github.com/equationalapplications/curated-thoughts/commit/9acc383463b19d3ab1c4f965b7e01781f36e4788))
+* **gate:** T3 folds — routed predicate de-duplicated (is_routed_correction + ROUTED_REFUSAL), ResolveOptions/audit docs de-staled, review_approve_with_profile docs re-pointed, item-less routed guard pinned + §7.6 item 6, stderr-disclosure assertion (§9.1), spec §7.4/§8 truthed; T3 verdict + ledger archived in-repo ([a564cc6](https://github.com/equationalapplications/curated-thoughts/commit/a564cc6ab3036023f740a2f29b2813f7d868ea3c))
+* **gate:** T3-tail folds — rustdoc re-attached to is_routed_correction, routed-flag queue assertion (mis-index guard), MCP shape documented (spec §8 + dispatch comment), README wording, ledger row order (tail review folds) ([a90a64f](https://github.com/equationalapplications/curated-thoughts/commit/a90a64fce63cae740e669cfbae5296a610ca94a4))
+* **gate:** T4 folds — CLI review card marks routed rows app-only (shared is_routed_verdict), audit-log help text de-overclaimed, spec self-contradictions resolved (C3/§10/§12), reserved-label carriage residual named (§7.6 item 7), os_account find_map filter, citation fixes, audit-row COUNT pin (T4 review folds) ([46ef030](https://github.com/equationalapplications/curated-thoughts/commit/46ef0304dfb13116c8bae0af8acc0ccccce019c8))
+
 ## [3.29.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.28.2...v3.29.0) (2026-12-05)
 
 ### Features
