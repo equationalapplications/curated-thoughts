@@ -435,9 +435,20 @@ Brain-locality: `deposit_kick_state` appears in no outbox module
   $0.7881). The Fable second review per the owner ruling 2026-11-27
   (INTENT rule 3) is this PR's Tier-4 cycle: cycle 1 returned
   REQUEST CHANGES (2026-12-05, $3.0874) — the process BLOCKER (this
-  benchmark gate) resolved by the owner waiver above, and all MINOR/NIT
-  findings adjudicated and folded (receipts in the PR); Tier-1.5
-  concluded; SOR unavailable (Jev key 401 — flagged for reissue).
+  benchmark gate) resolved by the INTENT rule 4 owner ruling above, and
+  all MINOR/NIT findings adjudicated and folded (receipts in the PR);
+  cycle 2 delta returned REQUEST CHANGES ($2.2240) — MAJOR-1 (a timing
+  test's start-window math error, twice over) folded by replacing the
+  wall clock with a deterministic custom busy handler; MAJOR-2 resolved
+  by the INTENT amendment; MINORs folded or declined with reasons in the
+  PR receipts. The paired /code-review leg (pr-review sonnet high,
+  depth xhigh) returned APPROVE WITH NITS ($0.8559): MINOR 1 folded (the
+  wisdom_deposit_status description now scopes the advance to the
+  desktop app's pipeline worker and names the skip/error/headless
+  classes; the headless ct librarian lane is consolidated on #442),
+  MINOR 2 declined (the INTENT line is the owner's verbatim ruling).
+  Tier-1.5 concluded; SOR unavailable (Jev key 401 — flagged for
+  reissue).
 
 Review round 2: the `wisdom_deposit_status` tool description now says
 `queued_watcher` is normally transient and may remain when synthesis is

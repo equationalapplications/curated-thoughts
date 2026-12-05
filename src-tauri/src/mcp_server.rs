@@ -272,7 +272,7 @@ impl VaultMcpServer {
 
     #[tool(
         name = "wisdom_deposit_status",
-        description = "Ingest state of one deposited file (by its vault-relative path), keyed to librarian_evidence via curated_proposal_sources — never a source_ref guess. States: pending | chunked | ingested | failed | no_ingest_host | queued_watcher; ingested reports fact ids and, when the migration-13 columns are readable, tier/supersession enrichment. queued_watcher is normally transient (the watcher-lane worker advances it to ingested on successful synthesis, failed on typed synthesis failure) but may remain when synthesis is skipped (index-mode, chunks-only tiers, wisdom:false, supersession, empty chunks)."
+        description = "Ingest state of one deposited file (by its vault-relative path), keyed to librarian_evidence via curated_proposal_sources — never a source_ref guess. States: pending | chunked | ingested | failed | no_ingest_host | queued_watcher; ingested reports fact ids and, when the migration-13 columns are readable, tier/supersession enrichment. queued_watcher is normally transient (the desktop app's pipeline worker advances it to ingested on successful synthesis, failed on typed synthesis failure) but may remain when synthesis is skipped (index-mode, chunks-only tiers, wisdom:false, supersession, empty chunks), errors without a typed synthesis verdict, or when synthesis completes outside that worker (headless ct librarian runs)."
     )]
     async fn wisdom_deposit_status(
         &self,
