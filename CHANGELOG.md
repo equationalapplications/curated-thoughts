@@ -1,3 +1,17 @@
+## [3.31.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.30.0...v3.31.0) (2026-12-05)
+
+### Features
+
+* **wisdom:** watermark-governed watcher-lane success flip ([#396](https://github.com/equationalapplications/curated-thoughts/issues/396)) ([58eef4d](https://github.com/equationalapplications/curated-thoughts/commit/58eef4d4e0b0b55215a808c5a8ada48e232ca18b))
+
+### Bug Fixes
+
+* **pipeline:** advance the deposit ledger on watcher-lane success ([#396](https://github.com/equationalapplications/curated-thoughts/issues/396)) ([d69e42a](https://github.com/equationalapplications/curated-thoughts/commit/d69e42af64ec281a13c32a56ffe338453a90f0ef))
+* **wisdom:** description accuracy + status-precedence pin ([#396](https://github.com/equationalapplications/curated-thoughts/issues/396) review round 2) ([38d059a](https://github.com/equationalapplications/curated-thoughts/commit/38d059a34787c34f5529cc95a885a3b49cb0810c))
+* **wisdom:** log swallowed watermark-probe errors in the D5 path (run-3 MINOR) ([2e75b34](https://github.com/equationalapplications/curated-thoughts/commit/2e75b34f5fc73b2f437c521c01e47a4a5bb0d827))
+* **wisdom:** record ingested when the watcher beats a lock-contended kick ([#396](https://github.com/equationalapplications/curated-thoughts/issues/396) D5) ([bda029c](https://github.com/equationalapplications/curated-thoughts/commit/bda029c9f583337a3c96696cc06479f4af8db421))
+* **wisdom:** stderr note on derivation-failure; spec D5 cleanup + T3 review nits folded ([#396](https://github.com/equationalapplications/curated-thoughts/issues/396)) ([bbd1e31](https://github.com/equationalapplications/curated-thoughts/commit/bbd1e31240056523ef6e745ffaa4ed43c7b302ee))
+
 ## [3.30.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.29.0...v3.30.0) (2026-12-05)
 
 ### Features
