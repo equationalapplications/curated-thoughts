@@ -11,8 +11,12 @@ every controller-side verification with its evidence.
 | 3 | 12-04 20:44 | Plan-review round 1, GLM rail (delegate child, watched) | (GLM) | REQUEST CHANGES: F1 orphan worker-lane test; F2 weak D2 pin; F6 missing e2e gate; minors (stub-first RED, byte-identical wording, T5.2 driver) |
 | 4 | 12-04 20:5x | Controller verification of load-bearing round-1 claims | $0 | All confirmed live: skip-path Ok exits (mod.rs:322/334/345/352/441; synthesis.rs:2006/2130); is_doc_clean :256; watermark gate short-circuit :1769-1786; no pipeline.rs arm tests; PipelineWorker harness real; no generation-stub env; flip-test ranges :4018-4142/:4144+/:4318 |
 | 5 | 12-04 20:5x | T0 clippy base pre-flight, attempt 1 (fresh worktree) | $0 | FAIL exit 101 — missing gitignored sidecar resource (binaries/…mcp…gnu); NOT a lint result |
-| 6 | 12-04 20:5x | T0 fix: touch placeholder (CI's own approach, build.yml:196); clippy re-run in flight | $0 | pending |
+| 6 | 12-04 20:5x | T0 fix: touch placeholder (CI's own approach, build.yml:196); clippy re-run | $0 | Attempt-2 controller flag error (`-- --`): `-D` parsed as filename, exit 101, NOT a lint verdict; attempt 3 (`-- -D warnings`, single `--`) in flight |
 | 7 | 12-04 21:0x | Spec rev 2 + plan rev 2 committed (fold: watermark-governed D1/D2, D5 kick-side self-heal, filtered select, worker-level test, corrected gates/ranges, ROADMAP done-mark task, WIP-commit fallback) | $0 | round-2 review next |
+| 8 | 12-04 21:1x | Plan-review round 2, Opus rail (opus-review --doc, cap $1.00) | $0.6025 | REQUEST CHANGES: M1 active_model source unspecified; M2 D5 check-then-write race remains + self-heal claim has no mechanism (create_new append-only); m1-m4 (cites, wiring-test seeding, stale-hash edge) |
+| 9 | 12-04 21:1x | Plan-review round 2, GLM rail (delegate child, watched) | (GLM) | APPROVE WITH NITS: N1 model threading (= Opus M1); N2 missing-doc-row must degrade to queued_watcher never Err; N3 healing wording (= Opus M2). Rev-2 fold verified exerciseable |
+| 10 | 12-04 21:2x | Controller verification of round-2 cites | $0 | active_generation_model synthesis.rs:276/:303-306 deterministic fallback; create_new(true) :1185-1190; lock-holding test :4446; all confirmed |
+| 11 | 12-04 21:2x | Spec rev 3 + plan rev 3 committed (atomic D5, active_model param, degrade-not-Err, corrected cites, hardened wiring test) | $0 | round-3 convergence check next |
 
 ## Working notes
 

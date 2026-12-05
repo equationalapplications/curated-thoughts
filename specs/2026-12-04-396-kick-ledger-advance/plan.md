@@ -1,12 +1,15 @@
-# Plan — #396 watcher-lane kick ledger advance (PR #439), rev 2
+# Plan — #396 watcher-lane kick ledger advance (PR #439), rev 3
 
 Base: `origin/main` `9e07a07b` · Branch: `lane/396-kick-ledger-advance` ·
 Worktree: `/mnt/kv-work/build/worktrees/curated-thoughts/ct-step2-residue`
-Spec: `specs/2026-12-04-396-kick-ledger-advance/spec.md` rev 2 (this PR)
+Spec: `specs/2026-12-04-396-kick-ledger-advance/spec.md` rev 3 (this PR)
 
-Rev 2 folds plan-review round 1 (GLM rail F1/F2/F6 + Opus rail M1-M4,
-m1-m6). The design changed: success is WATERMARK-GOVERNED (spec D1/D2), and
-a kick-side self-heal guard was added (spec D5).
+Rev 3 folds plan-review round 2 (GLM APPROVE WITH NITS N1-N3; Opus REQUEST
+CHANGES M1/M2, m1-m4). Delta from rev 2: `active_model` is an explicit
+helper parameter; D5 is ONE atomic conditional write (check-then-write race
+closed, self-heal claim deleted); degrade-not-Err rule; corrected test
+citations; the wiring test seeds its watermark from a real `ingest_file`
+pass.
 
 ## Environment facts (verified)
 
@@ -43,59 +46,68 @@ Lint-gate shape decided AFTER the re-run lands in the LEDGER.
 
 **T1 — helper tests first (RED), then the shared helper (GREEN).** In
 `src-tauri/src/wisdom_deposit.rs` (tests mirror the failure-arm matrix at
-`:4018-4142`, key-form tests `:4144+`, `:4318` — round-1 m2 ranges):
+`:4025+`, key-form tests `:4151` legacy and `:4240` symlinked — round-2 m3
+corrected ranges):
 1. RED (stub-first per round-1 minor): declare
-   `mark_watcher_lane_synthesis_succeeded` with an `unimplemented!()` body
-   so the new tests compile and FAIL, not fail-to-compile. Tests:
+   `mark_watcher_lane_synthesis_succeeded(conn, vault_root, doc_path,
+   active_model: &str)` with an `unimplemented!()` body so the new tests
+   compile and FAIL, not fail-to-compile. Tests:
    (a) success + CURRENT watermark flips `queued_watcher` → `ingested`,
    error NULL; (b) success + stale/NULL watermark (skip class) writes
    nothing (spec D2); (c) does not clobber a `pending` row; (d)
    non-deposit key matches 0 rows; (e) `SynthesisFailure` through the
    shared helper still flips to `failed`; (f) key-form mirrors for success:
-   canonical, virtual, symlinked-root, legacy-key (mirrors (a)-(c)'s
-   failure-arm counterparts).
+   canonical, virtual, symlinked-root, legacy-key; (g) model-mismatch:
+   watermark stamped for another model string → no write (spec D2 via
+   `is_doc_clean`'s model leg).
 2. GREEN: extract the shared row-match + guarded flip into one private
    helper taking `(state, error)`, its `SELECT` filtered
    `WHERE state = 'queued_watcher'` (round-1 M3 — safe: the UPDATE guard
    already requires that state; adjudicated edge in spec §9). The success
-   wrapper checks watermark currency first
-   (`is_doc_clean` + the doc's stored `hash`/`synth_hash`/`synth_model`,
-   resolved by the same key forms). The failure wrapper's observable
-   behavior is unchanged — its existing tests must pass untouched (if any
-   changes, STOP and redesign).
+   wrapper checks watermark currency with the PASSED `active_model`
+   (round-2 M1: parameter, never a hidden lookup) against the doc's stored
+   `hash`/`synth_hash`/`synth_model`, resolved by the same key forms. The
+   failure wrapper's observable behavior is unchanged — its existing tests
+   must pass untouched (if any changes, STOP and redesign).
 3. Run lib suite; commit.
 
-**T2 — D5 kick-side guard + wire the success arm.**
-1. D5: at the `queued_watcher` write site (`wisdom_deposit.rs:709-716`),
-   before writing, check watermark currency; current → write `ingested`
-   directly (spec D5; test (5) in spec §7 via the existing lock-held seams
-   at `:4298+`). Commit with T1 if seams allow; else its own commit.
+**T2 — D5 atomic kick-side write + wire the success arm.**
+1. D5 (rev 3): replace the `queued_watcher` write at
+   `wisdom_deposit.rs:709-716` with ONE atomic conditional step — a single
+   `INSERT … SELECT` (or `BEGIN IMMEDIATE` pair) that writes `ingested`
+   when the watermark is current for the model resolved by the SAME
+   `active_generation_model(recommended_model())` call the worker uses
+   (deterministic per brain config, `synthesis.rs:303-306`), and
+   `queued_watcher` otherwise. Degrade rule (round-2 N2): missing
+   document row / unreadable hash / unresolvable model all read as NOT
+   current — never `Err` (an `Err` falls into the kick's `failed` arm at
+   `:815` and lies). Commit with T1 if seams allow; else its own commit.
 2. Wire: `pipeline/mod.rs:337` is `if let Err(e)` today — restructure into
-   a two-arm dispatch (round-1 m1: say so explicitly so the implementer
-   doesn't invent a shape). Success arm calls
+   a two-arm dispatch (round-1 m1). Success arm calls
    `mark_watcher_lane_synthesis_succeeded` with `worker_vault_root` +
-   `path` (the CONFIGURED root, mirroring the failure arm's
-   `if let Some(root)` shape — the heuristic parent-of-parent root is wrong
-   for deposits, per the failure-arm comment). Ledger write errors print
-   one stderr line, never fail the worker.
+   `path` + the SAME model string the arm hands `generate_summary`
+   (`active_generation_model(recommended_model())`, `:340-343` — one
+   binding, used twice, round-2 M1). Ledger write errors print one stderr
+   line, never fail the worker.
 
 **T3 — docs.** `mcp_server.rs:275` description gains the transience
 sentence (worded per spec D4); reword the module doc at
-`wisdom_deposit.rs:618-631` to describe the worker-owned pair. Commit with
-T2.
+`wisdom_deposit.rs:618-631` to describe the worker-owned pair; fix the
+stale comment at `:4444-4445` that cites `:484-491` for the fallback (the
+code now lives at `:705-716` — round-2 m3). Commit with T2.
 
 **T4 — gates (controller).** Full lib suite + all four integration targets
 (see Environment facts); clippy `-D warnings` per T0's clean-base shape.
 Read real output; record counts in LEDGER.
 
 **T5 — worker-level wiring test + review ladder + two-machine benchmark.**
-1. Wiring test (round-1 M2/F1): `tests/pipeline.rs` — seed a deposit doc
-   with a CURRENT watermark (SQL stamp pattern from
-   `clean_doc_skipped_with_zero_completer_calls`,
-   `synthesis.rs:4018`) + a `queued_watcher` row; run the real
-   `PipelineWorker` via the existing `new_with_vault` harness with the stub
-   embed env; assert the row ends `ingested`. No LLM involved (watermark
-   gate short-circuits). Runs in T4's `--test pipeline` gate.
+1. Wiring test (round-1 M2/F1, round-2 m2 hardened): `tests/pipeline.rs` —
+   run the real `ingest_file` first, stamp `synth_hash` FROM the row's
+   stored `hash`, set `synth_model` to the exact model string the worker
+   computes under the pinned env, seed the `queued_watcher` row, run the
+   real `PipelineWorker` via `new_with_vault` with the stub embed env;
+   assert the row ends `ingested` AND no completer was called. Runs in
+   T4's `--test pipeline` gate.
 2. Ladder per `pr-review-efficiency` binding order on
    `origin/main...origin/lane/396-kick-ledger-advance`: SOR → T1.5
    (haiku-high → fix → sonnet-xhigh → fix → haiku-max → fix) → T3 Opus

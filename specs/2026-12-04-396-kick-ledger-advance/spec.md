@@ -1,6 +1,6 @@
 # Spec: Watcher-lane kick ledger advances on successful synthesis (#396)
 
-**Status:** Draft (rev 2 — plan-review round 1 folded)
+**Status:** Draft (rev 3 — plan-review round 2 folded)
 **Branch:** `lane/396-kick-ledger-advance`
 **Issue:** #396 — watcher-lane deposit rows stay `queued_watcher` forever after
 a successful synthesis.
@@ -17,8 +17,17 @@ returns `Ok` on several skip paths that never synthesize — index-mode folders
 (`:345`), supersession deposits (`:352`), empty chunk sets (`:441`), and the
 vanished-source skips (`synthesis.rs:2006`, `:2130`). Rev 1 would have
 marked never-synthesized deposits `ingested` — the same INTENT rule 3
-dishonesty this lane fixes, pointed the other way. Rev 2 governs the flip on
-the watermark instead.
+dishonesty this lane fixes, pointed the other way. Rev 2 governed the flip
+on the watermark instead.
+
+Round 2 (GLM rail APPROVE WITH NITS; Opus rail REQUEST CHANGES) produced
+rev 3: the `active_model` input is an explicit helper parameter resolved
+identically on both sides (M1/N1); D5's check-then-write became one atomic
+conditional write, and rev 2's "self-heal" claim was deleted because no
+heal trigger exists — deposits are append-only and nothing reschedules an
+unchanged file (M2/N3); a missing document row degrades to `queued_watcher`,
+never `Err` (N2); test citations corrected and the wiring test now seeds
+its watermark from a real `ingest_file` pass (m1-m3).
 
 ## 1. Problem
 
@@ -55,25 +64,33 @@ single `if let Err(e)` arm:
 
 **D1 — watermark-governed success flip.** The `Err`-only shape becomes a
 two-arm dispatch. The success arm calls a new
-`mark_watcher_lane_synthesis_succeeded(conn, vault_root, doc_path)` in
-`src-tauri/src/wisdom_deposit.rs`, which flips the row to `ingested` with
-`error = NULL`, guarded exactly like the failure flip: only while the row
-still reads `queued_watcher`, matched through `deposit_doc_key_forms` so
-canonical and virtual root spellings both fire. Non-deposit documents match
-no ledger row and update 0 rows.
+`mark_watcher_lane_synthesis_succeeded(conn, vault_root, doc_path,
+active_model: &str)` in `src-tauri/src/wisdom_deposit.rs`, which flips the
+row to `ingested` with `error = NULL`, guarded exactly like the failure
+flip: only while the row still reads `queued_watcher`, matched through
+`deposit_doc_key_forms` so canonical and virtual root spellings both fire.
+Non-deposit documents match no ledger row and update 0 rows.
 
 The flip fires only when the document's watermark is CURRENT —
 `is_doc_clean(synth_hash, synth_model, hash, active_model)`
-(`src-tauri/src/librarian/mod.rs:256`) with the document's stored `hash`,
-the same test the watermark gate uses to skip re-synthesis
-(`synthesis.rs:1769-1786`). A current watermark is the issue's own
-authoritative success record: it exists exactly when a real synthesis pass
-completed (zero-proposal synthesis stamps it too — the #298 D4 pin). Skip
-paths leave it stale or NULL, so they can never read as success. The two
-flips share one helper; its row `SELECT` gains
-`WHERE state = 'queued_watcher'` (round-1 finding M3: the failure arm's
-select is an unfiltered full scan, and the success arm would run per file —
-the filter is safe because the `UPDATE` guard already requires that state).
+(`src-tauri/src/librarian/synthesis.rs` helper re-exported at
+`librarian/mod.rs:255`) with the document's stored `hash`, the same test
+the watermark gate uses to skip re-synthesis
+(`synthesis.rs:1769-1786`). `active_model` is a parameter, not a hidden
+lookup (round-2 M1/N1): the worker passes the exact string it hands
+`generate_summary` — the `active_generation_model(recommended_model())`
+expression at `pipeline/mod.rs:340-343`; the D5 kick side resolves it the
+same way. The resolver is deterministic per brain config
+(`synthesis.rs:303-306`: unconfigured generation returns the same fallback
+string on both sides), so worker and kick cannot drift apart. A current
+watermark is the issue's own authoritative success record: it exists
+exactly when a real synthesis pass completed (zero-proposal synthesis
+stamps it too — the #298 D4 pin). Skip paths leave it stale or NULL, so
+they can never read as success. The two flips share one helper; its row
+`SELECT` gains `WHERE state = 'queued_watcher'` (round-1 finding M3: the
+failure arm's select is an unfiltered full scan, and the success arm would
+run per file — the filter is safe because the `UPDATE` guard already
+requires that state).
 
 **D2 — skips are not success.** An `Ok` without a current watermark is a
 skip path. The helper writes nothing. Skip-class deposits keep reading
@@ -94,16 +111,37 @@ successful synthesis or `failed` on a typed synthesis failure. The module
 doc on `mark_watcher_lane_synthesis_failed` (`wisdom_deposit.rs:618-631`) is
 reworded to describe the worker-owned pair.
 
-**D5 — the kick side self-heals the lock-race window.** Round-1 finding M4:
-`run_kick_with` writes `queued_watcher` only after
+**D5 — the kick side closes the lock-race window atomically.** Round-1
+finding M4: `run_kick_with` writes `queued_watcher` only after
 `KICK_LOCK_RETRIES × 500 ms` ≈ 2.5 s (`wisdom_deposit.rs:696-716`). A fast
 watcher can finish the deposit's synthesis inside that window; the success
 flip then finds no `queued_watcher` row, the kick writes `queued_watcher`
 afterwards, and the row sticks forever — the #396 symptom through a second
-mechanism. Fix at the write site: before writing `queued_watcher`, the kick
-checks whether the document's watermark is already current; if it is, the
-kick writes `ingested` directly. A row stranded by a crash between stamp and
-flip is healed the same way by the next kick or pass.
+mechanism. Rev-2's check-then-write guard left a narrower version of the
+same race (round-2 M2), and rev 2's "self-heal on the next kick or pass"
+had no mechanism behind it: deposits are `create_new(true)` and
+append-only (`wisdom_deposit.rs:1185-1190`), so the same path never gets a
+second kick, and nothing schedules a reprocess of an unchanged file.
+
+Fix at the write site: the watermark read and the ledger write are ONE
+atomic step — a single conditional statement (or a `BEGIN IMMEDIATE`
+transaction) that writes `ingested` when the watermark is current for
+`active_model` and `queued_watcher` otherwise. SQLite serializes the step
+against the watcher's stamp and flip, so exactly one ordering happens: the
+kick's write lands before the stamp (the success flip later finds the
+`queued_watcher` row and advances it) or after it (the kick sees the
+current watermark and writes `ingested` directly). No interleaving leaves
+a stuck row. Failure modes degrade safely: a missing document row, an
+unreadable hash, or an unresolvable model all read as NOT current — the
+step writes `queued_watcher` and never errors (an `Err` here would fall
+into the kick's `failed` arm at `:815` and lie about a synthesis that
+never ran; round-2 N2).
+
+Known accepted edge (round-2 m4): the currency check compares the STORED
+`documents.hash`, not a hash of the disk file. A deposit path deleted and
+re-deposited before the watcher re-ingests could read its predecessor's
+watermark as current. `create_new(true)` makes this rare; accepted and
+recorded in §9.
 
 ## 4. Non-goals
 
@@ -144,8 +182,9 @@ flip is healed the same way by the next kick or pass.
 - `src-tauri/tests/pipeline.rs` — one worker-level wiring test (§7.6).
 - `docs/ROADMAP.md` — Step-2 gate line gains the dated #396 done-mark.
 - Unit tests live in `src-tauri/src/wisdom_deposit.rs` `#[cfg(test)]`,
-  mirroring the existing watcher-lane flip tests at `:4018-4142` and the
-  key-form tests at `:4144+` and `:4318`.
+  mirroring the existing watcher-lane flip tests at `:4025+` and the
+  key-form tests at `:4151` (legacy) and `:4240` (symlinked) — ranges
+  corrected in round 2.
 
 ## 7. Test plan
 
@@ -163,24 +202,36 @@ flip is healed the same way by the next kick or pass.
    completer seam, `librarian/mod.rs:298`) with a zero-proposal stub
    completer, then the helper: watermark stamped → row flips `ingested`.
    This pins that a real, successful, zero-proposal synthesis counts.
-5. **D5 pin (kick-side):** with the watermark current, a lock-contended
-   `run_kick_with` writes `ingested`, not `queued_watcher` (existing
-   lock-held test seams at `:4298+` provide the harness shape).
-6. **Worker-level wiring test (integration, `tests/pipeline.rs`):** seed a
-   deposit document whose watermark is current (SQL-stamped, the pattern
-   `clean_doc_skipped_with_zero_completer_calls` uses at
-   `synthesis.rs:4018`) plus a `queued_watcher` ledger row; run the real
-   `PipelineWorker` over the file (existing `new_with_vault` harness, stub
-   embed env, no LLM — the watermark gate skips synthesis); assert the row
-   ends `ingested`. This closes round-1 M2: the production call site is
-   exercised end-to-end.
+   Model-string pin: the completer's watermark stamp and the helper's
+   `active_model` argument use the SAME string in every test (round-2 M1).
+5. **D5 pin (kick-side):** the atomic conditional write picks `ingested`
+   when the watermark is current for the resolved model and
+   `queued_watcher` in every degrade case: missing document row, stale
+   watermark, model mismatch. Harness: the lock-holding test at
+   `:4446` (`deposit_attribution_surfaces_through_watcher_ingest`) is the
+   shape — it rides the full ≈2.5 s `KICK_LOCK_RETRIES` retry loop, and the
+   current-watermark variant must PRE-SEED the documents row (a fresh
+   deposit never has one); cost note: each lock-held run pays the retry
+   wait (round-2 m1 — rev 2's `:4298` cite was a plain seed, no lock).
+6. **Worker-level wiring test (integration, `tests/pipeline.rs`):** run the
+   real `ingest_file` first (the worker does, at `pipeline/mod.rs:325`,
+   before `generate_summary`), then stamp `synth_hash` FROM the row's
+   stored `hash` and set `synth_model` to the exact model string the
+   worker computes under the test's pinned env, seed the `queued_watcher`
+   row, and run the real `PipelineWorker` (`new_with_vault` harness, stub
+   embed env); assert the row ends `ingested` AND that no completer was
+   called (round-2 m2: an SQL-seeded hash that disagrees with
+   `ingest_file`'s hashing makes the watermark stale and the test passes
+   or fails for the wrong reason). Closes round-1 M2: the production call
+   site is exercised end-to-end.
 7. **Gates:** `cargo clippy --manifest-path src-tauri/Cargo.toml
-   --all-targets` per the T0 base shape; `cargo test --manifest-path
-   src-tauri/Cargo.toml --lib --features test-utils`; integration targets
-   `--test pipeline`, `--test pipeline_config`,
-   `--test librarian_evidence_e2e`, `--test mcp_write_integration` (spec
-   §7's "wisdom_deposit integration suite" corrected to the real target
-   names per round-1 m3).
+   --all-targets -- -D warnings` per the T0 base shape (fresh worktrees
+   need the gitignored sidecar placeholder first — CI's own `touch`,
+   `build.yml:196`); `cargo test --manifest-path src-tauri/Cargo.toml
+   --lib --features test-utils`; integration targets `--test pipeline`,
+   `--test pipeline_config`, `--test librarian_evidence_e2e`,
+   `--test mcp_write_integration` (spec §7's "wisdom_deposit integration
+   suite" corrected to the real target names per round-1 m3).
 
 ## 8. Two-machine benchmark (D11 requirement) and Errata
 
@@ -212,7 +263,11 @@ note (D2), follow-up issue link for the honest skip state.
   ledger rows derive the same doc key and only the second is
   `queued_watcher`. The flipped row is still the right one (the guard
   requires the state); accepted.
-- A crash between watermark stamp and ledger flip leaves `queued_watcher`
-  until the next kick or pass — D5's watermark check heals it then. This
-  replaces rev 1's "one statement wide" claim, which understated the
-  window.
+- Accepted edge (round-2 m4): D5's currency check uses the STORED
+  `documents.hash`, so a delete-and-redeposit of the same path before the
+  watcher re-ingests could read the predecessor's watermark as current and
+  write `ingested` for never-synthesized content. `create_new(true)`
+  append-only deposits make this rare; accepted for this lane.
+- Rev 2's "healed by the next kick or pass" claim is DELETED (round-2 M2):
+  no heal trigger exists. The atomic D5 step is what closes the window;
+  no other mechanism is claimed.
