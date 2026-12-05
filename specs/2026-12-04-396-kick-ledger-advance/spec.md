@@ -396,9 +396,10 @@ Brain-locality: `deposit_kick_state` appears in no outbox module
 
 **Errata (closeout 2026-12-05):**
 - **Two-machine benchmark: WAIVED by owner ruling 2026-12-05** (Kurt
-  VanDusen; recorded here and in the PR body per INTENT's waiver
-  convention; supersedes the earlier plan-fail-open recording, whose rule
-  lives only in the deleted plan). Grounds: (1) **brain-local scope** —
+  VanDusen; recorded here, in the PR body, and as a dated owner-ruling line
+  under INTENT rule 4 — the authority chain now runs top-down: the rule
+  lives in INTENT, not in the deleted plan). Grounds: (1) **brain-local
+  scope** —
   #396 touches only local post-ingest deposit-ledger cursor state, no
   outbox/cross-machine sync protocol surface, and no change to the
   chunking, embedding, or LLM extraction hot paths the two-machine ingest
