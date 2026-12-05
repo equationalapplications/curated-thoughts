@@ -42,13 +42,15 @@ pass.
 
 ## Tasks
 
-**T0 — clippy base pre-flight (controller, free).** VERDICT (real, 20:0x
-ET): a fresh worktree fails clippy BEFORE linting — build error 101,
-`resource path binaries/curated-thoughts-mcp-x86_64-unknown-linux-gnu`
-doesn't exist. The binary is a gitignored build resource; CI's own answer
-is `touch src-tauri/binaries/<triple>` (build.yml:196). Worktree fix: touch
-the placeholder (empty file satisfies the resource check), then re-run.
-Lint-gate shape decided AFTER the re-run lands in the LEDGER.
+**T0 — clippy base pre-flight (controller, free).** VERDICT: base IS clean
+under the canonical CI command (exit 0, 1m25s): `cargo clippy
+--manifest-path src-tauri/Cargo.toml --all-targets --features test-utils
+-- -D warnings`. Prerequisites discovered the hard way: fresh worktrees
+need (1) the gitignored sidecar placeholder (`touch
+src-tauri/binaries/curated-thoughts-mcp-x86_64-unknown-linux-gnu`,
+build.yml:196) and (2) `--features test-utils` (integration tests gate
+`tauri::test`/`make_test_app` behind it). T4 gate shape: STRICT `-D
+warnings` clean.
 
 **T1 — helper tests first (RED), then the shared helper (GREEN).** In
 `src-tauri/src/wisdom_deposit.rs` (tests mirror the failure-arm matrix at
