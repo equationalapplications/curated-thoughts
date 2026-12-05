@@ -516,11 +516,13 @@ pub fn signature_list(conn: &Connection) -> anyhow::Result<Vec<SignatureRow>> {
     }
     // A supersession deposit is what the fixed rules wrote a proposal for.
     let precedence = crate::librarian::supersession::PRECEDENCE_MODEL;
-    // Owner guardrail 2a: an approval by a person — in the app, or in
-    // `ct proposals review` (which records the OS account) — already counts as
-    // the confirmation. Automatic approvals leave `reviewed_by` NULL.
-    let cli = crate::db::proposals_review::os_account()
-        .unwrap_or_else(|| "cli-operator".to_string());
+    // Owner guardrail 2a, as amended by the owner ruling on PR #441
+    // (2026-12-04, Q3 = No): the signing list clears ONLY in the app. A CLI
+    // `ct proposals review` approval resolves at AGENT tier (spec §3.7-A)
+    // and never counts as the person's confirmation — a PTY-driven agent
+    // can no longer silence "Your corrections" (DD11's app-only signing
+    // boundary). Automatic approvals leave `reviewed_by` NULL and also
+    // stay listed.
     let desktop = crate::proposals_api::DESKTOP_REVIEWER;
 
     // Fact id -> the attributed correction behind it.
@@ -533,9 +535,9 @@ pub fn signature_list(conn: &Connection) -> anyhow::Result<Vec<SignatureRow>> {
                JOIN documents d ON d.id = s.doc_id
                JOIN deposit_attribution da ON da.document_path = d.path
               WHERE p.model = ?1
-                AND (p.reviewed_by IS NULL OR p.reviewed_by NOT IN (?2, ?3))",
+                AND (p.reviewed_by IS NULL OR p.reviewed_by != ?2)",
         )?
-        .query_map(params![precedence, desktop, cli], |r| {
+        .query_map(params![precedence, desktop], |r| {
             Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -551,9 +553,9 @@ pub fn signature_list(conn: &Connection) -> anyhow::Result<Vec<SignatureRow>> {
                 AND NOT EXISTS (
                     SELECT 1 FROM librarian_evidence le
                       JOIN curated_proposals p ON p.id = le.proposal_id
-                     WHERE le.entry_id = e.id AND p.reviewed_by IN (?1, ?2))",
+                     WHERE le.entry_id = e.id AND p.reviewed_by = ?1)",
         )?;
-        let retirers = stmt.query_map(params![desktop, cli], |r| {
+        let retirers = stmt.query_map(params![desktop], |r| {
             // A kind that does not read as text is no listed kind.
             let kind = r.get_ref(1)?.as_str().ok().map(str::to_string);
             Ok((r.get::<_, String>(0)?, kind))
@@ -1951,7 +1953,13 @@ mod tests {
 #[cfg(test)]
 mod signature_list_tests {
     use super::{confirm_fact_at, signature_list, SignatureRow};
+    use crate::chunker::{Chunk, ChunkStrategyTag};
     use crate::db::connection::{open_app_db, open_in_memory};
+    use crate::db::proposals::{
+        insert_proposal, NewProposal, NewProposalItem, NewProposalSource, ProposalKind,
+        ProposalSourceRole, StoredEvidenceChunk,
+    };
+    use crate::db::queries::{insert_chunk, upsert_document};
     use crate::librarian::precedence::{judge, load_target_snapshot, Candidate, Detector, Verdict};
     use rusqlite::{params, Connection};
 
@@ -2053,15 +2061,134 @@ mod signature_list_tests {
         assert_eq!(routed.item_ids, ["item_r"]);
         assert_eq!((routed.title.as_str(), routed.body.as_str()), ("Port", "9090"));
 
-        // Owner guardrail 2a: a person's `ct proposals review` approval is a
-        // confirmation, so nothing is left to sign.
+        // Owner ruling on PR #441 (2026-12-04, Q3 = No): a CLI
+        // `ct proposals review` approval is NOT a confirmation — the
+        // correction stays listed until the person signs it in the app.
         conn.execute(
             "UPDATE curated_proposals SET reviewed_by = ?1 WHERE id = 'prop_fact_mine'",
             [crate::db::proposals_review::os_account()
                 .unwrap_or_else(|| "cli-operator".into())],
         )
         .unwrap();
-        assert!(fact_ids(&signature_list(&conn).unwrap()).is_empty());
+        assert_eq!(
+            fact_ids(&signature_list(&conn).unwrap()),
+            ["fact_mine"],
+            "a CLI review approval must not clear the signing list"
+        );
+    }
+
+    /// CLI-then-app signing round trip (PR #441 owner-approved edge case 1):
+    /// a REAL CLI approval (`review_approve`, agent tier,
+    /// `reviewed_by = os_account()`) leaves the correction listed, and the
+    /// app's sign path (`confirm_fact_at` — what the "Your corrections"
+    /// Sign/Confirm button calls) then succeeds cleanly on that fact: no
+    /// "already resolved" guard trips on the approved proposal row, the
+    /// stamp is `user_confirmed`, and the row leaves the list.
+    #[test]
+    fn cli_reviewed_correction_stays_listed_until_app_signs() {
+        let mut conn = open_in_memory().unwrap();
+        let vault = tempfile::TempDir::new().unwrap();
+        // Pending supersession proposal: precedence model, attributed
+        // deposit, one anchored fact_add item (real evidence chunk so the
+        // committed fact is anchored, per commit.rs Phase 2).
+        let doc_id = upsert_document(&conn, "/v/cli-round-trip.md", "h").unwrap();
+        let chunk = Chunk {
+            text: "evidence".into(),
+            start_line: 1,
+            end_line: 2,
+            symbol_name: None,
+            defined_symbol: None,
+            strategy: ChunkStrategyTag::Prose,
+        };
+        let chunk_id = insert_chunk(&conn, doc_id, &chunk, 0, "tier_fact", "").unwrap();
+        conn.execute(
+            "INSERT INTO deposit_attribution
+                (document_path, speaker, kind, source, deposited_at)
+             VALUES ('/v/cli-round-trip.md', 'kurt', 'verbatim', 'discord:1', 'now')",
+            [],
+        )
+        .unwrap();
+        insert_proposal(
+            &conn,
+            &NewProposal {
+                id: "prop_cli_rt".into(),
+                kind: ProposalKind::NewEntity,
+                entity_id: None,
+                proposed_name: Some("Cli round trip".into()),
+                proposed_type: Some("project".into()),
+                reasoning: Some("retire/x: r".into()),
+                model: crate::librarian::supersession::PRECEDENCE_MODEL.to_string(),
+            },
+            &[NewProposalItem {
+                id: "item_cli_rt".into(),
+                item_type: "fact_add".into(),
+                target_id: None,
+                payload: serde_json::json!({
+                    "body": "new body",
+                    "tags": [],
+                    "confidence": "inferred"
+                }),
+                evidence: vec![StoredEvidenceChunk {
+                    chunk_id: Some(chunk_id),
+                    content_hash: String::new(),
+                    quote: "evidence".into(),
+                    start_line: Some(1),
+                    end_line: Some(2),
+                    source_kind: None,
+                }],
+            }],
+            &[NewProposalSource {
+                doc_id,
+                role: ProposalSourceRole::Trigger,
+            }],
+        )
+        .unwrap();
+
+        // review_approve reads `wiki.deposit_default_tier` from the resolved
+        // config on disk, so the brain path must be redirected away from the
+        // live ~/.brain (issue #178) — same guard as the review-shim tests.
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(vault.path().to_str().unwrap())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+            ],
+            || {
+                // The real CLI decision path (agent tier, human_surface:
+                // false), reviewed_by = the OS account.
+                let reviewer = crate::db::proposals_review::os_account()
+                    .unwrap_or_else(|| "cli-operator".into());
+                let out =
+                    crate::db::proposals_review::review_approve(&mut conn, "prop_cli_rt", &reviewer)
+                        .unwrap();
+                assert_eq!(out.status, "approved", "{out:?}");
+            },
+        );
+
+        let fact_id: String = conn
+            .query_row(
+                "SELECT entry_id FROM librarian_evidence WHERE proposal_id = 'prop_cli_rt' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        // Q3 = No: the CLI approval did NOT clear the signing list.
+        let listed = signature_list(&conn).unwrap();
+        assert_eq!(fact_ids(&listed), [fact_id.as_str()], "{listed:?}");
+
+        // The person signs in the app: clean success — the resolved proposal
+        // row does not block the fact-level confirm — human stamp, row leaves.
+        confirm_fact_at(&conn, vault.path(), &fact_id).unwrap();
+        assert!(signature_list(&conn).unwrap().is_empty());
+        let source_type: String = conn
+            .query_row(
+                "SELECT source_type FROM llm_wiki_entries WHERE id = ?1",
+                [&fact_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(source_type, "user_confirmed");
     }
 
     #[test]

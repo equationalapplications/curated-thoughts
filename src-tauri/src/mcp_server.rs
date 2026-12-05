@@ -368,8 +368,10 @@ async fn async_run() -> anyhow::Result<()> {
     // point: the read connection below is read-only and the lazy RW connection
     // (`ToolDispatchContext::with_rw`) opens the file bare, so a brain.db last
     // touched by an older build would keep every schema-dependent write failing
-    // on a missing column — `curated_proposal_decide` writing `reviewed_by`
-    // (V21) is the first such write — until the desktop app or a CLI command
+    // on a missing column — the removed `curated_proposal_decide` tool's
+    // `reviewed_by` write (V21) was the first such write back when that tool
+    // existed (removed in PR #201, commit `47423003`; INTENT rule 1 pins that
+    // it "must not return") — until the desktop app or a CLI command
     // happened to open it.
     //
     // Best-effort: a genuinely read-only database (or one another process is

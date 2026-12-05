@@ -419,6 +419,172 @@ fn review_gate_refusal_exits_nonzero_with_guidance() {
     })
 }
 
+/// PR #441 §7.3 (D12: "log refused attempts"): a piped-stdin refusal writes
+/// ONE `curated_agent_log` row naming the gate, and the refusal message the
+/// operator sees stays byte-identical to the pre-logging string.
+#[test]
+fn review_gate_refusal_writes_audit_row_and_keeps_message() {
+    let refusal_message = "ct proposals review requires an interactive terminal (the Human Verification Gate is human-at-keyboard); piped/redirected stdin is refused";
+    let brain = tempdir().unwrap();
+    let dir = brain.path().to_path_buf();
+    let dir_str = dir.to_str().unwrap().to_string();
+    with_vars([("CURATED_BRAIN_DIR", Some(dir_str.as_str()))], move || {
+        init_brain_db(&dir);
+        insert_anchored_proposal(&dir, "prop-log", 1_000);
+        let out = run_ct_with_stdin(&dir, &["proposals", "review"], b"y\n");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(refusal_message),
+            "refusal message must stay byte-identical: {stderr}"
+        );
+        let conn = rusqlite::Connection::open(dir.join("brain.db")).unwrap();
+        let (client, tool, operation, summary): (
+            String,
+            String,
+            String,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT client, tool, operation, summary FROM curated_agent_log
+                  WHERE tool = 'proposals_review_gate'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .expect("the refusal must write exactly the gate audit row");
+        assert_eq!(client, "cli");
+        assert_eq!(tool, "proposals_review_gate");
+        assert_eq!(operation, "write");
+        assert!(
+            summary.as_deref().unwrap_or_default().contains("is_terminal=false"),
+            "summary names the refused stdin state: {summary:?}"
+        );
+        let extra: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM curated_agent_log WHERE tool = 'proposals_review'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(extra, 0, "no resolution rows on a refused session");
+    })
+}
+
+/// PR #441 owner-approved edge case 2: a refusal against a
+/// nonexistent/uninitialized brain must NOT create a brand-new brain.db —
+/// the audit precondition skips the write when the DB file is absent, and
+/// the operator still gets the byte-identical refusal message.
+#[test]
+fn review_gate_refusal_never_creates_a_brain() {
+    let refusal_message = "ct proposals review requires an interactive terminal (the Human Verification Gate is human-at-keyboard); piped/redirected stdin is refused";
+    let brain = tempdir().unwrap();
+    let dir = brain.path().to_path_buf();
+    let dir_str = dir.to_str().unwrap().to_string();
+    with_vars([("CURATED_BRAIN_DIR", Some(dir_str.as_str()))], move || {
+        // Deliberately NO init_brain_db: the brain path does not exist.
+        assert!(!dir.join("brain.db").exists());
+        let out = run_ct_with_stdin(&dir, &["proposals", "review"], b"y\n");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(refusal_message),
+            "refusal message must stay byte-identical with no brain: {stderr}"
+        );
+        assert!(
+            !dir.join("brain.db").exists(),
+            "a refusal must never create a brain.db"
+        );
+    })
+}
+
+/// PR #441 §7.4: every CLI review RESOLUTION writes one in-transaction
+/// `curated_agent_log` row (client `cli`, tool `proposals_review`,
+/// operation `write`) — an agent-tier queue drain becomes visible and
+/// reviewable after the fact. Approvals still resolve at AGENT tier
+/// (`user_confirmed` stays app-only, spec §3.7-A).
+#[test]
+fn run_review_decision_writes_resolution_audit_rows() {
+    let brain = tempdir().unwrap();
+    let dir = brain.path().to_path_buf();
+    let dir_str = dir.to_str().unwrap().to_string();
+    with_vars([("CURATED_BRAIN_DIR", Some(dir_str.as_str()))], move || {
+        init_brain_db(&dir);
+        insert_anchored_proposal(&dir, "prop-approve", 1_000);
+        insert_anchored_proposal(&dir, "prop-reject", 2_000);
+        let mut conn = rusqlite::Connection::open(dir.join("brain.db")).unwrap();
+
+        // Approve: agent tier + reviewed_by + one audit row.
+        let out = curated_thoughts_tools::cmds::run_review_decision(
+            &mut conn,
+            "y",
+            "prop-approve",
+            "audit-tester",
+            None,
+        )
+        .expect("approve resolves");
+        assert_eq!(out.status, "approved");
+        assert_eq!(out.reviewed_by, "audit-tester");
+        let source_type: String = conn
+            .query_row(
+                "SELECT le.entry_id FROM librarian_evidence le WHERE le.proposal_id = 'prop-approve' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+            .and_then(|fact_id: String| {
+                conn.query_row(
+                    "SELECT source_type FROM llm_wiki_entries WHERE id = ?1",
+                    [&fact_id],
+                    |r| r.get(0),
+                )
+                .ok()
+            })
+            .expect("approved fact committed");
+        assert_ne!(
+            source_type, "user_confirmed",
+            "CLI approvals never confer the human tier"
+        );
+
+        // Reject: same audit row shape, default reason recorded.
+        let out = curated_thoughts_tools::cmds::run_review_decision(
+            &mut conn,
+            "n",
+            "prop-reject",
+            "audit-tester",
+            None,
+        )
+        .expect("reject resolves");
+        assert_eq!(out.status, "rejected");
+
+        let rows: Vec<(String, String, String)> = conn
+            .prepare(
+                "SELECT client, tool, operation FROM curated_agent_log
+                  WHERE tool = 'proposals_review' ORDER BY rowid",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("cli".into(), "proposals_review".into(), "write".into()),
+                ("cli".into(), "proposals_review".into(), "write".into()),
+            ],
+            "one audit row per resolution: {rows:?}"
+        );
+        let reason: String = conn
+            .query_row(
+                "SELECT reject_reason FROM curated_proposals WHERE id = 'prop-reject'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!reason.is_empty(), "reject records its reason");
+    })
+}
+
 #[test]
 fn proposals_show_renders_evidence_quotes() {
     let brain = tempdir().unwrap();

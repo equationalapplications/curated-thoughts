@@ -1031,10 +1031,14 @@ impl ToolDispatchContext {
 // best-effort path (log_agent_access) untouched.
 // ---------------------------------------------------------------------------
 
-// -- hvg Task 4: proposals review surface (curated_proposals_list /
-// curated_proposal_decide). Params mirror the curated_* family; the
-// `curated_` capability gate in `dispatch_tool_call` already denies these
-// for cloud-bridge sessions (issue #187), so no new auth code lives here.
+// -- hvg Task 4 (revised): the proposals MCP surface is READ-ONLY
+// (curated_proposals_list; curated_queue_list sits in the same family).
+// The write-side companion `curated_proposal_decide` was REMOVED in PR
+// #201 (commit `47423003`; INTENT rule 1 pins that it "must not return")
+// — remaining mentions of that name are historical citations, not a
+// dispatch target. The `curated_` capability gate in `dispatch_tool_call`
+// already denies this family for cloud-bridge sessions (issue #187), so
+// no new auth code lives here.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "mcp-server", derive(schemars::JsonSchema))]
 pub struct CuratedProposalsListParams {
