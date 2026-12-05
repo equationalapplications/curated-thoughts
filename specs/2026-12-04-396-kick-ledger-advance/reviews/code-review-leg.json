@@ -1,0 +1,41 @@
+**PR #439 review (#396, ledger advances on successful synthesis)**
+
+I found no BLOCKER or MAJOR issues. The local checkout doesn't contain the PR's code, so I checked the diff against the base files. I did not run tests or clippy.
+
+**What I traced**
+- **Success gate:** the disk hash uses the same `hash_bytes` as ingest. The watermark is stamped as `synth_hash = hash` by `write_synth_watermark`. The skip paths I read in `generate_summary_inner` and the synthesis runner return without stamping it.
+- **Kick vs. worker race:** the `BEGIN IMMEDIATE` probe and write closes the success-side window. If the watermark commits before the transaction, the probe sees it. Otherwise the worker's later flip sees `queued_watcher`. The exception is the documented degraded fallback to a plain write.
+- **Failure flip refactor:** adding the `state = 'queued_watcher'` filter keeps the old behavior, apart from the duplicate-key edge the spec already records.
+- **Fast-failure race:** the remaining race is pre-existing and recorded in the spec for #442.
+
+### MINOR 1: rows still stay `queued_watcher` under headless `ct watch`
+**Where:** `src-tauri/src/mcp_server.rs:275`, with `tools/src/cmds.rs:2003-2057` and `:1302-1309`
+
+**Scenario:**
+1. `ct watch` holds the vault lock with no desktop app running, so a deposit kick records `queued_watcher`.
+2. `ct watch` only stages the file through `enqueue_vault_event` (`src-tauri/src/db/queue.rs:196-206`). It runs no `PipelineWorker`.
+3. A later `ct librarian run` calls `generate_summary` and can stamp the watermark, but never calls either ledger flip.
+4. The row stays `queued_watcher` even though synthesis succeeded, which is the #396 symptom.
+
+The new tool description says this state is "normally transient" and lists only skip classes as exceptions. Errors that aren't a `SynthesisFailure` also leave the row queued, as your new non-synthesis-error test shows.
+
+The spec excludes changing `ct librarian run`, so this needn't block the merge.
+
+**Fix:** add the headless lane to #442 and qualify the description, for example "advanced by the desktop app's pipeline worker; may remain when synthesis is skipped, errors without a synthesis verdict, or runs outside that worker".
+
+### MINOR 2: temporary delivery status added to INTENT.md
+**Where:** `INTENT.md:313`
+
+**Scenario:** `AGENTS.md` says INTENT.md is static, with no delivery progress. The new ruling includes "while macbook-01 awaits #415's LaunchAgent restoration" and a promise about the next benchmark run. Both will go stale once #415 closes, leaving a one-off waiver in the top authority document.
+
+**Fix:** keep a short dated waiver in INTENT if you need it there for authority. Leave the infrastructure status and follow-up run in the spec Errata, the PR body and #415. If you intended the full wording as the ruling, it can stay.
+
+### Tests
+The new behavior is covered:
+- the success flip and its key forms
+- the kick-side probe, contention and degraded fallback
+- the worker wiring, including a stale-watermark negative control
+
+**Verdict: APPROVE WITH NITS**
+
+--- STATS: models=claude-sonnet-5-5 turns=39 cost=$0.8559 cache: read=915973 write=140046 ratio=6.54
