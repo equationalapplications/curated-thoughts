@@ -309,5 +309,7 @@ nearest-neighbor search (ANN) can wait until about 100,000.
    *Owner ruling 2026-11-27: a compliance or eligibility fix whose matcher SQL stays byte-identical may waive the LongMemEval, abstention and paraphrase runs by owner ruling, recorded in the spec and PR body; the no-superseded, exactly-once and byte-identical tests still apply.*
 
    *Owner ruling 2026-11-27: `ct wisdom brief`, a query-less session-start surface, is gated by fixture tests (drop order, budget, determinism, no superseded fact) and a scratch-brain p95 <= 250 ms at 10,000 facts instead of LongMemEval, abstention and paraphrase runs, which measure query matching.*
+
+   *Owner ruling 2026-12-05: #396's deposit-ledger change — a brain-local, post-ingest cursor fix with zero outbox/sync wire surface and zero chunking/embedding/LLM-extraction hot-path impact — is exempt from the two-machine test while macbook-01 awaits #415's LaunchAgent restoration; recorded in the spec Errata and PR body, and the next routine two-machine run covers `main` inclusive of #396.*
 5. **Never touch the live brain** outside the app. Tests use scratch
    profiles.

@@ -1394,7 +1394,8 @@ mod tests {
             let text = "Alpha's Baxter warehouse lease renews on March 1.";
 
             // App regime: hold the vault lock so the synchronous kick cannot
-            // ingest (queued_watcher fallback — wisdom_deposit.rs:484-491).
+            // ingest (queued_watcher fallback — run_kick_with's
+            // lock-failure branch in wisdom_deposit.rs).
             let lock = crate::watcher::VaultLock::acquire(&brain).unwrap();
             let rel = super::capture_statement_with(&ctx, text, Some(&completer)).unwrap();
             drop(lock);

@@ -334,39 +334,22 @@ impl PipelineWorker {
                                 if !self.enter(Stage::Summarizing, Some(&path)) {
                                     return;
                                 }
-                                if let Err(e) = crate::librarian::generate_summary(
-                                    &mut conn,
-                                    &path,
-                                    crate::librarian::active_generation_model(
-                                        crate::setup::recommended_model(),
-                                    )
-                                    .as_str(),
-                                    false,
+                                // One resolver call: the librarian and the
+                                // ledger's watermark check must agree.
+                                let model = crate::librarian::active_generation_model(
+                                    crate::setup::recommended_model(),
+                                );
+                                match crate::librarian::generate_summary(
+                                    &mut conn, &path, &model, false,
                                 ) {
-                                    let msg = format!("librarian error {}: {}", path, e);
-                                    eprintln!("[pipeline] {}", msg);
-                                    // #325: in the watcher lane the kick
-                                    // recorded `queued_watcher` and THIS
-                                    // worker owns the deposit's outcome —
-                                    // surface a typed synthesis failure in
-                                    // the ledger, only while the row still
-                                    // reads queued_watcher. The CONFIGURED
-                                    // root is required for the key match;
-                                    // the heuristic parent-of-parent root
-                                    // above is wrong for the deposit lane's
-                                    // deeper nesting.
-                                    if let Some(root) = worker_vault_root.as_deref() {
-                                        if e
-                                            .downcast_ref::<crate::librarian::SynthesisFailure>()
-                                            .is_some()
-                                        {
-                                            let reason = format!("{e:#}");
+                                    // #396: `Ok` includes skip paths, so the
+                                    // wrapper flips only on a current
+                                    // watermark. No configured root, no flip.
+                                    Ok(()) => {
+                                        if let Some(root) = worker_vault_root.as_deref() {
                                             if let Err(ledger_err) =
-                                                crate::wisdom_deposit::mark_watcher_lane_synthesis_failed(
-                                                    &conn,
-                                                    root,
-                                                    &path,
-                                                    &reason,
+                                                crate::wisdom_deposit::mark_watcher_lane_synthesis_succeeded(
+                                                    &conn, root, &path, &model,
                                                 )
                                             {
                                                 eprintln!(
@@ -375,13 +358,47 @@ impl PipelineWorker {
                                             }
                                         }
                                     }
-                                    // #298: a SynthesisFailure already
-                                    // attempted its journal write at the
-                                    // failing arm, so the worker adds none.
-                                    // That arm's file is not always this
-                                    // worker's errors.log (#324).
-                                    if librarian_error_needs_journal(&e) {
-                                        write_error_log(vault_root.as_deref(), &msg);
+                                    Err(e) => {
+                                        let msg = format!("librarian error {}: {}", path, e);
+                                        eprintln!("[pipeline] {}", msg);
+                                        // #325: in the watcher lane the kick
+                                        // recorded `queued_watcher` and THIS
+                                        // worker owns the deposit's outcome —
+                                        // surface a typed synthesis failure in
+                                        // the ledger, only while the row still
+                                        // reads queued_watcher. The CONFIGURED
+                                        // root is required for the key match;
+                                        // the heuristic parent-of-parent root
+                                        // above is wrong for the deposit lane's
+                                        // deeper nesting.
+                                        if let Some(root) = worker_vault_root.as_deref() {
+                                            if e.downcast_ref::<crate::librarian::SynthesisFailure>(
+                                            )
+                                            .is_some()
+                                            {
+                                                let reason = format!("{e:#}");
+                                                if let Err(ledger_err) =
+                                                    crate::wisdom_deposit::mark_watcher_lane_synthesis_failed(
+                                                        &conn,
+                                                        root,
+                                                        &path,
+                                                        &reason,
+                                                    )
+                                                {
+                                                    eprintln!(
+                                                        "[pipeline] kick ledger write failed: {ledger_err:#}"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        // #298: a SynthesisFailure already
+                                        // attempted its journal write at the
+                                        // failing arm, so the worker adds none.
+                                        // That arm's file is not always this
+                                        // worker's errors.log (#324).
+                                        if librarian_error_needs_journal(&e) {
+                                            write_error_log(vault_root.as_deref(), &msg);
+                                        }
                                     }
                                 }
                             }

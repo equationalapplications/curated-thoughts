@@ -615,12 +615,14 @@ pub(crate) fn register_app_kick(conn: &rusqlite::Connection, rel_path: &str) -> 
     set_kick_state(conn, rel_path, "pending", None)
 }
 
-/// Watcher-lane failure honesty (#325): when a watcher holds the vault lock
-/// the kick records `queued_watcher` and the pipeline worker owns the
-/// deposit's outcome. On a typed `SynthesisFailure` the worker calls this to
-/// flip the ledger row to `failed` with the reason — ONLY while the row
-/// still reads `queued_watcher`, so a newer kick's state (a re-deposit's
-/// `pending`, a second kick's own `failed`) is never clobbered.
+/// Watcher-lane outcome honesty (#325, #396): when a watcher holds the vault
+/// lock the kick records `queued_watcher` and the pipeline worker owns the
+/// deposit's outcome, through a pair of flips: this one (`failed`, with the
+/// reason, on a typed `SynthesisFailure`) and
+/// [`mark_watcher_lane_synthesis_succeeded`] (`ingested`, on a current
+/// watermark). Both write ONLY while the row still reads `queued_watcher`, so
+/// a newer kick's state (a re-deposit's `pending`, a second kick's own
+/// `failed`) is never clobbered.
 /// `doc_path` is the worker's document path (the VIRTUAL absolute form the
 /// watcher/walker stage, issue #204); the ledger row is matched by deriving
 /// each row's key in EVERY form the deposit's document row can carry
@@ -635,34 +637,163 @@ pub(crate) fn mark_watcher_lane_synthesis_failed(
     doc_path: &str,
     reason: &str,
 ) -> Result<usize> {
+    flip_queued_watcher_row(conn, vault_root, doc_path, "failed", Some(reason), |_| {
+        Ok(true)
+    })
+}
+
+/// Watcher-lane success twin of [`mark_watcher_lane_synthesis_failed`] (#396):
+/// flips a `queued_watcher` row to `ingested` ONLY when the document's
+/// watermark certifies the bytes now on disk under `active_model` (the exact
+/// string the worker handed the librarian). Skip paths leave the watermark
+/// stale or NULL, and an unreadable file reads as not current: both write
+/// nothing. Returns how many rows were updated (0 or 1).
+pub(crate) fn mark_watcher_lane_synthesis_succeeded(
+    conn: &rusqlite::Connection,
+    vault_root: &std::path::Path,
+    doc_path: &str,
+    active_model: &str,
+) -> Result<usize> {
+    flip_queued_watcher_row(conn, vault_root, doc_path, "ingested", None, |doc_keys| {
+        let Ok(bytes) = std::fs::read(doc_path) else {
+            return Ok(false);
+        };
+        let disk_hash = crate::hasher::hash_bytes(&bytes);
+        any_document_clean(conn, doc_keys, &disk_hash, active_model)
+            .map_err(|e| anyhow!("watermark read failed: {e}"))
+    })
+}
+
+/// True when ANY documents row under `doc_keys` carries a watermark for
+/// `disk_hash` under `model`.
+fn any_document_clean(
+    conn: &rusqlite::Connection,
+    doc_keys: &[String],
+    disk_hash: &str,
+    model: &str,
+) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare("SELECT synth_hash, synth_model FROM documents WHERE path = ?1")?;
+    for key in doc_keys {
+        let mut rows = stmt.query([key])?;
+        while let Some(row) = rows.next()? {
+            let synth_hash: Option<String> = row.get(0)?;
+            let synth_model: Option<String> = row.get(1)?;
+            if crate::librarian::is_doc_clean(
+                synth_hash.as_deref(),
+                synth_model.as_deref(),
+                disk_hash,
+                model,
+            ) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The shared watcher-lane row match + guarded flip. `gate` sees the matched
+/// row's document key forms and may veto the write.
+fn flip_queued_watcher_row(
+    conn: &rusqlite::Connection,
+    vault_root: &std::path::Path,
+    doc_path: &str,
+    state: &str,
+    error: Option<&str>,
+    gate: impl FnOnce(&[String]) -> Result<bool>,
+) -> Result<usize> {
     let want = crate::db::queue::virtual_path_key(std::path::Path::new(doc_path))
         .map_err(|e| anyhow!("watcher-lane doc key: {e:#}"))?;
-    // Roots resolved ONCE: the old loop canonicalized the root per ledger
-    // row — a syscall per row.
-    let (canonical_root, virtual_root) = deposit_root_forms(Some(vault_root));
     let mut stmt = conn
-        .prepare("SELECT path FROM deposit_kick_state")
+        .prepare("SELECT path FROM deposit_kick_state WHERE state = 'queued_watcher'")
         .map_err(|e| anyhow!("kick-state read failed: {e}"))?;
     let rows: Vec<String> = stmt
         .query_map([], |r| r.get(0))
         .map_err(|e| anyhow!("kick-state read failed: {e}"))?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| anyhow!("kick-state read failed: {e}"))?;
-    let rel = rows.into_iter().find(|rel| {
-        deposit_doc_key_forms(canonical_root.as_deref(), virtual_root.as_deref(), rel)
-            .iter()
-            .any(|k| k == &want)
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    // Roots resolved ONCE: the old loop canonicalized the root per ledger
+    // row — a syscall per row.
+    let (canonical_root, virtual_root) = deposit_root_forms(Some(vault_root));
+    let matched = rows.into_iter().find_map(|rel| {
+        let keys = deposit_doc_key_forms(canonical_root.as_deref(), virtual_root.as_deref(), &rel);
+        keys.contains(&want).then_some((rel, keys))
     });
-    match rel {
-        Some(rel) => conn
-            .execute(
-                "UPDATE deposit_kick_state
-                    SET state = 'failed', error = ?2, updated_ms = ?3
-                  WHERE path = ?1 AND state = 'queued_watcher'",
-                rusqlite::params![rel, reason, now_ms()],
-            )
-            .map_err(|e| anyhow!("kick-state write failed: {e}")),
-        None => Ok(0),
+    let Some((rel, keys)) = matched else {
+        return Ok(0);
+    };
+    if !gate(&keys)? {
+        return Ok(0);
+    }
+    conn.execute(
+        "UPDATE deposit_kick_state
+            SET state = ?2, error = ?3, updated_ms = ?4
+          WHERE path = ?1 AND state = 'queued_watcher'",
+        rusqlite::params![rel, state, error, now_ms()],
+    )
+    .map_err(|e| anyhow!("kick-state write failed: {e}"))
+}
+
+/// D5 (#396): record the outcome of a kick that lost the vault lock. A fast
+/// watcher can finish synthesis inside the retry window, before any
+/// `queued_watcher` row exists for its success flip to find — so the row is
+/// `ingested` when the watermark already certifies the bytes on disk, else
+/// `queued_watcher`. A pure watermark read: no generation-config gate, no
+/// supersession exemption. Probe and write share one `BEGIN IMMEDIATE`
+/// transaction, tried twice, then degrade to the plain `queued_watcher`
+/// write. Probe misses of any kind never error. Returns the state written.
+fn record_contended_kick(
+    conn: &rusqlite::Connection,
+    canonical_root: Option<&std::path::Path>,
+    virtual_root: Option<&std::path::Path>,
+    rel_path: &str,
+    model: &str,
+) -> Result<String> {
+    // An underivable canonical root or unreadable file reads as not current.
+    let disk_hash = canonical_root
+        .and_then(|root| std::fs::read(root.join(rel_path)).ok())
+        .map(|bytes| crate::hasher::hash_bytes(&bytes));
+    if disk_hash.is_none() {
+        // Spec D5/§9 promise one stderr note when the derivation fails —
+        // the write stays queued_watcher (safe), but never silently.
+        eprintln!(
+            "[wisdom_deposit] watermark probe skipped for {rel_path}: no canonical root or unreadable file"
+        );
+    }
+    let doc_keys = deposit_doc_key_forms(canonical_root, virtual_root, rel_path);
+    let attempt = || -> Result<&'static str> {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let clean = disk_hash
+            .as_deref()
+            .is_some_and(|h| match any_document_clean(&tx, &doc_keys, h, model) {
+                Ok(clean) => clean,
+                // Round-3 review: a probe error degrades to "not current"
+                // (safe), but never silently — one stderr line so a broken
+                // documents read shows up.
+                Err(probe_err) => {
+                    eprintln!(
+                        "[wisdom_deposit] watermark probe error for {rel_path}: {probe_err:#}"
+                    );
+                    false
+                }
+            });
+        let state = if clean { "ingested" } else { "queued_watcher" };
+        set_kick_state(&tx, rel_path, state, None)?;
+        tx.commit()?;
+        Ok(state)
+    };
+    match attempt().or_else(|_| attempt()) {
+        Ok(state) => Ok(state.to_string()),
+        Err(e) => {
+            eprintln!(
+                "[wisdom_deposit] watermark probe attempts failed for {rel_path}, degrading to plain queued_watcher write: {e:#}"
+            );
+            set_kick_state(conn, rel_path, "queued_watcher", None)?;
+            Ok("queued_watcher".to_string())
+        }
     }
 }
 
@@ -712,8 +843,17 @@ pub(crate) fn run_kick_with(
                         )
                         .with_context(|| format!("open brain {}", db_path.display()))?;
                         conn.busy_timeout(std::time::Duration::from_secs(5)).ok();
-                        set_kick_state(&conn, &rel_path, "queued_watcher", None)?;
-                        return Ok("queued_watcher".to_string());
+                        let model = crate::librarian::active_generation_model(
+                            crate::setup::recommended_model(),
+                        );
+                        let (canonical_root, virtual_root) = deposit_root_forms(Some(&vault_dir));
+                        return record_contended_kick(
+                            &conn,
+                            canonical_root.as_deref(),
+                            virtual_root.as_deref(),
+                            &rel_path,
+                            &model,
+                        );
                     }
                     std::thread::sleep(std::time::Duration::from_millis(KICK_LOCK_RETRY_MS));
                 }
@@ -4015,6 +4155,450 @@ mod tests {
         });
     }
 
+    const LEDGER_MODEL: &str = "ledger-test-model";
+    const LEDGER_BODY: &str = "The exporter ships with retry budgets disabled.\n";
+
+    /// Write `body` at `root/rel`, creating the lane directories.
+    fn write_deposit(root: &std::path::Path, rel: &str, body: &str) {
+        let abs = root.join(rel);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(abs, body).unwrap();
+    }
+
+    /// (Re)seed the documents row at `key`. Watermark hashes are always the
+    /// indexer's own `hash_bytes` over the exact bytes (or explicitly NULL).
+    fn seed_watermark(
+        conn: &rusqlite::Connection,
+        key: &str,
+        synthesized: Option<&str>,
+        model: Option<&str>,
+    ) {
+        let hash = synthesized.map(|b| crate::hasher::hash_bytes(b.as_bytes()));
+        conn.execute("DELETE FROM documents WHERE path = ?1", [key])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO documents (path, hash, tier, status, synth_hash, synth_model)
+             VALUES (?1, COALESCE(?2, 'unsynthesized'), 'user_doc', 'indexed', ?2, ?3)",
+            rusqlite::params![key, hash, model],
+        )
+        .unwrap();
+    }
+
+    fn ledger_row(conn: &rusqlite::Connection, rel: &str) -> (String, Option<String>) {
+        conn.query_row(
+            "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+            [rel],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    /// #396: the success flip is governed by the watermark over the bytes
+    /// on disk; skips, newer kicks and non-deposits are left alone.
+    #[test]
+    fn watcher_lane_success_marks_ledger_ingested_only_when_current_and_queued() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/succeeded.md";
+            write_deposit(&root, rel, LEDGER_BODY);
+            let key = crate::db::queue::virtual_path_key(&root.join(rel)).unwrap();
+            let conn = ctx.conn.lock().unwrap();
+            let flip = |doc: &str| {
+                mark_watcher_lane_synthesis_succeeded(&conn, &root, doc, LEDGER_MODEL).unwrap()
+            };
+            set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+
+            // Skip classes and stale watermarks write nothing (spec D2).
+            for (body, model) in [
+                (None, None),
+                (Some("predecessor bytes"), Some(LEDGER_MODEL)),
+                (Some(LEDGER_BODY), Some("another-model")),
+            ] {
+                seed_watermark(&conn, &key, body, model);
+                assert_eq!(flip(&key), 0, "not current: {body:?} {model:?}");
+                assert_eq!(ledger_row(&conn, rel).0, "queued_watcher");
+            }
+
+            seed_watermark(&conn, &key, Some(LEDGER_BODY), Some(LEDGER_MODEL));
+            // A non-deposit document matches no ledger row.
+            let other = crate::db::queue::virtual_path_key(&root.join("notes.md")).unwrap();
+            write_deposit(&root, "notes.md", LEDGER_BODY);
+            seed_watermark(&conn, &other, Some(LEDGER_BODY), Some(LEDGER_MODEL));
+            assert_eq!(flip(&other), 0);
+            // A newer kick's pending row is never clobbered.
+            set_kick_state(&conn, rel, "pending", None).unwrap();
+            assert_eq!(flip(&key), 0);
+            assert_eq!(ledger_row(&conn, rel).0, "pending");
+            // Current + queued flips, with a NULL error.
+            set_kick_state(&conn, rel, "queued_watcher", Some("old")).unwrap();
+            assert_eq!(flip(&key), 1);
+            assert_eq!(ledger_row(&conn, rel), ("ingested".to_string(), None));
+        });
+    }
+
+    /// #396 D2 pin (spec §7.4): a real, successful, zero-proposal synthesis
+    /// stamps the watermark, so the success flip counts it.
+    #[test]
+    fn watcher_lane_success_counts_zero_proposal_synthesis() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/zero-proposals.md";
+            write_deposit(&root, rel, LEDGER_BODY);
+            let doc_key = crate::db::queue::virtual_path_key(&root.join(rel)).unwrap();
+            let disk_hash = crate::hasher::hash_bytes(LEDGER_BODY.as_bytes());
+            let mut conn = ctx.conn.lock().unwrap();
+            crate::pipeline::ingest_document_virtual(
+                &conn,
+                &ctx.profile,
+                &doc_key,
+                &root.join(rel).to_string_lossy(),
+                false,
+                Some(root.to_string_lossy().as_ref()),
+            )
+            .unwrap();
+            // The ingest itself stores the hash of the exact written bytes;
+            // the watermark is left for the synthesis to stamp.
+            let stored: String = conn
+                .query_row(
+                    "SELECT hash FROM documents WHERE path = ?1",
+                    [&doc_key],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored, disk_hash, "ingest must store the disk hash");
+            set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+
+            let completer = WatcherLegCompleter {
+                response: r#"{"proposals": []}"#.to_string(),
+            };
+            let model =
+                crate::librarian::active_generation_model(crate::setup::recommended_model());
+            crate::librarian::generate_summary_with(&mut conn, &doc_key, &model, false, &completer)
+                .unwrap();
+
+            let n = mark_watcher_lane_synthesis_succeeded(&conn, &root, &doc_key, &model).unwrap();
+            assert_eq!(n, 1, "a zero-proposal synthesis is a success");
+            assert_eq!(ledger_row(&conn, rel), ("ingested".to_string(), None));
+            // Status precedence: the advance shows in `kick`, while `state`
+            // still depends on fact evidence (none here, chunks present).
+            let status = deposit_status_row(&conn, rel, Some(&root)).unwrap();
+            assert_eq!(status["kick"], "ingested");
+            assert_eq!(status["state"], "chunked");
+            assert_eq!(status["facts"], serde_json::json!([]));
+        });
+    }
+
+    /// #396 key-form mirrors: canonical, virtual, symlinked-root and legacy
+    /// relative document keys all certify the success flip.
+    #[cfg(unix)]
+    #[test]
+    fn watcher_lane_success_matches_every_document_key_form() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real = tmp.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = tmp.path().join("vault-link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let link_for_env = link.clone();
+        with_brain(&link_for_env, || async move {
+            let ctx = wisdom_ctx(&link);
+            let canonical = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/forms.md";
+            write_deposit(&canonical, rel, LEDGER_BODY);
+            let canonical_key = crate::db::queue::virtual_path_key(&canonical.join(rel)).unwrap();
+            let virtual_key = crate::db::queue::virtual_path_key(&link.join(rel)).unwrap();
+            assert_ne!(canonical_key, virtual_key, "harness: forms must diverge");
+            let conn = ctx.conn.lock().unwrap();
+            // (configured root, worker doc path, documents.path)
+            for (root, doc_path, stored) in [
+                (&canonical, &canonical_key, canonical_key.as_str()),
+                (&link, &virtual_key, virtual_key.as_str()),
+                (&link, &canonical_key, canonical_key.as_str()),
+                (&canonical, &canonical_key, rel),
+            ] {
+                conn.execute("DELETE FROM documents", []).unwrap();
+                seed_watermark(&conn, stored, Some(LEDGER_BODY), Some(LEDGER_MODEL));
+                set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+                let n = mark_watcher_lane_synthesis_succeeded(&conn, root, doc_path, LEDGER_MODEL)
+                    .unwrap();
+                assert_eq!(n, 1, "stored key {stored}, worker path {doc_path}");
+                assert_eq!(ledger_row(&conn, rel).0, "ingested");
+            }
+        });
+    }
+
+    /// D5 (#396): the kick-side probe+write, driven directly (no lock, no
+    /// retry wait).
+    #[test]
+    fn contended_kick_reads_ingested_only_for_a_current_watermark() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/contended.md";
+            write_deposit(&root, rel, LEDGER_BODY);
+            let key = crate::db::queue::virtual_path_key(&root.join(rel)).unwrap();
+            let conn = ctx.conn.lock().unwrap();
+            let record = |canonical: Option<&std::path::Path>| {
+                let state = record_contended_kick(&conn, canonical, Some(&root), rel, LEDGER_MODEL)
+                    .unwrap();
+                assert_eq!(ledger_row(&conn, rel), (state.clone(), None));
+                state
+            };
+
+            assert_eq!(record(Some(&root)), "queued_watcher", "no document row");
+            // The middle case is the overwritten deposit: the row reads clean
+            // against its own stored hash, but the disk holds new bytes. The
+            // last case is the model mismatch.
+            for (body, model) in [
+                (None, None),
+                (Some("predecessor bytes"), Some(LEDGER_MODEL)),
+                (Some(LEDGER_BODY), Some("another-model")),
+            ] {
+                seed_watermark(&conn, &key, body, model);
+                assert_eq!(record(Some(&root)), "queued_watcher", "{body:?} {model:?}");
+            }
+            seed_watermark(&conn, &key, Some(LEDGER_BODY), Some(LEDGER_MODEL));
+            assert_eq!(record(None), "queued_watcher", "underivable root");
+            assert_eq!(record(Some(&root)), "ingested");
+        });
+    }
+
+    /// D5 contention, portable pin (no threads, no timing): while another
+    /// connection holds the writer lock, both `BEGIN IMMEDIATE` attempts
+    /// fail busy (zero busy timeout) and the plain degrade write fails with
+    /// them, so the call reports `Err` — it never fakes success, and the
+    /// row stays `queued_watcher`.
+    #[test]
+    fn contended_kick_fails_honestly_while_the_writer_lock_is_held() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/degraded.md";
+            write_deposit(&root, rel, LEDGER_BODY);
+            let key = crate::db::queue::virtual_path_key(&root.join(rel)).unwrap();
+            seed_watermark(
+                &ctx.conn.lock().unwrap(),
+                &key,
+                Some(LEDGER_BODY),
+                Some(LEDGER_MODEL),
+            );
+            let scratch = rusqlite::Connection::open(&ctx.db_path).unwrap();
+            scratch.busy_timeout(std::time::Duration::ZERO).unwrap();
+            let record = || {
+                record_contended_kick(&scratch, Some(&root), Some(&root), rel, LEDGER_MODEL)
+                    .unwrap()
+            };
+            // Control: uncontended, this fixture certifies as clean.
+            assert_eq!(record(), "ingested");
+            set_kick_state(&scratch, rel, "queued_watcher", None).unwrap();
+
+            // Hold the writer lock on the same thread: the attempts and the
+            // degrade write all fail busy instantly, so no scheduling margin
+            // is involved.
+            let blocker = rusqlite::Connection::open(&ctx.db_path).unwrap();
+            blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let held = record_contended_kick(&scratch, Some(&root), Some(&root), rel, LEDGER_MODEL);
+            assert!(
+                held.is_err(),
+                "held writer lock must fail the attempts and the degrade write, got {held:?}"
+            );
+            assert_eq!(
+                ledger_row(&scratch, rel),
+                ("queued_watcher".to_string(), None),
+                "the failed call must leave the row honest"
+            );
+            blocker.execute_batch("ROLLBACK").unwrap();
+            drop(blocker);
+
+            // Lock released: the uncontended call ingests the clean watermark.
+            assert_eq!(record(), "ingested");
+        });
+    }
+
+    /// Test-only state for the deterministic D5 degrade test below: the
+    /// busy handler is a bare fn pointer (rusqlite API), so its state lives
+    /// here. Only that test registers the handler, so only its threads
+    /// touch these.
+    static DEGRADE_LOCK_EVENTS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    static DEGRADE_RELEASE_SENDER: std::sync::OnceLock<
+        std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    > = std::sync::OnceLock::new();
+
+    fn degrade_test_busy_handler(_count: i32) -> bool {
+        let n = DEGRADE_LOCK_EVENTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n >= 2 {
+            // Third lock event: the plain degrade write. Tell the holder to
+            // commit, then keep waiting — SQLite retries and acquires the
+            // freed lock.
+            if let Some(tx) = DEGRADE_RELEASE_SENDER
+                .get_or_init(|| std::sync::Mutex::new(None))
+                .lock()
+                .unwrap()
+                .as_ref()
+            {
+                let _ = tx.send(());
+            }
+            return true;
+        }
+        // Events 1-2: the two attempts' BEGIN IMMEDIATE — give up at once.
+        false
+    }
+
+    /// D5 two-tier write: when both `BEGIN IMMEDIATE` attempts fail busy,
+    /// the plain degrade write records `queued_watcher` even though the
+    /// watermark is clean. Deterministic — no wall clock: a custom busy
+    /// handler gives up instantly on the two attempts' lock events and, on
+    /// the plain write's first contention, signals the holder thread to
+    /// commit and keeps waiting, so SQLite acquires the freed lock and the
+    /// write succeeds. (Two wall-clock versions broke CI on 2026-12-05: a
+    /// hosted macOS runner stalled past the first hold, and the "widened"
+    /// margins still left only an H−2B window — 500 ms, then 100 ms after
+    /// the second scaling error. Both caught by review; this version has
+    /// no timing margins at all.)
+    #[test]
+    fn contended_kick_degrades_to_plain_queued_write_when_immediate_stays_busy() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/degraded.md";
+            write_deposit(&root, rel, LEDGER_BODY);
+            let key = crate::db::queue::virtual_path_key(&root.join(rel)).unwrap();
+            seed_watermark(
+                &ctx.conn.lock().unwrap(),
+                &key,
+                Some(LEDGER_BODY),
+                Some(LEDGER_MODEL),
+            );
+            let scratch = rusqlite::Connection::open(&ctx.db_path).unwrap();
+            let record = || {
+                record_contended_kick(&scratch, Some(&root), Some(&root), rel, LEDGER_MODEL)
+                    .unwrap()
+            };
+            // Control: uncontended, this fixture certifies as clean.
+            assert_eq!(record(), "ingested");
+            set_kick_state(&scratch, rel, "queued_watcher", None).unwrap();
+
+            // Deterministic contention: arm the handler state, register it,
+            // and hold the writer lock from another thread until the
+            // handler signals release (which happens only in the plain
+            // degrade write).
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            *DEGRADE_RELEASE_SENDER
+                .get_or_init(|| std::sync::Mutex::new(None))
+                .lock()
+                .unwrap() = Some(release_tx);
+            DEGRADE_LOCK_EVENTS.store(0, std::sync::atomic::Ordering::SeqCst);
+            scratch.busy_handler(Some(degrade_test_busy_handler)).unwrap();
+            let db_path = ctx.db_path.clone();
+            let (held_tx, held_rx) = std::sync::mpsc::channel();
+            let holder = std::thread::spawn(move || {
+                let blocker = rusqlite::Connection::open(db_path).unwrap();
+                blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+                held_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                blocker.execute_batch("COMMIT").unwrap();
+            });
+            held_rx.recv().unwrap();
+            let state = record();
+            holder.join().unwrap();
+            assert_eq!(state, "queued_watcher");
+            assert_eq!(ledger_row(&scratch, rel), (state, None));
+            scratch.busy_handler(None).unwrap();
+        });
+    }
+
+    /// D5 under a symlinked configured root: the watcher's virtual-form
+    /// document key is found.
+    #[cfg(unix)]
+    #[test]
+    fn contended_kick_sees_virtual_keys_under_symlinked_root() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real = tmp.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = tmp.path().join("vault-link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let link_for_env = link.clone();
+        with_brain(&link_for_env, || async move {
+            let ctx = wisdom_ctx(&link);
+            let rel = "immutable-source-files/agents/contended-link.md";
+            write_deposit(&real, rel, LEDGER_BODY);
+            let virtual_key = crate::db::queue::virtual_path_key(&link.join(rel)).unwrap();
+            let conn = ctx.conn.lock().unwrap();
+            seed_watermark(&conn, &virtual_key, Some(LEDGER_BODY), Some(LEDGER_MODEL));
+            let (canonical, virtual_root) = deposit_root_forms(Some(&link));
+            let state = record_contended_kick(
+                &conn,
+                canonical.as_deref(),
+                virtual_root.as_deref(),
+                rel,
+                LEDGER_MODEL,
+            )
+            .unwrap();
+            assert_eq!(state, "ingested");
+        });
+    }
+
+    /// D5 wiring: a real kick that exhausts the lock retries after the
+    /// watcher already synthesized the file records `ingested`. The one
+    /// lock-held case: it costs KICK_LOCK_RETRIES x KICK_LOCK_RETRY_MS, and
+    /// KICK_SERIAL serializes kicks across the whole test binary.
+    #[test]
+    fn lock_contended_kick_records_ingested_when_watcher_already_finished() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dir.path().to_owned();
+        let dir_for_env = dir.clone();
+        with_brain(&dir_for_env, || async move {
+            let ctx = wisdom_ctx(&dir);
+            let rel = "immutable-source-files/agents/raced.md";
+            let root = dir.canonicalize().unwrap();
+            write_deposit(&root, rel, LEDGER_BODY);
+            let key = crate::db::queue::virtual_path_key(&root.join(rel)).unwrap();
+            let model =
+                crate::librarian::active_generation_model(crate::setup::recommended_model());
+            seed_watermark(
+                &ctx.conn.lock().unwrap(),
+                &key,
+                Some(LEDGER_BODY),
+                Some(&model),
+            );
+
+            let _lock = crate::watcher::VaultLock::acquire(&brain_dir_of(&ctx.db_path)).unwrap();
+            let (db_path, vault, profile) = (
+                ctx.db_path.clone(),
+                ctx.vault_dir.clone().unwrap(),
+                ctx.profile.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                run_kick_with(db_path, vault, rel.to_string(), profile, None);
+            })
+            .await
+            .unwrap();
+            assert_eq!(ledger_row(&ctx.conn.lock().unwrap(), rel).0, "ingested");
+        });
+    }
+
     /// #325 watcher lane: when a watcher holds the vault lock the kick
     /// records `queued_watcher` and the pipeline WORKER owns the deposit's
     /// outcome. On a typed `SynthesisFailure` the worker must flip the
@@ -4442,7 +5026,7 @@ mod tests {
             let rel = "immutable-source-files/agents/attributed.md";
 
             // App regime: hold the vault lock so the synchronous kick cannot
-            // ingest (queued_watcher fallback — wisdom_deposit.rs:484-491).
+            // ingest (`run_kick_with`'s queued_watcher fallback).
             let lock = crate::watcher::VaultLock::acquire(&dir).unwrap();
             dispatch_wisdom_deposit_awaiting_kick(
                 &ctx,
