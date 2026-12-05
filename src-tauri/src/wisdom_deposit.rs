@@ -758,7 +758,18 @@ fn record_contended_kick(
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         let clean = disk_hash
             .as_deref()
-            .is_some_and(|h| any_document_clean(&tx, &doc_keys, h, model).unwrap_or(false));
+            .is_some_and(|h| match any_document_clean(&tx, &doc_keys, h, model) {
+                Ok(clean) => clean,
+                // Round-3 review: a probe error degrades to "not current"
+                // (safe), but never silently — one stderr line so a broken
+                // documents read shows up.
+                Err(probe_err) => {
+                    eprintln!(
+                        "[wisdom_deposit] watermark probe error for {rel_path}: {probe_err:#}"
+                    );
+                    false
+                }
+            });
         let state = if clean { "ingested" } else { "queued_watcher" };
         set_kick_state(&tx, rel_path, state, None)?;
         tx.commit()?;
