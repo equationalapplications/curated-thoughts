@@ -2325,7 +2325,10 @@ fn supersede_with_new_row(
     };
     // A second link would orphan the first replacement.
     if let Some(successor) = replaced_by {
-        bail!("fact_update target already replaced: {old_id} -> {successor}");
+        return Err(anyhow::Error::new(TargetAlreadyReplaced {
+            old_id: old_id.to_string(),
+            successor,
+        }));
     }
 
     let new_id = generate_llm_id("fact_");
@@ -3434,6 +3437,26 @@ impl std::fmt::Display for SourceVanished {
 }
 
 impl std::error::Error for SourceVanished {}
+
+/// Typed refusal of a `fact_update` whose target already has a successor in
+/// effect. A retried supersession treats it as a final judgment.
+#[derive(Debug)]
+pub struct TargetAlreadyReplaced {
+    pub old_id: String,
+    pub successor: String,
+}
+
+impl std::fmt::Display for TargetAlreadyReplaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "fact_update target already replaced: {} -> {}",
+            self.old_id, self.successor
+        )
+    }
+}
+
+impl std::error::Error for TargetAlreadyReplaced {}
 
 /// Resolve a pending proposal inside `BEGIN IMMEDIATE` — all mutations and outbox rows roll back together on failure.
 pub fn resolve_proposal(

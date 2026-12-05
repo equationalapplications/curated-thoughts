@@ -1917,6 +1917,45 @@ mod tests {
         });
     }
 
+    /// A refused retry leaves its proposal pending; the terminal
+    /// `already_replaced` log row outranks it.
+    #[test]
+    fn refused_retry_row_outranks_the_pending_proposal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dir.path().to_owned();
+        let dir_for_env = dir.clone();
+        with_brain(&dir_for_env, || async move {
+            let ctx = wisdom_ctx(&dir);
+            applied_supersession_status(&ctx, &dir, "user_confirmed", "").await;
+            let conn = rusqlite::Connection::open(&ctx.db_path).unwrap();
+            conn.execute(
+                "INSERT INTO contradiction_log
+                    (id, created_at, verdict, reason, detector, target_id, source_path)
+                 SELECT 'refused', created_at, 'already_replaced', 'target_replaced',
+                        detector, target_id, source_path
+                   FROM contradiction_log",
+                [],
+            )
+            .unwrap();
+            let path: String = conn
+                .query_row(
+                    "SELECT source_path FROM contradiction_log WHERE id = 'refused'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let outcome = crate::librarian::supersession::recorded_outcome(&conn, &[path])
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (outcome.pending, &*outcome.verdict, &*outcome.reason),
+                (false, "already_replaced", "target_replaced")
+            );
+            let pending = dispatch_wisdom_pending(&ctx).await.unwrap();
+            assert_eq!(pending["pending"], serde_json::json!([]), "{pending}");
+        });
+    }
+
     /// A verdict that writes no proposal is read back from its log row.
     fn assert_writes_nothing_status(before_apply: &str, verdict: &str, reason: &str) {
         let dir = tempfile::TempDir::new().unwrap();

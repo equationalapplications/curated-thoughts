@@ -465,6 +465,124 @@ fn retry_after_a_failed_approval_appends_the_terminal_row() {
     });
 }
 
+/// CR-6: a refused retry (another deposit replaced the target meanwhile) does
+/// not fail the ingest. The proposal stays pending, and the log gets one
+/// terminal `already_replaced` row, after which a re-ingest does nothing.
+#[test]
+fn refused_retry_logs_already_replaced_once() {
+    for first_logged in [false, true] {
+        refused_retry(first_logged);
+    }
+}
+
+/// `first_logged`: whether the failed first attempt got its log row.
+fn refused_retry(first_logged: bool) {
+    use tauri_app_lib::librarian::supersession::apply_supersession_deposit;
+    let v = vault();
+    let token = librarian_source_ref_token(TARGET);
+    let first = deposit(&v, "a.md", &token, LATER, NEW);
+    let second = deposit(&v, "b.md", &token, LATER, "the deploy port is 7070");
+    with_brain(&v, "librarian_inferred", |conn| {
+        // The second deposit stops with a pending proposal.
+        stage(conn, &second);
+        conn.execute_batch(
+            "CREATE TRIGGER refuse_new_fact BEFORE INSERT ON llm_wiki_entries
+             BEGIN SELECT RAISE(ABORT, 'refused by test'); END;
+             CREATE TRIGGER refuse_log BEFORE INSERT ON contradiction_log
+             BEGIN SELECT RAISE(ABORT, 'refused by test'); END;",
+        )
+        .unwrap();
+        if first_logged {
+            conn.execute_batch("DROP TRIGGER refuse_log").unwrap();
+        }
+        assert!(apply_supersession_deposit(conn, &second).is_err());
+        assert_eq!(log_rows(conn).len(), usize::from(first_logged));
+        conn.execute_batch("DROP TRIGGER refuse_new_fact; DROP TRIGGER IF EXISTS refuse_log;")
+            .unwrap();
+
+        ingest(conn, &first);
+        let link = target_link(conn);
+        assert!(link.is_some());
+
+        let second_rows = |conn: &Connection| -> Vec<(String, String, Option<String>)> {
+            let mut stmt = conn
+                .prepare(
+                    // The reason code, without any stored remainders.
+                    "SELECT verdict, substr(reason, 1, instr(reason || ' ', ' ') - 1), incoming_id
+                       FROM contradiction_log
+                      WHERE source_path = ?1 ORDER BY rowid",
+                )
+                .unwrap();
+            let rows = stmt
+                .query_map([&second], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        let row = |verdict: &str, reason: &str| (verdict.to_string(), reason.to_string(), None);
+        let mut caught_up = Vec::new();
+        if first_logged {
+            caught_up.push(row("retire", "newer_replaces_older"));
+        }
+        caught_up.push(row("already_replaced", "target_replaced"));
+        for run in ["first re-run", "second re-run"] {
+            ingest(conn, &second);
+            let applied = apply_supersession_deposit(conn, &second);
+            assert!(matches!(applied, Ok(None)), "{run}: {applied:?}");
+            assert_eq!(target_link(conn), link, "{run}");
+            assert_eq!(second_rows(conn), caught_up, "{run}");
+            let mut statuses: Vec<String> = proposals(conn).into_iter().map(|p| p.0).collect();
+            statuses.sort();
+            assert_eq!(statuses, ["approved", "pending"], "{run}");
+        }
+        // The row is terminal: even a freed target is not retried.
+        conn.execute(
+            "UPDATE llm_wiki_entries SET superseded_by = NULL, superseded_at = NULL
+              WHERE id = ?1",
+            [TARGET],
+        )
+        .unwrap();
+        assert!(matches!(
+            apply_supersession_deposit(conn, &second),
+            Ok(None)
+        ));
+        assert_eq!(target_link(conn), None);
+        assert_eq!(second_rows(conn), caught_up);
+    });
+}
+
+/// Only the typed refusal is swallowed: any other error of a retried approval
+/// (a lock timeout, IO) fails the ingest, and the next run retries.
+#[test]
+fn transient_retry_error_fails_the_ingest() {
+    use tauri_app_lib::librarian::supersession::apply_supersession_deposit;
+    let v = vault();
+    let path = deposit(&v, "s.md", &librarian_source_ref_token(TARGET), LATER, NEW);
+    with_brain(&v, "librarian_inferred", |conn| {
+        stage(conn, &path);
+        conn.execute_batch(
+            "CREATE TRIGGER refuse_new_fact BEFORE INSERT ON llm_wiki_entries
+             BEGIN SELECT RAISE(ABORT, 'refused by test'); END",
+        )
+        .unwrap();
+        assert!(apply_supersession_deposit(conn, &path).is_err());
+        conn.execute_batch(
+            "DROP TRIGGER refuse_new_fact;
+             CREATE TRIGGER refuse_status BEFORE UPDATE OF status ON curated_proposals
+             BEGIN SELECT RAISE(ABORT, 'transient by test'); END;",
+        )
+        .unwrap();
+
+        let retried = apply_supersession_deposit(conn, &path);
+        assert!(retried.is_err(), "{retried:?}");
+        assert_eq!(log_rows(conn).len(), 1, "only the first attempt's row");
+        assert_eq!(target_link(conn), None);
+
+        conn.execute_batch("DROP TRIGGER refuse_status").unwrap();
+        apply_supersession_deposit(conn, &path).unwrap();
+        assert!(target_link(conn).is_some());
+    });
+}
+
 /// An attested deposit retires any real change, but restating the target's
 /// body is a duplicate: no self-replacement, no log row (spec W2: an
 /// identical pair is not a conflict). The proposal records the dedupe:

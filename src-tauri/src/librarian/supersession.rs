@@ -20,7 +20,7 @@ use super::precedence::{
 use super::synthesis::auto_approve_proposal;
 use crate::db::commit::{
     generate_llm_id, ms_now, normalize_fact_body, version_attested, CommitResult, CommittedRef,
-    SourceVanished,
+    SourceVanished, TargetAlreadyReplaced,
 };
 use crate::db::contradiction::{self, LogEntry};
 use crate::db::proposals::{
@@ -161,28 +161,60 @@ pub fn apply_supersession_deposit(
     if let Some((proposal_id, status, reasoning)) = existing {
         // An earlier automatic approval that failed is finished, not redone.
         let (verdict, reason) = split_reasoning(reasoning.as_deref().unwrap_or(""));
-        let committed = if status == "pending" && verdict != Verdict::Route.as_str() {
-            approve_by_rule(conn, &proposal_id)?
-        } else {
-            None
-        };
+        // A terminal row ends the retries.
+        let mut refused = false;
+        let committed =
+            if status == "pending" && verdict != Verdict::Route.as_str() && !terminal {
+                match approve_by_rule(conn, &proposal_id) {
+                    Ok(committed) => committed,
+                    // CR-6: the target was replaced meanwhile. Unlike a first
+                    // application, which returns its failure once, this retry
+                    // only warns, so the catch-up row below is still written.
+                    // Any other error fails the ingest and is retried.
+                    Err(error) if error.downcast_ref::<TargetAlreadyReplaced>().is_some() => {
+                        tracing::warn!(
+                            source_path,
+                            %proposal_id,
+                            error = format!("{error:#}"),
+                            "retried approval refused; the proposal stays pending"
+                        );
+                        refused = true;
+                        None
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            };
         // The application stopped before its log row, or a retry succeeded
-        // after a failed one: write the row now.
+        // or was refused after a failed one: write the row now.
         let fact = committed.as_ref().and_then(sole_fact);
         // A restatement taken as an add has no row to catch up on.
         let no_row = restated && verdict == Verdict::KeepBoth.as_str();
-        if !no_row && !terminal && (fact.is_some() || logged.is_none()) {
+        if !no_row && !terminal && (refused || fact.is_some() || logged.is_none()) {
             // A failed row's reason holds the judgment's remainders.
             let reason = logged.as_ref().map_or(reason, |(stored, _)| stored);
+            let reason = reason_with_schedule(reason, fact);
+            // A refusal is a fresh judgment, shaped like the other rows of
+            // its verdict.
+            let (verdict, reason, proposal) = if refused {
+                (
+                    Verdict::AlreadyReplaced.as_str(),
+                    Reason::TargetReplaced.as_str(),
+                    None,
+                )
+            } else {
+                (verdict, reason.as_str(), Some(proposal_id.as_str()))
+            };
             contradiction::append(
                 conn,
                 &LogEntry {
                     verdict,
-                    reason: &reason_with_schedule(reason, fact),
+                    reason,
                     detector: detector_name(Detector::SupersessionDeposit),
                     target_id: &target_id,
                     incoming_id: fact.map(|c| c.record_id.as_str()),
-                    proposal_id: Some(&proposal_id),
+                    proposal_id: proposal,
                     source_path: Some(source_path),
                     reverses_id: None,
                 },
@@ -438,6 +470,19 @@ pub(crate) fn recorded_outcome(
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        // A refused retry leaves its proposal pending; its log row says the
+        // application is over.
+        let refused: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM contradiction_log
+              WHERE source_path = ?1 AND detector = ?2 AND verdict = ?3)",
+            rusqlite::params![
+                path,
+                detector_name(Detector::SupersessionDeposit),
+                Verdict::AlreadyReplaced.as_str()
+            ],
+            |r| r.get(0),
+        )?;
+        let row = row.filter(|(status, _)| !(refused && status == "pending"));
         if let Some((status, reasoning)) = row {
             let (verdict, reason) = split_reasoning(reasoning.as_deref().unwrap_or(""));
             return Ok(Some(RecordedOutcome {
