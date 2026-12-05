@@ -358,16 +358,20 @@ it never invents a root.
    stored `hash` and set `synth_model` to the exact model string the
    worker computes under the test's pinned env, seed the `queued_watcher`
    row, and run the real `PipelineWorker` (`new_with_vault` harness, stub
-   embed env); assert the row ends `ingested`. Proof there is no LLM call
-   (round-9 MINOR-2: an integration test has no completer counter to
-   read — the worker calls `generate_summary` directly, `pipeline/
-   mod.rs:337`): run with NO generation provider configured — if the
-   watermark gate were bypassed, `generate_summary` would error and the
-   row would stay `queued_watcher`; `ingested` proves the short-circuit
-   held. The seeding discipline still applies (round-2 m2: an SQL-seeded
-   hash that disagrees with `ingest_file`'s hashing makes the watermark
-   stale and the test passes or fails for the wrong reason). Closes
-   round-1 M2: the production call site is exercised end-to-end.
+   embed env); assert the row ends `ingested`. ERRATA (implemented state,
+   T5.1): the "no provider" proof method above is WRONG — `run_synthesis`
+   builds the completer BEFORE the watermark check, so with no provider
+   the kick errors and the row stays `queued_watcher` for a different
+   reason. The shipped test instead configures an external provider
+   pointing at a LOCAL LISTENER that must never be contacted, asserts the
+   row ends `ingested` AND nothing connected (a built-in no-egress
+   proof), and carries a negative control: with a stale model the
+   listener IS hit and the row ends `failed` — proving the outcome
+   depends on the watermark gate (round-9 MINOR-2 resolved beyond the
+   original ask). The seeding discipline still applies (round-2 m2: an
+   SQL-seeded hash that disagrees with `ingest_file`'s hashing makes the
+   watermark stale and the test passes or fails for the wrong reason).
+   Closes round-1 M2: the production call site is exercised end-to-end.
 7. **Gates (canonical = CI's own, ci.yml:102):** `cargo clippy
    --manifest-path src-tauri/Cargo.toml --all-targets --features
    test-utils -- -D warnings` (the feature is required for --all-targets;
