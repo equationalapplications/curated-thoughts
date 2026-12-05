@@ -1,6 +1,6 @@
 # Spec: Agent-readable read-only surface for the contradiction report and pending-signature queue (issue #440)
 
-**Status:** Draft (rev 6; T1.5 r1-r4 + Opus doc r1 folded, owner decisions pending at PR review)
+**Status:** Draft (rev 7; T1.5 + Opus doc r1 + Fable gate r1 folded, owner decisions pending at PR review)
 **Branch:** lane/440-digest-read-surface
 **Issue:** #440 — Agent-readable read-only surface: contradiction report + pending-signature queue (the executive digest's read half)
 **Dossier:** `specs/2026-12-05-440-digest-read-surface/investigation.md` (converged, 6-cycle review ladder: Opus r1–r2, Fable r1–r3).
@@ -51,7 +51,7 @@ draft):
 1. Adds a dated errata line to the #346 spec's W6.2 section noting the
    listing amendment by issue #440, and noting the app-visible routed-
    branch guard change (rows stay listed, titles blanked — see DD3).
-2. Amends the code comment at `queue.rs:508-510` from "App-only (INTENT
+2. Amends the code comment at `queue.rs:509-510` from "App-only (INTENT
    rule 2): no agent surface lists or signs" to: "Signing is app-only
    (INTENT rule 2, DD11); listing is exposed read-only to agents per
    issue #440."
@@ -115,11 +115,17 @@ are also the only UNsignable case: both sign/apply paths filter
 `deleted_at IS NULL` and refuse (`queue.rs:688-694`;
 `commit.rs:2054,2096`).
 
-The guard therefore blanks ONLY soft-deleted targets' titles:
+The guard therefore blanks ONLY not-live targets' titles:
 
-`COALESCE(CASE WHEN e.deleted_at IS NULL THEN e.title END, '')`
+`COALESCE(CASE WHEN e.id IS NOT NULL AND e.deleted_at IS NULL THEN
+e.title END, '')`
 
-One expression, four states, no forgotten arm.
+One expression, five states, no forgotten arm. **"Not live" = the
+target row is absent (hard-deleted) OR `deleted_at` is set
+(soft-deleted)** — both take the same sign-refusal bail
+(`queue.rs:688-694`; `commit.rs:2054,2096`: an absent row and a
+`deleted_at`-set row both produce "not found"), so unsignable means
+exactly "not live".
 
 **Terminology (INTENT rule 4 clash guard):** INTENT calls `deleted_at`
 "the engine's forgotten state" (`INTENT.md:136-137`). This spec uses
@@ -143,9 +149,11 @@ state below with those meanings.
   blank forgotten titles on the agent surfaces only (costs a function
   split or an app-visible blanking), or exclude forgotten routed rows
   from the list (hides pending work).
-- **soft-deleted target** → blank (the proven exposure; unsignable).
+- **soft-deleted target** → blank (the proven exposure; not live, so
+  unsignable).
 - **hard-deleted target** (row absent, `LEFT JOIN` all-NULL) → blank,
-  and the list must not error.
+  and the list must not error. Also not live, hence unsignable: the
+  same bail fires.
 
 **The outer COALESCE is mandatory, not cosmetic:** for the hard-deleted
 case the CASE yields NULL (an all-NULL `e.*` row makes
@@ -199,11 +207,18 @@ The `ReportFilter` doc comment (`contradiction.rs:53-54`) documents the
 lone-`before_ms` form as legal for the app path ("rows strictly older
 than `before_ms`"). The agent surfaces are DELIBERATELY narrower: the
 params struct rejects a lone `before_ms` without `before_id` (and vice
-versa). One shared validation function enforces this on both CLI (via
-clap `requires` in both directions) and MCP (via the params struct).
-The same validation rejects `limit` < 1 on both surfaces: a `limit` of
-0 returns zero rows and would hang a consumer that reads the paging
-stop condition literally (§5).
+versa). ONE shared validation function is the single authority for
+BOTH surfaces and BOTH rules (cursor pair + `limit` >= 1): the CLI
+calls it after parsing and emits the JSON error object with exit 1
+(the areas-check contract — NOT clap `requires`, which would exit 2
+with stderr usage and break `--json` consumers); the MCP params struct
+runs the same function.
+The shared validation rejects `limit` < 1 on both surfaces: a `limit`
+of 0 returns zero rows and would hang a consumer that reads the paging
+stop condition literally (§5). It also rejects a `before_id` that
+matches no row — a nonexistent or typo'd cursor makes the tie-break
+subquery NULL exactly like a lone `before_ms`, silently dropping
+boundary rows.
 
 This deliberate asymmetry is stated so nobody "fixes" `report` to match
 the agent restriction.
@@ -218,7 +233,7 @@ it does NOT swallow it into an empty list.
 ### DD8 — Access-audit row as the only write
 
 Both MCP reads, like every curated read tool, write one fail-closed
-access-audit row (`log_curated_access_rw`, `tool_dispatch.rs:1625-1642`
+access-audit row (`log_curated_access_rw`, `tool_dispatch.rs:1628-1642`
 — routed through the lazy RW connection because the readonly connection
 cannot INSERT; a failed log write fails the tool call). "Read-only" for
 these surfaces means no brain-content mutation; the audit row is by-
@@ -237,6 +252,14 @@ explicit reads.
 This is a **classification, to be confirmed by the owner at PR review**
 — not a waiver, not yet confirmed. The spec records it so the
 verification section stays complete.
+
+**INTENT rule 8 (project scoping, `INTENT.md:176-189`) — same status.**
+Both reads return titles and bodies across all projects;
+`curated_queue_list` is the existing precedent, but this spec opens a
+new consumer that puts such rows into an agent session. Position: the
+reads mirror the app's own cross-project queues and impose no new
+scoping behavior; the owner confirms this classification at PR review
+alongside DD9.
 
 ### DD10 — Digest-visible behavior for unsignable routed rows (owner decision pending; investigation §6)
 
@@ -293,9 +316,9 @@ Properties:
    unsigned mode read real config: `signature_list` reads
    `confirmation_enabled_for_db(conn.path())` and
    `contradiction_config_for_db(conn.path())` (`queue.rs:514,546`).
-3. Cursor flags enforce the pair rule via ONE shared validation both
-   surfaces call. Clap `requires` in both directions on `--before-ms`
-   and `--before-id`.
+3. Cursor pair and `limit` >= 1 enforced via ONE shared validation both
+   surfaces call — the CLI emits the JSON error object with exit 1
+   (no clap-level refusal; DD6).
 4. No `--yes` anywhere. No write path.
 5. `ct wisdom contradictions --json` outputs the `ReportRow` array
    (15 fields per `contradiction.rs:60-77`). The `reason` field is
@@ -350,7 +373,10 @@ Each tool:
    `before_id` (DD6).
 3. Runs the `contradiction_log` probe where required (DD2, DD4).
 4. Runs on the readonly `ctx.conn`.
-5. Writes only via `log_curated_access_rw` (DD8).
+5. Writes only via `log_curated_access_rw` (DD8): ONE audit row per
+   SUCCESSFUL call, ZERO rows on a probe refusal or propagated error
+   (the `curated_queue_list` precedent writes after the read —
+   `tool_dispatch.rs:1248-1255`); the refusal path is pinned by test.
 
 The MCP tool count moves 17 → 19 (curated ×5 → ×7; vault/wiki/wisdom
 unchanged at 4/4/4).
@@ -376,7 +402,11 @@ One shared `contradiction_log` existence probe (DD2):
 3. Own hint text (not areas-check's `UPGRADE_HINT`).
 4. Own JSON error-object shape (consistent across CLI and MCP).
 5. The report surface calls it before `report`.
-6. The signatures surface calls it only under DD4 conditions.
+6. The signatures surface calls it only under DD4 conditions — via ONE
+   public library function placed next to `signature_list` that
+   performs gate → mode → probe → list and returns a typed refusal
+   (both the Tauri layer and the CLI shell call only that; the gate and
+   mode reads stay in ONE place instead of being repeated per crate).
 
 **Acceptance criteria:**
 
@@ -451,9 +481,11 @@ outputs `[]`.
 ### 4.7 — Lone-cursor and limit validation tests
 
 `--before-ms` without `--before-id` (and vice versa) is refused on the
-CLI exactly as the MCP params struct does. The shared validation also
-rejects `limit` < 1 (DD6): a `limit=0` refusal test exists on BOTH
-surfaces (CLI flag and MCP params), pinning the paging-loop-hang fix.
+CLI exactly as the MCP params struct does: JSON error object on stdout,
+exit 1 (the shared validation, DD6 — no clap-level refusal). The
+shared validation also rejects `limit` < 1 (DD6): a `limit=0` refusal
+test exists on BOTH surfaces (CLI flag and MCP params), pinning the
+paging-loop-hang fix and the exit code.
 
 ### 4.8 — Registry exact-name pin update
 
@@ -466,7 +498,7 @@ at `:572` ("17") is fixed to "19". Same commit.
 
 ### 4.9 — Comment and errata amendments
 
-1. `queue.rs:508-510` comment → "Signing is app-only (INTENT rule 2,
+1. `queue.rs:509-510` comment → "Signing is app-only (INTENT rule 2,
    DD11); listing is exposed read-only to agents per issue #440."
 2. `queue_api.rs:38` comment → note that listing is agent-readable per
    #440.
@@ -481,10 +513,14 @@ at `:572` ("17") is fixed to "19". Same commit.
 2. README command list — add `ct wisdom contradictions` and
    `ct wisdom signatures`.
 3. README MCP tool tables — `README.md:152` (full server "read +
-   write (16)") and `:157` (dev-server tools) are both stale (the
-   full-server list already omits `curated_queue_list`) and gain the
-   two new tools; `src-tauri/tests/mcp_integration.rs:457`'s "all 16
-   tools" comment joins the §4.8 comment fixes.
+   write (16)") gains the new count 19; `README.md:155` (the full-server
+   tool list) is the stale one — it already omits `curated_queue_list`
+   and gains the two new tools. `README.md:157` (the read-only dev
+   server's 7-tool list) is CORRECT and unchanged: the dev server does
+   NOT get the new tools (it has no RW connection for DD8's audit write;
+   same reasoning as the `curated_queue_list` precedent).
+   `src-tauri/tests/mcp_integration.rs:457`'s "all 16 tools" comment
+   joins the §4.8 comment fixes.
 
 ### 4.11 — QueueMode blank-title placeholder (frontend)
 
@@ -521,20 +557,29 @@ the DD10 owner decision.
    returns at most 1000 rows; the shared validation rejects `limit` < 1,
    DD6).
 
-4. **Cursor fields travel together.** `before_ms` without `before_id`
-   makes the tie-break subquery NULL (`contradiction.rs:159-161`) and
-   silently drops rows sharing the boundary millisecond. The agent
-   params struct rejects one without the other.
+4. **Cursor fields travel together, and are per-machine.**
+   `before_ms` without `before_id` makes the tie-break subquery NULL
+   (`contradiction.rs:159-161`) and silently drops rows sharing the
+   boundary millisecond; a `before_id` matching no row does the same.
+   The agent surfaces reject both cases (shared validation, DD6).
+   `contradiction_log` is local to this machine — cursors are not
+   portable across machines or brains; a carried-over cursor must be
+   treated as invalid.
 
-5. **The audit row makes digest reads visible.** Both MCP reads write a
+5. **`can_reverse` / `can_retire_older` are app-only affordances.**
+   `ReportRow` carries them (`contradiction.rs:75-76`) as informational
+   booleans for the app's Timeline actions; the digest must NOT offer
+   them as agent actions (DD11).
+
+6. **The audit row makes digest reads visible.** Both MCP reads write a
    fail-closed access-audit row (DD8). The digest's reads appear in the
    agent-access audit.
 
-6. **`SignatureRow` content is unvouched corrections.** The digest
+7. **`SignatureRow` content is unvouched corrections.** The digest
    presents them as "waiting for your signature", never as trusted facts
    (INTENT rule 2 context).
 
-7. **Blank-titled rows.** Rows whose routed target is soft-deleted or
+8. **Blank-titled rows.** Rows whose routed target is soft-deleted or
    hard-deleted have blank titles (DD3, DD10) — render them with the
    §4.11 placeholder and treat them as informational ("a correction
    exists against a now-archived target"). Forgotten routed targets
@@ -563,8 +608,10 @@ Before any cargo command, export
 at least 30 GB free with `df -h "$(dirname "$CARGO_TARGET_DIR")"`.
 
 1. **Clippy (src-tauri):**
-   `cargo clippy --all-targets --features test-utils -- -D warnings`
-   (from `src-tauri/`).
+   `cargo clippy --all-targets --features test-utils,mcp-server -- -D warnings`
+   (from `src-tauri/`). The `mcp-server` feature is REQUIRED here:
+   `mcp_server.rs` compiles only under it (`lib.rs:23-24`), so a
+   default clippy pass never lints the new tool registrations.
 
 2. **Clippy (tools):**
    `cargo clippy --manifest-path tools/Cargo.toml --all-targets -- -D warnings`
@@ -606,7 +653,7 @@ at least 30 GB free with `df -h "$(dirname "$CARGO_TARGET_DIR")"`.
 | Old-schema: signatures flag refusal | `tools/tests/` + `tool_dispatch.rs` tests | Probe fires in flag mode |
 | DD9×old-brain | `tools/tests/` + `tool_dispatch.rs` tests | Confirmations off → `[]`, not upgrade refusal |
 | Registry exact-name pin | `mcp_integration.rs:551-572` | 19 sorted names |
-| Access-audit pin | `tool_dispatch.rs` tests | Each read writes exactly one audit row |
+| Access-audit pin | `tool_dispatch.rs` tests | Successful read: exactly one audit row; refusal/error: zero rows |
 
 ## Open questions
 
@@ -640,6 +687,37 @@ DD9 classifies this as not a recall or injection change. The owner
 confirms or rejects this classification at PR review.
 
 ## Revision history
+
+**Review record (INTENT "How changes are made" step 3):** the Tier-2
+GLM/GLM-5.3 rung of this spec's review ladder is replaced, per the
+owner ruling of 2026-11-27 recorded in INTENT, by Claude reviews: the
+T1.5 depth ladder (haiku r1/r3/r4, sonnet r2) plus the Opus doc review;
+Fable provides the design/code gate. Each rung's verdict and
+disposition live in this history and in
+`~/.local/state/fable-review/ledger.jsonl`, summarized in the PR body.
+
+- **Rev 7 (2026-12-05):** folded the spec Fable gate r1 ($2.86, session
+  c92780e8). M1 — §4.10 README cites corrected: `:152` count 16 → 19;
+  `:155` is the stale full-server tool list (gains the tools); `:157`
+  (read-only dev server, 7 tools) is CORRECT and unchanged — the dev
+  server does NOT get the new tools (no RW connection for DD8's audit
+  write). M2 — "unsignable" redefined as NOT LIVE (soft-deleted OR
+  hard-deleted: both take the same sign-refusal bail); guard SQL is now
+  `CASE WHEN e.id IS NOT NULL AND e.deleted_at IS NULL`; the drop/flag
+  alternative's predicate stated. m1 — §4.4 rationale corrected (on
+  base, forgotten targets serve their TITLE, not ''). m2 — DD6 and §5
+  also refuse a nonexistent `before_id`; §5 gains the per-machine
+  cursor note. m3 — ONE shared validation is the single authority; NO
+  clap `requires` (exit 2 + stderr would break `--json` consumers);
+  §4.7 pins exit 1 + JSON shape. m4 — DD4: ONE public library function
+  (gate → mode → probe → list, typed refusal) next to `signature_list`;
+  both shells call only that. m5 — audit-row rule pinned: one row per
+  successful call, zero on refusal/error. m6 — INTENT rule 8
+  classification added beside DD9 (owner confirms). m7 — §7.1 clippy
+  recipe gains the `mcp-server` feature (required to lint the new
+  registrations). m8 — comment cite settled at `queue.rs:509-510`.
+  m9 — §5 gains the `can_reverse`/`can_retire_older` app-only-affordance
+  note, and the INTENT step-3 review record above.
 
 - **Rev 6 (2026-12-05):** folded the spec Opus doc review r1 ($0.75, session 92fcee8f). M1 — §5 item 7 (the CTI consumer contract) still carried the pre-narrowing 'soft-deleted or forgotten → blank titles' wording; rewritten per the reviewer's fix: only soft-deleted/hard-deleted blank, forgotten keeps titles, and the digest must not assume 'blank ⇔ archived/forgotten' nor rely on blanks to keep forgotten content out. m1 — §4.4 labels fixed: only fixture 1 is RED-first; fixtures 2/3 are regression pins expected green on base. m2 — DD3 gains a terminology note resolving the INTENT rule 4 clash (INTENT's 'forgotten state' = deleted_at; this spec's 'forgotten' = the events arm). m3 — §4.11 corrected: the visible button text is fixed 'Sign', the accessibility issue is the empty `<h3>` + 'Sign'-only aria-label; placeholder applies to both, vitest asserts the aria-label, and button-disable on unsignable rows rides the DD10 owner decision. m4 — cites standardized (`queue.rs:508-510`; `tool_dispatch.rs:1628-1642`). m5 — §4.4 NULL-trap wording marked as regression-risk prevention, not a current bug.
 
