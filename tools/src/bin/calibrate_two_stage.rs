@@ -1276,6 +1276,8 @@ pub fn score_entries(
                 area: None,
                 // The calibration harness never reads `okf_type`.
                 kind: None,
+                // Scoring only: the harness delivers nothing.
+                awaits_signature: None,
             },
         ));
     }

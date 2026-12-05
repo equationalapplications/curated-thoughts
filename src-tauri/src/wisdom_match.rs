@@ -22,8 +22,10 @@ use serde::Serialize;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
+use crate::config::{contradiction_config_for_db, ContradictionConfig, ContradictionMode};
 use crate::embed_scheme::{floor_key_for, resolve_reader_scheme, Scheme};
 use crate::embedder::{CloudProvider, EmbedProfile};
+use crate::prompt_drop::is_human_tier;
 use crate::search::{bytes_to_f32, cosine_similarity};
 use crate::wiki_graph::tier_weight;
 
@@ -160,6 +162,11 @@ pub struct WisdomItem {
     /// byte-identically to before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// `Some(true)` only in `flag_unsigned` mode, on a listed `kind` that no
+    /// person has signed (#346 W7). A flag, never a hold: absent otherwise,
+    /// so `auto` output is byte-identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub awaits_signature: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -588,7 +595,7 @@ pub fn wisdom_match(
 ) -> Result<WisdomMatch> {
     let temporal = temporal_columns(conn, None)?;
     match_with_resolved_floor(
-        conn, query_vec, gate_key, max, exclude, now_ms, temporal, None,
+        conn, query_vec, gate_key, max, exclude, now_ms, temporal, None, None,
     )
 }
 
@@ -611,7 +618,7 @@ pub fn wisdom_match_in_scheme(
 ) -> Result<WisdomMatch> {
     let temporal = temporal_columns(conn, Some(scheme))?;
     match_with_resolved_floor(
-        conn, query_vec, gate_key, max, exclude, now_ms, temporal, bindings,
+        conn, query_vec, gate_key, max, exclude, now_ms, temporal, bindings, None,
     )
 }
 
@@ -629,13 +636,23 @@ fn match_with_resolved_floor(
     now_ms: i64,
     temporal: Temporal,
     bindings: Option<&BandBindings>,
+    contradiction: Option<&ContradictionConfig>,
 ) -> Result<WisdomMatch> {
     let floor = match temporal.scheme {
         Some(scheme) => gate_floor(&floor_key_for(gate_key, scheme)),
         None => gate_floor(gate_key),
     };
     wisdom_match_impl(
-        conn, query_vec, gate_key, floor, max, exclude, now_ms, temporal, bindings,
+        conn,
+        query_vec,
+        gate_key,
+        floor,
+        max,
+        exclude,
+        now_ms,
+        temporal,
+        bindings,
+        contradiction,
     )
 }
 
@@ -661,7 +678,7 @@ pub fn wisdom_match_with_floor(
     // see it unchanged): this funnel passes NO bindings — UNSCOPED callers
     // never enter the band predicate.
     wisdom_match_impl(
-        conn, query_vec, gate_key, floor, max, exclude, now_ms, temporal, None,
+        conn, query_vec, gate_key, floor, max, exclude, now_ms, temporal, None, None,
     )
 }
 
@@ -679,10 +696,17 @@ fn wisdom_match_impl(
     now_ms: i64,
     temporal: Temporal,
     bindings: Option<&BandBindings>,
+    contradiction: Option<&ContradictionConfig>,
 ) -> Result<WisdomMatch> {
     let max = max.min(MAX_ENTRIES);
+    // Read once per match call, for both producers, so a degraded block
+    // reports itself once.
+    let contradiction = match contradiction {
+        Some(config) => config.clone(),
+        None => contradiction_config_for_db(conn.path()),
+    };
     let corrections = if temporal.has_superseded_by {
-        find_corrections(conn, exclude, now_ms, &temporal)?
+        find_corrections(conn, exclude, now_ms, &temporal, &contradiction)?
     } else {
         Vec::new()
     };
@@ -706,6 +730,7 @@ fn wisdom_match_impl(
                 None,
                 None,
                 bindings,
+                &contradiction,
             )?
         }
         _ => Vec::new(),
@@ -852,14 +877,18 @@ pub(crate) fn entry_eligibility_where(t: &Temporal) -> String {
 /// EXCLUDED from live when supersession is in effect. Single source for
 /// BOTH the arm ([`temporal_arms_sql`]) and the tools-sidecar's non-live
 /// label guard (via [`superseded_in_effect_sql`]) — the #378 copy-drift
-/// class is closed by derivation, never a hand-typed twin.
-pub const SUPERSEDED_ARM_CLAUSE: &str = "e.superseded_by IS NULL OR e.superseded_at > :now";
+/// class is closed by derivation, never a hand-typed twin. The `typeof` guard
+/// (#413) keeps a TEXT or BLOB `superseded_at`, which SQLite orders above any
+/// number, from reading as a future supersession.
+pub const SUPERSEDED_ARM_CLAUSE: &str = "e.superseded_by IS NULL OR \
+     (typeof(e.superseded_at) IN ('integer','real') AND e.superseded_at > :now)";
 
 /// The non-live `superseded` label guard, DERIVED from the shared
 /// [`SUPERSEDED_ARM_CLAUSE`] (tier-4 fold MINOR-2): negate each disjunct —
-/// `IS NULL` → `IS NOT NULL`, `>` → `<=` — plus the documented NULL rule
-/// (a NULL `superseded_at` counts as supersession already in effect, so
-/// its disjunct gains an `IS NULL` OR-arm). Under SQL 3VL this is exactly
+/// `IS NULL` → `IS NOT NULL`, and the `(typeof AND >)` group → `NOT IN` OR
+/// `<=` — plus the documented NULL rule (a NULL `superseded_at` counts as
+/// supersession already in effect, so the negated group gains an `IS NULL`
+/// OR-arm). Under SQL 3VL this is exactly
 /// "fails the arm ⇒ labeled superseded": a row excluded from live by the
 /// superseded arm always satisfies this guard, so the label split can
 /// never drift from the arm text.
@@ -868,12 +897,22 @@ pub fn superseded_in_effect_sql() -> String {
         .split(" OR ")
         .map(|disjunct| {
             if let Some(col) = disjunct.strip_suffix(" IS NULL") {
-                format!("{col} IS NOT NULL")
-            } else if let Some(col) = disjunct.strip_suffix(" > :now") {
-                format!("({col} IS NULL OR {col} <= :now)")
-            } else {
-                unreachable!("SUPERSEDED_ARM_CLAUSE disjunct shape changed: {disjunct}");
+                return format!("{col} IS NOT NULL");
             }
+            // `(typeof(col) IN (...) AND col > :now)`
+            let group = disjunct
+                .strip_prefix('(')
+                .and_then(|d| d.strip_suffix(')'))
+                .and_then(|d| d.split_once(" AND "))
+                .and_then(|(class, cmp)| {
+                    let col = cmp.strip_suffix(" > :now")?;
+                    let (probe, classes) = class.split_once(" IN ")?;
+                    (probe == format!("typeof({col})")).then_some((col, probe, classes))
+                });
+            let Some((col, probe, classes)) = group else {
+                unreachable!("SUPERSEDED_ARM_CLAUSE disjunct shape changed: {disjunct}");
+            };
+            format!("({col} IS NULL OR {probe} NOT IN {classes} OR {col} <= :now)")
         })
         .collect::<Vec<_>>()
         .join(" AND ")
@@ -890,7 +929,10 @@ pub(crate) fn temporal_arms_sql(t: &Temporal) -> String {
         sql.push_str(&format!(" AND ({SUPERSEDED_ARM_CLAUSE})"));
     }
     if t.has_valid_to {
-        sql.push_str(" AND (e.valid_to IS NULL OR e.valid_to > :now)");
+        sql.push_str(
+            " AND (e.valid_to IS NULL OR \
+             (typeof(e.valid_to) IN ('integer','real') AND e.valid_to > :now))",
+        );
     }
     if t.has_forgotten_at {
         sql.push_str(&forgotten_entry_arm(t));
@@ -1095,6 +1137,7 @@ fn gated_entries(
     id_filter: Option<&[String]>,
     provenance_filter: Option<&[&str]>,
     bindings: Option<&BandBindings>,
+    contradiction: &ContradictionConfig,
 ) -> Result<Vec<WisdomItem>> {
     // THE shared eligibility predicate (spec §3.2) — the same fragment
     // `eligible_entry_ids` (and Task 3's stage-1 SQL) consumes, so the v1
@@ -1270,6 +1313,9 @@ fn gated_entries(
             }
         }
         let weighted = raw * tier_weight(&entity_id);
+        let kind = kind_for(okf_type.as_deref());
+        let awaits_signature =
+            awaits_signature(contradiction, kind.as_deref(), source_type.as_deref());
         scored.push((
             weighted,
             WisdomItem {
@@ -1281,7 +1327,8 @@ fn gated_entries(
                 provenance: provenance_for(source_type.as_deref()),
                 band,
                 area: area_out,
-                kind: kind_for(okf_type.as_deref()),
+                kind,
+                awaits_signature,
             },
         ));
     }
@@ -1414,6 +1461,42 @@ pub fn two_stage_entries(
     profile_key: &str,
     kind: QueryKind,
     bindings: Option<&BandBindings>,
+) -> Result<TwoStageResult> {
+    two_stage_entries_with(
+        conn,
+        query_vec_raw,
+        query_vec_schemed,
+        scheme,
+        v1_floor,
+        two_stage_floor,
+        max,
+        exclude,
+        corrections_absent_ids,
+        now_ms,
+        profile_key,
+        kind,
+        bindings,
+        &contradiction_config_for_db(conn.path()),
+    )
+}
+
+/// [`two_stage_entries`] with the contradiction block already read.
+#[allow(clippy::too_many_arguments)]
+fn two_stage_entries_with(
+    conn: &Connection,
+    query_vec_raw: &[f32],
+    query_vec_schemed: &[f32],
+    scheme: Scheme,
+    v1_floor: Option<f32>,
+    two_stage_floor: Option<f32>,
+    max: usize,
+    exclude: &HashSet<String>,
+    corrections_absent_ids: &HashSet<String>,
+    now_ms: i64,
+    profile_key: &str,
+    kind: QueryKind,
+    bindings: Option<&BandBindings>,
+    contradiction: &ContradictionConfig,
 ) -> Result<TwoStageResult> {
     let max = max.min(MAX_ENTRIES);
     let k = two_stage_k(profile_key);
@@ -1570,6 +1653,7 @@ pub fn two_stage_entries(
                 Some(&restricted),
                 provenance_filter,
                 bindings,
+                contradiction,
             )?;
             let best = scored
                 .iter()
@@ -1615,6 +1699,7 @@ pub fn two_stage_entries(
                         Some(&ids),
                         provenance_filter,
                         bindings,
+                        contradiction,
                     )?;
                     (scored, Some(best_member.score))
                 }
@@ -1640,6 +1725,7 @@ pub fn two_stage_entries(
             Some(&complement),
             provenance_filter,
             bindings,
+            contradiction,
         )?;
         // Counts complement rows ABOVE the v1 floor BEFORE the final
         // truncate(max) — i.e. the raw merge yield, not the shipped count.
@@ -1943,13 +2029,15 @@ pub fn wisdom_match_two_stage_with_v1(
     // a pre-V24 table — with a non-empty exclude that would be a SQL error
     // BEFORE the v1 fallback could engage. On the degraded shape resolve
     // NOTHING; the fallback path behaves exactly as before the reorder.
-    let corrections = if temporal_columns(conn, Some(scheme))?.has_superseded_by {
-        find_corrections_public(conn, exclude, now_ms, scheme)?
+    let contradiction = contradiction_config_for_db(conn.path());
+    let temporal = temporal_columns(conn, Some(scheme))?;
+    let corrections = if temporal.has_superseded_by {
+        find_corrections(conn, exclude, now_ms, &temporal, &contradiction)?
     } else {
         Vec::new()
     };
     let correction_heads: HashSet<String> = corrections.iter().map(|c| c.id.clone()).collect();
-    let (ts_entries, outcome) = two_stage_entries(
+    let (ts_entries, outcome) = two_stage_entries_with(
         conn,
         query_vec_raw,
         query_vec_schemed,
@@ -1963,6 +2051,7 @@ pub fn wisdom_match_two_stage_with_v1(
         profile_key,
         kind,
         bindings,
+        &contradiction,
     )?;
     let ran = outcome.rule.is_some();
     debug_assert!(
@@ -1980,15 +2069,18 @@ pub fn wisdom_match_two_stage_with_v1(
         // `None` arm (`:374`), `gated_entries` is NEVER entered inside the
         // activity attempt — no v1 scan, no per-row stderr warnings. The
         // activity caller DISCARDS this result and re-runs the message path.
-        let v1_result = wisdom_match_in_scheme(
+        // `wisdom_match_in_scheme`'s own steps, reusing this call's read of
+        // the contradiction block.
+        let v1_result = match_with_resolved_floor(
             conn,
             query_vec_schemed,
             &v1_key,
-            scheme,
             max,
             exclude,
             now_ms,
+            temporal,
             bindings,
+            Some(&contradiction),
         )?;
         return Ok(TwoStageRun {
             result: v1_result,
@@ -2025,7 +2117,8 @@ pub fn find_corrections_public(
     scheme: Scheme,
 ) -> Result<Vec<WisdomItem>> {
     let temporal = temporal_columns(conn, Some(scheme))?;
-    find_corrections(conn, exclude, now_ms, &temporal)
+    let contradiction = contradiction_config_for_db(conn.path());
+    find_corrections(conn, exclude, now_ms, &temporal, &contradiction)
 }
 
 fn find_corrections(
@@ -2033,6 +2126,7 @@ fn find_corrections(
     exclude: &[String],
     now_ms: i64,
     temporal: &Temporal,
+    contradiction: &ContradictionConfig,
 ) -> Result<Vec<WisdomItem>> {
     let exclude_set: HashSet<&str> = exclude.iter().map(String::as_str).collect();
     let mut seen: HashSet<&str> = HashSet::new();
@@ -2052,7 +2146,7 @@ fn find_corrections(
             out[i].supersedes.push(old.clone());
             continue;
         }
-        let Some(mut item) = load_item(conn, &head, temporal)? else {
+        let Some(mut item) = load_item(conn, &head, temporal, contradiction)? else {
             continue;
         };
         item.supersedes.push(old.clone());
@@ -2064,13 +2158,15 @@ fn find_corrections(
 
 /// Live head of `start`'s `superseded_by` chain, or None when `start` is
 /// missing or not superseded, the chain hits a deleted or expired row, a
-/// cycle, or more than `MAX_CHAIN_DEPTH` hops.
+/// cycle, or more than `MAX_CHAIN_DEPTH` hops. A non-numeric `valid_to` on any
+/// hop reads as expired (#413); a numeric one is compared on the head only.
 fn resolve_head(
     conn: &Connection,
     start: &str,
     now_ms: i64,
     temporal: &Temporal,
 ) -> Result<Option<String>> {
+    use rusqlite::types::ValueRef;
     let forgotten_arm = forgotten_entry_arm(temporal);
     let first: Option<Option<String>> = conn
         .query_row(
@@ -2099,23 +2195,31 @@ fn resolve_head(
         if !visited.insert(next.clone()) {
             return Ok(None); // cycle
         }
-        let row: Option<(Option<String>, bool, Option<i64>)> = conn
+        // `valid_to` is classified while borrowed: an owned conversion panics
+        // on TEXT that is not UTF-8. The inner `None` is a malformed value.
+        let row: Option<(Option<String>, bool, Option<bool>)> = conn
             .query_row(&sql, params![next], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                let unexpired = match r.get_ref(2)? {
+                    ValueRef::Null => Some(true),
+                    ValueRef::Integer(v) => Some(v > now_ms),
+                    ValueRef::Real(v) => Some(v > now_ms as f64),
+                    ValueRef::Text(_) | ValueRef::Blob(_) => None,
+                };
+                Ok((r.get(0)?, r.get(1)?, unexpired))
             })
             .optional()?;
-        let Some((superseded_by, deleted, valid_to)) = row else {
+        let Some((superseded_by, deleted, unexpired)) = row else {
             return Ok(None);
         };
         if deleted {
             return Ok(None);
         }
+        let Some(unexpired) = unexpired else {
+            return Ok(None);
+        };
         match superseded_by {
             Some(n) => next = n,
-            None => {
-                let live = valid_to.is_none_or(|v| v > now_ms);
-                return Ok(live.then_some(next));
-            }
+            None => return Ok(unexpired.then_some(next)),
         }
     }
     Ok(None) // depth exceeded
@@ -2129,7 +2233,25 @@ type LoadedItemRow = (
     Option<String>,
 );
 
-fn load_item(conn: &Connection, id: &str, temporal: &Temporal) -> Result<Option<WisdomItem>> {
+/// #346 W7: `Some(true)` only in `flag_unsigned` mode, for a listed kind that
+/// is not human tier. Presentation only — nothing is held or re-judged.
+fn awaits_signature(
+    config: &ContradictionConfig,
+    kind: Option<&str>,
+    source_type: Option<&str>,
+) -> Option<bool> {
+    (config.mode == ContradictionMode::FlagUnsigned
+        && kind.is_some_and(|k| config.signature_kinds.iter().any(|s| s == k))
+        && !is_human_tier(source_type))
+    .then_some(true)
+}
+
+fn load_item(
+    conn: &Connection,
+    id: &str,
+    temporal: &Temporal,
+    contradiction: &ContradictionConfig,
+) -> Result<Option<WisdomItem>> {
     // `okf_type` is selected only when the shape has it (probed once by the
     // caller's `Temporal`; no per-correction PRAGMA).
     let kind_col = if temporal.has_okf_type {
@@ -2155,6 +2277,9 @@ fn load_item(conn: &Connection, id: &str, temporal: &Temporal) -> Result<Option<
         })
         .optional()?;
     Ok(row.and_then(|(title, body, source_type, okf_type)| {
+        let kind = kind_for(okf_type.as_deref());
+        let awaits_signature =
+            awaits_signature(contradiction, kind.as_deref(), source_type.as_deref());
         Some(WisdomItem {
             id: id.to_string(),
             title: title?,
@@ -2164,7 +2289,8 @@ fn load_item(conn: &Connection, id: &str, temporal: &Temporal) -> Result<Option<
             provenance: provenance_for(source_type.as_deref()),
             band: None,
             area: None,
-            kind: kind_for(okf_type.as_deref()),
+            kind,
+            awaits_signature,
         })
     }))
 }
@@ -2258,6 +2384,55 @@ mod tests {
             None,
             None,
             None,
+        );
+    }
+
+    /// #346 W7: the flag marks an unsigned listed kind, on matched entries
+    /// and on corrections, and only in `flag_unsigned` mode.
+    #[test]
+    fn awaits_signature_marks_only_unsigned_listed_kinds() {
+        let brain = tempfile::TempDir::new().unwrap();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+            ],
+            || {
+                let conn =
+                    crate::db::connection::open_app_db(&brain.path().join("brain.db"), None)
+                        .unwrap();
+                for (id, kind, source_type) in [
+                    ("agent_decision", "decision", "librarian_inferred"),
+                    ("human_decision", "decision", "user_confirmed"),
+                    ("agent_rule", "rule", "librarian_inferred"),
+                ] {
+                    seed(&conn, id, "ent", &[1.0, 0.0]);
+                    conn.execute(
+                        "UPDATE llm_wiki_entries SET okf_type = ?2, source_type = ?3
+                          WHERE id = ?1",
+                        params![id, kind, source_type],
+                    )
+                    .unwrap();
+                }
+                let temporal = temporal_columns(&conn, None).unwrap();
+                let flags = || {
+                    let config = contradiction_config_for_db(conn.path());
+                    ["agent_decision", "human_decision", "agent_rule"].map(|id| {
+                        load_item(&conn, id, &temporal, &config)
+                            .unwrap()
+                            .unwrap()
+                            .awaits_signature
+                    })
+                };
+                assert_eq!(flags(), [None, None, None], "absent block = auto");
+
+                std::fs::write(
+                    brain.path().join("config.json"),
+                    r#"{"contradiction":{"mode":"flag_unsigned","signature_kinds":["decision"]}}"#,
+                )
+                .unwrap();
+                assert_eq!(flags(), [Some(true), None, None]);
+            },
         );
     }
 
@@ -2674,6 +2849,7 @@ mod tests {
             None,
             None,
             Some(&b),
+            &ContradictionConfig::default(),
         )
         .unwrap();
         assert_eq!(
@@ -2707,6 +2883,7 @@ mod tests {
             None,
             None,
             Some(&b),
+            &ContradictionConfig::default(),
         )
         .unwrap();
         let by_id: std::collections::HashMap<String, &WisdomItem> =
@@ -2763,6 +2940,7 @@ mod tests {
             None,
             None,
             Some(&b),
+            &ContradictionConfig::default(),
         )
         .expect("SCOPED on a pre-V30 shape must degrade, never error");
         assert_eq!(gated.len(), 1, "the whole-repo fact must be returned");
@@ -2794,6 +2972,7 @@ mod tests {
             None,
             None,
             Some(&b),
+            &ContradictionConfig::default(),
         )
         .unwrap();
         assert_eq!(
@@ -2823,6 +3002,7 @@ mod tests {
             None,
             None,
             Some(&b),
+            &ContradictionConfig::default(),
         )
         .unwrap();
         let mut ids: Vec<&str> = gated.iter().map(|e| e.id.as_str()).collect();
@@ -2988,6 +3168,209 @@ mod tests {
         assert_eq!(
             ids(&run(&conn, Some(0.5), 10, &[]).entries),
             vec!["future", "live"]
+        );
+    }
+
+    // ===================== #413 W9: temporal-arm hardening =====================
+
+    /// Set raw temporal values on `id`. `assignments` is SQL so a test picks
+    /// the STORAGE CLASS (TEXT / REAL) the column really holds.
+    fn set_temporal(conn: &Connection, id: &str, assignments: &str) {
+        conn.execute(
+            &format!("UPDATE llm_wiki_entries SET {assignments} WHERE id = ?1"),
+            params![id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn text_superseded_at_is_in_effect() {
+        let conn = open_in_memory().unwrap();
+        seed(&conn, "live", "ent", &Q);
+        seed(&conn, "garbled", "ent", &Q);
+        set_temporal(
+            &conn,
+            "garbled",
+            "superseded_by = 'x', superseded_at = 'garbage'",
+        );
+        assert_eq!(ids(&run(&conn, Some(0.5), 10, &[]).entries), vec!["live"]);
+    }
+
+    #[test]
+    fn text_valid_to_is_expired() {
+        let conn = open_in_memory().unwrap();
+        seed(&conn, "live", "ent", &Q);
+        seed(&conn, "texty", "ent", &Q);
+        set_temporal(&conn, "texty", "valid_to = '2099-01-01'");
+        assert_eq!(ids(&run(&conn, Some(0.5), 10, &[]).entries), vec!["live"]);
+    }
+
+    /// REAL is numeric: it compares by value on the arm AND on a chain head.
+    #[test]
+    fn real_valid_to_compares_numerically() {
+        let conn = open_in_memory().unwrap();
+        for id in ["future", "past"] {
+            seed(&conn, id, "ent", &Q);
+        }
+        for id in ["o1", "h1", "o2", "h2"] {
+            seed(&conn, id, "ent", &at(0.1));
+        }
+        supersede(&conn, "o1", "h1");
+        supersede(&conn, "o2", "h2");
+        for (id, v) in [
+            ("future", NOW as f64 + 0.5),
+            ("past", NOW as f64 - 0.5),
+            ("h1", NOW as f64 + 0.5),
+            ("h2", NOW as f64 - 0.5),
+        ] {
+            conn.execute(
+                "UPDATE llm_wiki_entries SET valid_to = ?2 WHERE id = ?1",
+                params![id, v],
+            )
+            .unwrap();
+            let class: String = conn
+                .query_row(
+                    "SELECT typeof(valid_to) FROM llm_wiki_entries WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(class, "real", "fixture must store REAL on {id}");
+        }
+        let exclude = strings(&["o1", "o2"]);
+        let m = wisdom_match_with_floor(
+            &conn,
+            &Q,
+            KEY,
+            Scheme::Raw,
+            Some(0.5),
+            10,
+            &exclude,
+            NOW,
+        )
+        .expect("a REAL valid_to must not fail the call");
+        assert_eq!(ids(&m.entries), vec!["future"]);
+        assert_eq!(ids(&m.corrections), vec!["h1"]);
+    }
+
+    /// A TEXT `valid_to` on the head (b1 -> b2) or on a middle hop
+    /// (a1 -> a2 -> a3) ends that chain as expired; other chains still resolve.
+    #[test]
+    fn resolve_head_text_valid_to_ends_chain_without_error() {
+        let conn = open_in_memory().unwrap();
+        for id in ["a1", "a2", "a3", "b1", "b2", "c1", "c2"] {
+            seed(&conn, id, "ent", &at(0.1));
+        }
+        supersede(&conn, "a1", "a2");
+        supersede(&conn, "a2", "a3");
+        supersede(&conn, "b1", "b2");
+        supersede(&conn, "c1", "c2");
+        set_temporal(&conn, "a2", "valid_to = '2099-01-01'");
+        set_temporal(&conn, "b2", "valid_to = '2099-01-01'");
+        let exclude = strings(&["a1", "b1", "c1"]);
+        let m = wisdom_match_with_floor(&conn, &Q, KEY, Scheme::Raw, None, 0, &exclude, NOW)
+            .expect("a TEXT valid_to chain hop must not fail the call");
+        assert_eq!(ids(&m.corrections), vec!["c2"]);
+    }
+
+    /// Invalid UTF-8 in a TEXT `valid_to` is malformed, not a panic (#413).
+    #[test]
+    fn resolve_head_invalid_utf8_valid_to_ends_chain_without_panic() {
+        let conn = open_in_memory().unwrap();
+        for id in ["a1", "a2", "a3", "b1", "b2", "c1", "c2"] {
+            seed(&conn, id, "ent", &at(0.1));
+        }
+        supersede(&conn, "a1", "a2");
+        supersede(&conn, "a2", "a3");
+        supersede(&conn, "b1", "b2");
+        supersede(&conn, "c1", "c2");
+        set_temporal(&conn, "a2", "valid_to = CAST(x'80' AS TEXT)");
+        set_temporal(&conn, "b2", "valid_to = CAST(x'80' AS TEXT)");
+        let exclude = strings(&["a1", "b1", "c1"]);
+        let m = wisdom_match_with_floor(&conn, &Q, KEY, Scheme::Raw, None, 0, &exclude, NOW)
+            .expect("an invalid-UTF-8 valid_to hop must not fail the call");
+        assert_eq!(ids(&m.corrections), vec!["c2"]);
+    }
+
+    /// The label guard is derived from [`SUPERSEDED_ARM_CLAUSE`]: it must
+    /// parse the typeof shape (no `unreachable!`) and stay the exact
+    /// complement of the arm for every storage class.
+    #[test]
+    fn superseded_label_guard_derivation_covers_typeof_shape() {
+        let guard = superseded_in_effect_sql();
+        assert!(
+            SUPERSEDED_ARM_CLAUSE.contains("typeof(e.superseded_at) IN ('integer','real')"),
+            "arm lacks the typeof shape: {SUPERSEDED_ARM_CLAUSE}"
+        );
+        assert!(
+            guard.contains("typeof(e.superseded_at) NOT IN ('integer','real')"),
+            "derived guard lacks the negated typeof shape: {guard}"
+        );
+        let conn = Connection::open_in_memory().unwrap();
+        for by in ["NULL", "'x'"] {
+            for at_value in [
+                "NULL",
+                "999999",
+                "1000000",
+                "1000001",
+                "999999.5",
+                "1000000.5",
+                "'garbage'",
+                "x'00'",
+            ] {
+                let (arm, labeled): (bool, bool) = conn
+                    .query_row(
+                        &format!(
+                            "SELECT COALESCE(({SUPERSEDED_ARM_CLAUSE}), 0), COALESCE(({guard}), 0)
+                             FROM (SELECT {by} AS superseded_by, {at_value} AS superseded_at) AS e"
+                        ),
+                        rusqlite::named_params! { ":now": NOW },
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_ne!(arm, labeled, "by={by} at={at_value}");
+            }
+        }
+    }
+
+    /// OQ7 waiver proof: on a brain whose temporal columns hold only INTEGER
+    /// or NULL, matcher output is byte-identical to the pre-W9 output pinned
+    /// here. Passes BEFORE the fix by design.
+    #[test]
+    fn oq7_integer_null_brain_output_is_byte_identical() {
+        let conn = open_in_memory().unwrap();
+        for (id, assignments) in [
+            ("plain", "superseded_by = NULL"),
+            ("sup_past", "superseded_by = 'plain', superseded_at = 50"),
+            ("sup_now", "superseded_by = 'plain', superseded_at = 1000000"),
+            ("sup_future", "superseded_by = 'plain', superseded_at = 1000001"),
+            ("sup_null", "superseded_by = 'plain'"),
+            ("orphan_at", "superseded_at = 50"),
+            ("exp_past", "valid_to = 50"),
+            ("exp_now", "valid_to = 1000000"),
+            ("exp_future", "valid_to = 1000001"),
+        ] {
+            seed(&conn, id, "ent", &Q);
+            set_temporal(&conn, id, assignments);
+        }
+        for id in ["old", "mid", "head", "gone_old", "gone_head"] {
+            seed(&conn, id, "ent", &at(0.1));
+        }
+        supersede(&conn, "old", "mid");
+        supersede(&conn, "mid", "head");
+        supersede(&conn, "gone_old", "gone_head");
+        set_temporal(&conn, "gone_head", "valid_to = 50");
+        let out = serde_json::to_string(&run(&conn, Some(0.5), 50, &["old", "gone_old"])).unwrap();
+        assert_eq!(
+            out,
+            concat!(
+                r#"{"schema":1,"gate":"semantic-v1:test:model","entries":["#,
+                r#"{"id":"exp_future","title":"T exp_future","text":"B exp_future","score":1.0,"supersedes":[],"provenance":"librarian_inferred"},"#,
+                r#"{"id":"orphan_at","title":"T orphan_at","text":"B orphan_at","score":1.0,"supersedes":[],"provenance":"librarian_inferred"},"#,
+                r#"{"id":"plain","title":"T plain","text":"B plain","score":1.0,"supersedes":[],"provenance":"librarian_inferred"},"#,
+                r#"{"id":"sup_future","title":"T sup_future","text":"B sup_future","score":1.0,"supersedes":[],"provenance":"librarian_inferred"}],"#,
+                r#""corrections":[{"id":"head","title":"T head","text":"B head","score":null,"supersedes":["old"],"provenance":"librarian_inferred"}]}"#,
+            )
         );
     }
 
@@ -3669,6 +4052,7 @@ mod tests {
             None,
             None,
             None,
+            &ContradictionConfig::default(),
         )
         .unwrap();
         let gated_ids: HashSet<String> = gated.iter().map(|e| e.id.clone()).collect();
@@ -3721,6 +4105,7 @@ mod tests {
             None,
             None,
             None,
+            &ContradictionConfig::default(),
         )
         .unwrap();
         assert_eq!(
@@ -4791,19 +5176,20 @@ mod tests {
     }
 
     /// Goldens captured from the UNMODIFIED function before the
-    /// `temporal_arms_sql` refactor (recall-eligibility Task 1).
+    /// `temporal_arms_sql` refactor (recall-eligibility Task 1); the superseded
+    /// and valid_to arms were re-pinned with the #413 `typeof` guards.
     const PINNED_ELIGIBILITY_WHERE: &[(&str, &str)] = &[
         (
             "all",
-            "e.deleted_at IS NULL AND e.title IS NOT NULL AND e.body IS NOT NULL AND e.embedding_blob IS NOT NULL AND (e.superseded_by IS NULL OR e.superseded_at > :now) AND (e.valid_to IS NULL OR e.valid_to > :now) AND (e.source_type = 'user_stated' OR e.id = e.entity_id OR e.id GLOB 'tier_*' OR e.entity_id GLOB 'tier_*' OR NOT EXISTS (SELECT 1 FROM llm_wiki_events fe WHERE fe.related_entry_id = e.id AND fe.forgotten_at IS NOT NULL) OR EXISTS (SELECT 1 FROM llm_wiki_events le WHERE le.related_entry_id = e.id AND le.forgotten_at IS NULL))",
+            "e.deleted_at IS NULL AND e.title IS NOT NULL AND e.body IS NOT NULL AND e.embedding_blob IS NOT NULL AND (e.superseded_by IS NULL OR (typeof(e.superseded_at) IN ('integer','real') AND e.superseded_at > :now)) AND (e.valid_to IS NULL OR (typeof(e.valid_to) IN ('integer','real') AND e.valid_to > :now)) AND (e.source_type = 'user_stated' OR e.id = e.entity_id OR e.id GLOB 'tier_*' OR e.entity_id GLOB 'tier_*' OR NOT EXISTS (SELECT 1 FROM llm_wiki_events fe WHERE fe.related_entry_id = e.id AND fe.forgotten_at IS NOT NULL) OR EXISTS (SELECT 1 FROM llm_wiki_events le WHERE le.related_entry_id = e.id AND le.forgotten_at IS NULL))",
         ),
         (
             "no_superseded",
-            "e.deleted_at IS NULL AND e.title IS NOT NULL AND e.body IS NOT NULL AND e.embedding_blob IS NOT NULL AND (e.valid_to IS NULL OR e.valid_to > :now) AND (e.source_type = 'user_stated' OR e.id = e.entity_id OR e.id GLOB 'tier_*' OR e.entity_id GLOB 'tier_*' OR NOT EXISTS (SELECT 1 FROM llm_wiki_events fe WHERE fe.related_entry_id = e.id AND fe.forgotten_at IS NOT NULL) OR EXISTS (SELECT 1 FROM llm_wiki_events le WHERE le.related_entry_id = e.id AND le.forgotten_at IS NULL))",
+            "e.deleted_at IS NULL AND e.title IS NOT NULL AND e.body IS NOT NULL AND e.embedding_blob IS NOT NULL AND (e.valid_to IS NULL OR (typeof(e.valid_to) IN ('integer','real') AND e.valid_to > :now)) AND (e.source_type = 'user_stated' OR e.id = e.entity_id OR e.id GLOB 'tier_*' OR e.entity_id GLOB 'tier_*' OR NOT EXISTS (SELECT 1 FROM llm_wiki_events fe WHERE fe.related_entry_id = e.id AND fe.forgotten_at IS NOT NULL) OR EXISTS (SELECT 1 FROM llm_wiki_events le WHERE le.related_entry_id = e.id AND le.forgotten_at IS NULL))",
         ),
         (
             "no_valid_to",
-            "e.deleted_at IS NULL AND e.title IS NOT NULL AND e.body IS NOT NULL AND e.embedding_blob IS NOT NULL AND (e.superseded_by IS NULL OR e.superseded_at > :now) AND (e.source_type = 'user_stated' OR e.id = e.entity_id OR e.id GLOB 'tier_*' OR e.entity_id GLOB 'tier_*' OR NOT EXISTS (SELECT 1 FROM llm_wiki_events fe WHERE fe.related_entry_id = e.id AND fe.forgotten_at IS NOT NULL) OR EXISTS (SELECT 1 FROM llm_wiki_events le WHERE le.related_entry_id = e.id AND le.forgotten_at IS NULL))",
+            "e.deleted_at IS NULL AND e.title IS NOT NULL AND e.body IS NOT NULL AND e.embedding_blob IS NOT NULL AND (e.superseded_by IS NULL OR (typeof(e.superseded_at) IN ('integer','real') AND e.superseded_at > :now)) AND (e.source_type = 'user_stated' OR e.id = e.entity_id OR e.id GLOB 'tier_*' OR e.entity_id GLOB 'tier_*' OR NOT EXISTS (SELECT 1 FROM llm_wiki_events fe WHERE fe.related_entry_id = e.id AND fe.forgotten_at IS NOT NULL) OR EXISTS (SELECT 1 FROM llm_wiki_events le WHERE le.related_entry_id = e.id AND le.forgotten_at IS NULL))",
         ),
         (
             "neither",
@@ -4811,7 +5197,7 @@ mod tests {
         ),
         (
             "no_forgotten",
-            "e.deleted_at IS NULL AND e.title IS NOT NULL AND e.body IS NOT NULL AND e.embedding_blob IS NOT NULL AND (e.superseded_by IS NULL OR e.superseded_at > :now) AND (e.valid_to IS NULL OR e.valid_to > :now)",
+            "e.deleted_at IS NULL AND e.title IS NOT NULL AND e.body IS NOT NULL AND e.embedding_blob IS NOT NULL AND (e.superseded_by IS NULL OR (typeof(e.superseded_at) IN ('integer','real') AND e.superseded_at > :now)) AND (e.valid_to IS NULL OR (typeof(e.valid_to) IN ('integer','real') AND e.valid_to > :now))",
         ),
         (
             "bare",
@@ -4819,7 +5205,7 @@ mod tests {
         ),
         (
             "scheme_instr1",
-            "e.deleted_at IS NULL AND e.title IS NOT NULL AND e.body IS NOT NULL AND e.embedding_blob IS NOT NULL AND embed_scheme = 'instr1' AND (e.superseded_by IS NULL OR e.superseded_at > :now) AND (e.valid_to IS NULL OR e.valid_to > :now) AND (e.source_type = 'user_stated' OR e.id = e.entity_id OR e.id GLOB 'tier_*' OR e.entity_id GLOB 'tier_*' OR NOT EXISTS (SELECT 1 FROM llm_wiki_events fe WHERE fe.related_entry_id = e.id AND fe.forgotten_at IS NOT NULL) OR EXISTS (SELECT 1 FROM llm_wiki_events le WHERE le.related_entry_id = e.id AND le.forgotten_at IS NULL))",
+            "e.deleted_at IS NULL AND e.title IS NOT NULL AND e.body IS NOT NULL AND e.embedding_blob IS NOT NULL AND embed_scheme = 'instr1' AND (e.superseded_by IS NULL OR (typeof(e.superseded_at) IN ('integer','real') AND e.superseded_at > :now)) AND (e.valid_to IS NULL OR (typeof(e.valid_to) IN ('integer','real') AND e.valid_to > :now)) AND (e.source_type = 'user_stated' OR e.id = e.entity_id OR e.id GLOB 'tier_*' OR e.entity_id GLOB 'tier_*' OR NOT EXISTS (SELECT 1 FROM llm_wiki_events fe WHERE fe.related_entry_id = e.id AND fe.forgotten_at IS NOT NULL) OR EXISTS (SELECT 1 FROM llm_wiki_events le WHERE le.related_entry_id = e.id AND le.forgotten_at IS NULL))",
         ),
     ];
 
@@ -4887,8 +5273,8 @@ mod tests {
             .1;
         assert_eq!(
             temporal_arms_sql_for_alias(&t, "x").unwrap(),
-            " AND (x.superseded_by IS NULL OR x.superseded_at > :now) \
-             AND (x.valid_to IS NULL OR x.valid_to > :now)"
+            " AND (x.superseded_by IS NULL OR (typeof(x.superseded_at) IN ('integer','real') AND x.superseded_at > :now)) \
+             AND (x.valid_to IS NULL OR (typeof(x.valid_to) IN ('integer','real') AND x.valid_to > :now))"
         );
     }
 
@@ -4970,8 +5356,8 @@ mod tests {
         assert!(a.needs_now);
         assert!(a.has_source_type && a.has_okf_type && a.has_okf_verified);
         assert!(a.sql.starts_with(
-            " AND (e.superseded_by IS NULL OR e.superseded_at > :now) \
-             AND (e.valid_to IS NULL OR e.valid_to > :now) AND (e.source_type = 'user_stated'"
+            " AND (e.superseded_by IS NULL OR (typeof(e.superseded_at) IN ('integer','real') AND e.superseded_at > :now)) \
+             AND (e.valid_to IS NULL OR (typeof(e.valid_to) IN ('integer','real') AND e.valid_to > :now)) AND (e.source_type = 'user_stated'"
         ));
         let t = temporal_columns_shape_only(&conn).unwrap();
         assert_eq!(a.sql, temporal_arms_sql(&t));
@@ -5001,7 +5387,7 @@ mod tests {
         let a = entry_recall_arms(&s1).unwrap();
         assert_eq!(
             a.sql,
-            " AND (e.superseded_by IS NULL OR e.superseded_at > :now)"
+            " AND (e.superseded_by IS NULL OR (typeof(e.superseded_at) IN ('integer','real') AND e.superseded_at > :now))"
         );
         assert!(a.needs_now);
         assert!(!a.has_source_type);

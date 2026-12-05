@@ -169,6 +169,8 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (cmd === "archive_entity_fact_cmd") return Promise.resolve();
     if (cmd === "queue_list_cmd") return Promise.resolve([]);
     if (cmd === "queue_denied_cmd") return Promise.resolve([]);
+    if (cmd === "signature_list_cmd") return Promise.resolve([]);
+    if (cmd === "contradiction_report_cmd") return Promise.resolve([]);
     if (cmd === "unverified_prompts_drain_cmd") {
       return Promise.resolve({ prompts: [], total_unacked: 0 });
     }

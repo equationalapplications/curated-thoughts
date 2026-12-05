@@ -70,6 +70,20 @@ fn expired_valid_to_excluded_future_valid_to_included() {
     });
 }
 
+/// #413 W9: TEXT temporal values never reach recall.
+#[test]
+fn text_temporal_values_are_excluded() {
+    with_seeded_brain(|| {
+        seed_fact("live");
+        seed_fact("textsup");
+        seed_fact("textexp");
+        let conn = brain_db();
+        set(&conn, "textsup", "superseded_by = 'live', superseded_at = 'garbage'");
+        set(&conn, "textexp", "valid_to = '2099-01-01'");
+        assert_eq!(ids_at(&conn), vec!["live"]);
+    });
+}
+
 #[test]
 fn forgotten_and_deleted_are_excluded() {
     with_seeded_brain(|| {

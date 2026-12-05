@@ -652,7 +652,8 @@ fn reassert_entries(conn: &Connection, now_ms: i64) -> Result<()> {
         "SELECT id, entity_id, title, body, tags, confidence, source_type, source_hash,
                 source_ref, okf_type, okf_sources, okf_verified, okf_usage_window,
                 created_at, updated_at, deleted_at, lifecycle_status, stale_after,
-                generated_by, last_verified_at, last_verified_by, area
+                generated_by, last_verified_at, last_verified_by, area,
+                valid_from, superseded_by, superseded_at
            FROM llm_wiki_entries",
     )?;
     struct Row {
@@ -678,10 +679,12 @@ fn reassert_entries(conn: &Connection, now_ms: i64) -> Result<()> {
         last_verified_at: Option<i64>,
         last_verified_by: Option<String>,
         area: Option<String>,
+        temporal: crate::db::commit::FactTemporal,
     }
     let rows = stmt
         .query_map([], |r| {
             Ok(Row {
+                temporal: crate::db::commit::FactTemporal::from_row(r, 22)?,
                 id: r.get(0)?,
                 entity_id: r.get(1)?,
                 title: r.get(2)?,
@@ -734,6 +737,7 @@ fn reassert_entries(conn: &Connection, now_ms: i64) -> Result<()> {
             row.last_verified_at,
             row.last_verified_by.as_deref(),
             row.area.as_deref(),
+            &row.temporal,
         );
         crate::db::commit::push_entries_outbox(
             conn,

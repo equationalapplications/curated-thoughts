@@ -561,6 +561,9 @@ pub fn apply_import(
                     // §8.4: bundles carry no area — every bundle-applied fact
                     // lands whole-repo (payload NULL, like the column).
                     None,
+                    // Bundles carry no temporal columns: the INSERT left
+                    // them NULL.
+                    &Default::default(),
                 ),
                 now_ms,
             )?;

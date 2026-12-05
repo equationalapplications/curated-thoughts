@@ -2634,7 +2634,10 @@ mod curated_memory_tests {
     /// the serialized bytes are unchanged — additive struct fields that never
     /// serialize do not count as a byte change. The signature itself is
     /// untouched (Task 4 threaded bindings through `wisdom_match_impl`, not
-    /// through this entry point).
+    /// through this entry point). The one exception to "never serializes" is
+    /// `awaits_signature` (#346 W7), emitted only when the brain's config
+    /// selects `flag_unsigned`; this pin's brain has no block, so it reads
+    /// `auto` and the bytes are unchanged (GROUND-TRUTHS §5).
     #[test]
     fn message_mode_output_byte_identical() {
         let conn = crate::db::connection::open_in_memory().unwrap();

@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState } from "react";
 import type { TimelineKind, TimelineFilter } from "../../lib/tauri";
 import { useTimeline } from "../../hooks/useTimeline";
 import type { NavTarget } from "../../lib/navigation";
+import { ContradictionReport } from "../timeline/ContradictionReport";
 import { TimelineFeed } from "../timeline/TimelineFeed";
 import { KIND_LABELS } from "../../lib/timelineFormat";
 
@@ -15,6 +16,7 @@ export function TimelineMode({ onNavigate }: Props) {
   const [sinceMs, setSinceMs] = useState<number | null>(null);
   const [untilMs, setUntilMs] = useState<number | null>(null);
   const [powerLayer, setPowerLayer] = useState(false);
+  const [tab, setTab] = useState<"activity" | "contradictions">("activity");
 
   // Build filter for the hook
   const filter = useMemo<TimelineFilter>(() => {
@@ -122,23 +124,43 @@ export function TimelineMode({ onNavigate }: Props) {
 
       <main className="mode-main">
         <div className="timeline-controls">
-          <label className="power-layer-toggle">
-            <input
-              type="checkbox"
-              checked={powerLayer}
-              onChange={(e) => setPowerLayer(e.target.checked)}
-            />
-            Power layer
-          </label>
+          <div role="tablist" aria-label="Timeline views">
+            {(["activity", "contradictions"] as const).map((name) => (
+              <button
+                key={name}
+                role="tab"
+                aria-selected={tab === name}
+                onClick={() => setTab(name)}
+              >
+                {name === "activity" ? "Activity" : "Contradictions"}
+              </button>
+            ))}
+          </div>
+          {tab === "activity" && (
+            <label className="power-layer-toggle">
+              <input
+                type="checkbox"
+                checked={powerLayer}
+                onChange={(e) => setPowerLayer(e.target.checked)}
+              />
+              Power layer
+            </label>
+          )}
         </div>
 
-        {error && (
-          <div className="error-banner" role="alert">
-            {error}
-          </div>
-        )}
+        {tab === "contradictions" ? (
+          <ContradictionReport />
+        ) : (
+          <>
+            {error && (
+              <div className="error-banner" role="alert">
+                {error}
+              </div>
+            )}
 
-        <TimelineFeed events={filteredEvents} powerLayer={powerLayer} onNavigate={onNavigate} />
+            <TimelineFeed events={filteredEvents} powerLayer={powerLayer} onNavigate={onNavigate} />
+          </>
+        )}
       </main>
     </div>
   );

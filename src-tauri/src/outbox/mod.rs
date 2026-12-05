@@ -523,6 +523,50 @@ mod sync_batch_tests {
 
     }
 
+    /// Sink that records every payload it receives.
+    struct CapturingSink(Arc<Mutex<Vec<serde_json::Value>>>);
+    impl Sink for CapturingSink {
+        async fn insert_event(&self, event: &OutboxEvent) -> anyhow::Result<()> {
+            self.0.lock().unwrap().push(event.payload.clone());
+            Ok(())
+        }
+    }
+
+    /// #346 W2: the transport passes a fact payload's supersession fields
+    /// through unchanged (the receive path stores the JSON as it arrives).
+    #[tokio::test]
+    async fn sync_batch_passes_supersession_fields_through_unchanged() {
+        let _brain_env = ConnectedBrainEnv::new();
+        let (_f, conn) = setup_outbox_db();
+        let payload = serde_json::json!({
+            "id": "fact_old",
+            "valid_from": 100,
+            "superseded_by": "fact_new",
+            "superseded_at": 200,
+        });
+        conn.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO outbox VALUES ('a', 'ent', 'entries', 'fact_old', 'UPDATE', ?1, 1)",
+                [payload.to_string()],
+            )
+            .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let config = OutboxConfig {
+            outbox_table: "outbox".into(),
+            batch_size: 10,
+            ..Default::default()
+        };
+        let worker = OutboxWorker::new(conn);
+        worker
+            .sync_batch(&CapturingSink(seen.clone()), &config)
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0], payload);
+    }
+
     #[tokio::test]
     async fn sync_batch_concurrency_guard_skips_concurrent_call() {
         let (_f, conn) = setup_outbox_db();

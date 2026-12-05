@@ -368,10 +368,16 @@ fn core_fragment_literal(
         scheme.as_str()
     );
     if has_superseded_by {
-        sql.push_str(" AND (e.superseded_by IS NULL OR e.superseded_at > :now)");
+        sql.push_str(
+            " AND (e.superseded_by IS NULL OR \
+             (typeof(e.superseded_at) IN ('integer','real') AND e.superseded_at > :now))",
+        );
     }
     if has_valid_to {
-        sql.push_str(" AND (e.valid_to IS NULL OR e.valid_to > :now)");
+        sql.push_str(
+            " AND (e.valid_to IS NULL OR \
+             (typeof(e.valid_to) IN ('integer','real') AND e.valid_to > :now))",
+        );
     }
     // The forgotten arm, verbatim `FORGOTTEN_ENTRY_ARM_SQL` (wisdom_match.rs).
     // A pin copies by definition; the core interpolates its own constant.
@@ -465,8 +471,8 @@ fn eligibility_where_pins_the_core_fragment_by_literal() {
         "e.deleted_at IS NULL \
          AND e.title IS NOT NULL AND e.body IS NOT NULL \
          AND e.embedding_blob IS NOT NULL AND embed_scheme = 'raw' \
-         AND (e.superseded_by IS NULL OR e.superseded_at > :now) \
-         AND (e.valid_to IS NULL OR e.valid_to > :now) \
+         AND (e.superseded_by IS NULL OR (typeof(e.superseded_at) IN ('integer','real') AND e.superseded_at > :now)) \
+         AND (e.valid_to IS NULL OR (typeof(e.valid_to) IN ('integer','real') AND e.valid_to > :now)) \
          AND (e.source_type = 'user_stated' \
               OR e.id = e.entity_id \
               OR e.id GLOB 'tier_*' \

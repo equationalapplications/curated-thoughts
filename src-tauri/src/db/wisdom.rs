@@ -527,6 +527,7 @@ pub fn update_wisdom_in_tx(
             existing_last_verified_at,
             existing_last_verified_by.as_deref(),
             existing_area.as_deref(),
+            &crate::db::commit::FactTemporal::load(tx, wisdom_id)?,
         ),
         now_ms,
     )?;

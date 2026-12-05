@@ -908,6 +908,63 @@ fn match_stdout_and_exit_identical_with_log_off() {
     });
 }
 
+/// #346 W7: the spawned child resolves the same `contradiction` block as this
+/// process through `CURATED_BRAIN_CONFIG`, and marks only the listed kind.
+/// The flag never holds delivery.
+#[test]
+fn flag_unsigned_marks_listed_kind_in_child_process() {
+    with_seeded_brain(|| {
+        seed_fact("fact_decision");
+        seed_fact("fact_signed");
+        let db = brain_db();
+        db.execute("UPDATE llm_wiki_entries SET okf_type = 'decision'", [])
+            .unwrap();
+        db.execute(
+            "UPDATE llm_wiki_entries SET source_type = 'user_confirmed' WHERE id = 'fact_signed'",
+            [],
+        )
+        .unwrap();
+        let args = ["wisdom", "match", "--json", "--", "q"];
+        let before = run_ct(&args);
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        let config = elsewhere.path().join("flag.json");
+        std::fs::write(
+            &config,
+            r#"{"contradiction":{"mode":"flag_unsigned","signature_kinds":["decision"]}}"#,
+        )
+        .unwrap();
+        let config_str = config.to_str().unwrap();
+        let after = json_of(&run_ct_with_env(
+            &args,
+            [("CURATED_BRAIN_CONFIG", config_str)],
+        ));
+
+        let entries = after["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2, "both still deliver: {after}");
+        for entry in entries {
+            let want = (entry["id"] == "fact_decision").then_some(true);
+            assert_eq!(
+                entry.get("awaits_signature").and_then(|v| v.as_bool()),
+                want,
+                "{entry}"
+            );
+        }
+        // Absent block (auto): no flag anywhere.
+        assert!(!String::from_utf8_lossy(&before.stdout).contains("awaits_signature"));
+
+        temp_env::with_var("CURATED_BRAIN_CONFIG", Some(config_str), || {
+            let db_path = db.path().unwrap().to_string();
+            let here = tauri_app_lib::config::contradiction_config_for_db(Some(&db_path));
+            assert_eq!(here.signature_kinds, ["decision"]);
+            assert_eq!(
+                here.mode,
+                tauri_app_lib::config::ContradictionMode::FlagUnsigned
+            );
+        });
+    });
+}
+
 #[test]
 fn match_fail_open_when_log_table_dropped() {
     with_seeded_brain(|| {

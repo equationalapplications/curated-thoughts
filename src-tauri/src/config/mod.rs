@@ -1350,6 +1350,111 @@ impl Default for ConfirmationsConfig {
     }
 }
 
+/// How an unsigned agent-tier statement is presented (#346 W7). Flags only:
+/// neither mode holds delivery or a retirement, or changes a verdict (R2, R5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContradictionMode {
+    #[default]
+    Auto,
+    FlagUnsigned,
+}
+
+/// The `contradiction` block of `config.json` (#346 W7). An ABSENT block is
+/// `auto` with no kinds; a block that does not parse fails closed to
+/// `flag_unsigned` (DD10 as overridden by the owner). `mode` is deliberately
+/// required, so a misspelled key is a malformed block rather than `auto`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContradictionConfig {
+    pub mode: ContradictionMode,
+    /// `okf_type` values that wait for a signature.
+    #[serde(default)]
+    pub signature_kinds: Vec<String>,
+}
+
+/// The one parse of a present block, shared by both loaders. Only an object:
+/// serde would also read a struct positionally from an array.
+fn parse_contradiction(block: &serde_json::Value) -> Result<ContradictionConfig, String> {
+    if !block.is_object() {
+        return Err("not an object".to_string());
+    }
+    ContradictionConfig::deserialize(block).map_err(|e| e.to_string())
+}
+
+/// [`parse_contradiction`] for the strict load.
+fn contradiction_object<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ContradictionConfig, D::Error> {
+    let block = serde_json::Value::deserialize(deserializer)?;
+    parse_contradiction(&block).map_err(serde::de::Error::custom)
+}
+
+/// The contradiction block of the brain at `db_path`; resolved like
+/// [`confirmation_enabled_for_db`], so every process whose overrides agree
+/// reads the same file.
+pub fn contradiction_config_for_db(db_path: Option<&str>) -> ContradictionConfig {
+    let Some(brain_dir) = db_path
+        .filter(|p| !p.is_empty())
+        .and_then(|p| std::path::Path::new(p).parent())
+    else {
+        return ContradictionConfig::default();
+    };
+    contradiction_config_at(&crate::retrieval::brain_paths_for(brain_dir).config_path)
+}
+
+/// [`contradiction_config_for_db`] for an explicit config path. Only a missing
+/// file reads like an absent block; a file that cannot be read or parsed has a
+/// corrupt block and fails closed (DD10).
+pub fn contradiction_config_at(config_path: &std::path::Path) -> ContradictionConfig {
+    let closed = |why: String| {
+        eprintln!("config: {why}; contradiction mode reads flag_unsigned");
+        ContradictionConfig::fail_closed(None)
+    };
+    let text = match fs::read_to_string(config_path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return ContradictionConfig::default();
+        }
+        Err(e) => return closed(format!("could not read {}: {e}", config_path.display())),
+    };
+    match BrainConfig::load_lenient_from_str(&text) {
+        Ok(report) => {
+            for line in report
+                .diagnostics
+                .iter()
+                .filter(|d| d.starts_with(CONTRADICTION_DEGRADED_PREFIX))
+            {
+                eprintln!("config: {line}");
+            }
+            report.config.contradiction
+        }
+        Err(e) => closed(format!("could not parse {}: {e}", config_path.display())),
+    }
+}
+
+const CONTRADICTION_DEGRADED_PREFIX: &str = "contradiction block unparseable";
+
+impl ContradictionConfig {
+    /// DD10: what a corrupt block reads as. Kinds that are still readable in
+    /// it are kept; none are invented.
+    fn fail_closed(block: Option<&serde_json::Value>) -> Self {
+        let signature_kinds = block
+            .and_then(|b| b.get("signature_kinds"))
+            .and_then(|k| k.as_array())
+            .map(|kinds| {
+                kinds
+                    .iter()
+                    .filter_map(|k| k.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            mode: ContradictionMode::FlagUnsigned,
+            signature_kinds,
+        }
+    }
+}
+
 /// Areas/org wisdom configuration (spec 2026-11-14-areas §3.3).
 ///
 /// Lives in `config.json` as an optional `wisdom` object (`BrainConfig`
@@ -1644,6 +1749,9 @@ pub struct BrainConfig {
     /// config into `load_lenient`.
     #[serde(default)]
     pub confirmations: ConfirmationsConfig,
+    /// Signature-flag mode (#346 W7). Absent = `auto`.
+    #[serde(default, deserialize_with = "contradiction_object")]
+    pub contradiction: ContradictionConfig,
     /// Areas/org wisdom config (spec 2026-11-14-areas §3.3). `None` = the
     /// absent/unusable block → UNSCOPED delivery downstream (never a brain
     /// refusal). `skip_serializing_if` keeps pre-wisdom configs byte-shaped
@@ -1712,6 +1820,11 @@ pub struct BrainConfig {
     /// the backstop, and callers check the flag first.
     #[serde(skip)]
     pub raw_wisdom: Option<serde_json::Value>,
+    /// VERBATIM on-disk `contradiction` block, set only when it failed to
+    /// parse; `write()` then leaves it untouched, so a typed fail-closed
+    /// value never replaces what the person wrote.
+    #[serde(skip)]
+    pub raw_contradiction: Option<serde_json::Value>,
     /// VERBATIM on-disk `ontology` block marker, set when the ontology block
     /// failed to parse. While set, `write()` leaves the on-disk `ontology`
     /// value untouched — otherwise any unrelated writer overwrites the bad
@@ -1854,6 +1967,7 @@ impl BrainConfig {
             "wiki",
             "ingest",
             "confirmations",
+            "contradiction",
             "wisdom",
             "trusted_links",
         ];
@@ -2037,9 +2151,11 @@ impl BrainConfig {
                 // case (impossible by construction) or vault_path (already
                 // pre-validated) — propagate just in case.
                 let mut report = BrainConfig::load_lenient(paths)?;
-                report.config.raw_generation = raw_gen;
-                report.config.raw_embedding = raw_emb;
-                report.config.raw_privacy = raw_priv;
+                // Only a block that did not parse stays raw: a raw value
+                // overrides the typed one at `write()`.
+                report.config.raw_generation = raw_gen.filter(|_| report.generation_missing);
+                report.config.raw_embedding = raw_emb.filter(|_| report.embedding_missing);
+                report.config.raw_privacy = raw_priv.filter(|_| report.privacy_missing);
                 report.config.preserved_keys = preserved_keys;
                 Ok(report.config)
             }
@@ -2121,6 +2237,7 @@ impl BrainConfig {
             "wiki",
             "ingest",
             "confirmations",
+            "contradiction",
             "wisdom",
             "trusted_links",
         ];
@@ -2142,6 +2259,20 @@ impl BrainConfig {
         if let Some(c) = obj.get("confirmations") {
             report.config.confirmations =
                 serde_json::from_value::<ConfirmationsConfig>(c.clone()).unwrap_or_default();
+        }
+        // Contradiction block (#346 W7): a present block that does not parse
+        // fails CLOSED (DD10) and stays on disk verbatim through `write()`.
+        if let Some(c) = obj.get("contradiction") {
+            match parse_contradiction(c) {
+                Ok(parsed) => report.config.contradiction = parsed,
+                Err(e) => {
+                    report.config.contradiction = ContradictionConfig::fail_closed(Some(c));
+                    report.config.raw_contradiction = Some(c.clone());
+                    report.diagnostics.push(format!(
+                        "{CONTRADICTION_DEGRADED_PREFIX}, reading flag_unsigned: {e}"
+                    ));
+                }
+            }
         }
         // wisdom block (spec 2026-11-14-areas §3.3), mirroring the per-block
         // lenient family above. BOTH consumers read this lenient report:
@@ -2951,6 +3082,19 @@ impl BrainConfig {
             }
         }
         obj.insert("confirmations".to_string(), conf_value);
+        // #346 W7: same merge as `confirmations`, unless the load was degraded.
+        if self.raw_contradiction.is_none() {
+            let mut value = serde_json::to_value(&self.contradiction)?;
+            if let (Some(typed), Some(on_disk)) = (
+                value.as_object_mut(),
+                obj.get("contradiction").and_then(|v| v.as_object()),
+            ) {
+                for (k, v) in on_disk {
+                    typed.entry(k.clone()).or_insert(v.clone());
+                }
+            }
+            obj.insert("contradiction".to_string(), value);
+        }
         // F4/R2.2.4: persist the ingest-policy block (empty maps serialize
         // as `{}`, keeping the block visible and hand-editable) — UNLESS the
         // load was degraded (`raw_ingest` set): then leave the ON-DISK
@@ -3507,6 +3651,139 @@ mod tests {
     /// Malformed / unreadable config resolves to ON — the degraded-load
     /// discipline (spec §7.6): a broken file never silently disables the
     /// confirmation surface.
+    /// ── contradiction block (#346 W7) ──────────────────────────────────────
+    /// A temp brain whose config.json is `json`; the resolved block.
+    fn contradiction_for(json: Option<&str>) -> ContradictionConfig {
+        let brain = tempfile::TempDir::new().unwrap();
+        if let Some(json) = json {
+            std::fs::write(brain.path().join("config.json"), json).unwrap();
+        }
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+            ],
+            || contradiction_config_for_db(brain.path().join("brain.db").to_str()),
+        )
+    }
+
+    #[test]
+    fn contradiction_block_absent_is_auto() {
+        let auto = ContradictionConfig::default();
+        assert_eq!(auto.mode, ContradictionMode::Auto);
+        assert_eq!(contradiction_for(None), auto);
+        assert_eq!(contradiction_for(Some(r#"{"vault_path":"/v"}"#)), auto);
+        assert_eq!(contradiction_config_for_db(None), auto);
+    }
+
+    #[test]
+    fn contradiction_block_round_trips_through_write() {
+        let brain = tempfile::TempDir::new().unwrap();
+        let paths = BrainPaths {
+            brain_dir: brain.path().to_path_buf(),
+            config_path: brain.path().join("config.json"),
+            db_path: brain.path().join("brain.db"),
+        };
+        let wanted = ContradictionConfig {
+            mode: ContradictionMode::FlagUnsigned,
+            signature_kinds: vec!["decision".into()],
+        };
+        BrainConfig {
+            contradiction: wanted.clone(),
+            ..Default::default()
+        }
+        .write(&paths)
+        .unwrap();
+        assert_eq!(contradiction_config_at(&paths.config_path), wanted);
+        assert_eq!(BrainConfig::load(&paths).unwrap().contradiction, wanted);
+    }
+
+    /// A broken contradiction block is the only block kept raw: typed changes
+    /// to the valid blocks still reach disk.
+    #[test]
+    fn broken_contradiction_block_leaves_valid_blocks_typed() {
+        for broken in ["null", r#""auto""#] {
+            let brain = tempfile::TempDir::new().unwrap();
+            let paths = BrainPaths {
+                brain_dir: brain.path().to_path_buf(),
+                config_path: brain.path().join("config.json"),
+                db_path: brain.path().join("brain.db"),
+            };
+            BrainConfig::default().write(&paths).unwrap();
+            let read = || -> serde_json::Value {
+                serde_json::from_str(&std::fs::read_to_string(&paths.config_path).unwrap()).unwrap()
+            };
+            let mut json = read();
+            json["contradiction"] = serde_json::from_str(broken).unwrap();
+            std::fs::write(&paths.config_path, json.to_string()).unwrap();
+
+            let cfg = BrainConfig::load(&paths).unwrap();
+            assert!(cfg.raw_generation.is_none(), "{broken}");
+            assert!(cfg.raw_embedding.is_none(), "{broken}");
+            assert!(cfg.raw_privacy.is_none(), "{broken}");
+            cfg.write(&paths).unwrap();
+            assert_eq!(read()["contradiction"], json["contradiction"]);
+        }
+    }
+
+    /// DD10 as overridden by the owner: anything but an absent block that does
+    /// not parse fails CLOSED. Listed kinds that are still readable survive;
+    /// none are ever invented. `write()` leaves the broken block on disk.
+    #[test]
+    fn contradiction_block_degraded_fails_closed_to_flag_unsigned() {
+        let closed = |kinds: &[&str]| ContradictionConfig {
+            mode: ContradictionMode::FlagUnsigned,
+            signature_kinds: kinds.iter().map(|k| k.to_string()).collect(),
+        };
+        for (json, kinds) in [
+            (r#"{"contradiction":"auto"}"#, &[][..]),
+            (r#"{"contradiction":null}"#, &[]),
+            (r#"{"contradiction":{"mod":"auto"}}"#, &[]),
+            (
+                r#"{"contradiction":{"mode":"banana","signature_kinds":["rule"]}}"#,
+                &["rule"],
+            ),
+            (
+                r#"{"contradiction":{"mode":"auto","signature_kinds":"rule"}}"#,
+                &[],
+            ),
+            (r#"{"contradiction":["auto",["decision"]]}"#, &[]),
+            (
+                r#"{"contradiction":{"mode":"auto","signature_kinds":["decision",7]}}"#,
+                &["decision"],
+            ),
+            // A file that cannot be parsed at all has no readable block.
+            ("{ broken", &[]),
+            ("[]", &[]),
+        ] {
+            assert_eq!(contradiction_for(Some(json)), closed(kinds), "{json}");
+        }
+
+        let brain = tempfile::TempDir::new().unwrap();
+        let paths = BrainPaths {
+            brain_dir: brain.path().to_path_buf(),
+            config_path: brain.path().join("config.json"),
+            db_path: brain.path().join("brain.db"),
+        };
+        std::fs::write(&paths.config_path, r#"{"contradiction":{"mode":"banana"}}"#).unwrap();
+        BrainConfig::load(&paths).unwrap().write(&paths).unwrap();
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&paths.config_path).unwrap()).unwrap();
+        assert_eq!(on_disk["contradiction"], serde_json::json!({"mode":"banana"}));
+
+        // An array is not a positional struct: the strict load refuses it too.
+        std::fs::write(&paths.config_path, r#"{"contradiction":["auto",["decision"]]}"#).unwrap();
+        let strict = BrainConfig::load(&paths).unwrap();
+        assert_eq!(strict.contradiction, closed(&[]));
+        strict.write(&paths).unwrap();
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&paths.config_path).unwrap()).unwrap();
+        assert_eq!(
+            on_disk["contradiction"],
+            serde_json::json!(["auto", ["decision"]])
+        );
+    }
+
     #[test]
     fn confirmation_enabled_malformed_config_resolves_true() {
         let brain = tempfile::TempDir::new().unwrap();

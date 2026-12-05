@@ -3003,7 +3003,7 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_rewritten_fact_is_unreconciled() {
+    fn reconcile_replaced_fact_stays_reconciled() {
         let (_d, _db, mut conn) = brain();
         seed_entity(&conn, "ent_rw");
         seed_live_fact(&mut conn, "ent_rw", "p_f0", "fact F original");
@@ -3042,7 +3042,11 @@ mod tests {
         );
         assert!(rec.reconciled);
 
-        // A later fact_update, through the real commit, rewrites F's body.
+        let (items, _) = reconciled(&conn, "p_rw");
+        let dup_label_before = label(&items, "rw_dup");
+
+        // A later fact_update, through the real commit, replaces F. #346
+        // keep-and-link: the old body stays on its own (retired) row.
         let f_id: String = conn
             .query_row(
                 "SELECT id FROM llm_wiki_entries WHERE body = 'fact F original'",
@@ -3077,17 +3081,22 @@ mod tests {
         assert_eq!(status_of(&conn, "p_upd"), "approved");
 
         let (items, rec) = reconciled(&conn, "p_rw");
+        // `wiki_bodies` reads every body, so the replaced one still explains
+        // the duplicate: the replacement changes nothing about p_rw.
         assert_eq!(
             (
                 rec.event.as_str(),
                 rec.event_duplicates,
                 rec.flagged_duplicates
             ),
-            ("paired", Some(1), 0)
+            ("paired", Some(1), 1)
         );
-        assert!(!rec.reconciled);
-        assert_eq!(label(&items, "rw_dup"), None);
+        assert!(rec.reconciled);
+        assert_eq!(label(&items, "rw_dup"), dup_label_before);
         assert_eq!(label(&items, "rw_new").as_deref(), Some("keep"));
+        let bodies = wiki_bodies(&conn).unwrap();
+        assert!(bodies.contains("fact F original"));
+        assert!(bodies.contains("fact F rewritten later"));
     }
 
     #[test]

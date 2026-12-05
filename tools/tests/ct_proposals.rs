@@ -265,6 +265,46 @@ fn proposal_status(dir: &Path, id: &str) -> String {
     .unwrap()
 }
 
+/// #346 W2: the CLI review surface cannot accept a replacement of a
+/// human-tier fact. `ct proposals review` is TTY-gated, so this drives the
+/// library call the command makes after its gate.
+#[test]
+fn review_refuses_fact_update_on_human_target() {
+    let brain = tempdir().unwrap();
+    let dir = brain.path().to_path_buf();
+    let dir_str = dir.to_str().unwrap().to_string();
+    with_vars([("CURATED_BRAIN_DIR", Some(dir_str.as_str()))], move || {
+        init_brain_db(&dir);
+        insert_anchored_proposal(&dir, "prop-h", 1_000);
+        let mut conn = rusqlite::Connection::open(dir.join("brain.db")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO curated_entities (id, name, entity_type, summary, created_at, updated_at)
+             VALUES ('ent_h', 'H', 'concept', '', 1, 1);
+             INSERT INTO llm_wiki_entries
+                 (id, entity_id, title, body, tags, confidence, source_type, created_at, updated_at)
+             VALUES ('fact_h', 'ent_h', 't', 'Mine.', '[]', 'certain', 'user_confirmed', 1, 1);
+             UPDATE curated_proposals SET kind = 'update_entity', entity_id = 'ent_h'
+              WHERE id = 'prop-h';
+             UPDATE curated_proposal_items SET item_type = 'fact_update', target_id = 'fact_h'
+              WHERE proposal_id = 'prop-h';",
+        )
+        .unwrap();
+
+        let err = tauri_app_lib::db::proposals_review::review_approve(&mut conn, "prop-h", "me")
+            .expect_err("the CLI review surface must refuse");
+        assert!(format!("{err:#}").contains("desktop app"), "{err:#}");
+        assert_eq!(proposal_status(&dir, "prop-h"), "pending");
+        let body: String = conn
+            .query_row(
+                "SELECT body FROM llm_wiki_entries WHERE id = 'fact_h'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(body, "Mine.");
+    })
+}
+
 #[test]
 fn review_gate_fires_before_queue_is_even_read() {
     let brain = tempdir().unwrap();

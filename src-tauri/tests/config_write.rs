@@ -4,6 +4,43 @@ use tauri_app_lib::retrieval::BrainPaths;
 use tempfile::TempDir;
 
 #[test]
+fn write_persists_the_contradiction_block() {
+    use tauri_app_lib::config::{ContradictionConfig, ContradictionMode};
+    let temp = TempDir::new().unwrap();
+    let config_path = temp.path().join("config.json");
+    fs::write(
+        &config_path,
+        r#"{"contradiction":{"mode":"auto","experimental":"kept"}}"#,
+    )
+    .unwrap();
+    let paths = BrainPaths {
+        brain_dir: temp.path().to_path_buf(),
+        config_path: config_path.clone(),
+        db_path: temp.path().join("brain.db"),
+    };
+
+    let config = BrainConfig {
+        contradiction: ContradictionConfig {
+            mode: ContradictionMode::FlagUnsigned,
+            signature_kinds: vec!["rule".into()],
+        },
+        ..Default::default()
+    };
+    config.write(&paths).unwrap();
+
+    let written: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        written["contradiction"],
+        serde_json::json!({
+            "mode": "flag_unsigned",
+            "signature_kinds": ["rule"],
+            "experimental": "kept"
+        })
+    );
+}
+
+#[test]
 fn write_preserves_unknown_keys() {
     let temp = TempDir::new().unwrap();
     let config_path = temp.path().join("config.json");

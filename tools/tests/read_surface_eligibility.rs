@@ -156,6 +156,59 @@ fn degraded_fully_pre_migration_shape_still_returns_rows() {
     let _ = sql;
 }
 
+// #413 W9: TEXT temporal values.
+
+/// One TEXT-superseded fact, one TEXT-expired fact, one live control.
+fn seed_text_temporal() {
+    seed_fact("textsup");
+    seed_fact("textexp");
+    seed_fact("live");
+    let conn = brain_db();
+    conn.execute(
+        "UPDATE llm_wiki_entries SET superseded_by='x', superseded_at='garbage' WHERE id='textsup'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE llm_wiki_entries SET valid_to='2099-01-01' WHERE id='textexp'",
+        [],
+    )
+    .unwrap();
+}
+
+/// S1a (`curated_get_wiki_entry`, sidecar copy): topic and entity queries.
+#[test]
+fn wiki_entry_queries_hide_text_temporal_values() {
+    with_seeded_brain(|| {
+        seed_text_temporal();
+        assert_eq!(ids(&topic_rows()), vec!["live"], "topic query");
+        assert_eq!(ids(&entity_rows()), vec!["live"], "entity query");
+    });
+}
+
+/// S2 (Live, `ct wiki list`).
+#[test]
+fn wiki_rows_live_mode_hides_text_temporal_values() {
+    with_seeded_brain(|| {
+        seed_text_temporal();
+        let got = json_ids(&wiki_rows(&brain_db(), WikiRowsMode::Live).unwrap());
+        assert_eq!(got, vec!["live"]);
+    });
+}
+
+/// S3 (History, `ct wiki get`): TEXT values label like the arms exclude.
+#[test]
+fn wiki_rows_history_mode_labels_text_temporal_values() {
+    with_seeded_brain(|| {
+        seed_text_temporal();
+        let conn = brain_db();
+        let state = |id: &str| wiki_row(&conn, WikiRowsMode::History, id)["state"].clone();
+        assert_eq!(state("textsup"), "superseded");
+        assert_eq!(state("textexp"), "expired");
+        assert_eq!(state("live"), "live");
+    });
+}
+
 /// Degraded shape 2: half-migrated (`superseded_by` present, `valid_to`
 /// absent) — `:now` IS referenced, so it is parameter 2 and the positional
 /// bind `[topic, now]` must be used; rows still return.

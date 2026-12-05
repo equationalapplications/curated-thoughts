@@ -35,6 +35,15 @@ pub fn queue_list_rows(conn: &rusqlite::Connection) -> Vec<QueueRow> {
     crate::db::queue::queue_rows(conn)
 }
 
+/// The person's own corrections waiting for a signature (#346 W6.2). App-only.
+#[tauri::command]
+pub fn signature_list_cmd(
+    db_state: State<'_, DbState>,
+) -> Result<Vec<crate::db::queue::SignatureRow>, String> {
+    let guard = db_state.0.lock().map_err(|e| e.to_string())?;
+    crate::db::queue::signature_list(&guard.0).map_err(|e| e.to_string())
+}
+
 /// Confirm a queue fact (spec §3.3). App-only human stamp.
 #[tauri::command]
 pub fn queue_confirm_cmd(fact_id: String, db_state: State<'_, DbState>) -> Result<(), String> {

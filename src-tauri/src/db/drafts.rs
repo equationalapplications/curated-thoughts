@@ -39,6 +39,7 @@ pub(crate) fn fact_row_outbox_payload(
     entry_id: &str,
     entity_id: &str,
 ) -> Result<serde_json::Value> {
+    let temporal = crate::db::commit::FactTemporal::load(conn, entry_id)?;
     Ok(conn.query_row(
         "SELECT title, body, tags, confidence, source_type, source_hash,
                 COALESCE(source_ref, ''), okf_type, okf_sources, okf_verified,
@@ -90,6 +91,7 @@ pub(crate) fn fact_row_outbox_payload(
                 r.get(17)?,
                 last_verified_by.as_deref(),
                 area.as_deref(),
+                &temporal,
             ))
         },
     )?)

@@ -606,4 +606,26 @@ mod tests {
             "the v1 gate must still score an entry whose supersession is in the future"
         );
     }
+
+    /// #413 W9: a TEXT `superseded_at` (on a superseded row) or a TEXT
+    /// `valid_to` never leaves an entry eligible.
+    #[test]
+    fn text_temporal_values_never_eligible() {
+        let conn = fixture();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET superseded_by = 'x', superseded_at = 'garbage'
+              WHERE id = 'f1'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET valid_to = '2099-01-01' WHERE id = 'f2'",
+            [],
+        )
+        .unwrap();
+        let temporal = crate::wisdom_match::temporal_columns(&conn, Some(Scheme::Raw)).unwrap();
+        let mut ids = crate::wisdom_match::eligible_entry_ids(&conn, &temporal, NOW_MS).unwrap();
+        ids.sort();
+        assert_eq!(ids, vec!["f3".to_string()]);
+    }
 }

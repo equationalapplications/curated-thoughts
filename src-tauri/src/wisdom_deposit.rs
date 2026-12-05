@@ -20,7 +20,7 @@ const SUPERSESSIONS_DIR: &str = "immutable-source-files/agents/supersessions";
 /// [`crate::vault::safe_path::AGENTS_DEPOSIT_PREFIX`] already guarantees for
 /// the deposit lane; prefix checks here reuse that constant directly instead
 /// of re-deriving `format!("{AGENTS_DIR}/")` at every call site.
-const SUPERSESSIONS_PREFIX: &str = "immutable-source-files/agents/supersessions/";
+pub(crate) const SUPERSESSIONS_PREFIX: &str = "immutable-source-files/agents/supersessions/";
 
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
@@ -90,6 +90,11 @@ pub struct WisdomProposeSupersessionParams {
     pub replacement_body: String,
     /// Why the supersession is proposed.
     pub reason: String,
+    /// Who gave the correction (#346 W6.1, the "correction note"): rendered as
+    /// the same frontmatter keys as a deposit and indexed the same way. `None`
+    /// renders the file byte-identically to the unattributed format.
+    #[serde(default)]
+    pub attribution: Option<DepositAttribution>,
 }
 
 // ---------------------------------------------------------------------------
@@ -188,6 +193,29 @@ fn flatten_line(s: &str) -> String {
     s.replace(['\n', '\r'], " ")
 }
 
+/// The attribution frontmatter lines (deposits and correction notes).
+fn attribution_lines(a: &DepositAttribution) -> String {
+    format!(
+        "attributed_speaker: {}\nattribution_kind: {}\nattribution_source: {}\n",
+        flatten_line(&a.speaker),
+        a.kind.as_str(),
+        a.source
+    )
+}
+
+/// Argument validation (spec rev 4.1 §1, rev 4 m8): attribution handles are
+/// rendered into YAML frontmatter and parsed back, so free text is rejected at
+/// the door — before any file is created.
+fn validate_attribution(a: Option<&DepositAttribution>) -> Result<()> {
+    if let Some(a) = a {
+        if a.speaker.trim().is_empty() {
+            bail!("attribution speaker is required");
+        }
+        validate_handle(&a.source).map_err(|e| anyhow!("invalid attribution_source: {e}"))?;
+    }
+    Ok(())
+}
+
 fn render_deposit_file(
     title: &str,
     body: &str,
@@ -213,9 +241,7 @@ fn render_deposit_file(
             out.push_str(&format!("kind: {k}\n"));
         }
         if let Some(a) = attribution {
-            out.push_str(&format!("attributed_speaker: {}\n", flatten_line(&a.speaker)));
-            out.push_str(&format!("attribution_kind: {}\n", a.kind.as_str()));
-            out.push_str(&format!("attribution_source: {}\n", a.source));
+            out.push_str(&attribution_lines(a));
         }
         if let Some(h) = hub {
             out.push_str(&format!("hub: {h}\n"));
@@ -241,17 +267,22 @@ fn render_supersession_file(
     replacement_title: &str,
     replacement_body: &str,
     reason: &str,
+    attribution: Option<&DepositAttribution>,
 ) -> String {
+    // The same frontmatter keys as a deposit; nothing at all without one.
+    let frontmatter = attribution.map_or_else(String::new, |a| {
+        format!("---\n{}---\n", attribution_lines(a))
+    });
     let replacement_title = flatten_line(replacement_title);
     let reason = flatten_line(reason);
     // now_ms() is milliseconds, so the _millis variant is required: the
     // plain seconds-based `from_timestamp` fed this value would render a
     // year-~56000 stamp.
     let stamp = chrono::DateTime::from_timestamp_millis(now_ms())
-        .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
         .unwrap_or_default();
     format!(
-        "# Supersession: {replacement_title}\n\n\
+        "{frontmatter}# Supersession: {replacement_title}\n\n\
          - supersedes: `{target}`\n\
          - deposited_at: {stamp}\n\
          - reason: {reason}\n\n\
@@ -385,9 +416,9 @@ pub(crate) fn deposit_status_row(
     // evidence row (evidence is only hard-deleted alongside its entry), so an
     // unfiltered join would keep reporting `ingested` for a deposit whose
     // facts have all been archived. No proposal-status filter is needed:
-    // `librarian_evidence` rows are written only by `commit_fact_add` inside
-    // proposal resolution (same transaction), so evidence implies the
-    // proposal was approved.
+    // `librarian_evidence` rows are written only inside proposal resolution
+    // (`commit_fact_add`, and the replacement row of `commit_fact_update`,
+    // same transaction), so evidence implies the proposal was approved.
     let enrich = column_exists(conn, "llm_wiki_entries", "superseded_by")?;
     let sql_prefix = if enrich {
         "SELECT e.id, e.tier, e.superseded_by FROM librarian_evidence le
@@ -447,11 +478,14 @@ pub(crate) fn deposit_status_row(
     // the Librarian actually ingested (Opus impl-review nit 2). The inverse
     // holds too: an 'ingested' ledger row must NOT read as recall presence
     // once every fact backed by this deposit has been archived. The one
-    // exception is the supersession lane, whose deposits drain to zero facts
-    // BY DESIGN (V25: summarize only): its terminal ledger state still reads
-    // `pending` — application is the Active Librarian's follow-up spec (D5),
-    // so no supersession is 'ingested' until that lands. The raw ledger
-    // state stays visible in the `kick` field.
+    // exception is the supersession lane (#346 W3, DD12). The Librarian's
+    // applier records what it did as a precedence proposal: a pending one
+    // (routed to a person) reads `pending`, a resolved one `ingested`, and
+    // `outcome` names the verdict. A verdict that writes no proposal
+    // (`no_target`, `already_replaced`) is read from its contradiction-log
+    // row and reads `ingested` too. With no record — not applied yet — an
+    // `ingested` kick still reads `pending`. The raw ledger state stays
+    // visible in the `kick` field.
     let supersession_lane = vault_relative_path.starts_with(SUPERSESSIONS_PREFIX);
     let state = match (&kick, facts.is_empty(), chunked > 0) {
         (_, false, _) => "ingested".to_string(),
@@ -481,6 +515,17 @@ pub(crate) fn deposit_status_row(
         }
         (_, _, _) => "pending".to_string(),
     };
+    let applied = if supersession_lane {
+        crate::librarian::supersession::recorded_outcome(conn, &probe_keys)
+            .map_err(|e| anyhow!("supersession outcome probe failed: {e}"))?
+    } else {
+        None
+    };
+    let state = match &applied {
+        Some(a) if a.pending => "pending".to_string(),
+        Some(_) => "ingested".to_string(),
+        None => state,
+    };
 
     let mut fact_ids: Vec<Value> = Vec::new();
     for (id, tier, superseded_by) in facts {
@@ -495,6 +540,9 @@ pub(crate) fn deposit_status_row(
     }
 
     let mut out = json!({ "path": vault_relative_path, "state": state, "facts": fact_ids });
+    if let Some(a) = applied {
+        out["outcome"] = json!({ "verdict": a.verdict, "reason": a.reason });
+    }
     // §6.8.5: status RE-READS `hub` from the deposit FILE via the
     // NON-COUNTING, non-printing variant (M3: a status poll must not tick
     // the §11.2 buckets — that measurement belongs to the synthesis/ingest
@@ -720,7 +768,9 @@ pub(crate) fn run_kick_with(
         // spawn site so the ledger decision always matches the config this
         // kick actually runs under. An injected completer (test seam) skips
         // the config gate — the caller IS the host.
+        // #346 W3: the supersession applier needs no generation host.
         if completer.is_none()
+            && !rel_path.starts_with(SUPERSESSIONS_PREFIX)
             && !matches!(
                 crate::librarian::llm_generation_configured(),
                 crate::librarian::LlmGenerationReadiness::Usable
@@ -1066,16 +1116,7 @@ async fn deposit_inner(
             );
         }
     }
-    // Argument validation (spec rev 4.1 §1, rev 4 m8): attribution handles are
-    // rendered into YAML frontmatter and parsed back, so free text is rejected
-    // at the door — before any file is created.
-    if let Some(a) = &p.attribution {
-        if a.speaker.trim().is_empty() {
-            bail!("attribution speaker is required");
-        }
-        validate_handle(&a.source)
-            .map_err(|e| anyhow!("invalid attribution_source: {e}"))?;
-    }
+    validate_attribution(p.attribution.as_ref())?;
     // Tier-3 p2 F4: the lexical traversal vet of the user-controlled
     // sub-parent must run BEFORE the existence probe below — otherwise a
     // `..`-bearing path gets a distinguishing reply (`deposit_exists` vs
@@ -1338,6 +1379,16 @@ pub async fn dispatch_wisdom_pending(ctx: &ToolDispatchContext) -> Result<Value>
         if forms.iter().any(|k| ingested_keys.contains(k)) {
             continue;
         }
+        // #346: a supersession that ended without a fact is processed too —
+        // any recorded outcome that no longer waits (a rejected proposal, a
+        // duplicate). A routed one still waiting for a person stays listed.
+        if p.starts_with(SUPERSESSIONS_PREFIX)
+            && crate::librarian::supersession::recorded_outcome(&conn, &forms)
+                .map_err(|e| anyhow!("pending query failed: {e}"))?
+                .is_some_and(|o| !o.pending)
+        {
+            continue;
+        }
         // mtime comes from the vault root only: with no configured
         // vault_dir the fallback must NOT stat vault-relative paths against
         // the process CWD (a sibling file there would answer with a real
@@ -1431,12 +1482,14 @@ async fn supersession_inner(
         }
     };
 
+    validate_attribution(p.attribution.as_ref())?;
     let vault = vault_dir(ctx)?;
     let content = render_supersession_file(
         &target,
         &p.replacement_title,
         &p.replacement_body,
         &p.reason,
+        p.attribution.as_ref(),
     );
     // Lane chain first (fixed constant, not user input), created one
     // component at a time from the vault root refusing symlinked components
@@ -1490,21 +1543,15 @@ async fn supersession_inner(
     // Audit + initial kick-ledger row in one transaction, with the same
     // compensating file removal as the deposit lane: a failure must leave
     // the caller able to retry rather than wedged on a path it never chose.
-    let readiness = crate::librarian::llm_generation_configured();
-    let kick_error = kick_error_marker(readiness);
-    // Bound once (impl review r2 minor 4): the ledger state, the spawn
-    // decision and the reply label read the SAME readiness verdict.
-    let usable = matches!(
-        readiness,
-        crate::librarian::LlmGenerationReadiness::Usable
-    );
+    // #346 W3 (INTENT rule 6): applying a supersession needs no generation
+    // host, so the ledger, the spawn and the reply label never consult one.
     if let Err(e) = audit_and_seed_kick(
         ctx,
         "wisdom_propose_supersession",
         rel.clone(),
-        initial_kick_state(usable),
-        kick_error,
+        initial_kick_state(true),
         None,
+        p.attribution.clone(),
         &vault,
     )
     .await
@@ -1513,29 +1560,18 @@ async fn supersession_inner(
         return Err(e);
     }
 
-    // Kick: supersessions/ is `summarize` — the file ingests and drains with
-    // zero facts (V25 override). Librarian APPLICATION of the supersession is
-    // the follow-up reconcile spec (rule 4 mechanics); until then status
-    // stays pending. Same kick contract as the deposit lane, so the reply
-    // label and the ledger always agree.
-    let handle = spawn_kick_if(
-        usable,
-        ctx,
-        &vault,
-        &rel,
-    );
-    let kick_label: &str = if usable {
-        "started"
-    } else {
-        "no_ingest_host"
-    };
+    // Kick: the file ingests, then the Librarian applies the supersession by
+    // the fixed precedence rules instead of running synthesis
+    // (`librarian::supersession`). The reply is `pending` because the apply
+    // has not happened yet; `wisdom_deposit_status` reports the outcome.
+    let handle = spawn_kick_if(true, ctx, &vault, &rel);
 
     Ok((
         json!({
             "path": rel,
             "supersedes": target,
             "pending": true,
-            "kick": kick_label,
+            "kick": "started",
         }),
         handle,
     ))
@@ -1760,9 +1796,209 @@ mod tests {
         });
     }
 
-    /// Spec D5: until the Librarian application spec lands, a supersession
-    /// file's status reads `pending` even after its kick reached `ingested`
-    /// — the raw ledger state stays visible in the `kick` field.
+    /// Propose a supersession against a seeded fact of `source_type`, run
+    /// the ingest side of the Librarian over it, and return the status.
+    async fn applied_supersession_status(
+        ctx: &ToolDispatchContext,
+        vault: &std::path::Path,
+        source_type: &str,
+        before_apply: &str,
+    ) -> Value {
+        let token = crate::db::commit::librarian_source_ref_token("fact_s");
+        {
+            let conn = ctx.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO curated_entities
+                     (id, name, entity_type, summary, created_at, updated_at)
+                 VALUES ('ent_s', 'S', 'concept', '', 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO llm_wiki_entries
+                     (id, entity_id, title, body, tags, confidence, source_type,
+                      source_ref, created_at, updated_at)
+                 VALUES ('fact_s', 'ent_s', 'old', 'old body', '[]', 'inferred', ?1, ?2, 1, 1)",
+                rusqlite::params![source_type, token],
+            )
+            .unwrap();
+            conn.execute_batch(before_apply).unwrap();
+        }
+        let v = dispatch_wisdom_propose_supersession_awaiting_kick(
+            ctx,
+            WisdomProposeSupersessionParams {
+                target_source_ref: Some(token),
+                target_fact_id: None,
+                replacement_title: "new".into(),
+                replacement_body: "new body".into(),
+                reason: "r".into(),
+                attribution: None,
+            },
+        )
+        .await
+        .unwrap();
+        let rel = v["path"].as_str().unwrap().to_string();
+        let key =
+            crate::db::queue::virtual_path_key_at_root(vault, std::path::Path::new(&rel)).unwrap();
+        {
+            let mut conn = rusqlite::Connection::open(&ctx.db_path).unwrap();
+            // Seed the ingest leg's rows unless the kick already staged them.
+            if crate::db::queries::get_document_by_path(&conn, &key)
+                .unwrap()
+                .is_none()
+            {
+                let doc = crate::db::queries::upsert_document(&conn, &key, "h").unwrap();
+                conn.execute(
+                    "INSERT INTO chunks (doc_id, chunk_text, position, content_hash)
+                     VALUES (?1, 'new body', 0, 'hash-s')",
+                    [doc],
+                )
+                .unwrap();
+            }
+            crate::librarian::generate_summary(&mut conn, &key, "no-model", false).unwrap();
+        }
+        dispatch_wisdom_deposit_status(ctx, WisdomDepositStatusParams { path: rel })
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn status_supersession_lane_reads_ingested_after_application() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dir.path().to_owned();
+        let dir_for_env = dir.clone();
+        with_brain(&dir_for_env, || async move {
+            let ctx = wisdom_ctx(&dir);
+            let s = applied_supersession_status(&ctx, &dir, "librarian_inferred", "").await;
+            assert_eq!(s["state"], serde_json::json!("ingested"), "{s}");
+            assert_eq!(
+                s["outcome"],
+                serde_json::json!({ "verdict": "retire", "reason": "newer_replaces_older" }),
+                "{s}"
+            );
+        });
+    }
+
+    #[test]
+    fn status_supersession_lane_routed_reads_pending_with_outcome() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dir.path().to_owned();
+        let dir_for_env = dir.clone();
+        with_brain(&dir_for_env, || async move {
+            let ctx = wisdom_ctx(&dir);
+            let s = applied_supersession_status(&ctx, &dir, "user_confirmed", "").await;
+            assert_eq!(s["state"], serde_json::json!("pending"), "{s}");
+            assert_eq!(
+                s["outcome"],
+                serde_json::json!({ "verdict": "route", "reason": "human_target" }),
+                "{s}"
+            );
+        });
+    }
+
+    #[test]
+    fn wisdom_pending_drops_a_rejected_routed_supersession() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dir.path().to_owned();
+        let dir_for_env = dir.clone();
+        with_brain(&dir_for_env, || async move {
+            let ctx = wisdom_ctx(&dir);
+            applied_supersession_status(&ctx, &dir, "user_confirmed", "").await;
+            // Still waiting for a person: listed.
+            let waiting = dispatch_wisdom_pending(&ctx).await.unwrap();
+            assert_eq!(waiting["pending"].as_array().unwrap().len(), 1, "{waiting}");
+            let rejected = rusqlite::Connection::open(&ctx.db_path)
+                .unwrap()
+                .execute("UPDATE curated_proposals SET status = 'rejected'", [])
+                .unwrap();
+            assert_eq!(rejected, 1);
+            let pending = dispatch_wisdom_pending(&ctx).await.unwrap();
+            assert_eq!(pending["pending"], serde_json::json!([]), "{pending}");
+        });
+    }
+
+    /// A refused retry leaves its proposal pending; the terminal
+    /// `already_replaced` log row outranks it.
+    #[test]
+    fn refused_retry_row_outranks_the_pending_proposal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dir.path().to_owned();
+        let dir_for_env = dir.clone();
+        with_brain(&dir_for_env, || async move {
+            let ctx = wisdom_ctx(&dir);
+            applied_supersession_status(&ctx, &dir, "user_confirmed", "").await;
+            let conn = rusqlite::Connection::open(&ctx.db_path).unwrap();
+            conn.execute(
+                "INSERT INTO contradiction_log
+                    (id, created_at, verdict, reason, detector, target_id, source_path)
+                 SELECT 'refused', created_at, 'already_replaced', 'target_replaced',
+                        detector, target_id, source_path
+                   FROM contradiction_log",
+                [],
+            )
+            .unwrap();
+            let path: String = conn
+                .query_row(
+                    "SELECT source_path FROM contradiction_log WHERE id = 'refused'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let outcome = crate::librarian::supersession::recorded_outcome(&conn, &[path])
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (outcome.pending, &*outcome.verdict, &*outcome.reason),
+                (false, "already_replaced", "target_replaced")
+            );
+            let pending = dispatch_wisdom_pending(&ctx).await.unwrap();
+            assert_eq!(pending["pending"], serde_json::json!([]), "{pending}");
+        });
+    }
+
+    /// A verdict that writes no proposal is read back from its log row.
+    fn assert_writes_nothing_status(before_apply: &str, verdict: &str, reason: &str) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dir.path().to_owned();
+        let dir_for_env = dir.clone();
+        with_brain(&dir_for_env, || async move {
+            let ctx = wisdom_ctx(&dir);
+            let s =
+                applied_supersession_status(&ctx, &dir, "librarian_inferred", before_apply).await;
+            assert_eq!(s["state"], serde_json::json!("ingested"), "{s}");
+            assert_eq!(
+                s["outcome"],
+                serde_json::json!({ "verdict": verdict, "reason": reason }),
+                "{s}"
+            );
+            // A terminal outcome is processed: never listed as pending.
+            let pending = dispatch_wisdom_pending(&ctx).await.unwrap();
+            assert_eq!(pending["pending"], serde_json::json!([]), "{pending}");
+        });
+    }
+
+    #[test]
+    fn status_supersession_lane_no_target_reads_ingested_with_outcome() {
+        assert_writes_nothing_status(
+            "UPDATE llm_wiki_entries SET deleted_at = 1 WHERE id = 'fact_s'",
+            "no_target",
+            "target_gone",
+        );
+    }
+
+    #[test]
+    fn status_supersession_lane_already_replaced_reads_ingested_with_outcome() {
+        assert_writes_nothing_status(
+            "UPDATE llm_wiki_entries SET superseded_by = 'fact_n', superseded_at = 1
+              WHERE id = 'fact_s'",
+            "already_replaced",
+            "target_replaced",
+        );
+    }
+
+    /// Not yet applied: a supersession file's status reads `pending` even
+    /// after its kick reached `ingested` — the raw ledger state stays visible
+    /// in the `kick` field.
     #[test]
     fn status_supersession_lane_stays_pending_after_ingested_kick() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1770,19 +2006,10 @@ mod tests {
         let dir_for_env = dir.clone();
         with_brain(&dir_for_env, || async move {
             let ctx = wisdom_ctx(&dir);
-            let v = dispatch_wisdom_propose_supersession(
-                &ctx,
-                WisdomProposeSupersessionParams {
-                    target_source_ref: Some("librarian-abc123def456abc123def456abc12345".into()),
-                    target_fact_id: None,
-                    replacement_title: "t".into(),
-                    replacement_body: "b".into(),
-                    reason: "r".into(),
-                },
-            )
-            .await
-            .unwrap();
-            let rel = v["path"].as_str().unwrap().to_string();
+            // File and ledger seeded directly: no live kick competes.
+            let rel = format!("{SUPERSESSIONS_PREFIX}not-yet-applied.md");
+            std::fs::create_dir_all(dir.join(SUPERSESSIONS_PREFIX)).unwrap();
+            std::fs::write(dir.join(&rel), "b\n").unwrap();
             // Simulate a fully-drained kick (V25 folder rule: zero facts, so
             // only the ledger can carry this state).
             {
@@ -1904,6 +2131,7 @@ mod tests {
                     replacement_title: "t".into(),
                     replacement_body: "b".into(),
                     reason: "r".into(),
+                    attribution: None,
                 },
             )
             .await
@@ -1926,6 +2154,7 @@ mod tests {
                         replacement_title: "t".into(),
                         replacement_body: "b".into(),
                         reason: "r".into(),
+                        attribution: None,
                     },
                 )
                 .await
@@ -1943,6 +2172,7 @@ mod tests {
                     replacement_title: "t".into(),
                     replacement_body: "b".into(),
                     reason: "r".into(),
+                    attribution: None,
                 },
             )
             .await
@@ -1957,6 +2187,7 @@ mod tests {
                     replacement_title: "Gamma v3".into(),
                     replacement_body: "Gamma v3 replaced v2.".into(),
                     reason: "stale version".into(),
+                    attribution: None,
                 },
             )
             .await
@@ -1997,6 +2228,7 @@ mod tests {
                     replacement_title: "t".into(),
                     replacement_body: "b".into(),
                     reason: "r".into(),
+                    attribution: None,
                 },
             )
             .await
@@ -2036,6 +2268,7 @@ mod tests {
                     replacement_title: "t".into(),
                     replacement_body: "b".into(),
                     reason: "r".into(),
+                    attribution: None,
                 },
             )
             .await
@@ -2113,6 +2346,7 @@ mod tests {
                     replacement_title: "t".into(),
                     replacement_body: "b".into(),
                     reason: "r".into(),
+                    attribution: None,
                 },
             )
             .await
@@ -2160,6 +2394,7 @@ mod tests {
             "T\n# Evil",
             "B",
             "line one\n- forged bullet",
+            None,
         );
         let h1s = supersession.lines().filter(|l| l.starts_with("# ")).count();
         assert_eq!(h1s, 2, "exactly the two legit H1s, got:\n{supersession}");
@@ -2302,6 +2537,7 @@ mod tests {
                     replacement_title: "t".into(),
                     replacement_body: "b".into(),
                     reason: "r".into(),
+                    attribution: None,
                 },
             )
             .await
@@ -2329,6 +2565,7 @@ mod tests {
                         replacement_title: "t".into(),
                         replacement_body: "b".into(),
                         reason: "r".into(),
+                        attribution: None,
                     },
                 )
                 .await
@@ -2496,8 +2733,104 @@ mod tests {
     }
 
     #[test]
+    fn supersession_with_attribution_renders_frontmatter() {
+        let a = DepositAttribution {
+            speaker: "kurt".into(),
+            kind: AttributionKind::Verbatim,
+            source: "discord:123".into(),
+        };
+        let text = render_supersession_file("librarian-x", "T", "B", "r", Some(&a));
+        assert!(
+            text.starts_with(
+                "---\nattributed_speaker: kurt\nattribution_kind: verbatim\n\
+                 attribution_source: discord:123\n---\n# Supersession: T\n\n\
+                 - supersedes: `librarian-x`\n"
+            ),
+            "got:\n{text}"
+        );
+    }
+
+    #[test]
+    fn supersession_without_attribution_is_byte_identical() {
+        let text = render_supersession_file("librarian-x", "T", "B\n", "r", None);
+        let stamp = text
+            .lines()
+            .find_map(|l| l.strip_prefix("- deposited_at: "))
+            .unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "# Supersession: T\n\n- supersedes: `librarian-x`\n\
+                 - deposited_at: {stamp}\n- reason: r\n\n# T\n\nB\n"
+            )
+        );
+    }
+
+    #[test]
+    fn supersession_attribution_row_is_written_like_a_deposit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dir.path().to_owned();
+        let dir_for_env = dir.clone();
+        with_brain(&dir_for_env, || async move {
+            let ctx = wisdom_ctx(&dir);
+            let params = |source: &str| WisdomProposeSupersessionParams {
+                target_source_ref: Some(crate::db::commit::librarian_source_ref_token("fact_a")),
+                target_fact_id: None,
+                replacement_title: "new".into(),
+                replacement_body: "new body".into(),
+                reason: "why".into(),
+                attribution: Some(DepositAttribution {
+                    speaker: "kurt".into(),
+                    kind: AttributionKind::Verbatim,
+                    source: source.into(),
+                }),
+            };
+            // Same door check as a deposit: free text is refused before any file.
+            let refused =
+                dispatch_wisdom_propose_supersession_awaiting_kick(&ctx, params("free text"))
+                    .await;
+            assert!(refused
+                .unwrap_err()
+                .to_string()
+                .contains("attribution_source"));
+            dispatch_wisdom_propose_supersession_awaiting_kick(&ctx, params("discord:1"))
+                .await
+                .unwrap();
+            let conn = rusqlite::Connection::open(&ctx.db_path).unwrap();
+            let (speaker, kind, source): (String, String, String) = conn
+                .query_row(
+                    "SELECT speaker, kind, source FROM deposit_attribution",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                (speaker.as_str(), kind.as_str(), source.as_str()),
+                ("kurt", "verbatim", "discord:1")
+            );
+        });
+    }
+
+    /// Millisecond precision, so a deposit compares cleanly against a fact
+    /// dated in the same second.
+    #[test]
+    fn supersession_stamp_carries_milliseconds() {
+        let text = render_supersession_file("librarian-x", "T", "B", "r", None);
+        let stamp = text
+            .lines()
+            .find_map(|l| l.strip_prefix("- deposited_at: "))
+            .unwrap();
+        assert_eq!(stamp.len(), "2026-01-01T00:00:00.000Z".len(), "{stamp}");
+        assert_eq!(&stamp[19..20], ".", "{stamp}");
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(stamp).is_ok(),
+            "{stamp}"
+        );
+    }
+
+    #[test]
     fn supersession_stamp_is_a_current_utc_date() {
-        let text = render_supersession_file("librarian-x", "T", "B", "r");
+        let text = render_supersession_file("librarian-x", "T", "B", "r", None);
         let year = chrono::Utc::now().format("%Y").to_string();
         assert!(
             text.contains(&format!("- deposited_at: {year}-")),
@@ -2520,6 +2853,7 @@ mod tests {
                     replacement_title: "t".into(),
                     replacement_body: "b".into(),
                     reason: "r".into(),
+                    attribution: None,
                 },
             )
             .await

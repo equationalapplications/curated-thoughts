@@ -2059,7 +2059,8 @@ mod tests {
         // Negation of each shared disjunct, joined by AND:
         assert_eq!(
             guard,
-            "e.superseded_by IS NOT NULL AND (e.superseded_at IS NULL OR e.superseded_at <= :now)"
+            "e.superseded_by IS NOT NULL AND (e.superseded_at IS NULL OR \
+             typeof(e.superseded_at) NOT IN ('integer','real') OR e.superseded_at <= :now)"
         );
         // The guard mentions every column the shared arm clause does (same
         // source), and binds the same `:now`.

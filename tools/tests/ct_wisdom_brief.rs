@@ -184,6 +184,28 @@ fn output_never_contains_the_repo_path() {
     });
 }
 
+/// #413 W9: TEXT temporal values hide the fact from the brief.
+#[test]
+fn text_temporal_values_absent_end_to_end() {
+    with_scoped_brain(None, |c| {
+        seeded_fact_with_entity("fact_textsup", "hub-1", None);
+        seeded_fact_with_entity("fact_textexp", "hub-1", None);
+        let conn = brain_db();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET superseded_by='fact_repo', superseded_at='garbage' WHERE id='fact_textsup'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET valid_to='2099-01-01' WHERE id='fact_textexp'",
+            [],
+        )
+        .unwrap();
+        let v = json_of(&brief(c));
+        assert_eq!(ids(&v), vec!["fact_repo"]);
+    });
+}
+
 #[test]
 fn superseded_fact_absent_end_to_end() {
     with_scoped_brain(None, |c| {
