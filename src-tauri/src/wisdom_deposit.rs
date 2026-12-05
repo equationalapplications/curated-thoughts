@@ -635,35 +635,100 @@ pub(crate) fn mark_watcher_lane_synthesis_failed(
     doc_path: &str,
     reason: &str,
 ) -> Result<usize> {
+    flip_queued_watcher_row(conn, vault_root, doc_path, "failed", Some(reason), |_| {
+        Ok(true)
+    })
+}
+
+/// Watcher-lane success twin of [`mark_watcher_lane_synthesis_failed`] (#396):
+/// flips a `queued_watcher` row to `ingested` ONLY when the document's
+/// watermark certifies the bytes now on disk under `active_model` (the exact
+/// string the worker handed the librarian). Skip paths leave the watermark
+/// stale or NULL, and an unreadable file reads as not current: both write
+/// nothing. Returns how many rows were updated (0 or 1).
+pub(crate) fn mark_watcher_lane_synthesis_succeeded(
+    conn: &rusqlite::Connection,
+    vault_root: &std::path::Path,
+    doc_path: &str,
+    active_model: &str,
+) -> Result<usize> {
+    flip_queued_watcher_row(conn, vault_root, doc_path, "ingested", None, |doc_keys| {
+        let Ok(bytes) = std::fs::read(doc_path) else {
+            return Ok(false);
+        };
+        let disk_hash = crate::hasher::hash_bytes(&bytes);
+        any_document_clean(conn, doc_keys, &disk_hash, active_model)
+            .map_err(|e| anyhow!("watermark read failed: {e}"))
+    })
+}
+
+/// True when ANY documents row under `doc_keys` carries a watermark for
+/// `disk_hash` under `model`.
+fn any_document_clean(
+    conn: &rusqlite::Connection,
+    doc_keys: &[String],
+    disk_hash: &str,
+    model: &str,
+) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare("SELECT synth_hash, synth_model FROM documents WHERE path = ?1")?;
+    for key in doc_keys {
+        let mut rows = stmt.query([key])?;
+        while let Some(row) = rows.next()? {
+            let synth_hash: Option<String> = row.get(0)?;
+            let synth_model: Option<String> = row.get(1)?;
+            if crate::librarian::is_doc_clean(
+                synth_hash.as_deref(),
+                synth_model.as_deref(),
+                disk_hash,
+                model,
+            ) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The shared watcher-lane row match + guarded flip. `gate` sees the matched
+/// row's document key forms and may veto the write.
+fn flip_queued_watcher_row(
+    conn: &rusqlite::Connection,
+    vault_root: &std::path::Path,
+    doc_path: &str,
+    state: &str,
+    error: Option<&str>,
+    gate: impl FnOnce(&[String]) -> Result<bool>,
+) -> Result<usize> {
     let want = crate::db::queue::virtual_path_key(std::path::Path::new(doc_path))
         .map_err(|e| anyhow!("watcher-lane doc key: {e:#}"))?;
     // Roots resolved ONCE: the old loop canonicalized the root per ledger
     // row — a syscall per row.
     let (canonical_root, virtual_root) = deposit_root_forms(Some(vault_root));
     let mut stmt = conn
-        .prepare("SELECT path FROM deposit_kick_state")
+        .prepare("SELECT path FROM deposit_kick_state WHERE state = 'queued_watcher'")
         .map_err(|e| anyhow!("kick-state read failed: {e}"))?;
     let rows: Vec<String> = stmt
         .query_map([], |r| r.get(0))
         .map_err(|e| anyhow!("kick-state read failed: {e}"))?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| anyhow!("kick-state read failed: {e}"))?;
-    let rel = rows.into_iter().find(|rel| {
-        deposit_doc_key_forms(canonical_root.as_deref(), virtual_root.as_deref(), rel)
-            .iter()
-            .any(|k| k == &want)
+    let matched = rows.into_iter().find_map(|rel| {
+        let keys = deposit_doc_key_forms(canonical_root.as_deref(), virtual_root.as_deref(), &rel);
+        keys.contains(&want).then_some((rel, keys))
     });
-    match rel {
-        Some(rel) => conn
-            .execute(
-                "UPDATE deposit_kick_state
-                    SET state = 'failed', error = ?2, updated_ms = ?3
-                  WHERE path = ?1 AND state = 'queued_watcher'",
-                rusqlite::params![rel, reason, now_ms()],
-            )
-            .map_err(|e| anyhow!("kick-state write failed: {e}")),
-        None => Ok(0),
+    let Some((rel, keys)) = matched else {
+        return Ok(0);
+    };
+    if !gate(&keys)? {
+        return Ok(0);
     }
+    conn.execute(
+        "UPDATE deposit_kick_state
+            SET state = ?2, error = ?3, updated_ms = ?4
+          WHERE path = ?1 AND state = 'queued_watcher'",
+        rusqlite::params![rel, state, error, now_ms()],
+    )
+    .map_err(|e| anyhow!("kick-state write failed: {e}"))
 }
 
 fn run_kick(
@@ -4012,6 +4077,130 @@ mod tests {
                 paths.contains(&"immutable-source-files/agents/still-waiting.md"),
                 "the untouched deposit stays listed: {paths:?}"
             );
+        });
+    }
+
+    const LEDGER_MODEL: &str = "ledger-test-model";
+    const LEDGER_BODY: &str = "The exporter ships with retry budgets disabled.\n";
+
+    /// Write `body` at `root/rel`, creating the lane directories.
+    fn write_deposit(root: &std::path::Path, rel: &str, body: &str) {
+        let abs = root.join(rel);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(abs, body).unwrap();
+    }
+
+    /// (Re)seed the documents row at `key`. Watermark hashes are always the
+    /// indexer's own `hash_bytes` over the exact bytes (or explicitly NULL).
+    fn seed_watermark(
+        conn: &rusqlite::Connection,
+        key: &str,
+        synthesized: Option<&str>,
+        model: Option<&str>,
+    ) {
+        let hash = synthesized.map(|b| crate::hasher::hash_bytes(b.as_bytes()));
+        conn.execute("DELETE FROM documents WHERE path = ?1", [key])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO documents (path, hash, tier, status, synth_hash, synth_model)
+             VALUES (?1, COALESCE(?2, 'unsynthesized'), 'user_doc', 'indexed', ?2, ?3)",
+            rusqlite::params![key, hash, model],
+        )
+        .unwrap();
+    }
+
+    fn ledger_row(conn: &rusqlite::Connection, rel: &str) -> (String, Option<String>) {
+        conn.query_row(
+            "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+            [rel],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    /// #396: the success flip is governed by the watermark over the bytes
+    /// on disk; skips, newer kicks and non-deposits are left alone.
+    #[test]
+    fn watcher_lane_success_marks_ledger_ingested_only_when_current_and_queued() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/succeeded.md";
+            write_deposit(&root, rel, LEDGER_BODY);
+            let key = crate::db::queue::virtual_path_key(&root.join(rel)).unwrap();
+            let conn = ctx.conn.lock().unwrap();
+            let flip = |doc: &str| {
+                mark_watcher_lane_synthesis_succeeded(&conn, &root, doc, LEDGER_MODEL).unwrap()
+            };
+            set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+
+            // Skip classes and stale watermarks write nothing (spec D2).
+            for (body, model) in [
+                (None, None),
+                (Some("predecessor bytes"), Some(LEDGER_MODEL)),
+                (Some(LEDGER_BODY), Some("another-model")),
+            ] {
+                seed_watermark(&conn, &key, body, model);
+                assert_eq!(flip(&key), 0, "not current: {body:?} {model:?}");
+                assert_eq!(ledger_row(&conn, rel).0, "queued_watcher");
+            }
+
+            seed_watermark(&conn, &key, Some(LEDGER_BODY), Some(LEDGER_MODEL));
+            // A non-deposit document matches no ledger row.
+            let other = crate::db::queue::virtual_path_key(&root.join("notes.md")).unwrap();
+            write_deposit(&root, "notes.md", LEDGER_BODY);
+            seed_watermark(&conn, &other, Some(LEDGER_BODY), Some(LEDGER_MODEL));
+            assert_eq!(flip(&other), 0);
+            // A newer kick's pending row is never clobbered.
+            set_kick_state(&conn, rel, "pending", None).unwrap();
+            assert_eq!(flip(&key), 0);
+            assert_eq!(ledger_row(&conn, rel).0, "pending");
+            // Current + queued flips, with a NULL error.
+            set_kick_state(&conn, rel, "queued_watcher", Some("old")).unwrap();
+            assert_eq!(flip(&key), 1);
+            assert_eq!(ledger_row(&conn, rel), ("ingested".to_string(), None));
+        });
+    }
+
+    /// #396 key-form mirrors: canonical, virtual, symlinked-root and legacy
+    /// relative document keys all certify the success flip.
+    #[cfg(unix)]
+    #[test]
+    fn watcher_lane_success_matches_every_document_key_form() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real = tmp.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = tmp.path().join("vault-link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let link_for_env = link.clone();
+        with_brain(&link_for_env, || async move {
+            let ctx = wisdom_ctx(&link);
+            let canonical = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/forms.md";
+            write_deposit(&canonical, rel, LEDGER_BODY);
+            let canonical_key = crate::db::queue::virtual_path_key(&canonical.join(rel)).unwrap();
+            let virtual_key = crate::db::queue::virtual_path_key(&link.join(rel)).unwrap();
+            assert_ne!(canonical_key, virtual_key, "harness: forms must diverge");
+            let conn = ctx.conn.lock().unwrap();
+            // (configured root, worker doc path, documents.path)
+            for (root, doc_path, stored) in [
+                (&canonical, &canonical_key, canonical_key.as_str()),
+                (&link, &virtual_key, virtual_key.as_str()),
+                (&link, &canonical_key, canonical_key.as_str()),
+                (&canonical, &canonical_key, rel),
+            ] {
+                conn.execute("DELETE FROM documents", []).unwrap();
+                seed_watermark(&conn, stored, Some(LEDGER_BODY), Some(LEDGER_MODEL));
+                set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+                let n = mark_watcher_lane_synthesis_succeeded(&conn, root, doc_path, LEDGER_MODEL)
+                    .unwrap();
+                assert_eq!(n, 1, "stored key {stored}, worker path {doc_path}");
+                assert_eq!(ledger_row(&conn, rel).0, "ingested");
+            }
         });
     }
 
