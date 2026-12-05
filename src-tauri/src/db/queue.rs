@@ -601,9 +601,25 @@ pub fn signature_list(conn: &Connection) -> anyhow::Result<Vec<SignatureRow>> {
     // targets are signable and stay listed. Targets with an in-effect
     // supersession are unsignable too ("fact_update target already replaced",
     // commit.rs:2328-2334), so they are excluded as well (owner ruling ②
-    // extension, PR #443 review); a supersession SCHEDULED for later
+    // extension, PR #443 code review); a supersession SCHEDULED for later
     // (`superseded_at > :now`) keeps the row listed. The underlying proposal
-    // stays pending either way.
+    // stays pending either way. The supersession arm is shape-conditional
+    // (dropped on degraded brains without the columns, matching the fact
+    // branch's doctrine) and PARENTHESIZED: SUPERSEDED_ARM_CLAUSE is a bare
+    // disjunction, and an unparenthesized splice after this WHERE's AND chain
+    // would OR the future-supersession disjunct against every other filter.
+    let temporal = crate::wisdom_match::temporal_columns(conn, None)?;
+    let superseded_arm = if temporal.has_superseded_by {
+        format!(
+            " AND ({})",
+            crate::wisdom_match::arms_with_now_literal(
+                crate::wisdom_match::SUPERSEDED_ARM_CLAUSE,
+                crate::db::commit::ms_now(),
+            ),
+        )
+    } else {
+        String::new()
+    };
     let mut stmt = conn.prepare(&format!(
         "SELECT p.id, i.id, e.title, i.payload, da.speaker, d.path
            FROM curated_proposals p
@@ -613,12 +629,8 @@ pub fn signature_list(conn: &Connection) -> anyhow::Result<Vec<SignatureRow>> {
            JOIN deposit_attribution da ON da.document_path = d.path
            LEFT JOIN llm_wiki_entries e ON e.id = i.target_id AND e.deleted_at IS NULL
           WHERE p.status = 'pending' AND p.model = ?1 AND p.reasoning LIKE 'route/%'
-            AND e.id IS NOT NULL
-            AND {}",
-        crate::wisdom_match::arms_with_now_literal(
-            crate::wisdom_match::SUPERSEDED_ARM_CLAUSE,
-            crate::db::commit::ms_now(),
-        ),
+            AND e.id IS NOT NULL{superseded_arm}
+          ORDER BY p.created_at, p.id",
     ))?;
     let routed = stmt.query_map([precedence], |r| {
         let payload: String = r.get(3)?;
@@ -2610,6 +2622,32 @@ mod signature_list_tests {
         let got = signature_list(&conn).unwrap();
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(got[0].title, "Port");
+    }
+
+    #[test]
+    fn routed_future_supersession_does_not_leak_other_proposals() {
+        // Regression for the unparenthesized-OR bug (code ladder Opus r1 B1):
+        // a stray OR arm must not list proposals that fail the status/model/
+        // routed filters just because their target has a future supersession.
+        let conn = open_in_memory().unwrap();
+        seed_routed(&conn);
+        // prop_r becomes NON-pending, and its target gets a FUTURE
+        // supersession. Only prop_r exists, so the correct result is empty —
+        // the buggy OR arm would have listed it anyway.
+        conn.execute(
+            "UPDATE curated_proposals SET status = 'approved' WHERE id = 'prop_r'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries
+                SET superseded_by = 'fact_new', superseded_at = ?1
+              WHERE id = 'fact_t'",
+            params![crate::db::commit::ms_now() + 86_400_000],
+        )
+        .unwrap();
+        let got = signature_list(&conn).expect("the list must not error");
+        assert!(got.is_empty(), "{got:?}");
     }
 
     #[test]

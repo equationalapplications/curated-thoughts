@@ -45,3 +45,11 @@ Started 2026-12-05. Executor: headless implementer (Sonnet, effort low) under co
 - MAJOR (superseded-in-effect targets: third unsignable class) — FIXED as an extension of owner ruling ②: routed query excludes targets with an in-effect supersession via `wisdom_match::SUPERSEDED_ARM_CLAUSE` + `arms_with_now_literal` (scheduled-for-later stays listed, per the reviewer's carve-out); 2 new fixtures (in-effect → excluded + proposal pending; scheduled → listed with title); spec DD3/§5-item-8 updated and the extension FLAGGED TO THE OWNER at the merge ask (it goes beyond ruling ②'s literal not-live wording).
 - MINOR (since_ms untested through new surfaces) — FIXED: since_ms + limit covered in CLI/dispatcher tests (T5's ct_wisdom_reads tests exercise since_ms ordering; the dispatcher mapping test exists in tool_dispatch tests).
 - MINOR (cleanup before merge) — scheduled: status → Implemented + plan/LEDGER deletion at the closeout commit, immediately before the merge ask.
+
+## Code-ladder Opus r1 adjudication (2026-12-05)
+
+- B1 BLOCKER (unparenthesized OR) — FIXED: `AND ({})` wrap; regression test `routed_future_supersession_does_not_leak_other_proposals` (non-pending proposal + future supersession → empty list).
+- M1 (lost ORDER BY) — FIXED: restored `ORDER BY p.created_at, p.id`.
+- m1 (supersession arm on degraded shapes) — FIXED: arm shape-gated on `temporal_columns().has_superseded_by` (doctrine match: degraded brains drop the arm; no supersessions to exclude there).
+- m2 (literal :now splice vs prepared-cache) — accepted: matches the sanctioned `arms_with_now_literal` pattern; statement uses `prepare`, not `prepare_cached`.
+- m3 (internal_error codes) — already adjudicated won't-fix (sibling precedent).
