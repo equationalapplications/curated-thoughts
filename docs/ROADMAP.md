@@ -136,8 +136,7 @@ it runs INTENT's two-machine benchmark too.
 #396 — Done — merged 2026-12-05, PR #439, spec
 specs/2026-12-04-396-kick-ledger-advance/spec.md (two-machine benchmark
 waived by owner ruling 2026-12-05, recorded in the spec Errata and PR
-body; next routine benchmark run covers `main` inclusive of #396).
-#327's item 2
+body). #327's item 2
 is ruled (D12): the goal is blocking PTY-driven automation of
 `ct proposals review`, and the must-not-break set is legitimate human
 sessions over `tmux`, `ssh`, and standard terminal emulators — they are

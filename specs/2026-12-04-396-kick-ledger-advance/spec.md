@@ -88,7 +88,11 @@ gap (MINOR-2); the hasher cite names its definition site
 (`hasher.rs:3`) with `pipeline/mod.rs:943` as the ingest call site
 (MINOR-3).
 
-[voided rounds omitted from this history]
+[voided rounds omitted from this history: GLM review rounds halted mid-run
+by the Tier-2 GLM suspension (owner policy 2026-12-04), and a rung verdict
+voided on a receipt artifact — a two-dot Cargo.lock diff misread against
+the lane's base — rerun on the corrected three-dot evidence. The rounds
+below are the corrected record.]
 
 Round 3 (GLM APPROVE WITH NITS N-1/N-2; Opus REQUEST CHANGES M1/M2, m1-m4)
 produced rev 4: D5's shape is settled as a `BEGIN IMMEDIATE` transaction
@@ -384,7 +388,8 @@ brains (identical IDs, no duplicates) and confirm retire authority stays
 with the ingesting machine. Real embeddings required; if no local embedding
 backend is reachable on this machine (strict privacy mode blocks external
 endpoints), the benchmark records BLOCKED with the exact error in the
-Errata and the PR body, per the fail-open rule.
+Errata and the PR body (the plan's fail-open rule, restated here so the
+rule survives the plan's deletion).
 
 Brain-locality: `deposit_kick_state` appears in no outbox module
 (verified 2026-12-04); the PR body records the negative result.

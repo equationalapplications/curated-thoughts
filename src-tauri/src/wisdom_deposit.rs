@@ -4432,16 +4432,47 @@ mod tests {
         });
     }
 
+    /// Test-only state for the deterministic D5 degrade test below: the
+    /// busy handler is a bare fn pointer (rusqlite API), so its state lives
+    /// here. Only that test registers the handler, so only its threads
+    /// touch these.
+    static DEGRADE_LOCK_EVENTS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    static DEGRADE_RELEASE_SENDER: std::sync::OnceLock<
+        std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    > = std::sync::OnceLock::new();
+
+    fn degrade_test_busy_handler(_count: i32) -> bool {
+        let n = DEGRADE_LOCK_EVENTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n >= 2 {
+            // Third lock event: the plain degrade write. Tell the holder to
+            // commit, then keep waiting — SQLite retries and acquires the
+            // freed lock.
+            if let Some(tx) = DEGRADE_RELEASE_SENDER
+                .get_or_init(|| std::sync::Mutex::new(None))
+                .lock()
+                .unwrap()
+                .as_ref()
+            {
+                let _ = tx.send(());
+            }
+            return true;
+        }
+        // Events 1-2: the two attempts' BEGIN IMMEDIATE — give up at once.
+        false
+    }
+
     /// D5 two-tier write: when both `BEGIN IMMEDIATE` attempts fail busy,
     /// the plain degrade write records `queued_watcher` even though the
-    /// watermark is clean. The mid-call release needs a holder thread with
-    /// timing margins, which CI runners have broken twice (2026-12-05: a
-    /// hosted macOS runner stalled the test thread past the first version's
-    /// 250 ms hold; the widened 1 s/2.5 s version still had only a 500 ms
-    /// start window — CodeRabbit round-2 caught the bad margin math) — so
-    /// the full degrade behavior is pinned on Linux CI only; every other
-    /// platform gets the portable honest-failure pin above.
-    #[cfg(target_os = "linux")]
+    /// watermark is clean. Deterministic — no wall clock: a custom busy
+    /// handler gives up instantly on the two attempts' lock events and, on
+    /// the plain write's first contention, signals the holder thread to
+    /// commit and keeps waiting, so SQLite acquires the freed lock and the
+    /// write succeeds. (Two wall-clock versions broke CI on 2026-12-05: a
+    /// hosted macOS runner stalled past the first hold, and the "widened"
+    /// margins still left only an H−2B window — 500 ms, then 100 ms after
+    /// the second scaling error. Both caught by review; this version has
+    /// no timing margins at all.)
     #[test]
     fn contended_kick_degrades_to_plain_queued_write_when_immediate_stays_busy() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -4469,23 +4500,24 @@ mod tests {
             assert_eq!(record(), "ingested");
             set_kick_state(&scratch, rel, "queued_watcher", None).unwrap();
 
-            // Hold the write lock past both 5 s attempts (they total 10 s <
-            // 10.1 s hold), then release it just after the attempts end so
-            // the degrade write's own 5 s busy wait acquires the freed lock.
-            // The record() call must merely START within the hold: the start
-            // window is H − 2B = 5.1 s, an order of magnitude over any
-            // plausible runner stall. (An earlier 1 s/2.5 s version had only
-            // a 500 ms window — CodeRabbit round-2 caught the bad math.)
-            scratch
-                .busy_timeout(std::time::Duration::from_secs(5))
-                .unwrap();
+            // Deterministic contention: arm the handler state, register it,
+            // and hold the writer lock from another thread until the
+            // handler signals release (which happens only in the plain
+            // degrade write).
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            *DEGRADE_RELEASE_SENDER
+                .get_or_init(|| std::sync::Mutex::new(None))
+                .lock()
+                .unwrap() = Some(release_tx);
+            DEGRADE_LOCK_EVENTS.store(0, std::sync::atomic::Ordering::SeqCst);
+            scratch.busy_handler(Some(degrade_test_busy_handler)).unwrap();
             let db_path = ctx.db_path.clone();
             let (held_tx, held_rx) = std::sync::mpsc::channel();
             let holder = std::thread::spawn(move || {
                 let blocker = rusqlite::Connection::open(db_path).unwrap();
                 blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
                 held_tx.send(()).unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(10_100));
+                release_rx.recv().unwrap();
                 blocker.execute_batch("COMMIT").unwrap();
             });
             held_rx.recv().unwrap();
@@ -4493,6 +4525,7 @@ mod tests {
             holder.join().unwrap();
             assert_eq!(state, "queued_watcher");
             assert_eq!(ledger_row(&scratch, rel), (state, None));
+            scratch.busy_handler(None).unwrap();
         });
     }
 
