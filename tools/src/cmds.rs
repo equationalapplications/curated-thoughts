@@ -2411,9 +2411,15 @@ pub fn run_review_decision(
                 ..Default::default()
             },
         ),
-        other => unreachable!("review loop validates decisions; got {other:?}"),
+        other => anyhow::bail!("unknown review decision {other:?} — review loop contract violation"),
     }
 }
+
+/// The Human Verification Gate refusal — byte-identical contract (spec
+/// §9.1): tests and any message-matching depend on this exact string, and
+/// it is what the operator sees on EVERY refused path, regardless of
+/// whether the audit row could be written.
+pub(crate) const PROPOSALS_REVIEW_REFUSAL: &str = "ct proposals review requires an interactive terminal (the Human Verification Gate is human-at-keyboard); piped/redirected stdin is refused";
 
 /// `ct proposals review` — walk the pending queue oldest-first, render one
 /// compact card per proposal, and read a decision from stdin:
@@ -2446,20 +2452,32 @@ pub fn proposals_review_cmd() -> Result<()> {
         // does not exist yet there is nothing to audit into, and opening a
         // fresh path here would litter a brand-new brain.db (owner-approved
         // edge case, PR #441 review note 2). An existing file opens as-is.
+        //
+        // The audit write is BEST-EFFORT with loud disclosure (spec §7.3,
+        // as amended on T1.5 rung-1 review): an unmigrated brain (no
+        // `curated_agent_log` table) or a locked DB must NOT replace the
+        // operator-facing refusal with an insert error — the GATE stays
+        // fail-closed with the byte-identical message, only the log row is
+        // lost, and the loss is named on stderr.
         if paths.db_path.exists() {
-            let conn = rusqlite::Connection::open(&paths.db_path)?;
-            log_agent_access_checked_with_summary(
-                &conn,
-                "cli",
-                "proposals_review_gate",
-                None,
-                "write",
-                Some("piped/redirected stdin refused (is_terminal=false)"),
-            )?;
+            let audit_result = (|| {
+                let conn = rusqlite::Connection::open(&paths.db_path)?;
+                log_agent_access_checked_with_summary(
+                    &conn,
+                    "cli",
+                    "proposals_review_gate",
+                    None,
+                    "write",
+                    Some("piped/redirected stdin refused (is_terminal=false)"),
+                )
+            })();
+            if let Err(audit_error) = audit_result {
+                eprintln!(
+                    "warning: refused-attempt audit row not written ({audit_error:#})"
+                );
+            }
         }
-        anyhow::bail!(
-            "ct proposals review requires an interactive terminal (the Human Verification Gate is human-at-keyboard); piped/redirected stdin is refused"
-        );
+        anyhow::bail!(PROPOSALS_REVIEW_REFUSAL);
     }
     let paths = retrieval::resolve_brain_paths();
     let mut db = AppDb::open_with_config(&paths.db_path, &paths.config_path)?;

@@ -495,6 +495,36 @@ fn review_gate_refusal_never_creates_a_brain() {
     })
 }
 
+/// PR #441 review MAJOR (T1.5 rung 1): an EXISTING brain.db that predates
+/// `curated_agent_log` (or any audit-insert failure: locked DB, missing
+/// table) must NOT replace the operator-facing refusal with an insert
+/// error. The gate refuses with the byte-identical message and the audit
+/// failure is disclosed on stderr instead (spec §7.3, as amended).
+#[test]
+fn review_gate_refusal_message_survives_unmigrated_brain() {
+    let refusal_message = "ct proposals review requires an interactive terminal (the Human Verification Gate is human-at-keyboard); piped/redirected stdin is refused";
+    let brain = tempdir().unwrap();
+    let dir = brain.path().to_path_buf();
+    let dir_str = dir.to_str().unwrap().to_string();
+    with_vars([("CURATED_BRAIN_DIR", Some(dir_str.as_str()))], move || {
+        // A brain.db file that exists but carries NO curated_agent_log
+        // table — the "older build touched it" shape.
+        let conn = rusqlite::Connection::open(dir.join("brain.db")).unwrap();
+        conn.execute_batch("CREATE TABLE unrelated_legacy (id INTEGER);").unwrap();
+        drop(conn);
+        let out = run_ct_with_stdin(&dir, &["proposals", "review"], b"y\n");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "the gate itself stays fail-closed: {stderr}"
+        );
+        assert!(
+            stderr.contains(refusal_message),
+            "the operator-facing refusal must stay byte-identical even when the audit insert cannot run: {stderr}"
+        );
+    })
+}
+
 /// PR #441 §7.4: every CLI review RESOLUTION writes one in-transaction
 /// `curated_agent_log` row (client `cli`, tool `proposals_review`,
 /// operation `write`) — an agent-tier queue drain becomes visible and

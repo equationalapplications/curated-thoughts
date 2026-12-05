@@ -354,14 +354,25 @@ human workflows keep working unchanged (C2 satisfied with zero friction).
 
 ### 7.3 Refusal logging (D12's "log refused attempts")
 
-Every gate refusal (piped/redirected stdin) writes ONE
+Every gate refusal (piped/redirected stdin) attempts ONE
 `curated_agent_log` row through `log_agent_access_checked_with_summary`:
 `client = "cli"`, `tool = "proposals_review_gate"`, `operation =
 "write"`, summary naming the reason and the observed stdin state.
-Fail-closed: a failed insert propagates instead of silently swallowing
-the refusal. The `ct wisdom areas rename` single-row precedent
-(`src-tauri/src/db/commit.rs`, spec §12.5 rev 12) is the sanctioned CLI
-writer; here the row rides no other transaction.
+
+- **Amended on T1.5 rung-1 review (supersedes the original fail-closed
+  insert clause):** the operator-facing refusal is the byte-identical
+  pinned message on EVERY refused path. An audit-insert failure (an
+  unmigrated brain without the `curated_agent_log` table, a locked DB) is
+  disclosed on stderr as a warning; the refusal itself never changes and
+  the gate stays fail-closed. The original design propagated the insert
+  error before the bail — that broke the §9.1 byte-identical contract
+  this same spec pins, so the contract wins and the amendment is
+  recorded here.
+- The never-create-a-brain precondition stands: no audit attempt against
+  a nonexistent DB file.
+- The `ct wisdom areas rename` single-row precedent
+  (`src-tauri/src/db/commit.rs`, spec §12.5 rev 12) is the sanctioned CLI
+  writer; here the row rides no other transaction.
 
 ### 7.4 Resolution audit logging (new per the ruling)
 
@@ -443,9 +454,12 @@ No schema migration. No new table. No config key. No app/UI change.
 ## 9. Test plan
 
 1. Piped stdin refuses exactly as shipped: the refusal message stays
-   byte-identical (existing test), and the refusal now ALSO writes one
-   `curated_agent_log` row (§7.3) — new pin asserts the row with
-   `client="cli"`, `tool="proposals_review_gate"`, reason in `summary`.
+   byte-identical (existing test), and the refusal now ALSO attempts one
+   `curated_agent_log` row (§7.3) — new pins assert the row with
+   `client="cli"`, `tool="proposals_review_gate"`, reason in `summary`,
+   AND (rung-1 amendment) that an existing-but-unmigrated brain still
+   gets the byte-identical refusal with the audit failure disclosed on
+   stderr instead of replacing the message.
 2. CLI approve: resolution commits as before (agent-tier pins from §2.4
    stay green) AND one in-transaction `curated_agent_log` row with
    `client="cli"`, `tool="proposals_review"`, `operation="write"`.
