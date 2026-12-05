@@ -224,14 +224,16 @@ recorded in §9.
    `ingest_file`'s hashing makes the watermark stale and the test passes
    or fails for the wrong reason). Closes round-1 M2: the production call
    site is exercised end-to-end.
-7. **Gates:** `cargo clippy --manifest-path src-tauri/Cargo.toml
-   --all-targets -- -D warnings` per the T0 base shape (fresh worktrees
-   need the gitignored sidecar placeholder first — CI's own `touch`,
-   `build.yml:196`); `cargo test --manifest-path src-tauri/Cargo.toml
-   --lib --features test-utils`; integration targets `--test pipeline`,
-   `--test pipeline_config`, `--test librarian_evidence_e2e`,
-   `--test mcp_write_integration` (spec §7's "wisdom_deposit integration
-   suite" corrected to the real target names per round-1 m3).
+7. **Gates (canonical = CI's own, ci.yml:102):** `cargo clippy
+   --manifest-path src-tauri/Cargo.toml --all-targets --features
+   test-utils -- -D warnings` (the feature is required for --all-targets;
+   fresh worktrees also need the gitignored sidecar placeholder — CI's own
+   `touch`, `build.yml:196`); `cargo test --manifest-path
+   src-tauri/Cargo.toml --lib --features test-utils`; integration targets
+   `--test pipeline`, `--test pipeline_config`,
+   `--test librarian_evidence_e2e`, `--test mcp_write_integration` (spec
+   §7's "wisdom_deposit integration suite" corrected to the real target
+   names per round-1 m3).
 
 ## 8. Two-machine benchmark (D11 requirement) and Errata
 

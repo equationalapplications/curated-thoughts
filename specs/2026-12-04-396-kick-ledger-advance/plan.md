@@ -17,8 +17,14 @@ pass.
   `--manifest-path src-tauri/Cargo.toml` placed AFTER the subcommand
   (`cargo clippy --manifest-path ...`); the global-option position errors
   out. Never `-p`.
-- Gate commands: `cargo test --manifest-path src-tauri/Cargo.toml --lib
-  --features test-utils`; integration targets `--test pipeline`,
+- Gate commands (canonical = CI's own, ci.yml:102):
+  `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
+  --features test-utils -- -D warnings` — the `test-utils` feature is
+  REQUIRED for --all-targets (integration tests use `tauri::test` +
+  `make_test_app`, both behind it; omitting it fails with E0432/E0433 in
+  helpers/mod.rs, controller-verified). Tests:
+  `cargo test --manifest-path src-tauri/Cargo.toml --lib --features
+  test-utils`; integration targets `--test pipeline`,
   `--test pipeline_config`, `--test librarian_evidence_e2e`,
   `--test mcp_write_integration` (round-1 m3: these are the real target
   names; there is no `tests/wisdom_deposit.rs`).
