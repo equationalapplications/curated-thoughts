@@ -585,6 +585,29 @@ enum WisdomCmd {
         #[command(subcommand)]
         cmd: AreasCmd,
     },
+    /// The contradiction report, newest first (read-only).
+    Contradictions {
+        #[arg(long)]
+        json: bool,
+        /// Only rows created at or after this time (ms).
+        #[arg(long)]
+        since_ms: Option<i64>,
+        /// Page size, at least 1 (default 200, at most 1000).
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Cursor: `created_at` of the last row seen; needs --before-id.
+        #[arg(long)]
+        before_ms: Option<i64>,
+        /// Cursor: `id` of the last row seen; needs --before-ms.
+        #[arg(long)]
+        before_id: Option<String>,
+    },
+    /// Corrections waiting for a person's signature (read-only; signing is
+    /// app-only).
+    Signatures {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1211,6 +1234,24 @@ fn run(cmd: Cmd, matches: &clap::ArgMatches) -> Result<i32> {
                 }
                 SchemeCmd::Activate { target } => cli_common::wisdom_scheme_activate_cmd(&target),
             },
+            WisdomCmd::Contradictions {
+                json,
+                since_ms,
+                limit,
+                before_ms,
+                before_id,
+            } => curated_thoughts_tools::cmds::wisdom_contradictions_cmd(
+                tauri_app_lib::db::contradiction::ReportFilter {
+                    since_ms,
+                    limit,
+                    before_ms,
+                    before_id,
+                },
+                json,
+            ),
+            WisdomCmd::Signatures { json } => {
+                curated_thoughts_tools::cmds::wisdom_signatures_cmd(json)
+            }
             WisdomCmd::Areas { cmd } => match cmd {
                 AreasCmd::Rename { hub, old, new, yes } => {
                     curated_thoughts_tools::cmds::wisdom_areas_rename_cmd(&hub, &old, &new, yes)

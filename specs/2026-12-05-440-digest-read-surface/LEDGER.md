@@ -8,9 +8,9 @@ Started 2026-12-05. Executor: headless implementer (Sonnet, effort low) under co
 | T2 validation+probe+report fn | done | `db/contradiction_read.rs`; refusal JSON `{"error": code, "hint": text}`, codes `invalid_params` / `schema_too_old` / `unknown_cursor`. T5 should print `ReadRefusal::to_json()`. |
 | T3 signatures fn | done | `queue::run_signatures_read`, same `ReadError` type. |
 | T4 MCP tools | done | MCP tool error message is the refusal JSON object. Test fn name `mcp_exposes_all_17_tools_...` left as is (only the comments/message were in scope). |
-| T5 CLI | pending | |
-| T6 comments+errata | pending | |
-| T7 docs | pending | |
+| T5 CLI | done | `tools/tests/ct_wisdom_reads.rs` 4/4 green; tools clippy `-D warnings` clean. Missing db / open / read failures use code `read_failed`. |
+| T6 comments+errata | done | Errata follows DD3 (exclusion), see notes. |
+| T7 docs | done | |
 | T8 gate sweep | pending | |
 
 ## Notes
@@ -25,3 +25,10 @@ Started 2026-12-05. Executor: headless implementer (Sonnet, effort low) under co
 - The failure is `ct_wisdom_reads::signatures_json_shape_and_confirmations_off` (T5, not T1-T4): its fixture omits `documents.tier` (NOT NULL). Not touched.
 - Another implementer (impl-b) edited this worktree during the sweep, so the clippy and tools results do not cover its final state. Rerun for T8.
 - Disk: `/mnt/kv-work` fell from 40G to 7.8G free during the tools tests (`.cargo-shared-target` is 74G). Below the 30G pre-flight; nothing deleted. Controller decision needed.
+- T6: the errata was written per DD3 / §4.9 / ruling ② (not-live rows excluded), not the stale §2 item 1 wording.
+- T5: in text mode the refusal hint goes to STDOUT (plan pin 2), unlike `wisdom_areas_check_cmd`, which uses stderr.
+- T7: `curated_queue_list` was also added to the README full-server list (spec §4.10 calls it a stale omission), so the list matches the count of 19.
+- Disk: /mnt/kv-work had 7.1 GB free after T5 gates (`.cargo-shared-target` 74 GB), below the 30 GB pre-flight. T8 needs a controller decision on space first. Nothing was deleted.
+- A concurrent run (`impl-a2`) ran a gate sweep in this worktree while T5-T7 were being edited; its results are not a clean T8.
+- The `ct_wisdom_reads` failure noted above is fixed (test fixture only); rerun 4/4 green.
+- Commit `803703b0` (not made by impl-b) includes the T6 `queue.rs` comment rewrite along with T1-T4; the rest of T5-T7 is uncommitted.

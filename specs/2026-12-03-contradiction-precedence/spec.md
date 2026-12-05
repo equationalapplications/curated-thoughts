@@ -835,6 +835,12 @@ proposal that waits for a person needs no judge: the person decides.
 4. The list follows `confirmations.enabled` (DD9).
 5. No agent surface lists or signs (INTENT rule 2).
 
+> **Errata 2026-12-05 (issue #440):** (a) the listing half of item 5 is
+> amended — agents may read this list, strictly read-only; signing stays
+> app-only. (b) Routed corrections whose target is not live (archived,
+> healed or deleted) are now excluded from `signature_list`, so the app's
+> "Your corrections" no longer lists them; the proposal stays pending.
+
 #### W6.3 Signing
 
 - For a fact row, "Sign" calls the existing `queue_confirm_cmd`

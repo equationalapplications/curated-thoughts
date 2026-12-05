@@ -35,7 +35,9 @@ pub fn queue_list_rows(conn: &rusqlite::Connection) -> Vec<QueueRow> {
     crate::db::queue::queue_rows(conn)
 }
 
-/// The person's own corrections waiting for a signature (#346 W6.2). App-only.
+/// The person's own corrections waiting for a signature (#346 W6.2). This
+/// command is app-only; the listing is also agent-readable (read-only) per
+/// issue #440.
 #[tauri::command]
 pub fn signature_list_cmd(
     db_state: State<'_, DbState>,
