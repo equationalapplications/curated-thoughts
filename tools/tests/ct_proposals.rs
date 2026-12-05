@@ -584,25 +584,26 @@ fn run_review_decision_writes_resolution_audit_rows() {
         .expect("reject resolves");
         assert_eq!(out.status, "rejected");
 
-        let rows: Vec<(String, String, String)> = conn
+        let rows: Vec<(String, String, String, Option<String>)> = conn
             .prepare(
-                "SELECT client, tool, operation FROM curated_agent_log
+                "SELECT client, tool, operation, entity_id FROM curated_agent_log
                   WHERE tool = 'proposals_review' ORDER BY rowid",
             )
             .unwrap()
             .query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
+        // `entity_id` is what links an audit row to its decision.
         assert_eq!(
             rows,
             vec![
-                ("cli".into(), "proposals_review".into(), "write".into()),
-                ("cli".into(), "proposals_review".into(), "write".into()),
+                ("cli".into(), "proposals_review".into(), "write".into(), Some("prop-approve".into())),
+                ("cli".into(), "proposals_review".into(), "write".into(), Some("prop-reject".into())),
             ],
-            "one audit row per resolution: {rows:?}"
+            "one audit row per resolution, entity_id = proposal_id: {rows:?}"
         );
         let reason: String = conn
             .query_row(
@@ -612,6 +613,49 @@ fn run_review_decision_writes_resolution_audit_rows() {
             )
             .unwrap();
         assert!(!reason.is_empty(), "reject records its reason");
+    })
+}
+
+/// PR #441 §9.5 (rung-2 fold): a forced audit failure mid-resolution rolls
+/// BOTH writes back — the proposal stays pending and no facts commit.
+#[test]
+fn run_review_decision_audit_failure_rolls_back() {
+    let brain = tempdir().unwrap();
+    let dir = brain.path().to_path_buf();
+    let dir_str = dir.to_str().unwrap().to_string();
+    with_vars([("CURATED_BRAIN_DIR", Some(dir_str.as_str()))], move || {
+        init_brain_db(&dir);
+        insert_anchored_proposal(&dir, "prop-rollback", 1_000);
+        let mut conn = rusqlite::Connection::open(dir.join("brain.db")).unwrap();
+        // Force the in-transaction audit INSERT to fail.
+        conn.execute("DROP TABLE curated_agent_log", []).unwrap();
+        let err = curated_thoughts_tools::cmds::run_review_decision(
+            &mut conn,
+            "y",
+            "prop-rollback",
+            "audit-tester",
+            None,
+        )
+        .expect_err("the audit failure must abort the resolution");
+        assert!(
+            format!("{err:#}").contains("audit log insert failed"),
+            "the failure names the audit: {err:#}"
+        );
+        assert_eq!(
+            proposal_status(&dir, "prop-rollback"),
+            "pending",
+            "the decision rolled back with its audit row"
+        );
+        let committed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM llm_wiki_entries le
+                  JOIN librarian_evidence ev ON ev.entry_id = le.id
+                  WHERE ev.proposal_id = 'prop-rollback'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(committed, 0, "no facts may survive a rolled-back resolve");
     })
 }
 

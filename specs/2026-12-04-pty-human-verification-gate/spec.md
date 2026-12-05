@@ -1,7 +1,7 @@
 # Spec: PTY Human Verification Gate — `ct proposals review` (#327 item 2, D12)
 
-**Status:** REVIEWED — owner approved 2026-12-04 (Discord msg `1578579265560252628`). Implementation proceeding on `lane/327-pty-spec` with two pinned edge cases: (1) CLI-then-app signing round trip (§7.1), (2) refusal-log DB precondition + byte-identical refusal message (§7.3). Merge held for owner's final word.
-**Base:** `origin/main` `9e07a07b`. All cites verified live on 2026-12-04.
+**Status:** IMPLEMENTED (2026-12-04/05) — owner approved implementation (msg `1578579265560252628`); implementation on `lane/327-pty-spec` with both owner edge cases pinned, plus the T1.5 ladder folds (rung 1: refusal-message byte-identity on audit failure; rung 2: routed corrections undecidable off-app, W6.3 supersession recorded, audit-retention limit documented). Merge held for owner's final word; review ladder in flight.
+**Base:** `origin/main` `9e07a07b`. Cites verified live on 2026-12-04.
 **Owner rulings honored:** D12 (`docs/ROADMAP.md`, "Owner rulings" item 11, lines 320–324); DD11 and DD12 (`specs/2026-12-03-contradiction-precedence/spec.md`); INTENT rules 1, 2, 4, and 8.
 **Issue:** #327 item 2: "`ct proposals review` can be driven through a pseudo-terminal, bypassing the human-only intent."
 
@@ -412,6 +412,14 @@ decoupled. The sweep (all consumers of `os_account`/`reviewed_by`/`DESKTOP_REVIE
 grepped across `src-tauri/src` and `tools/src`; the `queue.rs:536` filter
 is the ONLY consumer of the CLI-counts-as-confirmation coupling):
 
+0. **Routed corrections are undecidable off-app (rung-2 fold).** The
+   sweep missed that a CLI REJECT still resolved routed proposals to
+   `rejected`, removing them from the person's list with no un-reject
+   path — silencing the most sensitive rows. Fixed: the resolver now
+   refuses EVERY manual off-app decision (approve and reject) on routed
+   proposals (`model = PRECEDENCE_MODEL`, `reasoning LIKE 'route/%'`),
+   including the item-less early path; routed corrections are decided
+   only in the desktop app.
 1. **All-accept approvals land agent-tier content without human eyes.**
    Trust-equivalent to what the agent can achieve through its normal
    deposit → Librarian path anyway (agent tier; no provenance gain).
@@ -431,6 +439,13 @@ is the ONLY consumer of the CLI-counts-as-confirmation coupling):
    `$USER`/`$USERNAME` env. After §7.4 the audit trail proves a CLI
    resolution happened and what it decided; it cannot prove WHO ran the
    terminal. Not fixable CLI-side; accepted.
+4. **Audit retention is 90 days (rung-2 fold).** `curated_agent_log`
+   rows older than 90 days are pruned when the database opens
+   (`src-tauri/src/db/connection.rs`, "90-day pruning of
+   curated_agent_log"). Refusal and resolution rows are therefore a
+   SHORT-HORIZON audit trail; `reviewed_by`, proposal status, and the
+   `approved_at_agent_tier` events outlive it. Exempting these tool
+   names from pruning is an owner decision — flagged, not taken.
 
 ## 8. Files touched (ruled design)
 
@@ -467,7 +482,9 @@ No schema migration. No new table. No config key. No app/UI change.
    unchanged.
 4. `signature_list` DECoupled (the §7.1 flip): a proposal approved through
    the CLI (or by any non-desktop `reviewed_by`) REMAINS in the list; only
-   desktop-approved and auto-approved rows stay excluded. This test
+   desktop-approved rows stay excluded, and automatic approvals
+   (`reviewed_by` NULL) stay LISTED — the query's `IS NULL` arm keeps
+   them, matching the §2.6 baseline. This test
    REPLACES the old CLI-exclusion pin at `queue.rs` line ~2060.
 5. Crash-consistency: a forced failure between the decision write and the
    audit insert rolls BOTH back (in-transaction audit, §7.4).

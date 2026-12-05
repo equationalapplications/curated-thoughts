@@ -843,11 +843,14 @@ proposal that waits for a person needs no judge: the person decides.
 - For a routed proposal row, "Sign" calls the existing
   `resolve_proposal_cmd` with the desktop surface. The replacement lands
   `user_confirmed` and the target retires.
-- Owner guardrail 2a (2026-12-03): the CLI human stamp counts too. An
-  approval made through `ct proposals review` (the CLI review surface
-  the #418 lane shipped) is recognized alongside `desktop-ui` as a
-  person's confirmation wherever this spec counts proposal approvals as
-  human confirmation.
+- Owner guardrail 2a (2026-12-03): **SUPERSEDED** by the owner ruling on
+  PR #441 (2026-12-04, Q3 = No, msg 1578577854294392895): the CLI human
+  stamp counts NO MORE. A `ct proposals review` approval resolves at
+  agent tier (spec §3.7-A) and is NOT a person's confirmation anywhere —
+  `signature_list` clears only in the app, and off-app surfaces cannot
+  decide routed corrections at all, reject included. (The original text
+  — the CLI stamp "recognized alongside `desktop-ui`" as a person's
+  confirmation — is preserved in git history and no longer governs.)
 - No new identity value is written (OQ5).
 
 #### W6 acceptance criteria

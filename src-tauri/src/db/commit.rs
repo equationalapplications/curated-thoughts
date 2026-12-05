@@ -3615,6 +3615,33 @@ pub(crate) fn resolve_proposal_with(
     // human-tier fact refuses before any write. A tier read from the brain,
     // not a settings read.
     if !options.human_surface {
+        // PR #441 (owner ruling 2026-12-04, Q3 = No): routed corrections —
+        // the fixed rules' proposals against human-tier facts — are a
+        // person's decision, FULL STOP, off-app decisions reject included.
+        // A CLI reject would resolve the row to `rejected` and remove it
+        // from the person's `signature_list` with no un-reject path,
+        // silencing the human checkpoint (the approve side was already
+        // refused by the W2 guard below; this closes the reject side and
+        // any other item shape). The check rides this resolution
+        // transaction.
+        if !options.auto_approve {
+            let (model, reasoning): (Option<String>, Option<String>) = tx
+                .query_row(
+                    "SELECT model, reasoning FROM curated_proposals WHERE id = ?1",
+                    [proposal_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+            let is_routed = model.as_deref()
+                == Some(crate::librarian::supersession::PRECEDENCE_MODEL)
+                && reasoning
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("route/"));
+            if is_routed {
+                bail!(
+                    "this routed correction is a person's decision: review and sign it in the Curated Thoughts desktop app — off-app review surfaces (CLI review included) cannot decide it, reject included"
+                );
+            }
+        }
         for item in &items {
             let accepted = decisions_by_id
                 .get(item.id.as_str())

@@ -2,12 +2,14 @@
 //!
 //! `review_approve` / `review_reject` are thin compositions over
 //! [`crate::db::commit::resolve_proposal`] with `auto_approve: false`
-//! semantics: accepted entries stamp `source_type = 'user_confirmed'`, and
-//! summary-update conflicts SURFACE in [`ReviewOutcome::conflicts`] instead of
-//! being silently skipped. This core serves the NEW review surfaces (CLI
-//! `proposals review` loop and the curated_* MCP tools); `ct approve`
-//! (`cmds.rs approve_one_on`) keeps its auto-approve semantics and does NOT
-//! route through this module.
+//! semantics: approvals resolve at AGENT tier — `source_type` is
+//! `librarian_inferred` (or `user_stated` via the app-attested arm), NEVER
+//! `user_confirmed` (spec §3.7-A: only the desktop surface confers the
+//! human stamp) — and summary-update conflicts SURFACE in
+//! [`ReviewOutcome::conflicts`] instead of being silently skipped. This
+//! core serves the CLI `proposals review` loop and internal callers; the
+//! old write-side MCP tool and `ct approve` are REMOVED (PR #201, commit
+//! `47423003`; INTENT rule 1: they must not return).
 //!
 //! Embedding posture: an approved `fact_add` that lands NULL-embedded is
 //! invisible to semantic retrieval until something re-embeds it, and the
@@ -70,11 +72,21 @@ pub struct PendingReviewItem {
 /// Shared by every review surface so "who reviewed this" means the same thing
 /// in the CLI and over MCP.
 pub fn os_account() -> Option<String> {
-    ["USER", "USERNAME"].iter().find_map(|key| {
-        std::env::var(key)
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-    })
+    // PR #441 CodeRabbit review (MAJOR): `desktop-ui` is the RESERVED app
+    // label (`DESKTOP_REVIEWER`). An OS account literally named
+    // `desktop-ui` must never masquerade as the app — a CLI review approval
+    // stamped with it would clear the person's `signature_list` (the
+    // signing filter excludes the desktop term) and misattribute area
+    // renames. Filter it at the source: such an environment yields None and
+    // callers fall back ("cli-operator"), keeping ordinary attribution.
+    ["USER", "USERNAME"]
+        .iter()
+        .find_map(|key| {
+            std::env::var(key)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })
+        .filter(|value| value != crate::proposals_api::DESKTOP_REVIEWER)
 }
 
 /// How a review surface wants its decision resolved.
@@ -239,6 +251,27 @@ pub fn review_reject_with(
             bail!("proposal {proposal_id} is not pending: {status}");
         }
         if item_count == 0 {
+            // PR #441 routed guard on the early path: review_reject_with is
+            // an OFF-APP surface (human_surface: false by construction), so
+            // an item-less routed row (legacy shape; normal routed
+            // proposals carry exactly one item, W4) still cannot be
+            // rejected here. Same refusal text as the resolver-side guard.
+            let (model, reasoning): (Option<String>, Option<String>) = conn
+                .query_row(
+                    "SELECT model, reasoning FROM curated_proposals WHERE id = ?1",
+                    [proposal_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+            let is_routed = model.as_deref()
+                == Some(crate::librarian::supersession::PRECEDENCE_MODEL)
+                && reasoning
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("route/"));
+            if is_routed {
+                bail!(
+                    "this routed correction is a person's decision: review and sign it in the Curated Thoughts desktop app — off-app review surfaces (CLI review included) cannot decide it, reject included"
+                );
+            }
             return reject_itemless_proposal(
                 conn,
                 proposal_id,
@@ -632,6 +665,32 @@ mod tests {
             )],
             doc_id,
             &format!("Project {id}"),
+        );
+    }
+
+    /// PR #441 CodeRabbit MAJOR: `desktop-ui` is the reserved app label —
+    /// an OS account named exactly that must NOT masquerade as the app
+    /// (a CLI approval stamped `desktop-ui` would clear `signature_list`).
+    #[test]
+    fn os_account_never_returns_the_reserved_app_label() {
+        temp_env::with_vars(
+            [
+                ("USER", Some(crate::proposals_api::DESKTOP_REVIEWER)),
+                ("USERNAME", None::<&str>),
+            ],
+            || {
+                assert_eq!(
+                    os_account(),
+                    None,
+                    "the reserved app label must not pass as an OS account"
+                );
+            },
+        );
+        temp_env::with_vars(
+            [("USER", Some("ordinary-operator")), ("USERNAME", None::<&str>)],
+            || {
+                assert_eq!(os_account().as_deref(), Some("ordinary-operator"));
+            },
         );
     }
 

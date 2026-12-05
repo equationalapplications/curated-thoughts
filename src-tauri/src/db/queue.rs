@@ -2191,6 +2191,84 @@ mod signature_list_tests {
         assert_eq!(source_type, "user_confirmed");
     }
 
+    /// PR #441 review BLOCKER (T1.5 rung 2): a CLI REJECT of a routed
+    /// correction must refuse. Routed rows (the fixed rules' proposals
+    /// against human-tier facts) sit in `signature_list` while PENDING —
+    /// resolving one to `rejected` off-app would silence the person's
+    /// most sensitive review surface with no un-reject path. Approves were
+    /// already refused by the #346 W2 guard; rejects now refuse too, and
+    /// the row stays listed.
+    #[test]
+    fn cli_reject_of_routed_correction_refuses_and_row_stays_listed() {
+        let mut conn = open_in_memory().unwrap();
+        // Routed pending proposal against a human-tier fact (the W4 shape:
+        // exactly one fact_update item, model = precedence, route/% reasoning).
+        conn.execute(
+            "INSERT INTO llm_wiki_entries
+                (id, entity_id, title, body, source_type, created_at, updated_at)
+             VALUES ('fact_h_routed', 'ent', 'Port', 'old', 'user_confirmed', 1, 1)",
+            [],
+        )
+        .unwrap();
+        seed_proposal(
+            &conn,
+            "prop_routed_reject",
+            "precedence-rules",
+            "pending",
+            "route/human_target: r",
+            "/v/routed.md",
+            true,
+        );
+        conn.execute(
+            "INSERT INTO curated_proposal_items (id, proposal_id, item_type, target_id, payload)
+             VALUES ('item_routed_reject', 'prop_routed_reject', 'fact_update', 'fact_h_routed',
+                     '{\"body\":\"9090\"}')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            fact_ids(&signature_list(&conn).unwrap()),
+            [] as [&str; 0],
+            "routed rows surface with proposal_id, not fact_id — sanity check via routed ids"
+        );
+        let routed_before = signature_list(&conn).unwrap();
+        assert_eq!(routed_before.len(), 1, "{routed_before:?}");
+
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(std::path::Path::new("/tmp").to_str().unwrap())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+            ],
+            || {
+                let err = crate::db::proposals_review::review_reject(
+                    &mut conn,
+                    "prop_routed_reject",
+                    "cli-operator",
+                    "test reject",
+                )
+                .expect_err("an off-app REJECT of a routed correction must refuse");
+                assert!(
+                    format!("{err:#}").contains("desktop app"),
+                    "refusal names the app-only surface: {err:#}"
+                );
+            },
+        );
+
+        // The proposal stays pending and the row STAYS LISTED.
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM curated_proposals WHERE id = 'prop_routed_reject'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "pending", "no off-app decision may be recorded");
+        let listed = signature_list(&conn).unwrap();
+        assert_eq!(listed.len(), 1, "the routed row must stay listed: {listed:?}");
+        assert_eq!(listed[0].proposal_id.as_deref(), Some("prop_routed_reject"));
+    }
+
     #[test]
     fn signed_correction_leaves_list_and_resists_agent_supersession() {
         let conn = open_in_memory().unwrap();
