@@ -18,11 +18,24 @@ every controller-side verification with its evidence.
 | 10 | 12-04 21:2x | Controller verification of round-2 cites | $0 | active_generation_model synthesis.rs:276/:303-306 deterministic fallback; create_new(true) :1185-1190; lock-holding test :4446; all confirmed |
 | 11 | 12-04 21:2x | Spec rev 3 + plan rev 3 committed (atomic D5, active_model param, degrade-not-Err, corrected cites, hardened wiring test) | $0 | round-3 convergence check next |
 | 12 | 12-04 21:3x | Plan-review round 3, Opus rail (opus-review --doc, cap $0.80) | $0.5398 | REQUEST CHANGES: M1 plan omits spec-required tests (§7.4, §7.5×4); M2 INSERT…SELECT breaks fallback rule + canonical-key misses symlinked rows; m1 root-None skip; m2 one let-binding; m3 spec cites stale (:4436); m4 pick commit strategy |
-| 13 | 12-04 21:3x | Plan-review round 3, GLM rail (delegate child, watched) | (GLM) | APPROVE WITH NITS: N-1 INSERT…SELECT zero-row trap (= Opus M2); N-2 name the key form (virtual_path_key_at_root, :736-738). Delta otherwise sound |
+| 13 | 12-04 21:3x | ~~Plan-review round 3, GLM rail~~ VOID | $0 (zai) | **VOID — Tier-2 GLM review tier is SUSPENDED (Kurt 2026-10-28, conserve zai plan; controller error dispatching it).** Not a ladder rung. (Its content had corroborated Opus M2; no fold relied on GLM-only findings) |
 | 14 | 12-04 21:4x | Spec rev 4 + plan rev 4 committed (D5 = BEGIN IMMEDIATE + Rust read + always-write; T2 test-first; let-binding; root-None skip; cites; own-commit decision) | $0 | round-4 convergence check next |
 | 15 | 12-04 21:5x | Plan-review round 4, Opus rail (opus-review --doc, cap $0.60) | $0.4392 | REQUEST CHANGES: M1 model/doc_key bindings don't exist at the D5 site (post-return, gate-owned) → hoist; M2 key-form ambiguity → any-matching-row probe via deposit_root_forms→deposit_doc_key_forms; m1 BEGIN-busy fallback; m2 second stale comment db/wisdom.rs:1396-1397; m3 binding placement |
-| 16 | 12-04 21:5x | Plan-review round 4, GLM rail (delegate child, watched) | (GLM) | APPROVE WITH NITS: N-1 busy-fallback sentence (= Opus m1); N-2 inline vs helper. D5 shape implementable; test matrix complete |
+| 16 | ~~12-04 21:5x~~ | ~~Plan-review round 4, GLM rail~~ VOID | $0 (zai) | VOID — suspended tier; see row 13 |
 | 17 | 12-04 22:0x | Spec rev 5 + plan rev 5 committed (hoist, any-row probe, two-tier busy fallback, inline, both stale comments, placement) | $0 | round-5 convergence check next |
+
+**CONTROLLER CORRECTION (2026-12-04 ~22:05, Kurt flag):** the Tier-2 GLM
+review tier has been SUSPENDED since 2026-10-28 (Kurt, conserve zai plan
+usage; `immutable-source-files/agents/services/zai-coding-plan-policy.md`,
+INDEX 2026-10-28 row). All GLM review-rail dispatches today (rounds 1-4
+plus the stopped round-5 child) were controller error — zai spend on
+review. Their verdicts are NOT ladder rungs. Convergence for this plan is
+governed by the Opus rail alone (rounds 1-5), which is the sanctioned
+binding reviewer under the ruling; SoR + T1.5 Haiku rungs remain sanctioned
+(Anthropic, not zai) for the code diff after implementation. Lesson for the
+session record: the suspension covers REVIEW, not just implementation —
+check the zai plan policy before any GLM dispatch, including rails I
+invent beyond the standard ladder.
 
 ## Working notes
 
