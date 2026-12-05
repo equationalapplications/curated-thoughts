@@ -1,6 +1,6 @@
 # Spec: Agent-readable read-only surface for the contradiction report and pending-signature queue (issue #440)
 
-**Status:** Reviewed (rev 11; owner rulings ①–⑥ folded 2026-12-05; implementation next)
+**Status:** Implemented (rev 12; spec ladder converged rev 10, owner rulings folded rev 11, implementation T1–T8 complete, all gates green — full sweep 2026-12-05: clippy ×2 clean, src-tauri 2755+ passed / 0 failed, tools 549 passed / 0 failed, vitest 665 passed / 102 files. Owner rulings ①–⑥ folded 2026-12-05.)
 
 **Owner rulings (PR #443 review, 2026-12-05):** ① listing amendment
 approved; ② not-live routed rows EXCLUDED from `signature_list`;
@@ -681,6 +681,12 @@ routed-row exclusion are CONFIRMED; forgotten routed targets keep their
 titles. The naming choices followed §3's bounds.
 
 ## Revision history
+
+- **Rev 12 (2026-12-05, closeout):** implementation complete (T1–T8, all gates green — see the plan/LEDGER receipts, deleted at closeout per AGENTS.md). Owner rulings ①–⑥ recorded in the header and folded: DD3/DD10 now implement the not-live + superseded-in-effect EXCLUSION (owner ruling ② extended by code review, owner-flagged at the merge ask); DD9 and the rule-8 classification are owner-confirmed. Code ladder: T1.5 haiku r1 + sonnet r2 + Opus r1 (B1 parenthesization blocker caught and fixed) + Opus delta r2 (no blockers/majors). Known accepted deviations, recorded in the PR body and LEDGER receipts (deleted here; preserved in git history and the lane session record): MCP refusal ErrorData code is `internal_error` per the 17-tool sibling precedent (follow-up issue filed); CLI refusal text goes to stdout per the plan's output contract (areas-check uses stderr); `e.title` reads rely on the not-live exclusion (comment at `queue.rs` marks the coupling).
+
+## Errata
+
+- 2026-12-05 (#440): W6.2 item 5 amended — the LISTING half is superseded by the owner's #440 ruling (agent surfaces may list the pending-signature queue read-only); the SIGNING half is unchanged (signing stays app-only, INTENT rule 2/DD11). Additionally, "Your corrections" / `signature_list` no longer lists routed corrections whose target is not live (archived/healed) or superseded-in-effect — such corrections are permanently unsignable (owner ruling ②, extended by code review); the underlying proposals remain `pending` in `curated_proposals`.
 
 - **Rev 11 (2026-12-05):** folded the owner's six rulings (PR #443 review, 2026-12-05). ① Amendment approved as specified. ② DD3/DD10/§4.4 redesigned: not-live routed targets are EXCLUDED from `signature_list` (join filter `e.id IS NOT NULL AND e.deleted_at IS NULL`), not blank-titled — the underlying proposal stays `pending`; four fixtures (soft-deleted excluded RED, hard-deleted excluded + no error RED, forgotten kept-with-title pin, live pin); the COALESCE/CASE NULL-trap machinery is gone (excluded rows never render); §4.11 QueueMode placeholder work item REMOVED (moot); §4.9 errata records the app-visible "Your corrections" change; §5 item 8 rewritten (excluded rows leave the digest identity set). ③ Forgotten routed targets keep titles. ④ DD9 classification CONFIRMED. ⑤ Rule-8 scoping classification CONFIRMED. ⑥ Both surfaces approved. Kurt's plan pins added to plan.md: `curated_queue_list` lives only in the full server (verified in-tree); CLI non-`--json` vs `--json` stdout contract pinned against `wisdom_areas_check_cmd`.
 
