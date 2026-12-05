@@ -20,6 +20,9 @@ every controller-side verification with its evidence.
 | 12 | 12-04 21:3x | Plan-review round 3, Opus rail (opus-review --doc, cap $0.80) | $0.5398 | REQUEST CHANGES: M1 plan omits spec-required tests (§7.4, §7.5×4); M2 INSERT…SELECT breaks fallback rule + canonical-key misses symlinked rows; m1 root-None skip; m2 one let-binding; m3 spec cites stale (:4436); m4 pick commit strategy |
 | 13 | 12-04 21:3x | Plan-review round 3, GLM rail (delegate child, watched) | (GLM) | APPROVE WITH NITS: N-1 INSERT…SELECT zero-row trap (= Opus M2); N-2 name the key form (virtual_path_key_at_root, :736-738). Delta otherwise sound |
 | 14 | 12-04 21:4x | Spec rev 4 + plan rev 4 committed (D5 = BEGIN IMMEDIATE + Rust read + always-write; T2 test-first; let-binding; root-None skip; cites; own-commit decision) | $0 | round-4 convergence check next |
+| 15 | 12-04 21:5x | Plan-review round 4, Opus rail (opus-review --doc, cap $0.60) | $0.4392 | REQUEST CHANGES: M1 model/doc_key bindings don't exist at the D5 site (post-return, gate-owned) → hoist; M2 key-form ambiguity → any-matching-row probe via deposit_root_forms→deposit_doc_key_forms; m1 BEGIN-busy fallback; m2 second stale comment db/wisdom.rs:1396-1397; m3 binding placement |
+| 16 | 12-04 21:5x | Plan-review round 4, GLM rail (delegate child, watched) | (GLM) | APPROVE WITH NITS: N-1 busy-fallback sentence (= Opus m1); N-2 inline vs helper. D5 shape implementable; test matrix complete |
+| 17 | 12-04 22:0x | Spec rev 5 + plan rev 5 committed (hoist, any-row probe, two-tier busy fallback, inline, both stale comments, placement) | $0 | round-5 convergence check next |
 
 ## Working notes
 

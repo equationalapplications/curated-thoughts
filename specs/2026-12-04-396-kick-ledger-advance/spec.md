@@ -1,6 +1,6 @@
 # Spec: Watcher-lane kick ledger advances on successful synthesis (#396)
 
-**Status:** Draft (rev 4 — plan-review round 3 folded)
+**Status:** Draft (rev 5 — plan-review round 4 folded)
 **Branch:** `lane/396-kick-ledger-advance`
 **Issue:** #396 — watcher-lane deposit rows stay `queued_watcher` forever after
 a successful synthesis.
@@ -135,28 +135,40 @@ had no mechanism behind it: deposits are `create_new(true)` and
 append-only (`wisdom_deposit.rs:1185-1190`), so the same path never gets a
 second kick, and nothing schedules a reprocess of an unchanged file.
 
-Fix at the write site (rev 4 shape, choosing round-3 M2's transaction
-form over the single-statement form): inside ONE `BEGIN IMMEDIATE`
-transaction, read the document row by the kick's own ingest key form
-(`virtual_path_key_at_root`, as used at `wisdom_deposit.rs:736-738`,
-matched through `deposit_doc_key_forms` so symlinked roots hit the
-watcher-staged row), run `is_doc_clean` in Rust with the kick's own
-`model` binding (`:783` — the same resolver the worker uses), and call
-`set_kick_state` in the same transaction: `ingested` when current,
-`queued_watcher` otherwise. A Rust-side read (not `INSERT … SELECT`) is
-required twice over: the row may be absent (a plain SELECT-INSERT writes
-nothing and silently leaves NO ledger row — round-3 GLM N-1), and a
-canonical-only SQL key would miss watcher-staged rows under symlinked
-roots (round-3 Opus M2). The transaction serializes against the watcher's
-stamp and flip, so exactly one ordering happens: the kick's write lands
-before the stamp (the success flip later finds the `queued_watcher` row
-and advances it) or after it (the kick sees the current watermark and
-writes `ingested` directly). No interleaving leaves a stuck row, and a
-ledger row is ALWAYS written. Failure modes degrade safely: a missing
-document row, an unreadable hash, or an unresolvable model all read as NOT
-current — the step writes `queued_watcher` and never errors (an `Err` here
-would fall into the kick's `failed` arm at `:815` and lie about a
-synthesis that never ran; round-2 N2).
+Fix at the write site (rev 5 shape). First, HOIST: `let model =
+active_generation_model(recommended_model())` and the root/key derivation
+(`deposit_root_forms` + `virtual_path_key_at_root`) move to BEFORE the lock
+retry loop (round-4 M1: at rev 4's cite they sat after the early `return`
+— `:736-738` and `:783` — and `model` sat behind the generation-config
+gate, so neither was in scope at the write site). Both are pure resolution
+with no side effects; the config gate keeps its early `chunked` return and
+`:783`'s consumers keep the single binding. D5 adjudication (round-4 M1
+question): the guard reads watermark currency REGARDLESS of the
+generation-config gate's state — the watermark is the success record even
+if generation config changed after the synthesis ran; an unconfigured or
+unusable gate never makes a current watermark stale. Round 4 verdicts
+(GLM APPROVE WITH NITS; Opus REQUEST CHANGES M1/M2, m1-m3) produced rev 5
+in the same fold: the hoist, the any-matching-row probe, the two-tier
+busy fallback, the inline (no-helper) implementation, and the worker-side
+binding placement.
+
+The write itself: inside ONE `BEGIN IMMEDIATE` transaction, read the
+document row via `deposit_root_forms(Some(&vault_dir))` →
+`deposit_doc_key_forms(...)` → probe the candidate keys against
+`documents` — `ingested` if ANY matching row is clean (round-4 M2: a
+single canonical-form probe misses watcher-staged rows under symlinked
+roots), `queued_watcher` otherwise — and `set_kick_state` in the same
+transaction. Implemented INLINE in the lock-failure branch (round-4 GLM
+N-2: single site, no new helper). Two-tier write promise (round-4 m1/GLM
+N-1): if `BEGIN IMMEDIATE` fails or times out busy (past the 5 s
+`busy_timeout`), roll back, retry once, then fall back to the pre-existing
+plain `set_kick_state(..., "queued_watcher", None)` with one stderr note —
+the atomic path is best-effort with a defined degraded fallback, and the
+degraded path is exactly rev-1 behavior. Failure modes degrade safely: a
+missing document row, an unreadable hash, or an unresolvable model all
+read as NOT current — never `Err` (an `Err` here would fall into the
+kick's `failed` arm at `:815` and lie about a synthesis that never ran;
+round-2 N2).
 
 Known accepted edge (round-2 m4): the currency check compares the STORED
 `documents.hash`, not a hash of the disk file. A deposit path deleted and
