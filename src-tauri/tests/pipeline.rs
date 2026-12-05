@@ -443,3 +443,118 @@ fn kept_chunks_get_fresh_line_spans_after_unforced_edit() {
         "kept chunk's end_line must follow the edit too"
     );
 }
+
+// ── #396: watcher-lane success flip, worker-level wiring ────────────────────
+
+/// One ingest job through a vault-rooted worker. The caller holds
+/// `PIPELINE_STUB_GUARD` and owns the env.
+fn run_vault_ingest(db_path: &std::path::Path, vault: &std::path::Path, doc: &str) {
+    let (tx, rx) = mpsc::sync_channel::<PipelineJob>(1);
+    let (status_tx, _status_rx) = mpsc::channel();
+    let worker = PipelineWorker::new_with_vault(
+        db_path.to_path_buf(),
+        rx,
+        Arc::new(AtomicUsize::new(0)),
+        Some(vault.to_path_buf()),
+        status_tx,
+        Arc::new(Heartbeat::new()),
+    );
+    let handle = std::thread::spawn(move || worker.run());
+    tx.send(PipelineJob::ingest(doc.to_string())).unwrap();
+    drop(tx);
+    handle.join().expect("pipeline worker panicked");
+}
+
+/// #396 (spec §7.6): the real worker flips a `queued_watcher` deposit row to
+/// `ingested` when synthesis succeeds on a current watermark.
+///
+/// Differs from plan T5.1, which assumed no generation provider: the real
+/// `run_synthesis` builds a completer BEFORE the watermark gate, so without a
+/// provider it errors and never reaches the success arm. The second pass
+/// therefore configures an external provider pointing at a local listener
+/// that must never be contacted. Its `model_name` is also the model string
+/// the worker resolves, which pins the watermark's `synth_model`.
+#[test]
+fn deposit_watcher_lane_kick_advances_to_ingested_on_synthesis_success() {
+    const MODEL: &str = "ledger-wiring-model";
+    // The ledger keys deposits by the vault-relative handle.
+    const REL: &str = "immutable-source-files/agents/wiring.md";
+
+    let tmp = TempDir::new().unwrap();
+    let vault = tmp.path().join("vault");
+    let doc = vault.join(REL);
+    std::fs::create_dir_all(doc.parent().unwrap()).unwrap();
+    std::fs::write(
+        &doc,
+        "---\nkind: decision\n---\n# Wiring\n\nThe exporter ships with retry budgets disabled.\n",
+    )
+    .unwrap();
+    let doc_path = doc.to_string_lossy().to_string();
+    let config_path = tmp.path().join("config.json");
+    // `vault_path` must exist before the first open: the ledger migration is
+    // gated on a resolvable vault root.
+    let mut config = serde_json::json!({ "vault_path": vault.to_string_lossy() });
+    std::fs::write(&config_path, config.to_string()).unwrap();
+
+    let _stub_lock = PIPELINE_STUB_GUARD.lock().unwrap();
+    std::env::set_var("CURATED_EMBED_STUB", "constant8");
+    let _stub_cleanup = StubUnset;
+    // The worker's model and provider resolution must read this brain only.
+    std::env::set_var("CURATED_BRAIN_DIR", tmp.path());
+    struct BrainDirUnset;
+    impl Drop for BrainDirUnset {
+        fn drop(&mut self) {
+            std::env::remove_var("CURATED_BRAIN_DIR");
+        }
+    }
+    let _brain_cleanup = BrainDirUnset;
+
+    drop(tauri_app_lib::make_test_app(tmp.path()));
+    let db_path = tmp.path().join("brain.db");
+
+    // First pass: real ingest, no provider yet, so no watermark is written.
+    run_vault_ingest(&db_path, &vault, &doc_path);
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let stamped = conn
+        .execute(
+            "UPDATE documents SET synth_hash = hash, synth_model = ?2 WHERE path = ?1",
+            [doc_path.as_str(), MODEL],
+        )
+        .unwrap();
+    assert_eq!(stamped, 1, "fixture: the first pass must index the deposit");
+    conn.execute(
+        "INSERT INTO deposit_kick_state (path, state, error, updated_ms)
+         VALUES (?1, 'queued_watcher', NULL, 0)",
+        [REL],
+    )
+    .unwrap();
+
+    let provider = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    provider.set_nonblocking(true).unwrap();
+    config["generation"] = serde_json::json!({
+        "provider": "external",
+        "external_url": format!("http://{}/v1", provider.local_addr().unwrap()),
+        "model_name": MODEL,
+        "timeout_secs": 2,
+    });
+    config["privacy"] = serde_json::json!({ "mode": "connected", "chosen": true });
+    std::fs::write(&config_path, config.to_string()).unwrap();
+
+    run_vault_ingest(&db_path, &vault, &doc_path);
+
+    let (state, error): (String, Option<String>) = conn
+        .query_row(
+            "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+            [REL],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((state.as_str(), error), ("ingested", None));
+    // A connection attempt would be waiting in the accept backlog.
+    assert_eq!(
+        provider.accept().map(|_| ()).map_err(|e| e.kind()),
+        Err(std::io::ErrorKind::WouldBlock),
+        "the watermark gate must short-circuit before any LLM call"
+    );
+}
