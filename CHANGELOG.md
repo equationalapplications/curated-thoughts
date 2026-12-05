@@ -1,3 +1,24 @@
+## [3.29.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.28.2...v3.29.0) (2026-12-05)
+
+### Features
+
+* **#346:** owner-rulings fold — D1 terminal-row retries, D2 same-source suppression, D3 scheduled-state capture ([ebdb01e](https://github.com/equationalapplications/curated-thoughts/commit/ebdb01ebd3bf4aa933daef98c50c0dc0c3f69fef)), closes [#346](https://github.com/equationalapplications/curated-thoughts/issues/346)
+* **#346:** P1 precedence core — W1 judge, W5 dates, W2 keep-and-link, W3 applier ([1e415da](https://github.com/equationalapplications/curated-thoughts/commit/1e415da7c507c4b123559c187bd0801b7a680af7)), closes [#346](https://github.com/equationalapplications/curated-thoughts/issues/346)
+* **#346:** P2 — W4 synthesis conflicts through the judge; W7 signature-flag mode ([a665a21](https://github.com/equationalapplications/curated-thoughts/commit/a665a21272e3afceee4af55940826421ce823b4c)), closes [#346](https://github.com/equationalapplications/curated-thoughts/issues/346)
+* **#346:** P3 — W6 correction notes + signature list; W8 contradiction log, report, reversal ([09f4880](https://github.com/equationalapplications/curated-thoughts/commit/09f4880668804d4cc36dc3390ff881adce9e5c94)), closes [#346](https://github.com/equationalapplications/curated-thoughts/issues/346)
+
+### Bug Fixes
+
+* **#346:** CodeRabbit round-2 fold — 22 findings adjudicated and landed ([17e055b](https://github.com/equationalapplications/curated-thoughts/commit/17e055b5d4ef6027146047a84b6d54430bf7d09b)), closes [#346](https://github.com/equationalapplications/curated-thoughts/issues/346)
+* **#346:** CodeRabbit round-3 fold — in-place retirement reporting, error masking, outbox fidelity, frontend edges ([4342fff](https://github.com/equationalapplications/curated-thoughts/commit/4342fff58b5bd22d916b952565749d7b49f95470)), closes [#346](https://github.com/equationalapplications/curated-thoughts/issues/346)
+* **#346:** CR-4 + identity folds + T3 delta fix — read-time identity everywhere ([361758a](https://github.com/equationalapplications/curated-thoughts/commit/361758a752ca8b730e99d69251cd6c68ee24d2d7))
+* **#346:** CR-6 retry-refusal fix + T3 round-4 fold — typed refusal, honest terminal rows ([914f662](https://github.com/equationalapplications/curated-thoughts/commit/914f662876ab2550cffe33aebf0b91139aace093))
+* **#346:** delta-review mechanical fold — m2-m8 ([6c0438b](https://github.com/equationalapplications/curated-thoughts/commit/6c0438ba2eeb72f091baa3e0cc31a7261e7ddfb2)), closes [#346](https://github.com/equationalapplications/curated-thoughts/issues/346)
+* **#346:** deposit-path identical-body no-op — twin of the synthesis fix ([9fa687c](https://github.com/equationalapplications/curated-thoughts/commit/9fa687ce4afc8cb42c87714efd599aa3d479592c)), closes [#346](https://github.com/equationalapplications/curated-thoughts/issues/346)
+* **#346:** T3 delta fixes — write-clock eligibility, test hardening, errata trims ([71f1f60](https://github.com/equationalapplications/curated-thoughts/commit/71f1f604978244ead866b224febff3c625debbe2))
+* **#346:** T4 review fold — M1 archive backstop, M2 terminal-outcome fallback, 9 minors ([5190a74](https://github.com/equationalapplications/curated-thoughts/commit/5190a74362f025466d453edc432fec9008396354)), closes [#346](https://github.com/equationalapplications/curated-thoughts/issues/346)
+* **#413:** W9 temporal-arm hardening — typeof guards on superseded_at/valid_to ([6a74121](https://github.com/equationalapplications/curated-thoughts/commit/6a74121a26f684388de84f73e6b1e7f54a6c4ba6)), closes [#413](https://github.com/equationalapplications/curated-thoughts/issues/413)
+
 ## [3.28.2](https://github.com/equationalapplications/curated-thoughts/compare/v3.28.1...v3.28.2) (2026-12-04)
 
 ### Bug Fixes
