@@ -1,315 +1,466 @@
 # INTENT — Curated Thoughts
 
-**Read this file first.** It explains why Curated Thoughts (CT) exists, the
-rules it must follow, what it deliberately does not do, and how changes are
-made. If this file and another document disagree, this file wins on
-*intent* (what we are trying to do) and the specs win on *detail* (exactly
-how).
+**Read this file first.** It explains why Curated Thoughts (CT) exists,
+who it serves, the promises it must never break, how privacy and human
+control work, and how changes earn their way in. If this file and
+another document disagree, this file wins on *intent* (what CT must
+guarantee) and the specs win on *detail* (exactly how).
 
-This file is static. It states what CT is and must be — not what has
-shipped. It carries no status lines and no delivery progress:
-implementation status lives in the spec's status line and LEDGER while
-in flight, and in the delivery records after merge. Everything below is
-written as the target system; where the code does not yet match, the gap
-is tracked in issues and specs, never here.
+**Incorporated by reference.** Five sections of `CONTRIBUTING.md` —
+§Change process, §Review ladder, §Benchmark gates, §Standing
+exceptions and §Mechanics by rule — are part of this charter. They rank
+with this file, above every spec, plan and prompt, and change only by
+an owner-approved pull request. Where a §Standing exceptions entry
+names a rule, that exception governs.
 
-## Why CT exists
+**This file is static.** It states what CT is and must always be — not
+what has shipped. It carries no status lines, no delivery progress, no
+database names and no per-release waivers. Everything below describes the
+target system; where the code does not yet match, the gap is tracked in
+issues and specs, never here.
 
-CT is a private, local-first "second brain." It is built for people whose
-words are the final say on their work (engineers, product managers,
-authors) and for the AI agents that work for them.
+**Rule numbers are permanent.** A rule is never renumbered, split,
+merged or reused. A rule that is retired or moved keeps its number as a
+short stub. New rules take the next free number. Clauses are cited as
+"rule N.M". Cite this file by rule number or part name, never by line
+number.
 
-You put raw material in as ordinary files. A component called the **Active
-Librarian** reads those files and turns them into short, trustworthy facts
-(the "wisdom layer"). Any agent, even a weak one, can then recall those
-facts. The goal is that good structure does the work, so agents don't need
-to be clever.
+---
 
-There are two ways in, both over the same pipeline:
+## Part 1 — Why Curated Thoughts exists
 
-- **The app** — friendly, for any author writing anything.
-- **The agent tools** — the MCP sidecar and the `ct` command line, tuned
-  for software development. In this file, "agent tools" always means both.
+Curated Thoughts is a **private, local-first "second brain"** for people
+whose words are the final say on their work — product managers,
+engineers, researchers and authors — and for the AI agents that assist
+them.
 
-## Glossary
+Most AI memory tools fail in one of two ways. Either they make you
+organize everything by hand, or they let AI quietly invent, overwrite
+and pollute your notes until you can no longer tell what is yours.
 
-- **Vault** — the folder of real files that CT reads.
-- **Brain** — CT's database of facts built from the vault.
+Curated Thoughts avoids both with a clear division of labor:
+
+1. **You work in ordinary files.** Your notes and documents live in a
+   folder you own on your computer — your **Vault**.
+2. **The Active Librarian structures your knowledge.** Behind the
+   scenes, CT reads those files and distills them into short, cited,
+   trustworthy facts — your **Brain**.
+3. **Agents get reliable context without needing to be clever.** Any AI
+   assistant connected to CT can look up relevant facts, each labeled
+   with *where* it came from and *whether a person vouched for it*. Good
+   structure does the work, so even a weak agent recalls well.
+
+There are two ways in, both over the same brain:
+
+- **The desktop app** — for any person writing anything: reviewing,
+  confirming facts, signing corrections and choosing privacy.
+- **The agent tools** — the MCP connection and the `ct` command line,
+  tuned for software development, through which agents look up context
+  and contribute findings safely. In this file, "agent tools" always
+  means both.
+
+## Core concepts in plain language
+
+- **Vault** — the folder of plain files on your computer that CT reads.
+  You own these files.
+- **Brain** — CT's searchable store of facts built from your vault.
 - **Wisdom layer** — the curated facts agents recall.
-- **Deposit** — an agent saving knowledge as a new file in the vault.
-- **Ingest** — the Librarian reading a file and turning it into facts.
-- **Reconcile** — the Librarian's upkeep: removing facts whose source file
-  is gone, flagging inconsistencies, applying supersessions. ("Heal" is
-  the legacy name for part of this; see below.)
-- **Tier** — how much a fact is trusted: *human* (a person stands behind
-  it) or *agent*. (Not the database's `tier` column — `fact`/`wisdom`/none
-  — used for ranking.)
-- **Attestation** — a record that a person confirmed a file's exact
-  content.
-- **Attestation of record** — the `stated_attestations` row for a
-  `stated/` file, mirrored to the vault.
-- **Attribution** — the speaker recorded at deposit time when an agent
-  relays a person's statement.
-- **Confirmation** — a per-fact human vouch made in the app's confirmation
-  queue.
-- **Provenance** — how a fact earned its tier: `librarian_inferred`
-  (agent), `user_stated` or `user_confirmed` (human), `immutable_document`
-  (document-derived, unassigned).
-- **Supersession** — marking an old fact as replaced by a newer one,
-  instead of deleting it.
-- **Recall** — looking up facts relevant to a question.
-- **Injection** — facts automatically added to an agent's context at the
-  start of a session (done by CTI, below).
-- **ISF** — `immutable-source-files/`, the vault folder for source files.
-  Agent deposits go in `immutable-source-files/agents/`.
-- **CTI** — curated-thoughts-integrations, a separate repo that delivers
-  wisdom into agent sessions using `ct wisdom match`.
-- **System One** — small, fast, cheap models that make typed yes/no or
-  category judgments (classification). They are part of CT's architecture.
-  Two are named:
-  - **Jev** — a System One model.
-  - **Laya** — an open-weight System One model for fast, cheap
-    classification.
-- **Migration 13** — the wiki-engine database change that added fact
-  history columns (`valid_from`, `valid_to`, `superseded_by`); CT's copy is
-  its schema migration V24.
+- **Active Librarian** — CT's background curator. It **ingests** (reads
+  files and turns them into cited facts) and **reconciles** (retires
+  facts whose source file is gone, flags inconsistencies, applies
+  replacements).
+- **Trust tiers** — every fact carries an honest badge:
+  - **Human-trusted** — a person stands behind it: they stated it in the
+    app, or confirmed or signed it in the app.
+  - **Agent-trusted** — an agent deposited it or the Librarian inferred
+    it, and no person has vouched for it yet.
+- **Provenance** — the recorded reason a fact has its trust tier.
+- **Attestation** — the app's record that a person confirmed a file's
+  exact content.
+- **Confirmation** — a person's one-click vouch for a single fact, made
+  in the app.
+- **Attribution** — the speaker an agent records when it relays
+  something a person said.
+- **Deposit** — how an agent contributes: by adding a new file to its
+  own folder in your vault, never by editing the brain.
+- **Supersession** — replacing an outdated fact by linking it to the
+  newer fact, keeping the history instead of erasing it.
+- **Recall** — looking up the facts relevant to a question.
+- **Injection** — facts added automatically to an agent's context at the
+  start of a session.
+- **Fast triage models ("System One")** — small, cheap models (Jev,
+  Laya) that sort and classify. They never decide what is true.
+- **CTI** — curated-thoughts-integrations, a separate project that
+  delivers wisdom into agent sessions.
 
-## The rules
+---
+
+## Part 2 — Privacy and data boundaries
+
+### 11. You choose what leaves this computer, and CT keeps that promise exactly
+
+Your vault and your brain live on your computer. CT has three privacy
+modes. You choose one, and it decides what — if anything — CT itself
+sends off this computer. Like the rest of this file, this part describes
+the target system; any gap is tracked in issues.
+
+**11.1 Strict (the default).** CT sends nothing to any other computer.
+Writing, searching, the Librarian's work and the models it uses all run
+here. While Strict is on:
+- no text goes to an outside AI service, either to generate text or to
+  build the search index (embeddings);
+- the Cloud Bridge is off;
+- sync is off. Changes waiting to sync are kept on this computer, never
+  dropped;
+- CT downloads nothing — no runtime, no model files. Anything already
+  installed keeps working.
+
+A new brain starts in Strict. If you never chose a mode, you are in
+Strict, except for the one migration described in 11.4.
+
+**11.2 What "this computer" means.** CT may talk to programs running on
+this same computer, such as a local model runtime you installed. A
+connection counts as local only when its address plainly names this
+computer. CT decides that from the address alone, never by asking the
+network. An address CT cannot be sure about is treated as remote. A
+model server elsewhere on your home or office network is remote, and
+Strict blocks it. A local program you run is your own software: if CT
+asks your local model runtime to fetch a model for you, the runtime does
+the downloading, not CT.
+
+**11.3 Ephemeral cloud inference.** If you set up an outside AI service,
+CT may send it the text a task needs — instructions plus quoted
+passages from your files. If you set up an outside embedding service,
+CT may also send it text to index. Each send is a one-off request, and
+CT keeps no copy on the outside service; what that service itself
+retains is governed by its own terms. The Cloud Bridge stays off. Before
+you first switch to Ephemeral, CT shows you what will be sent and asks
+you to acknowledge it.
+
+**11.4 Connected agent (Cloud Bridge).** Everything Ephemeral allows,
+plus the Cloud Bridge: an agent you have paired may ask questions of
+your vault over a read-only channel. Individual answers leave this
+computer when that agent asks. Nothing can be written back over this
+channel. The bridge runs only in Connected, and only while a pairing
+exists. Leaving Connected disconnects the bridge and deletes the pairing,
+so reconnecting means pairing again. Someone who was paired before
+privacy modes existed is placed in Connected, because that matches what
+was already happening, and is told so once and asked to acknowledge it.
+
+**11.5 Sync.** Sync is off in Strict. In Ephemeral and Connected it runs
+only if you have configured a sync database. When it runs, CT sends every
+change to your brain to that database. CT adds no encryption of its own,
+so protect the sync database the way you protect the brain.
+
+**11.6 When in doubt, nothing leaves.** Each outgoing request is checked
+against your saved setting at the moment it is made, so a mode change
+applies to the very next request. If CT cannot read its privacy setting,
+it sends nothing off this computer and says why.
+
+**11.7 A blocked service never breaks your work.** When your mode blocks
+something a feature needs, CT tells you what is blocked, why, and how to
+restore it. Everything else keeps working (rule 14).
+
+**11.8 Agents read; only you vouch; every read is recorded.** Privacy
+modes govern what leaves this computer, not which agents on this
+computer may read. The agent tools run here and can read the brain in
+every mode. Every agent read — through the agent tools or over the
+Cloud Bridge — is recorded, and the app's timeline shows which agent
+read what. If the record cannot be written, the read does not happen.
+Reading changes no facts. Only you, in the app, can vouch: attest a
+file, confirm a fact, sign a correction, or accept any change to a fact
+you stand behind (rules 2, 4, 8 and 10). Approvals made outside the app
+never raise a fact above agent trust.
+
+**11.9 Projects stay separate.** A project's facts are recalled only
+inside that project, in every mode (rule 8). The review lists agents may
+read — the confirmation queue, corrections awaiting your signature, and
+the report of replaced facts — deliberately cover the whole brain: they
+show work waiting for you, not answers to a question.
+
+**11.10 Copies of memory outside the brain.** Erasing writes a report
+outside the brain: when it ran, whether the overwrite-on-delete setting
+was on, and every step's outcome, verified or not. The recovery snapshot
+kept beside the brain is never destroyed or rewritten to chase an
+erasure; the next snapshot replaces it, and the app's documentation
+states that window. Exports and your operating system's backups are your
+own files; CT does not police them.
+
+*Why a PM cares:* privacy is a promise about behavior, not a label. The
+mode you pick is enforced at every point where data could leave; when CT
+is unsure, your data stays home; you can always see which agent read
+what. The brain itself is guaranteed, copies CT keeps are named rather
+than chased, and a snapshot you might need is never destroyed to honor a
+promise nobody is waiting on.
+
+---
+
+## Part 3 — Product rules
 
 ### 1. Agents never write facts directly
 
-Agents add knowledge only by depositing a file (`wisdom_deposit`). Only the
-Librarian reads those files and turns them into facts. No agent tool may
-add, change, approve, or archive facts in the database. The old tools that
-did this (`curated_add_wisdom`, `curated_update_wisdom`,
-`curated_proposal_decide`, `curated_archive_wisdom`) must not return.
+Agents add knowledge only by depositing a file into their own folder.
+Only the Librarian turns files into facts. No agent tool may add,
+change, approve or archive facts in the brain, and tools that once did
+must never return.
 
-*Why:* everything in the brain should trace back to a file, and the
-Librarian should be the single gatekeeper.
+*Why a PM cares:* every fact traces back to a file you can audit, with
+the Librarian as the single gatekeeper. A confused or rogue agent cannot
+quietly corrupt your knowledge.
 
-### 2. A fact is human-trusted only if a person vouched for it
+### 2. A fact is human-trusted only if a person vouched for it, in the app
 
-A file earns the human tier only when the app has recorded an attestation
-for its exact content. Attestations are written only by the app, never by
-agent tools. A fact also earns the human tier when the person confirms it
-in the app's confirmation queue. The confirmation records who confirmed it
-and when on the fact itself and stamps its provenance `user_confirmed`.
-Confirmations, like attestations, are written only by the app, and each
-has a durable record (`stated/.attestations.jsonl`, `.confirmations.jsonl`).
-The app has no direct `user_stated` write: statements typed in it are
-captured as `stated/` files and ingested through the Librarian, so they
-gain evidence. Every file without an attestation is treated as
-agent-written, no matter which folder it sits in.
+A file earns human trust only when the app has recorded an attestation
+of its exact content. A fact earns human trust when the person confirms
+it in the app; the confirmation records who confirmed it and when.
+Attestations and confirmations are written only by the app, never by
+agent tools, and each leaves a durable record. Statements a person types
+in the app are saved as files and go through the Librarian like
+everything else, so they carry evidence. Any file without an attestation
+counts as agent-written, whatever folder it sits in.
 
-*Why:* CT can't tell who wrote a file by looking at it, so it requires
-proof instead of guessing. Through the normal tools an agent cannot create
-that proof. If one goes around them, the mismatch between the file and its
-recorded origin can be detected.
-
-Human files that predate attestation are attested once in bulk. Facts
-wrongly stamped as human-stated (`user_stated`) are re-ingested as agent
-facts and superseded.
+*Why a PM cares:* CT can't tell who wrote a file by looking at it, so it
+requires proof instead of guessing. Agents cannot create that proof
+through the normal tools, and if one goes around them, the mismatch
+between the file and its recorded origin can be detected. Users see at a
+glance what they vouched for and what an AI summarized.
 
 ### 3. A deposit shows as "pending" until it has been processed
 
-Depositing a file immediately asks for that file to be ingested. Until
-ingest finishes, `wisdom_deposit_status` reports it as pending, or says
-there is no ingest host if this machine can't process files. Recall and
-injection never read files that haven't been ingested. The one exception
-is `wisdom_pending`, a separate read-only list of unprocessed deposits,
-which is never mixed into recall results.
+Depositing a file immediately asks for it to be ingested. Until ingest
+finishes, CT reports the deposit as pending, or says plainly that this
+computer is not set up to process files. Recall and injection never read
+files that haven't been ingested. The one exception is a separate,
+read-only list of unprocessed deposits, which is never mixed into recall
+results.
 
 A fact that has been ingested but not yet confirmed by a person is not
-pending. It is live, recallable, and labeled with its provenance, as
-per-hit `source_type` and `verified` labels;
-`wisdom_pending` never lists it.
+pending. It is live, recallable and labeled with its provenance, and it
+never appears on the unprocessed list.
 
-*Why:* agents should get an honest answer ("not ready yet") rather than
-half-processed knowledge.
+*Why a PM cares:* agents and people get an honest "not ready yet"
+instead of half-processed knowledge.
 
-### 4. Old facts are superseded, not deleted, and only humans overrule humans
+### 4. Old facts are replaced, never erased — and only a person overrules a person
 
-An agent retires a fact only by depositing a supersession file
-(`wisdom_propose_supersession`). If the old and new facts are both agent
-tier, the Librarian applies it automatically. If the old fact is human
-tier, it becomes a proposal that only a person can accept, in the app.
-Superseded means the engine's `supersede`/`expire`; it never means
-`deleted_at`, which is the engine's forgotten state.
+When two facts disagree, a model may point out the conflict, but it never
+decides it. Fixed, published rules decide it at once (see
+`CONTRIBUTING.md` §Standing exceptions for recorded divergences):
 
-*Why:* history is kept, and an agent can never overwrite something a
-person stands behind.
+- The newer statement replaces the older one, by the date the source
+  gives, or else the file's date.
+- A correction a person makes directly in the app outranks any date.
+  After that, only a person can replace it.
+- A fact is replaced only when the whole of it is contradicted. When only
+  part of it conflicts, both facts stay and the conflict goes on the
+  person's report.
+- An agent asks for a replacement only by depositing a note that names
+  what it replaces (rule 1). Between two agent-trusted facts, the
+  Librarian applies it automatically. An agent can never retire a fact a
+  person stands behind: that becomes a proposal only the person can
+  accept or reject, in the app.
+- A correction a person gives through an agent is still an agent note. It
+  changes agent-trusted facts at once but is not yet protected. The app
+  keeps a short list of the person's own corrections awaiting their
+  signature; signing protects a correction from later agent override.
+- Nothing is erased. A replaced fact is kept, marked as replaced, and
+  linked to what replaced it. "Replaced" never means "forgotten";
+  forgetting is a separate, deliberate act.
+- The person gets a report of what was replaced and can reverse any of
+  it. Nothing waits on them: answers keep flowing while the report sits
+  unread.
+
+*Why a PM cares:* history is kept, conflicts are settled the same way
+every time, and an assistant can never overrule your word behind your
+back.
 
 ### 5. All of a person's machines share one set of facts
 
-Facts sync between machines through the outbox. Each fact records which
-machine ingested it, and only that machine may decide its source file is
-gone. Fact IDs are computed from the file's path, its content, and the
-fact's position in it, so two machines ingesting the same file produce the
-same facts instead of duplicates. A machine never raises the trust tier of
-a fact it received from another. Attestations sync along with the facts
-they cover. How a machine should trust tiers it receives from another is
-an open decision, deliberately not designed here.
+A person's machines converge on one brain. Each fact records which
+machine read its source file, and only that machine may decide the file
+is gone. Two machines reading the same file produce the same facts, never
+duplicates. A machine never raises the trust tier of a fact it received
+from another. Attestations travel with the facts they cover. Sync pauses
+in Strict (rule 11.1). How a machine should trust tiers it receives from
+another is an open decision, deliberately not designed here.
 
-*Why:* several machines should agree on one brain without fighting over
-it.
+*Why a PM cares:* moving between a desk machine and a laptop feels
+seamless — no split-brain duplicates, no machine deleting another's
+facts.
 
 ### 6. The fast model judges; it never writes
 
-System One models (Jev, Laya) give quick, cheap judgments: should this file be
-ingested, is this fact relevant to this question. Every judgment is logged
-so it can be evaluated. It never writes facts, approves anything, rewrites
-questions, or decides trust. It is optional: recall works without it.
+Fast triage models (Jev, Laya) give quick, cheap judgments: should this
+file be ingested, is this fact relevant to this question. Every judgment
+is logged so it can be evaluated. A triage model never writes facts,
+approves anything, rewrites questions or decides trust. It is optional:
+recall works without it.
 
-*Why:* a small model is useful for sorting, not for deciding what is true.
+*Why a PM cares:* cost and speed shortcuts can never invent facts or
+decide what is true.
 
 ### 7. Recall says "I don't know" rather than guess
 
-If the best match is weak, recall returns nothing rather than presenting a
-poor answer with confidence. The cutoff is set from benchmarks for each
-model, and recall refuses to answer with a model that has no calibrated
-cutoff. At ingest, each fact also gets embeddings for the
-questions it answers, and recall uses whichever of a fact's embeddings
-matches best.
+If the best match is weak, recall returns nothing rather than a poor
+answer presented with confidence. The cutoff for each model is set from
+benchmarks, and recall refuses to answer with a model that has no
+calibrated cutoff.
 
-*Why:* a confident wrong answer is worse than no answer.
+*Why a PM cares:* a second brain loses trust the moment it pads answers
+with noise. Silence beats a confident wrong answer.
 
 ### 8. Facts stay inside the project they came from
 
-Facts ingested from `works/<project>/` are only recalled within that
-project. Statements a person makes directly to the app are captured by the
-app under `stated/<author>/<year>/` with frontmatter recording who said it,
-how it was captured, and its attestation; the app records the attestation
-of record, and such statements reach wisdom tier when the Librarian
-finishes processing them. Statements a person makes to an agent may be
-relayed by that agent into its deposit lane with an attribution naming the
-speaker; such facts stay agent tier until the person confirms them in the
-app. An agent may attribute only statements the person said or faithfully
-restated at the person's direction — never the agent's own paraphrase.
+Facts learned from a project's folder are recalled only within that
+project. Statements a person makes directly to the app are saved by the
+app with a record of who said it, how it was captured, and its
+attestation; they become human-trusted facts once the Librarian has
+processed them. Statements a person makes to an agent may be relayed by
+that agent into its deposit folder, naming the person as speaker; those
+facts stay agent-trusted until the person confirms them in the app. An
+agent may attribute only what the person actually said, or a faithful
+restatement made at the person's direction — never its own paraphrase.
 
-*Why:* one project's knowledge shouldn't leak into another's answers.
+*Why a PM cares:* one project's or client's knowledge never leaks into
+another's answers, and nobody's words are put in their mouth.
 
 ### 9. Each area of the vault has its own editing rules
 
 Agents may only add files to their deposit folder, never edit or delete
-them. Corrections are new supersession deposits. People edit their own
-areas freely, with git as the history. When a source file is gone, its
-facts are retired, but only by the machine that ingested them.
+them. Corrections are new deposits. People edit their own folders
+freely, with git as the history. When a source file is gone, its facts
+are retired, but only by the machine that read it.
 
-*Why:* agent deposits become an append-only record you can audit.
+*Why a PM cares:* you keep full editorial control of your files, and
+everything an AI contributed forms an append-only record you can audit.
 
-### 10. Unconfirmed facts are recallable, labeled, and may be offered for confirmation
+### 10. Confirmation adds accountability without a bottleneck — and you control the noise
 
-Every live fact is recallable on demand. The confirmation queue is the app's
-list of facts the person has not yet confirmed; confirming stamps the fact,
-it never asks the person to retype. When an unconfirmed fact matches during
-an agent's recall, the app may offer the person a confirmation prompt. The
-`confirmations.enabled` setting turns the whole confirmation surface off.
+Every live fact can be recalled on demand. The confirmation queue is the
+app's list of facts the person has not yet confirmed. Confirming stamps
+the fact with one click and never asks the person to retype it. When an
+unconfirmed fact comes up during an agent's recall, the app may offer the
+person a confirmation prompt.
 
-*Why:* human approval records accountability; it does not gate delivery.
-Quality comes from the pipeline. Corrections and supersession are the
-safety net.
+The person controls the noise. One setting turns the whole confirmation
+surface off, including the list of corrections awaiting signature.
+Whether replaced facts are only reported or are also flagged for
+signature is a setting. Turning any of these down never stops fact
+delivery and never hides a proposal that needs the person's decision.
 
-### 11. Copies of memory outside the brain
+*Why a PM cares:* human approval records accountability; it does not
+gate delivery. Quality comes from the pipeline, and corrections and
+supersession are the safety net. Users who don't want prompts aren't
+nagged.
 
-Erase writes a report — runtime, whether the overwrite-on-delete setting
-was on, every step's outcome, verified or not — outside the brain. The
-`.bak` next to `brain.db` is a recovery snapshot: the app never destroys
-or rewrites it to chase erasure; the next snapshot replaces it, and the
-app's documentation states that window. OKF exports and OS backups are
-the user's own files; the app does not police them.
-Strict privacy mode cuts all networking.
+### 11. Privacy and data boundaries (stated in full in Part 2)
 
-*Why:* the engine guarantees the store file; copies the app keeps are named,
-not chased — and a recovery snapshot the user might need is never destroyed
-to honor a promise nobody is waiting on.
+See Part 2.
 
-### 12. The Rust side follows the engine's words
+### 12. CT follows the memory engine's own meanings
 
-The Rust side writes the engine's tables only with the engine's own
-states and verbs, and goes through the engine wherever the engine
-exposes the operation.
+CT uses the memory engine's own states and operations and never
+invents its own, except where `CONTRIBUTING.md` §Standing exceptions
+records an owner-approved divergence. The detail lives in
+`CONTRIBUTING.md` §Mechanics by rule, Rule 12, which carries this
+rule's full authority.
 
-## Who verifies: users and scope
+### 13. Nobody touches the live brain outside the app and its tools
 
-CT scopes by VAULT, not by user account. One brain per vault (issue
-#213); there are no user accounts. Identity is a string stamped on
-the action: proposal approvals record `reviewed_by` (`desktop-ui` for the
-app; for the CLI review loop, the operator's OS account via
-`os_account()`), fact verifications record `last_verified_by` (by convention
-prefixed `human:`) and `last_verified_at`. Authorship of spoken statements
-lives in file paths and frontmatter (`stated/<author>/<year>/`, deposit
-attribution). All of a person's machines share one brain (Rule 5); a team
-means separate vaults and separate brains per person — shared or
+People, agents, operators and scripts reach the live brain only through
+the app and the agent tools. Tests and experiments use scratch brains,
+never a real vault or the live brain.
+
+*Why a PM cares:* every safeguard in this file runs through those front
+doors. Going around them silently bypasses all of them.
+
+### 14. Degrade, never break, never silent
+
+When something CT depends on is unavailable — a model, a service, a
+setting, a privacy block — CT keeps everything else working. It tells
+the person plainly what is degraded, why, and how to restore it. Reading
+your own files is never blocked, and automatic fact delivery to agents
+answers "nothing to offer" rather than raising an error into their work.
+Where a privacy or audit rule requires refusing (rules 11.6 and 11.8),
+CT refuses, says so, and stops only that one action.
+
+*Why a PM cares:* a failure costs one feature, never the whole flow, and
+never happens behind the user's back.
+
+---
+
+## Part 4 — Who verifies: people, machines and vaults
+
+CT is scoped by vault, not by user account: one brain per vault, and no
+accounts. Identity is recorded on each action — who approved a proposal,
+who confirmed a fact and when. Who said something is recorded with the
+statement itself. All of a person's machines share one brain (rule 5).
+A team means separate vaults and separate brains per person; shared or
 cross-person verification is an open decision, deliberately not designed
 here.
 
-## The Active Librarian
+---
+
+## Part 5 — The Active Librarian
 
 The Librarian has two jobs:
 
 - **Ingest** — read files and turn them into facts.
 - **Reconcile** — keep the brain healthy: retire facts whose source is
-  gone, flag inconsistencies, apply supersessions.
-
-The Librarian's repair job is called "reconcile". "Heal" is a legacy name
-for part of it (the database heal pass and the app's "Heal Database"
-button) and is to be retired. Separately,
-`ct heal` is also the name of the *ontology* repair command (fixing entity
-and edge types). That command is not part of the Librarian, and this
-rename does not apply to it.
+  gone, flag inconsistencies, apply replacements. ("Reconcile" is the
+  name; older names are being retired.)
 
 The Librarian must provide:
 
-- Fact IDs computed from content, so duplicates can't appear.
-- Question embeddings at ingest, with recall using a fact's best-matching
-  embedding.
-- Recall that skips superseded and expired facts.
-- Provenance from attested source documents: a proposal whose every source
-  carries an attestation of record lands as `user_stated`.
+- Fact identities derived from content, so duplicates cannot appear.
+- At ingest, a record of the questions each fact answers; recall matches
+  on whichever of a fact's questions fits best.
+- Recall that skips replaced and expired facts.
+- Human trust inherited from attested sources: a fact whose every source
+  carries an attestation lands as human-stated.
 
-Design target: about 10,000 live facts per brain. Approximate
-nearest-neighbor search (ANN) can wait until about 100,000.
+Design target: about 10,000 live facts per brain.
 
-## Out of scope (don't build these here)
+---
 
-- Making the agent tools general-purpose for non-software work. The app
-  covers that.
-- Following graph links during session-start injection (v1). Graph
-  traversal stays in on-demand tools like `wiki_context`.
-- Reading un-ingested files in injection or recall (see rule 3 for the
-  one exception).
-- Quietly ranking facts lower because of where they came from. Origin is
-  recorded and shown (CTI labels it); any ranking change needs a spec and
-  benchmark results.
-- Deleting source files when a fact is retired.
+## Part 6 — Product scope boundaries (what CT deliberately does not do)
 
-## How changes are made
+- **No user accounts.** One brain per vault;
+  collaboration across people is deliberately deferred, not half-built.
+- **No general-purpose agent tools.** The agent tools stay tuned for
+  software work; the app covers everything else.
+- **No following graph links during session-start injection (v1).**
+  Graph exploration stays in on-demand tools.
+- **No reading un-ingested files in injection or recall** (rule 3 names
+  the one exception).
+- **No silent trust penalties.** CT never quietly ranks facts lower
+  because of where they came from. Origin is recorded and shown, and any
+  ranking change needs a spec and benchmark results.
+- **No deleting your files.** Retiring or replacing a fact never deletes
+  its source file.
 
-1. **Spec first.** Write a spec under `specs/<name>/` (older specs remain
-   in `docs/superpowers/specs/`), based on an investigation that reads
-   the real code (not memory). Spec, plan and implementation go in one
-   pull request.
-2. **Decision history** for the wisdom-deposit design lives in the
-   equational-wiki vault (`wisdom-deposit-file-first-intent-2026-10-01.md`
-   and its review, 2026-10-01). That vault is separate from this repo.
-3. **Review, then merge.** Two independent AI reviews (GLM and Opus), CI
-   green, then merge. Unresolved questions hold the pull request.
-   *Owner ruling 2026-11-27: the GLM rung may be replaced by a second Claude review (Fable design+code review plus /code-review), recorded in the spec and PR body.*
-4. **Benchmarks gate behavior changes.**
-   - Recall and injection changes must pass: no superseded fact is ever
-     injected; LongMemEval hit rate and abstention precision; paraphrase
-     tests across models (at least 200); exactly-once tests; and tests
-     that cached output stays byte-identical.
-   - Ingest and reconcile changes must pass the two-machine test: only
-     the ingesting machine retires a fact, and ingesting the same file
-     twice creates no duplicates.
-   - Benchmarks run on scratch brains with real embeddings. Fake
-     embeddings are only for unit tests.
+---
 
-   *Owner ruling 2026-11-27: a compliance or eligibility fix whose matcher SQL stays byte-identical may waive the LongMemEval, abstention and paraphrase runs by owner ruling, recorded in the spec and PR body; the no-superseded, exactly-once and byte-identical tests still apply.*
+## Part 7 — Product quality bar
 
-   *Owner ruling 2026-11-27: `ct wisdom brief`, a query-less session-start surface, is gated by fixture tests (drop order, budget, determinism, no superseded fact) and a scratch-brain p95 <= 250 ms at 10,000 facts instead of LongMemEval, abstention and paraphrase runs, which measure query matching.*
+Every change starts from a written spec, grounded in an investigation of
+the real code (not memory). Spec, plan and implementation ship in one
+pull request. At least two independent AI reviews and green CI come before
+merge, and unresolved questions hold the pull request. Owner rulings are
+recorded where they bind.
 
-   *Owner ruling 2026-12-05: #396's deposit-ledger change — a brain-local, post-ingest cursor fix with zero outbox/sync wire surface and zero chunking/embedding/LLM-extraction hot-path impact — is exempt from the two-machine test while macbook-01 awaits #415's LaunchAgent restoration; recorded in the spec Errata and PR body, and the next routine two-machine run covers `main` inclusive of #396.*
-5. **Never touch the live brain** outside the app. Tests use scratch
-   profiles.
+Behavior changes must prove themselves before they ship:
+
+- **Recall and delivery.** Replaced facts never come back as current
+  truth, weak matches still abstain, rephrased questions still find the
+  right answer, and each fact is delivered exactly once.
+- **Multi-device safety.** Ingest and reconcile changes prove that
+  duplicates never appear and that one machine never retires another
+  machine's facts.
+- **Live data safety.** All of this is proven on scratch brains (rule
+  13).
+- **Privacy boundaries.** Changes that add or alter network paths prove
+  that Strict mode makes no remote connections.
+
+The exact gates, standing exceptions and mechanics live in
+`CONTRIBUTING.md` and carry this file's authority (see the preamble).

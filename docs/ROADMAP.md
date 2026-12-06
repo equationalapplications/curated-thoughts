@@ -119,10 +119,11 @@ the lane worktree (not on origin); no pull request existed then.
 
 #327 — Done — merged 2026-12-05, PR #441, spec specs/2026-12-04-pty-human-verification-gate/spec.md
 
-*Why here:* INTENT rule 11 says strict privacy mode cuts all networking,
-and today outbound embedding calls and call-time text generation still
-break that. Rules 1 and 9 (agents never write facts directly; agents
-only add files to their deposit folder) are safety rules too.
+*Why here:* INTENT rules 11.1–11.2 promise that Strict mode makes no
+remote connection, and outbound embedding calls and call-time text
+generation broke that. Rules 1 and 9 (agents never write facts
+directly; agents only add files to their deposit folder) are safety
+rules too.
 
 **Gate:** #363 items 1–4 shipped in PR #434, and #397 can start now. The
 embedding cut (#393)
@@ -130,9 +131,9 @@ shipped in PR #437; the Strict-card copy flipped in it (D5, amended
 2026-12-01), atomically with that final networking cut, and the pull
 request carries the no-egress check — `src-tauri/tests/strict_no_egress.rs`,
 a test audit showing no REMOTE networking under Strict (loopback sites
-are exempt per the survey table), keyed to INTENT
-rule 11's "cuts all networking", with #393 plus #363 items 1–4 as the
-known set. #396 is ruled a bug: the deposit ledger advances on
+are exempt per the survey table), keyed to INTENT rules 11.1–11.2
+(Strict makes no remote connection), with #393 plus #363 items 1–4 as
+the known set. #396 is ruled a bug: the deposit ledger advances on
 successful synthesis (D11); the ledger change touches ingest records, so
 it runs INTENT's two-machine benchmark too.
 #396 — Done — merged 2026-12-05, PR #439, spec
@@ -179,13 +180,15 @@ two-machine benchmark (only the ingesting machine retires a fact). The
 heal → reconcile rename lands as the first commit of the step's first
 pull request (D6) — covering the Librarian job's names everywhere they
 appear: docs, user-facing messages, spec text, and the app UI (including
-the "Heal Database" button and the database heal pass, which INTENT
-names explicitly). The CLI edge is ruled (2026-12-01, D14): the Librarian database sweep
+the "Heal Database" button and the database heal pass, named in
+`CONTRIBUTING.md` §Mechanics by rule). The CLI edge is ruled
+(2026-12-01, D14): the Librarian database sweep moves
 moves to its reconcile-facing command (`ct reconcile`), with `ct heal`
 kept as a non-breaking deprecated alias pointing at it; the ontology
 repair section splits onto its own explicitly named subcommand;
-INTENT.md's mismatched `ct heal` gloss is corrected in this step so
-charter and CLI match; and persisted DB/event identifiers (such as the
+the `ct heal` gloss in `CONTRIBUTING.md` §Mechanics by rule already
+reflects this ruling; this step lands the CLI migration so code and
+charter match; and persisted DB/event identifiers (such as the
 `healed` event kind in the events table) are historical storage schema —
 stored event strings are not migrated or renamed. The spec states
 whether the deprecated alias still runs the ontology section, or the
@@ -264,9 +267,10 @@ facts" line is out of date — PRs #404 and #407 fixed it).
 
 ### Step 9 — Fast search at large scale
 
-*Why here:* expensive research, and INTENT defers it: the design target
-is about 10,000 live facts, and approximate nearest-neighbor search
-"can wait until about 100,000."
+*Why here:* expensive research, and the charter defers it: the design
+target is about 10,000 live facts, and approximate nearest-neighbor
+search "can wait until about 100,000" (`CONTRIBUTING.md` §Mechanics by
+rule, Librarian naming and scale).
 
 **Gate:** ruled (D4): exploratory — a feasibility spike for `sqlite-vec`
 may start now; no production switch until about 100,000 facts.
@@ -327,7 +331,8 @@ log `records/decision-logs/2026-12-01-ct-roadmap-pr426-owner-rulings.md`
 12. **`ct heal` CLI edge (D14).** The sweep moves to `ct reconcile`
     with `ct heal` kept as a non-breaking deprecated alias; the ontology
     repair section splits onto its own explicitly named subcommand;
-    INTENT's `ct heal` gloss is corrected in step 4; persisted DB/event
+    the `ct heal` gloss in CONTRIBUTING §Mechanics by rule already
+    reflects D14; step 4 ships the CLI migration; persisted DB/event
     identifiers (the `healed` event kind) are historical storage schema
     and are never migrated or renamed.
 
