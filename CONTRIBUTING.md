@@ -8,8 +8,11 @@ plan and prompt; a spec that contradicts them is wrong until this file
 is amended. Those five sections change only by an owner-approved pull
 request.
 
-Like INTENT, this file is static: no status lines, no delivery progress,
-no single-PR waivers. Implementation status lives in the spec's status
+Like INTENT, this file describes the target system: unless a line
+says otherwise, it states what CT must do, and where the code does not
+yet match, the gap is tracked in issues and specs. Like INTENT, this
+file is static: no status lines, no delivery progress, no single-PR
+waivers. Implementation status lives in the spec's status
 line and LEDGER while work is in flight, and in the delivery records
 after merge. Agent-specific process — the spec-folder lifecycle and
 build-disk rules — lives in `AGENTS.md`.
@@ -84,7 +87,7 @@ refusal of a scheduled link, covered by rule 12's standing-exceptions
 carve-out and the INTENT preamble.
 
 **E3 — Opt-out exception to rule 4 (contradiction-precedence spec
-§W3, errata m5; rulings recorded 2026-12-03).** In opted-out ingests
+§W3, errata m5; owner merge-gate rulings dated 2026-12-04).** In opted-out ingests
 (`index`, `chunks-only`, `wisdom: false`) supersession deposits are
 not applied, and their deposit status reads `pending` while the
 opt-out stands; the facts themselves keep their ingested state

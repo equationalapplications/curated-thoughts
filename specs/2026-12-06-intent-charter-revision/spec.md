@@ -143,7 +143,7 @@ Docs-only: no benchmark gate applies (no behavior, wire, or store change).
 §Review ladder applies (two independent AI reviews; CI). Rungs per
 the 2026-11-27 ruling: Opus rung = fresh-session Opus 5.5 effort-high;
 GLM rung replaced (as that ruling allows) by a second Claude review =
-Fable 5.1 effort-high design+code review **plus** the `/code-review`
+Fable 5.2 effort-high design+code review **plus** the `/code-review`
 leg (`pr-review --model sonnet --review-depth xhigh`). CodeRabbit
 rounds are triaged per-head alongside, not counted as a rung. Reviewer
 runs archived under the lane's `.hermes/`; fold receipts in the PR

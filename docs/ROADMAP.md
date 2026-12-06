@@ -267,9 +267,10 @@ facts" line is out of date — PRs #404 and #407 fixed it).
 
 ### Step 9 — Fast search at large scale
 
-*Why here:* expensive research, and INTENT defers it: the design target
-is about 10,000 live facts, and approximate nearest-neighbor search
-"can wait until about 100,000."
+*Why here:* expensive research, and the charter defers it: the design
+target is about 10,000 live facts, and approximate nearest-neighbor
+search "can wait until about 100,000" (`CONTRIBUTING.md` §Mechanics by
+rule, Librarian naming and scale).
 
 **Gate:** ruled (D4): exploratory — a feasibility spike for `sqlite-vec`
 may start now; no production switch until about 100,000 facts.
