@@ -355,6 +355,41 @@ fn now_ms() -> i64 {
 mod tests {
     use super::*;
 
+    /// Test-plan item 16 (Q10): the verb makes no provider call. Structural
+    /// pin — the verb's two modules must not reference any model/provider
+    /// surface at all (`llm_wiki_*` table names are excluded; they are the
+    /// storage, not the model). Green-by-construction disclosure: the verb
+    /// never had a model path, so this cannot fail first — it stays worth
+    /// having because any future provider import here is a Q10 violation
+    /// that this turns into a red test.
+    #[test]
+    fn verb_modules_reference_no_provider_surface() {
+        // Cut the module's own #[cfg(test)] block: the token list below
+        // would otherwise match itself.
+        let cut = |src: &str| src.split("#[cfg(test)]").next().unwrap().to_string();
+        let verb = cut(include_str!("kind_retag.rs"));
+        let classify = cut(include_str!("../wisdom_kind.rs"));
+        let banned = [
+            "reqwest",
+            "provider::",
+            "api_key",
+            "openai",
+            "anthropic",
+            "chat_completion",
+            "ModelClient",
+            "gate_model_key",
+            "embed_client",
+        ];
+        for token in banned {
+            for (name, src) in [("kind_retag.rs", &verb), ("wisdom_kind.rs", &classify)] {
+                assert!(
+                    !src.contains(token),
+                    "Q10: verb module {name} references provider surface `{token}`"
+                );
+            }
+        }
+    }
+
     #[test]
     fn dedupe_preserves_first_occurrence_order() {
         let ids: Vec<String> = ["b", "a", "b", "c", "a"]

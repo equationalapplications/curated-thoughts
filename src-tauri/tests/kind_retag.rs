@@ -124,6 +124,63 @@ fn retag_updates_column_and_outbox_payload_parity() {
     assert_eq!(updates[0].0, "f1");
 }
 
+/// Test-plan item 5 (Q4): a retag touches ONLY `okf_type` (+ `updated_at`,
+/// item 11). The full untouched-column set is asserted equal before/after,
+/// on a human-tier row, and the derived attestation ledger rows are
+/// unchanged too. Nothing pinned the whole set together until now.
+#[test]
+fn retag_leaves_every_other_column_and_derived_rows_untouched() {
+    let conn = open_in_memory().unwrap();
+    seed_fact_full(&conn, "f1", None, 100, Some(555), 7);
+    conn.execute(
+        "UPDATE llm_wiki_entries SET
+            source_type = 'user_confirmed', body = 'body before',
+            tags = '[\"t1\"]', source_ref = 'stated/2026/note.md',
+            lifecycle_status = 'stable', confidence = 'verified'
+         WHERE id = 'f1'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO stated_attestations
+            (document_path, content_hash, attested_by, attested_at)
+         VALUES ('stated/2026/note.md', 'h1', 'kurt', '2026-12-06')",
+        [],
+    )
+    .unwrap();
+
+    let snap = |conn: &rusqlite::Connection| -> Vec<Option<String>> {
+        [
+            "source_type",
+            "confidence",
+            "body",
+            "tags",
+            "source_ref",
+            "lifecycle_status",
+        ]
+        .iter()
+        .map(|c| col(conn, "f1", c))
+        .collect()
+    };
+    let attestations_before: i64 = scalar(&conn, "SELECT COUNT(*) FROM stated_attestations");
+    let before = snap(&conn);
+
+    kind_retag(&conn, &ids(&["f1"]), &CoreTarget::Set("rule".into()), true).unwrap();
+
+    assert_eq!(snap(&conn), before, "all six non-kind columns are equal");
+    assert_eq!(
+        attestations_before,
+        scalar(&conn, "SELECT COUNT(*) FROM stated_attestations"),
+        "attestation rows are untouched"
+    );
+    assert_eq!(
+        scalar(&conn, "SELECT COUNT(*) FROM queue_denials"),
+        0,
+        "no confirmation-queue denial rows appear"
+    );
+    assert_eq!(col(&conn, "f1", "okf_type"), Some("rule".into()));
+}
+
 /// §B step 6 (Q5): the payload copies the row's STORED `last_accessed_at`
 /// and `access_count` — never the builder's hard-coded null/0.
 #[test]
