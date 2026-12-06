@@ -341,6 +341,127 @@ fn clear_run_nulls_the_column() {
     });
 }
 
+/// F1 (ladder c2): under `--json --yes` a refused run prints ONE parseable
+/// JSON object on stdout (with the refused id), not the plain-text lines,
+/// and exits non-zero.
+#[test]
+fn json_yes_refusal_prints_json_listing_the_refused_id() {
+    with_seeded_brain(|| {
+        seed_kind_fact("f-json", None, 0, 0);
+        let (code, stdout, stderr) = out(&run_ct(&[
+            "wisdom",
+            "kind",
+            "set",
+            "--id",
+            "f-json",
+            "--id",
+            "absent-id",
+            "--kind",
+            "rule",
+            "--yes",
+            "--json",
+        ]));
+        let combined = format!("{stdout}{stderr}");
+        assert!(code != 0, "refused run exits non-zero: {combined}");
+        let v: serde_json::Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("stdout must be ONE JSON object ({e}): {stdout:?}"));
+        assert_eq!(v["executed"], serde_json::json!(false));
+        let refused = v["refused"].as_array().expect("refused array");
+        assert!(
+            refused
+                .iter()
+                .any(|r| r["id"] == serde_json::json!("absent-id")),
+            "refused list carries the bad id: {v}"
+        );
+        // Nothing written (all-or-nothing).
+        let okf: Option<String> = brain_db()
+            .query_row(
+                "SELECT okf_type FROM llm_wiki_entries WHERE id = 'f-json'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(okf, None);
+    });
+}
+
+/// F2 (ladder c2): `--id` is required — the parse layer refuses a bare
+/// `kind set` before any file or db touch.
+#[test]
+fn missing_id_is_a_parse_refusal() {
+    with_seeded_brain(|| {
+        let (code, _o, stderr) = out(&run_ct(&["wisdom", "kind", "set", "--kind", "rule"]));
+        assert!(code != 0, "no --id must refuse at parse");
+        assert!(!stderr.is_empty(), "clap prints a usage error");
+    });
+}
+
+/// F3 (ladder c2): test-plan item 2 legs — a dry run against a TOO-OLD
+/// schema (entries table absent, `user_version` lowered) bails with the
+/// upgrade hint, leaves `user_version` unchanged, and leaves the file bytes
+/// unchanged (WAL checkpointed so the fingerprint is complete).
+#[test]
+fn dry_run_on_old_schema_hints_and_does_not_migrate() {
+    with_seeded_brain(|| {
+        // Simulate a pre-migration brain: drop the entries table and lower
+        // the schema version (the dry run opens READ-ONLY, so it must refuse
+        // rather than migrate underneath the preview).
+        {
+            let db = brain_db();
+            db.execute("DROP TABLE llm_wiki_entries", []).unwrap();
+            db.pragma_update(None, "user_version", 1).unwrap();
+            let _: i64 = db
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+                .unwrap();
+        }
+        let before = db_fingerprint_with_wal();
+        let (code, stdout, stderr) = out(&run_ct(&[
+            "wisdom",
+            "kind",
+            "set",
+            "--id",
+            "f-old",
+            "--kind",
+            "rule",
+        ]));
+        let combined = format!("{stdout}{stderr}");
+        assert!(code != 0, "old-schema dry run refuses: {combined}");
+        assert!(
+            combined.contains("too old") && combined.contains("ct ingest"),
+            "upgrade hint appears: {combined}"
+        );
+        assert!(
+            !combined.contains("would-write"),
+            "no classification is printed: {combined}"
+        );
+        let after = db_fingerprint_with_wal();
+        assert_eq!(before, after, "file bytes unchanged (no migration)");
+        let uv: i64 = brain_db()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv, 1, "user_version unchanged by the dry run");
+    });
+}
+
+/// Byte-level fingerprint of brain.db PLUS the `-wal` sidecar size (F3):
+/// the db runs in WAL mode, so hashing only brain.db depends on a
+/// checkpoint when the last connection closes.
+fn db_fingerprint_with_wal() -> (Vec<u8>, u64) {
+    // Checkpoint first so pending WAL frames fold into the main file.
+    {
+        let db = brain_db();
+        let _: i64 = db
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .unwrap();
+    }
+    let dir = std::env::var("CURATED_BRAIN_DIR").unwrap();
+    let bytes = std::fs::read(std::path::Path::new(&dir).join("brain.db")).unwrap();
+    let wal = std::fs::metadata(std::path::Path::new(&dir).join("brain.db-wal"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    (bytes, wal)
+}
+
 /// Byte-level fingerprint of the brain db (content, not mtime) so the dry
 /// run's no-mutation assertion covers schema as well as rows.
 fn db_fingerprint() -> Vec<u8> {

@@ -44,7 +44,8 @@ pub struct KindRetagReport {
     /// `false` on a dry run (nothing written); `true` when committed (a
     /// committed all-unchanged run is still `executed` — it wrote nothing).
     pub executed: bool,
-    /// Per-id classification, in the caller's id order.
+    /// Per-id classification, in SQL row order (ids not present in the
+    /// table are appended last by `classify` — NOT the caller's id order).
     pub classifications: Vec<Classification>,
     /// Ids the run wrote (or would write, dry run).
     pub written: Vec<String>,
@@ -99,6 +100,13 @@ pub fn kind_retag(
     // runs on the DEDUPED id list (controller reading of spec §A "the rows
     // to tag": a repeated `--id` names the same row, duplicates are not a
     // validation failure), target validation is case-sensitive KIND_VOCAB.
+    // F2 (ladder c2): an empty id list refuses here too — the clap layer
+    // already makes `--id` required, but the library guard keeps direct
+    // callers (and any future non-CLI caller) from committing a silent
+    // zero-row no-op that reads like success.
+    if ids.is_empty() {
+        bail!("kind set refused: at least 1 id per run; got 0 (--id is required)");
+    }
     let deduped = dedupe_preserving_order(ids);
     if batch_too_large(&deduped) {
         bail!(
@@ -236,7 +244,9 @@ pub fn kind_retag(
         let mut stmt = tx.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(written.iter()))?;
         let temporals = FactTemporal::load_many(&tx, &written)?;
+        let mut pushed_rows: usize = 0;
         while let Some(r) = rows.next()? {
+            pushed_rows += 1;
             let id: String = r.get(0)?;
             let entity_id: String = r.get(1)?;
             let tags_raw: String = r.get(4)?;
@@ -282,6 +292,10 @@ pub fn kind_retag(
                 now_ms,
             )?;
         }
+        // F7 (ladder c2): the loop must push exactly one outbox row per
+        // eligible id (the count-checked UPDATE above already guarantees the
+        // SELECT matches, so this is a cheap invariant, not a control flow).
+        debug_assert_eq!(pushed_rows, written.len(), "outbox rows must equal written ids");
     }
 
     // Step 7 (Q4/D): ONE audit row, SAME transaction, target None (a run can
@@ -373,5 +387,22 @@ mod tests {
             err.contains("at most 50"),
             "51 distinct ids trip the cap: {err}"
         );
+    }
+
+    /// F2 (ladder c2): an empty id list is an explicit refusal — never a
+    /// silent zero-row "success". Both the dry-run and execute arms go
+    /// through the same door check before any DB read.
+    #[test]
+    fn empty_id_list_refused() {
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        for execute in [false, true] {
+            let err = kind_retag(&conn, &[], &KindTarget::Set("rule".into()), execute)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("at least 1 id"),
+                "empty list refuses (execute={execute}): {err}"
+            );
+        }
     }
 }

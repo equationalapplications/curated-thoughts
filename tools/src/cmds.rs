@@ -2862,33 +2862,10 @@ pub fn wisdom_kind_set_cmd(
     let run = |conn: &rusqlite::Connection| -> anyhow::Result<
         tauri_app_lib::db::kind_retag::KindRetagReport,
     > {
-        if yes {
-            kind_retag(conn, ids, &target, true)
-        } else {
-            let classifications = classify(conn, ids, &target, now_ms_utc())?;
-            let (written, unchanged, refused) = {
-                let mut written = Vec::new();
-                let mut unchanged = Vec::new();
-                let mut refused = Vec::new();
-                for c in &classifications {
-                    match &c.outcome {
-                        Outcome::Eligible { .. } => written.push(c.id.clone()),
-                        Outcome::Unchanged => unchanged.push(c.id.clone()),
-                        Outcome::Refused(r) => {
-                            refused.push((c.id.clone(), refusal_reason_text(r)))
-                        }
-                    }
-                }
-                (written, unchanged, refused)
-            };
-            Ok(tauri_app_lib::db::kind_retag::KindRetagReport {
-                executed: false,
-                classifications,
-                written,
-                unchanged,
-                refused,
-            })
-        }
+        // F4 (ladder c2): ONE code path — the library computes the dry-run
+        // partition itself (`execute = false`), so the CLI cannot drift from
+        // it. Output rendering below is unchanged.
+        kind_retag(conn, ids, &target, yes)
     };
 
     let to_label = match &target {
@@ -2902,7 +2879,12 @@ pub fn wisdom_kind_set_cmd(
         Err(e)
             if !yes
                 && (format!("{e:#}").contains("no such table")
-                    || format!("{e:#}").contains("no such column")) =>
+                    || format!("{e:#}").contains("no such column")
+                    // F3 (ladder c2): `entry_recall_arms` fails CLOSED on a
+                    // probe without an `id` column — a no-entries-table brain
+                    // surfaces THIS text, not "no such table", and a raw
+                    // error instead of the upgrade hint helps nobody.
+                    || format!("{e:#}").contains("no `id` column")) =>
         {
             anyhow::bail!(
                 "kind set preview impossible: {} schema is too old for the kind preview \
@@ -2915,7 +2897,36 @@ pub fn wisdom_kind_set_cmd(
             // All-or-nothing refusal under --yes: print the FULL
             // classification (advisory display re-classify — the write
             // transaction already rolled back) plus the refusal reasons
-            // carried by the error, then exit non-zero.
+            // carried by the error, then exit non-zero. With `--json` the
+            // machine reader gets ONE parseable object with the per-id
+            // reasons instead of the text lines (F1, ladder c2), then
+            // exit 1 — the same exit code, JSON-only stdout.
+            if json {
+                if let Ok(cs) = classify(&conn, ids, &target, now_ms_utc()) {
+                    let mut would_write = Vec::new();
+                    let mut unchanged = Vec::new();
+                    let mut refused = Vec::new();
+                    for c in &cs {
+                        match &c.outcome {
+                            Outcome::Eligible { .. } => would_write.push(c.id.clone()),
+                            Outcome::Unchanged => unchanged.push(c.id.clone()),
+                            Outcome::Refused(r) => refused.push(serde_json::json!({
+                                "id": c.id,
+                                "reason": refusal_reason_text(r),
+                            })),
+                        }
+                    }
+                    crate::paths::print_json(&serde_json::json!({
+                        "executed": false,
+                        "to": to_label,
+                        "would_write": would_write,
+                        "unchanged": unchanged,
+                        "refused": refused,
+                    }));
+                    return Ok(1);
+                }
+                return Err(e);
+            }
             if format!("{e:#}").contains("all-or-nothing") {
                 if let Ok(cs) = classify(&conn, ids, &target, now_ms_utc()) {
                     for c in &cs {
@@ -2966,12 +2977,14 @@ pub fn wisdom_kind_set_cmd(
             report.unchanged.len()
         );
     } else {
+        // F6 (ladder c2): a committed run labels the count "written", not
+        // "would-write ... (written)".
+        let count_label = if report.executed { "written" } else { "would-write" };
         println!(
-            "summary: {} would-write, {} unchanged, {} refused{}",
+            "summary: {} {count_label}, {} unchanged, {} refused",
             report.written.len(),
             report.unchanged.len(),
             report.refused.len(),
-            if report.executed { " (written)" } else { "" }
         );
     }
     if !report.refused.is_empty() {

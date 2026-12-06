@@ -647,8 +647,9 @@ enum KindCmd {
     /// duplicates deduped before the cap check. Dry-run preview by default;
     /// `--yes` executes all-or-nothing (one refused id refuses the run).
     Set {
-        /// The fact ids to tag (repeatable, explicit — Q11).
-        #[arg(long = "id")]
+        /// The fact ids to tag (repeatable, explicit — Q11). At least one
+        /// is required: an empty list is a parse refusal (F2, ladder c2).
+        #[arg(long = "id", required = true)]
         ids: Vec<String>,
         #[command(flatten)]
         target: KindTargetArg,
