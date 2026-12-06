@@ -100,7 +100,8 @@ rule number or part name, never by line number.
   and the privacy UI strings; target-system caveats where behavior is
   aspiration (11.5 sync encryption note, rule 5 convergence, rule 8 filter).
 - `CONTRIBUTING.md` — new file (246 lines): §Change process, §Review ladder,
-  §Benchmark gates G1–G5, §Standing exceptions (E1 only — the #396 waiver is
+  §Benchmark gates G1–G5, §Standing exceptions (E1–E3 — E2/E3 recorded from the
+  contradiction-precedence spec per review; the #396 waiver is
   NOT carried over), §Mechanics by rule (all evicted detail, arranged by rule
   number, including the former rule-12 body, engine verbs, migration notes,
   identity stamps, decision-history pointer).

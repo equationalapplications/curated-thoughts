@@ -4,8 +4,8 @@
 
 - **Read INTENT.md first.** INTENT wins on *intent*, specs on *detail*; a
   spec that contradicts a rule — or the `CONTRIBUTING.md` sections INTENT
-  incorporates (§Benchmark gates, §Standing exceptions, §Mechanics by
-  rule) — is wrong until amended by an owner-approved PR.
+  incorporates (§Change process, §Review ladder, §Benchmark gates,
+  §Standing exceptions, §Mechanics by rule) — is wrong until amended by an owner-approved PR.
 - **Authority chain:** INTENT (with its incorporated `CONTRIBUTING.md`
   sections) beats spec beats plan beats prompt. When the spec does not
   answer a question, STOP and ask — never invent. Cite INTENT by rule

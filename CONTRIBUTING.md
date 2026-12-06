@@ -1,11 +1,12 @@
 # Contributing to Curated Thoughts
 
-This file is contributor-facing, for people and agents. Three of its
-sections — **§Benchmark gates**, **§Standing exceptions** and
-**§Mechanics by rule** — are part of `INTENT.md` by reference. They rank
-with INTENT, above every spec, plan and prompt; a spec that contradicts
-them is wrong until this file is amended. Those three sections change
-only by an owner-approved pull request.
+This file is contributor-facing, for people and agents. Five of its
+sections — **§Change process**, **§Review ladder**, **§Benchmark
+gates**, **§Standing exceptions** and **§Mechanics by rule** — are part
+of `INTENT.md` by reference. They rank with INTENT, above every spec,
+plan and prompt; a spec that contradicts them is wrong until this file
+is amended. Those five sections change only by an owner-approved pull
+request.
 
 Like INTENT, this file is static: no status lines, no delivery progress,
 no single-PR waivers. Implementation status lives in the spec's status
@@ -246,8 +247,11 @@ exposes the operation.
 ### Librarian naming and scale (INTENT Part 5)
 - "Heal" is the legacy name for part of reconcile (the database heal
   pass and the app's "Heal Database" button) and is to be retired.
-  `ct heal` is the separate *ontology* repair command; the rename does
-  not apply to it.
+  Today `ct heal` is the separate *ontology* repair command. Under
+  ruling D14 (2026-12-01) the Librarian database sweep moves to
+  `ct reconcile`, `ct heal` remains as a non-breaking deprecated alias
+  pointing at it, and ontology repair splits onto its own explicitly
+  named subcommand.
 - Approximate nearest-neighbor search can wait until about 100,000
   facts.
 
