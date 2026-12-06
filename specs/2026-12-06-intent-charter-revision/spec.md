@@ -76,26 +76,30 @@ Owner execution folds (message `1579096163645395096`):
 
 ## Citation continuity
 
-Rules 1–12 keep their numbers and titles permanently (policy stated in the
-INTENT preamble). Mapping: rules 1–10 unchanged; rule 11 becomes Part 2 with
-clauses 11.1–11.10 plus a stub at its Part-3 position; rule 12 becomes a stub
-pointing at CONTRIBUTING §Mechanics by rule; rules 13–14 are NEW (nothing
-cited them before; `specs/2026-12-03-contradiction-precedence/investigation.md:97`
-loosely called the old "How changes are made" section "Rule 13" — historical
-investigation doc, not a governing cite, no file change; the two "rule 14"
-hits in `specs/2026-12-01-label-harvest/spec.md:55` and
-`src-tauri/src/librarian/synthesis.rs:9816` are spec-local parser rules).
-The step numbers of the old "How changes are made" section do not survive;
-they were never cited as rules. INTENT is now cited by rule number or part
-name, never by line number.
+Rule **numbers** are permanent (INTENT preamble policy); **titles may evolve**
+— rules 2, 4, 10, 11 and 12 were retitled in this rewrite, and rule 11's old
+content survives as clause 11.10, so existing "rule 11" citations still land
+on the privacy subject matter. Rules 1–12 map to themselves (11 gains clause
+numbers, 12 becomes a stub). Rules 13–14 are new; nothing previously cited
+them. The two pre-existing "rule 14" strings (`specs/2026-12-01-label-harvest/spec.md:55`,
+`synthesis.rs:9816`) are spec-local parser rules, unrelated; the loose "Rule 13" in
+`specs/2026-12-03-contradiction-precedence/investigation.md:97` is historical
+investigation prose, not a governing cite, no file change. The step numbers of
+the old "How changes are made" section do not survive; they were never cited
+as rules, and that section maps to CONTRIBUTING §Change process, §Review
+ladder and §Benchmark gates, while old "Out of scope" maps to INTENT Part 6.
+Existing specs that cite those section names (e.g. `specs/2026-12-01-fresh-brain-scheme-activation/spec.md:980`,
+`specs/2026-11-28-wisdom-brief/spec.md:61`) are historical records and are
+deliberately not edited; this mapping is the lookup table. INTENT is cited by
+rule number or part name, never by line number.
 
 ## Deliverables
 
-- `INTENT.md` — full rewrite (458 lines): Parts 1–7; rules 1–14; privacy
+- `INTENT.md` — full rewrite (461 lines): Parts 1–7; rules 1–14; privacy
   clauses 11.1–11.10 verified against `src-tauri/src/privacy/{mod,enforce}.rs`
   and the privacy UI strings; target-system caveats where behavior is
   aspiration (11.5 sync encryption note, rule 5 convergence, rule 8 filter).
-- `CONTRIBUTING.md` — new file (244 lines): §Change process, §Review ladder,
+- `CONTRIBUTING.md` — new file (246 lines): §Change process, §Review ladder,
   §Benchmark gates G1–G5, §Standing exceptions (E1 only — the #396 waiver is
   NOT carried over), §Mechanics by rule (all evicted detail, arranged by rule
   number, including the former rule-12 body, engine verbs, migration notes,
