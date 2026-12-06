@@ -1,0 +1,376 @@
+//! `ct wisdom kind set` — the commit path (Lane 5 T3, spec
+//! specs/2026-12-06-lane5-kind-tagging §B/§D/§E Q5/Q8).
+//!
+//! One `BEGIN IMMEDIATE` transaction (the [`crate::db::areas_rename`]
+//! posture): classify INSIDE the transaction (the dry-run classification is
+//! advisory — TOCTOU guard, step 1), then per changed row: skew-safe
+//! `updated_at` bump (Q5, step 5), one IN-list UPDATE of `okf_type` +
+//! `updated_at` with a changed-count check (step 4), one full-row outbox
+//! `Update` per changed row whose payload `okf_type` EQUALS the column
+//! (Lane 2 parity; the payload copies the row's STORED `last_accessed_at` /
+//! `access_count` over the shared builder's hard-coded null/0 — the override
+//! sits HERE, the shared builder is untouched, step 6), and ONE
+//! `curated_agent_log` audit row with `target` None and a
+//! `{by, to, rows, from}` summary (Q4/D, step 7). All-or-nothing (Q8): any
+//! refused id refuses the whole run; unchanged rows are skipped — no bump,
+//! no outbox, no audit. `source_type` and every other provenance column are
+//! never touched (Q4).
+//!
+//! NO schema change, no migration; `fact_update`'s preserve rule
+//! (commit.rs `fact_update_preserves_existing_okf_type`) is untouched.
+
+use std::collections::HashMap;
+
+use anyhow::{bail, Context, Result};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
+
+use crate::db::commit::{
+    log_agent_access_checked_with_summary, push_entries_outbox, wiki_fact_outbox_payload,
+    FactTemporal,
+};
+use crate::db::outbox_format::OutboxOperation;
+use crate::db::proposals_review::os_account;
+use crate::wisdom_kind::{
+    batch_too_large, classify, validate_target, Classification, KindTarget, KIND_MAX_BATCH_IDS,
+    Outcome, RefusalReason,
+};
+
+const AUDIT_CLIENT: &str = "ct-cli";
+const AUDIT_TOOL: &str = "wisdom_kind_set";
+
+/// What one kind-set run did (or would do, on a dry run).
+#[derive(Debug, Clone)]
+pub struct KindRetagReport {
+    /// `false` on a dry run (nothing written); `true` when committed (a
+    /// committed all-unchanged run is still `executed` — it wrote nothing).
+    pub executed: bool,
+    /// Per-id classification, in the caller's id order.
+    pub classifications: Vec<Classification>,
+    /// Ids the run wrote (or would write, dry run).
+    pub written: Vec<String>,
+    /// Ids already holding the target (skipped — no bump/outbox/audit).
+    pub unchanged: Vec<String>,
+    /// `(id, reason)` pairs for refused ids.
+    pub refused: Vec<(String, String)>,
+}
+
+/// Human-readable refusal reason (`foreign-type(slug)` carries the slug).
+pub fn refusal_reason_text(r: &RefusalReason) -> String {
+    match r {
+        RefusalReason::NotFound => "not-found".into(),
+        RefusalReason::TaskId => "task-id".into(),
+        RefusalReason::Deleted => "deleted".into(),
+        RefusalReason::Superseded => "superseded".into(),
+        RefusalReason::Expired => "expired".into(),
+        RefusalReason::Forgotten => "forgotten".into(),
+        RefusalReason::ForeignType(slug) => format!("foreign-type({slug})"),
+        RefusalReason::Container => "container".into(),
+    }
+}
+
+/// Split one classification run into (written, unchanged, refused).
+fn partition(out: &[Classification]) -> (Vec<String>, Vec<String>, Vec<(String, String)>) {
+    let mut written = Vec::new();
+    let mut unchanged = Vec::new();
+    let mut refused = Vec::new();
+    for c in out {
+        match &c.outcome {
+            Outcome::Eligible { .. } => written.push(c.id.clone()),
+            Outcome::Unchanged => unchanged.push(c.id.clone()),
+            Outcome::Refused(r) => {
+                refused.push((c.id.clone(), refusal_reason_text(r)));
+            }
+        }
+    }
+    (written, unchanged, refused)
+}
+
+/// Set / retype / clear `okf_type` on the given fact ids. With
+/// `execute = false` this is a DRY RUN (spec §A default): the classification
+/// is returned and NOTHING is written. With `execute = true` the whole run
+/// is one `BEGIN IMMEDIATE` transaction and all-or-nothing (Q8).
+pub fn kind_retag(
+    conn: &Connection,
+    ids: &[String],
+    target: &KindTarget,
+    execute: bool,
+) -> Result<KindRetagReport> {
+    // Door checks BEFORE the transaction (and before any DB read): the cap
+    // runs on the DEDUPED id list (controller reading of spec §A "the rows
+    // to tag": a repeated `--id` names the same row, duplicates are not a
+    // validation failure), target validation is case-sensitive KIND_VOCAB.
+    let deduped = dedupe_preserving_order(ids);
+    if batch_too_large(&deduped) {
+        bail!(
+            "kind set refused: at most {KIND_MAX_BATCH_IDS} ids per run; got {}",
+            deduped.len()
+        );
+    }
+    validate_target(target)?;
+
+    if !execute {
+        let classifications = classify(conn, &deduped, target, now_ms())?;
+        let (written, unchanged, refused) = partition(&classifications);
+        return Ok(KindRetagReport {
+            executed: false,
+            classifications,
+            written,
+            unchanged,
+            refused,
+        });
+    }
+
+    // Execute path: BEGIN IMMEDIATE — the write lock is held from BEGIN,
+    // BEFORE any read, so the classify → UPDATE → outbox → audit sequence
+    // serializes against concurrent writers (areas_rename posture).
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let db: &Connection = &tx;
+
+    // Step 1 (TOCTOU guard): re-classify INSIDE the transaction on fresh
+    // facts and re-apply the all-or-nothing rule.
+    let classifications = classify(db, &deduped, target, now_ms())?;
+    let (written, unchanged, refused) = partition(&classifications);
+    if !refused.is_empty() {
+        let detail = refused
+            .iter()
+            .map(|(id, reason)| format!("{id}: {reason}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "kind set refused: {} of {} id(s) are refused — all-or-nothing run \
+             wrote nothing ({detail})",
+            refused.len(),
+            deduped.len()
+        );
+    }
+    if written.is_empty() {
+        // Q8 no-op: every id already holds the target. Commit (nothing was
+        // written inside the tx) and report success.
+        tx.commit()?;
+        return Ok(KindRetagReport {
+            executed: true,
+            classifications,
+            written,
+            unchanged,
+            refused,
+        });
+    }
+
+    // Capture the OLD okf_type per eligible id (the audit from-map, §D).
+    let mut from_map = HashMap::new();
+    {
+        let sql = format!(
+            "SELECT id, okf_type FROM llm_wiki_entries WHERE id IN ({})",
+            in_placeholders(&written)
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(written.iter()))?;
+        while let Some(r) = rows.next()? {
+            from_map.insert(r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?);
+        }
+    }
+
+    // Step 5 (Q5): skew-safe bump — max(local clock, max stored + 1) over
+    // the AFFECTED rows, so a skewed-back clock never lowers the ordering
+    // token.
+    let now_ms = {
+        let max_stored: i64 = tx.query_row(
+            &format!(
+                "SELECT COALESCE(MAX(updated_at), 0) FROM llm_wiki_entries
+                  WHERE id IN ({})",
+                in_placeholders(&written)
+            ),
+            rusqlite::params_from_iter(written.iter()),
+            |r| r.get(0),
+        )?;
+        std::cmp::max(now_ms(), max_stored.saturating_add(1))
+    };
+
+    // Step 4: ONE IN-list UPDATE bound to the classified eligible ids; a
+    // changed-row count differing from the captured eligible count ABORTS
+    // and rolls back (areas_rename count-check posture).
+    let new_okf: Option<&str> = match target {
+        KindTarget::Set(slug) => Some(slug.as_str()),
+        KindTarget::Clear => None,
+    };
+    let changed: usize = {
+        let sql = format!(
+            "UPDATE llm_wiki_entries
+                SET okf_type = ?1, updated_at = ?2
+              WHERE id IN ({})",
+            in_placeholders(&written)
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![
+            Box::new(new_okf.map(str::to_string)),
+            Box::new(now_ms),
+        ];
+        params.extend(written.iter().cloned().map(|id| Box::new(id) as _));
+        stmt.execute(rusqlite::params_from_iter(params.iter().map(|b| b.as_ref())))?
+    };
+    if changed != written.len() {
+        bail!(
+            "kind set refused: UPDATE matched {changed} of {} classified eligible \
+             row(s) — refusing a partial retag; transaction rolled back",
+            written.len()
+        );
+    }
+
+    // Step 6 (Q5): re-select the changed rows and push one full-row outbox
+    // `Update` per row. The payload's `okf_type` is the NEW value (parity
+    // with the column), and the row's STORED `last_accessed_at` /
+    // `access_count` override the shared builder's hard-coded null/0 — the
+    // override sits at THIS call site; `wiki_fact_outbox_payload` itself is
+    // untouched, so `areas rename` keeps its current payload.
+    {
+        let sql = format!(
+            "SELECT id, entity_id, title, body, tags, confidence, source_type, source_hash,
+                    source_ref, okf_type, okf_sources, okf_verified, okf_usage_window,
+                    created_at, updated_at, deleted_at, lifecycle_status, stale_after,
+                    generated_by, last_verified_at, last_verified_by, area,
+                    last_accessed_at, access_count
+               FROM llm_wiki_entries
+              WHERE id IN ({})",
+            in_placeholders(&written)
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(written.iter()))?;
+        let temporals = FactTemporal::load_many(&tx, &written)?;
+        while let Some(r) = rows.next()? {
+            let id: String = r.get(0)?;
+            let entity_id: String = r.get(1)?;
+            let tags_raw: String = r.get(4)?;
+            // The column was JUST updated, so re-read okf_type for the
+            // payload — column and payload carry the same value by
+            // construction (commit.rs:1891-1917 parity shape).
+            let mut payload = wiki_fact_outbox_payload(
+                &id,
+                &entity_id,
+                &r.get::<_, String>(2)?,
+                &r.get::<_, String>(3)?,
+                &serde_json::from_str::<Vec<String>>(&tags_raw).unwrap_or_default(),
+                &r.get::<_, String>(5)?,
+                &r.get::<_, String>(6)?,
+                r.get::<_, Option<String>>(7)?.as_deref(),
+                &r.get::<_, Option<String>>(8)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(9)?.as_deref(),
+                r.get::<_, Option<String>>(10)?.as_deref(),
+                r.get::<_, Option<String>>(11)?.as_deref(),
+                r.get::<_, Option<String>>(12)?.as_deref(),
+                r.get::<_, i64>(13)?,
+                r.get::<_, i64>(14)?,
+                r.get::<_, Option<i64>>(15)?,
+                r.get::<_, Option<String>>(16)?.as_deref(),
+                r.get::<_, Option<i64>>(17)?,
+                r.get::<_, Option<String>>(18)?.as_deref(),
+                r.get::<_, Option<i64>>(19)?,
+                r.get::<_, Option<String>>(20)?.as_deref(),
+                r.get::<_, Option<String>>(21)?.as_deref(),
+                temporals
+                    .get(&id)
+                    .ok_or(rusqlite::Error::QueryReturnedNoRows)?,
+            );
+            // Q5 override: stored usage fields, NEVER the builder's null/0.
+            payload["last_accessed_at"] = serde_json::json!(r.get::<_, Option<i64>>(22)?);
+            payload["access_count"] = serde_json::json!(r.get::<_, i64>(23)?);
+            push_entries_outbox(
+                &tx,
+                &entity_id,
+                &id,
+                OutboxOperation::Update,
+                payload,
+                now_ms,
+            )?;
+        }
+    }
+
+    // Step 7 (Q4/D): ONE audit row, SAME transaction, target None (a run can
+    // span several entities), summary `{by, to, rows, from}` holding ids and
+    // slugs only — never fact text. Fail-closed: a failed insert rolls the
+    // whole retag back.
+    let summary = serde_json::json!({
+        "by": os_account(),
+        "to": new_okf,
+        "rows": written.len(),
+        "from": from_map,
+    })
+    .to_string();
+    log_agent_access_checked_with_summary(
+        &tx,
+        AUDIT_CLIENT,
+        AUDIT_TOOL,
+        None,
+        "write",
+        Some(&summary),
+    )
+    .context("kind set audit insert")?;
+
+    tx.commit()?;
+    Ok(KindRetagReport {
+        executed: true,
+        classifications,
+        written,
+        unchanged,
+        refused,
+    })
+}
+
+/// Dedupe `ids` preserving first-occurrence order (the cap check runs on
+/// the deduped list — disclosed policy, spec Errata at T6).
+fn dedupe_preserving_order(ids: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if seen.insert(id.as_str()) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
+fn in_placeholders(ids: &[String]) -> String {
+    vec!["?"; ids.len()].join(",")
+}
+
+/// Milliseconds since the epoch — the bump input (§B step 5).
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedupe_preserves_first_occurrence_order() {
+        let ids: Vec<String> = ["b", "a", "b", "c", "a"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(dedupe_preserving_order(&ids), vec!["b", "a", "c"]);
+    }
+
+    #[test]
+    fn cap_refusal_counts_distinct_ids_only() {
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        let sixty: Vec<String> = std::iter::repeat("same-id".to_string())
+            .take(60)
+            .collect();
+        // 60 flags / 1 distinct id: dedupe precedes the cap, so this must
+        // NOT be a cap refusal (it's a classify NotFound instead — the
+        // schema-less connection answers after the door checks).
+        let err = kind_retag(&conn, &sixty, &KindTarget::Set("rule".into()), false)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            !err.contains("at most"),
+            "deduped 1 distinct id must not trip the cap: {err}"
+        );
+        let fifty_one: Vec<String> = (0..51).map(|i| format!("id{i}")).collect();
+        let err = kind_retag(&conn, &fifty_one, &KindTarget::Set("rule".into()), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("at most 50"), "51 distinct ids trip the cap: {err}");
+    }
+}
