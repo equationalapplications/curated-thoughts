@@ -74,6 +74,19 @@ may waive the LongMemEval, abstention and paraphrase runs, by owner
 ruling recorded in the spec and PR body. The no-superseded, exactly-once
 and byte-identical tests still apply.
 
+**E2 — Scheduled-supersession writer (merge-gate D3, 2026-12-04, owner
+message 1578462202308993221).** The supersession writer refuses only a
+supersession that is in effect; a scheduled link may be overwritten.
+Its schedule is captured in the log row's reason JSON (`scheduled`) and
+reinstated by Reverse. This is an approved divergence from rule 12's
+refusal of a scheduled link; INTENT text is not amended for it.
+
+**E3 — Opt-out exception to rule 4 (contradiction-precedence spec
+§W3, errata m5).** In opted-out ingests (`index`, `chunks-only`,
+`wisdom: false`) supersessions do not apply, and superseded facts read
+`pending` while the opt-out stands. This is an approved divergence
+from rule 4's "fixed rules decide at once".
+
 ---
 
 ## §Mechanics by rule
@@ -129,9 +142,11 @@ Engineering detail behind each INTENT rule. Cite it as "INTENT rule N
 - Agent replacement requests use `wisdom_propose_supersession`.
 - "Superseded" means the engine's `supersede` / `expire`. It never means
   `deleted_at`, which is the engine's forgotten state.
-- The contradiction rules come from the #346 owner rulings, recorded in
-  `specs/2026-12-03-contradiction-precedence/spec.md` §5.1 (R3, R4) and
-  the merge-gate rulings D1–D3. Replacements are reversible ("Reverse").
+- The contradiction rules are INTENT rule 4, restated there in full;
+  the #346 owner rulings that produced them are decision history,
+  recorded in `specs/2026-12-03-contradiction-precedence/spec.md` §5.1
+  (R3, R4) and the merge-gate rulings D1–D3 (2026-12-04). Replacements
+  are reversible ("Reverse").
 
 ### Rule 5 — Machines
 - Fact IDs are computed from the file's path, its content, and the
@@ -207,10 +222,6 @@ Engineering detail behind each INTENT rule. Cite it as "INTENT rule N
 The Rust side writes the engine's tables only with the engine's own
 states and verbs, and goes through the engine wherever the engine
 exposes the operation.
-
-Approved divergence (owner, #346 D3): the supersession writer refuses
-only a supersession that is in effect; a scheduled link may be
-overwritten.
 
 ### Rule 13 — Live brain
 - Tests pin `CURATED_BRAIN_CONFIG`, `CURATED_BRAIN_DB` or

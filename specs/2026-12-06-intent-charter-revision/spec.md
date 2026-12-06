@@ -126,6 +126,11 @@ rule number or part name, never by line number.
 - Opportunistic (not blocking): `src-tauri/src/privacy/mod.rs:2` cites
   `docs/superpowers/plans/2026-07-06-privacy-modes.md`, which does not exist
   at that path.
+- Stale comment quotes of the removed sentence (review MAJOR-3, follow-up):
+  `src-tauri/src/inference/mod.rs:439` and
+  `src-tauri/src/librarian/synthesis.rs:380` still say "strict privacy mode
+  cuts all networking"; reword to cite rule 11.1/11.2 in a comment-only
+  follow-up PR, keeping this one docs-only.
 
 ## Gates
 

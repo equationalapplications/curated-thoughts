@@ -6,10 +6,11 @@ control work, and how changes earn their way in. If this file and
 another document disagree, this file wins on *intent* (what CT must
 guarantee) and the specs win on *detail* (exactly how).
 
-**Incorporated by reference.** Three sections of `CONTRIBUTING.md` —
-§Benchmark gates, §Standing exceptions and §Mechanics by rule — are part
-of this charter. They rank with this file, above every spec, plan and
-prompt, and change only by an owner-approved pull request.
+**Incorporated by reference.** Five sections of `CONTRIBUTING.md` —
+§Change process, §Review ladder, §Benchmark gates, §Standing
+exceptions and §Mechanics by rule — are part of this charter. They rank
+with this file, above every spec, plan and prompt, and change only by
+an owner-approved pull request.
 
 **This file is static.** It states what CT is and must always be — not
 what has shipped. It carries no status lines, no delivery progress, no
@@ -357,7 +358,8 @@ See Part 2.
 ### 12. CT follows the memory engine's own meanings
 
 CT uses the memory engine's own states and operations and never invents
-its own. The detail lives in `CONTRIBUTING.md` §Mechanics by rule, Rule
+its own, except where `CONTRIBUTING.md` §Standing exceptions records an
+owner-approved divergence. The detail lives in `CONTRIBUTING.md` §Mechanics by rule, Rule
 12, which carries this rule's full authority.
 
 ### 13. Nobody touches the live brain outside the app and its tools
@@ -420,7 +422,7 @@ Design target: about 10,000 live facts per brain.
 
 ## Part 6 — Product scope boundaries (what CT deliberately does not do)
 
-- **No user accounts or multi-tenant cloud.** One brain per vault;
+- **No user accounts.** One brain per vault;
   collaboration across people is deliberately deferred, not half-built.
 - **No general-purpose agent tools.** The agent tools stay tuned for
   software work; the app covers everything else.
