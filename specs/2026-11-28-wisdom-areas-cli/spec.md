@@ -622,7 +622,7 @@ symbol name if a line moves.
    possible and stays rule-7-clean. Sections 4.3.7 and 7 are written
    against option (i).
 
-## 13. Errata — delivery-time records (2026-12-01, owner-confirmable)
+## 13. Errata — delivery-time records (2026-12-01, owner-CONFIRMED 2026-12-01)
 
 Rulings made during delivery (T5–T7 review cycles), each CONFIRMABLE by
 the owner — every one is a small, documented flip. Recorded here because
