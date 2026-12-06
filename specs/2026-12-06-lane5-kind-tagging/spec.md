@@ -1,6 +1,6 @@
 # Kind-tagging of existing statements (Lane 5)
 
-**Status:** Reviewed (rev 3 — owner-approved 2026-12-06; rulings Q1–Q12 recorded verbatim in this section; thread msgs 1579135714791133305, 1579135812623278171, 1579135820512895188)
+**Status:** Implemented (rev 3 — owner-approved 2026-12-06; rulings Q1–Q12 recorded verbatim in this section; thread msgs 1579135714791133305, 1579135812623278171, 1579135820512895188)
 **Date:** 2026-12-06
 **Issue:** none filed for Lane 5. The deferral record is Lane 2's out-of-scope line (`specs/2026-11-28-deposit-kind-guidance/spec.md:49`). Issue #451 records an off-lane divergence this spec uncovered (Q6).
 **Base:** origin/main e78a7257 (INTENT charter revision, #448).
@@ -406,8 +406,9 @@ Delivery-time deltas recorded 2026-12-06 (T6):
   count-mismatch) also exit 1 via the error path.
 - **Refusal precedence**: when several classes match, the report shows the
   FIRST match in the order presence → deleted → superseded-in-effect →
-  expired → forgotten → container → foreign-type → unchanged (ladder
-  cycle-3: precedence approved, reason label only; write-set membership is
+  expired → forgotten → container → foreign-type → unchanged (controller
+  item 4 in `.hermes/reviews/2026-12-06_lane5/t1-review-r1.md`, concurred
+  in C1: precedence approved, reason label only; write-set membership is
   precedence-independent).
 - **Frontend `KIND_VOCAB` mirror**: §E/test-plan item 15's vocabulary
   equality is pinned by a vitest drift guard
@@ -425,3 +426,13 @@ Delivery-time deltas recorded 2026-12-06 (T6):
   applier, and bundle Merge skips existing ids
   (`src-tauri/src/db/bundle_apply.rs` merge-skip) — as §B already states;
   this entry pins it.
+- **Q6 edge trace result** (Fable T4 whole-PR review F3; the deleted plan's
+  trace, recorded here): the trace selected clear-edges-only — no
+  deterministic, local, non-LLM edge-derivation call exists in engine
+  9.18.0 (the classifier resolves `'auto'|'llm'`; edges come from LLM
+  proposals). The frontend clears edges with the cleared rows; restoration
+  belongs to issue #451.
+- **`updateOkfType` trace result** (Fable T4 whole-PR review F3): not
+  publicly exported — it is an internal EntryRepository method, absent from
+  the package's `index.d.ts` exports. This is the grounds for the Rule-12
+  exception recorded in CONTRIBUTING.

@@ -55,6 +55,41 @@ pub struct KindRetagReport {
     pub refused: Vec<(String, String)>,
 }
 
+/// Why an execute run wrote nothing: at least one id was refused by the
+/// IN-TRANSACTION classification (F5, Fable T4 whole-PR review). The CLI
+/// downcasts to THIS type and renders `report` — never a second
+/// `classify` after rollback, which a concurrent writer could make differ
+/// from the facts the refusal was decided on. The Display text keeps the
+/// literal "all-or-nothing" for grep-compat with existing callers/tests.
+#[derive(Debug)]
+pub struct KindSetAllRefused {
+    /// The in-transaction classification that produced the refusal
+    /// (`executed: false` — the transaction rolled back, nothing wrote).
+    pub report: KindRetagReport,
+}
+
+impl std::fmt::Display for KindSetAllRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let detail = self
+            .report
+            .refused
+            .iter()
+            .map(|(id, reason)| format!("{id}: {reason}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        write!(
+            f,
+            "kind set refused: {} of {} id(s) are refused — all-or-nothing run \
+             wrote nothing ({})",
+            self.report.refused.len(),
+            self.report.classifications.len(),
+            detail
+        )
+    }
+}
+
+impl std::error::Error for KindSetAllRefused {}
+
 /// Human-readable refusal reason (`foreign-type(slug)` carries the slug).
 pub fn refusal_reason_text(r: &RefusalReason) -> String {
     match r {
@@ -139,17 +174,18 @@ pub fn kind_retag(
     let classifications = classify(db, &deduped, target, now_ms())?;
     let (written, unchanged, refused) = partition(&classifications);
     if !refused.is_empty() {
-        let detail = refused
-            .iter()
-            .map(|(id, reason)| format!("{id}: {reason}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        bail!(
-            "kind set refused: {} of {} id(s) are refused — all-or-nothing run \
-             wrote nothing ({detail})",
-            refused.len(),
-            deduped.len()
-        );
+        // F5 (Fable T4): carry the IN-TRANSACTION classification out on the
+        // error — the CLI renders this payload, not a post-rollback
+        // re-classify (which a concurrent writer could make differ).
+        return Err(anyhow::Error::new(KindSetAllRefused {
+            report: KindRetagReport {
+                executed: false,
+                classifications,
+                written,
+                unchanged,
+                refused,
+            },
+        }));
     }
     if written.is_empty() {
         // Q8 no-op: every id already holds the target. Commit (nothing was
@@ -174,7 +210,14 @@ pub fn kind_retag(
         let mut stmt = tx.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(written.iter()))?;
         while let Some(r) = rows.next()? {
-            from_map.insert(r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?);
+            // F6 (Fable T4): read the cell as a `Value` — a non-TEXT cell
+            // can never reach this SELECT (classify refuses it upstream),
+            // so mirror `okf_type_text` rather than aborting on a raw
+            // rusqlite type error.
+            from_map.insert(
+                r.get::<_, String>(0)?,
+                crate::wisdom_match::okf_type_text(r.get::<_, Option<rusqlite::types::Value>>(1)?),
+            );
         }
     }
 
@@ -487,5 +530,48 @@ mod tests {
                 "empty list refuses (execute={execute}): {err}"
             );
         }
+    }
+
+    /// F5 (Fable T4): the all-or-nothing refusal is a TYPED error carrying
+    /// the IN-TRANSACTION classification — a downcast yields the exact
+    /// captured per-id facts, not a post-rollback re-classify (which a
+    /// concurrent writer could make differ). Minimum simulation: the
+    /// payload's refused list names the refused id with its reason even
+    /// though a second classify at render time could in principle say
+    /// something else.
+    #[test]
+    fn all_or_nothing_refusal_downcast_carries_in_tx_classification() {
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (
+                id, entity_id, title, body, tags, confidence, source_type,
+                source_hash, source_ref, created_at, updated_at, last_accessed_at,
+                access_count, deleted_at, embedding_blob, embedding
+             ) VALUES ('kept', 'ent-1', 'kept', 'kept', '[]', 'inferred',
+                       'librarian_inferred', NULL, NULL, 100, 100, NULL, 0,
+                       NULL, NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        let err = kind_retag(
+            &conn,
+            &["kept".to_string(), "absent-id".to_string()],
+            &KindTarget::Set("rule".into()),
+            true,
+        )
+        .unwrap_err();
+        // Grep-compat: the error TEXT still carries "all-or-nothing".
+        let text = format!("{err:#}");
+        assert!(text.contains("all-or-nothing"), "grep-compat text: {text}");
+        let refusal = err
+            .downcast_ref::<KindSetAllRefused>()
+            .expect("refusal must downcast to KindSetAllRefused");
+        assert!(!refusal.report.executed, "nothing written");
+        assert_eq!(
+            refusal.report.refused,
+            vec![("absent-id".to_string(), "not-found".to_string())],
+            "payload carries the exact IN-TX refusal facts"
+        );
+        assert_eq!(refusal.report.written, vec!["kept".to_string()]);
     }
 }

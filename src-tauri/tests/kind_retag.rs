@@ -244,6 +244,13 @@ fn audit_row_target_none_and_from_map() {
     let conn = open_in_memory().unwrap();
     seed_fact(&conn, "f1", None);
     seed_fact(&conn, "f2", Some("lesson"));
+    // F8 (Fable T4): give f1 a DISTINCTIVE body so the never-fact-text
+    // assertion below can actually fail.
+    conn.execute(
+        "UPDATE llm_wiki_entries SET body = 'body text ABCXYZ' WHERE id = 'f1'",
+        [],
+    )
+    .unwrap();
     kind_retag(
         &conn,
         &ids(&["f1", "f2"]),
@@ -275,9 +282,38 @@ fn audit_row_target_none_and_from_map() {
     );
     let body = summary.clone();
     assert!(
-        !body.contains("Body f1"),
-        "summary holds ids/slugs, never fact text"
+        !body.contains("body text ABCXYZ"),
+        "summary holds ids/slugs, never fact text (F8, Fable T4: the fixture \
+         body is distinctive so this can actually fail)"
     );
+}
+
+/// F6 (Fable T4, C5): a NON-TEXT `okf_type` cell (e.g. INTEGER 42) is
+/// refused with a foreign-type reason — classify reads the cell as a
+/// `Value`, never aborting with a raw rusqlite InvalidColumnType error.
+#[test]
+fn non_text_okf_type_cell_is_refused_foreign_type() {
+    use tauri_app_lib::wisdom_kind::{classify, Outcome, RefusalReason};
+    let conn = open_in_memory().unwrap();
+    seed_fact(&conn, "int-cell", None);
+    conn.execute(
+        "UPDATE llm_wiki_entries SET okf_type = 42 WHERE id = 'int-cell'",
+        [],
+    )
+    .unwrap();
+    let cs = classify(
+        &conn,
+        &ids(&["int-cell"]),
+        &CoreTarget::Set("rule".into()),
+        1_000_000,
+    )
+    .expect("non-TEXT cell must classify, not error");
+    match &cs[0].outcome {
+        Outcome::Refused(RefusalReason::ForeignType(slug)) => {
+            assert!(slug.contains("42"), "foreign-type names the cell: {slug}");
+        }
+        other => panic!("expected Refused(foreign-type), got {other:?}"),
+    }
 }
 
 /// §B step 3 (Q8): unchanged rows are SKIPPED — no `updated_at` bump, no

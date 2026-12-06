@@ -131,6 +131,20 @@ pub fn classify_row(row: &RowFacts, t: &KindTarget) -> Outcome {
     }
 }
 
+/// Read one `okf_type` cell for classification: TEXT passes through, NULL
+/// reads as absent, and a NON-TEXT cell reads as a foreign-type sentinel —
+/// C5 refuses it (mirror of `wisdom_match::okf_type_text`, which instead
+/// treats a wrongly typed cell as absent so the row is never dropped).
+fn okf_type_cell(v: Option<rusqlite::types::Value>) -> Option<String> {
+    match v {
+        None | Some(rusqlite::types::Value::Null) => None,
+        Some(rusqlite::types::Value::Text(t)) => Some(t),
+        Some(rusqlite::types::Value::Integer(i)) => Some(format!("<integer {i}>")),
+        Some(rusqlite::types::Value::Real(f)) => Some(format!("<real {f}>")),
+        Some(rusqlite::types::Value::Blob(_)) => Some("<blob>".to_string()),
+    }
+}
+
 /// Classify the given ids against the target on a live connection. Pure
 /// wrapper around the row facts the SQL selects; no transaction is opened
 /// here (the commit path is T3). Batch cap and target validation happen
@@ -236,7 +250,10 @@ pub fn classify(
             in_entries: true,
             in_tasks: false,
             deleted_at: r.get(2)?,
-            okf_type: r.get(col_okf_type)?,
+            // F6 (Fable T4): read the cell as a `Value` — a non-TEXT cell
+            // routes through the C5 foreign-type refusal instead of
+            // aborting with a raw rusqlite InvalidColumnType error.
+            okf_type: okf_type_cell(r.get::<_, Option<rusqlite::types::Value>>(col_okf_type)?),
             source_type: r.get(col_source_type)?,
             id: r.get(0)?,
             entity_id: r.get(1)?,

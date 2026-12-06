@@ -172,3 +172,82 @@ describe('Rust↔TS KIND_VOCAB drift guard (spec test-plan item 15)', () => {
     expect(parsed).toEqual([...KIND_VOCAB]);
   });
 });
+
+// F1 (Fable T4 whole-PR review, spec test-plan item 15 rollback case): a
+// mid-switch `runOntologyBackfill` REJECTION must (a) make the catch block
+// issue NO further `SET okf_type = NULL` (no re-clear on rollback), (b) leave
+// a kept kind row holding its slug, and (c) leave the edge DELETE already
+// issued (edges-cleared outcome, per the Q6 folded branch).
+//
+// GREEN-BY-CONSTRUCTION DISCLOSURE: the catch block (wiki.ts:208) rolls back
+// via `setOntologyManifest` + backfill only and never re-clears, so this test
+// passes against the current code — it stays worth having because a catch
+// block regression that re-clears must fail it.
+describe('mid-switch backfill failure rollback (F1, Fable T4)', () => {
+  it('rollback never re-clears: no okf_type UPDATE after the failure, kind row survives, edges already deleted', async () => {
+    // Order log across BOTH mocks: every adapter call and every backfill
+    // call appends an event, so "no clear after the failure" is checkable.
+    const events: { kind: 'clear' | 'delete' | 'backfill' }[] = [];
+    const rows: { table: string; entity: string; okf_type: string | null }[] = [
+      { table: 'entries', entity: 'tier_fact', okf_type: 'rule' },
+      { table: 'entries', entity: 'tier_fact', okf_type: 'Person' },
+    ];
+    wikiAdapterRunAsync.mockImplementation(async (sql: string, params: unknown[] = []) => {
+      if (typeof sql === 'string' && sql.startsWith('DELETE FROM')) {
+        events.push({ kind: 'delete' });
+        return { changes: 0, lastInsertRowId: 0 };
+      }
+      const vocabSkip =
+        /UPDATE llm_wiki_(entries|tasks) SET okf_type = NULL WHERE entity_id = \? AND okf_type IS NOT NULL AND okf_type NOT IN \(\?, \?, \?, \?\)/.exec(
+          sql,
+        );
+      if (vocabSkip) {
+        events.push({ kind: 'clear' });
+        const table = vocabSkip[1];
+        const entity = String(params[0]);
+        const vocab = params.slice(1).map(String);
+        for (const r of rows) {
+          if (
+            r.table === table &&
+            r.entity === entity &&
+            r.okf_type !== null &&
+            !vocab.includes(r.okf_type)
+          )
+            r.okf_type = null;
+        }
+      }
+      return { changes: 0, lastInsertRowId: 0 };
+    });
+    let backfillCalls = 0;
+    runOntologyBackfill.mockImplementation(async () => {
+      backfillCalls += 1;
+      events.push({ kind: 'backfill' });
+      if (backfillCalls === 1) throw new Error('backfill blew up mid-switch');
+      // Later calls (the rollback's own backfill) succeed normally.
+      return { remaining: 0, typed: 0, scanned: 0 };
+    });
+
+    await expect(applyOntologyChange('schema-software-org')).rejects.toThrow(
+      'backfill blew up mid-switch',
+    );
+
+    const firstBackfill = events.findIndex((e) => e.kind === 'backfill');
+    expect(firstBackfill).toBeGreaterThan(-1, 'the mocked backfill must have been called');
+    const firstDelete = events.findIndex((e) => e.kind === 'delete');
+    // (c) the edge DELETE was issued BEFORE the failure.
+    expect(firstDelete).toBeGreaterThan(-1, 'edge DELETE issued before the failure');
+    expect(firstDelete).toBeLessThan(firstBackfill);
+    // (a) NO `SET okf_type = NULL` runs after the failure — the catch block
+    // must not re-clear during rollback.
+    const clearsAfterFailure = events
+      .slice(firstBackfill + 1)
+      .filter((e) => e.kind === 'clear').length;
+    expect(clearsAfterFailure).toBe(0);
+    // (b) the kept kind row still holds its slug.
+    expect(rows.find((r) => r.entity === 'tier_fact' && r.table === 'entries')?.okf_type).toBe(
+      'rule',
+    );
+    // The ontology slug row was cleared by the forward pass before failing.
+    expect(rows.every((r) => r.okf_type !== 'Person')).toBe(true);
+  });
+});

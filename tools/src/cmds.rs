@@ -2807,8 +2807,8 @@ pub fn wisdom_kind_set_cmd(
     yes: bool,
     json: bool,
 ) -> Result<i32> {
-    use tauri_app_lib::db::kind_retag::{kind_retag, refusal_reason_text};
-    use tauri_app_lib::wisdom_kind::{classify, KindTarget, Outcome};
+    use tauri_app_lib::db::kind_retag::{kind_retag, refusal_reason_text, KindSetAllRefused};
+    use tauri_app_lib::wisdom_kind::{KindTarget, Outcome};
 
     // Door check BEFORE any file/db touch: the slug is validated against
     // KIND_VOCAB here (case-sensitive), so `--kind Fact` fails even with no
@@ -2895,58 +2895,50 @@ pub fn wisdom_kind_set_cmd(
         }
         Err(e) => {
             // All-or-nothing refusal under --yes: print the FULL
-            // classification (advisory display re-classify — the write
-            // transaction already rolled back) plus the refusal reasons
-            // carried by the error, then exit non-zero. With `--json` the
-            // machine reader gets ONE parseable object with the per-id
-            // reasons instead of the text lines (F1, ladder c2), then
-            // exit 1 — the same exit code, JSON-only stdout.
-            // F2 (ladder c3): gate the JSON arm on the SAME all-or-nothing
-            // condition the text path uses — a non-refusal error (SQLITE_BUSY
-            // on BEGIN IMMEDIATE, count-mismatch bail, audit-insert failure)
-            // must surface as `Err(e)`, not render as a refusal object with
-            // the actual error dropped.
-            if json && format!("{e:#}").contains("all-or-nothing") {
-                if let Ok(cs) = classify(&conn, ids, &target, now_ms_utc()) {
-                    let mut would_write = Vec::new();
-                    let mut unchanged = Vec::new();
-                    let mut refused = Vec::new();
-                    for c in &cs {
-                        match &c.outcome {
-                            Outcome::Eligible { .. } => would_write.push(c.id.clone()),
-                            Outcome::Unchanged => unchanged.push(c.id.clone()),
-                            Outcome::Refused(r) => refused.push(serde_json::json!({
-                                "id": c.id,
-                                "reason": refusal_reason_text(r),
-                            })),
-                        }
-                    }
+            // in-transaction classification carried by the typed error,
+            // then exit non-zero. F5 (Fable T4): the rendered report is the
+            // classification the refusal was decided on (downcast from the
+            // error) — NEVER a second classify after rollback, which a
+            // concurrent writer could make differ (e.g. `"refused": []`
+            // with exit 1). Branch selection is the typed downcast; the
+            // error TEXT keeps the literal "all-or-nothing" for grep-compat
+            // with existing tests that assert it. With `--json` the machine
+            // reader gets ONE parseable object with the per-id reasons
+            // (F1, ladder c2), then exit 1 — the same exit code, JSON-only
+            // stdout. Non-refusal errors (SQLITE_BUSY on BEGIN IMMEDIATE,
+            // count-mismatch bail, audit-insert failure) still surface as
+            // `Err(e)` (F2, ladder c3).
+            if let Some(refusal) = e.downcast_ref::<KindSetAllRefused>() {
+                let report = &refusal.report;
+                if json {
                     crate::paths::print_json(&serde_json::json!({
                         "executed": false,
                         "to": to_label,
-                        "would_write": would_write,
-                        "unchanged": unchanged,
-                        "refused": refused,
+                        "would_write": report.written,
+                        "unchanged": report.unchanged,
+                        "refused": report
+                            .refused
+                            .iter()
+                            .map(|(id, reason)| serde_json::json!({
+                                "id": id,
+                                "reason": reason,
+                            }))
+                            .collect::<Vec<_>>(),
                     }));
                     return Ok(1);
                 }
-                return Err(e);
-            }
-            if format!("{e:#}").contains("all-or-nothing") {
-                if let Ok(cs) = classify(&conn, ids, &target, now_ms_utc()) {
-                    for c in &cs {
-                        match &c.outcome {
-                            Outcome::Eligible { .. } => {
-                                println!("would-write {} -> {}", c.id, to_label)
-                            }
-                            Outcome::Unchanged => println!("unchanged {}", c.id),
-                            Outcome::Refused(r) => {
-                                println!("refused {} {}", c.id, refusal_reason_text(r))
-                            }
+                for c in &report.classifications {
+                    match &c.outcome {
+                        Outcome::Eligible { .. } => {
+                            println!("would-write {} -> {}", c.id, to_label)
+                        }
+                        Outcome::Unchanged => println!("unchanged {}", c.id),
+                        Outcome::Refused(r) => {
+                            println!("refused {} {}", c.id, refusal_reason_text(r))
                         }
                     }
-                    println!("summary: nothing written (run refused)");
                 }
+                println!("summary: nothing written (run refused)");
             }
             return Err(e);
         }
@@ -2969,7 +2961,16 @@ pub fn wisdom_kind_set_cmd(
 
     for c in &report.classifications {
         match &c.outcome {
-            Outcome::Eligible { .. } => println!("would-write {} -> {to_label}", c.id),
+            // F7 (Fable T4): a COMMITTED run labels the per-id line
+            // "written", not "would-write" — label by `report.executed`.
+            Outcome::Eligible { .. } => {
+                let label = if report.executed {
+                    "written"
+                } else {
+                    "would-write"
+                };
+                println!("{label} {} -> {to_label}", c.id)
+            }
             Outcome::Unchanged => println!("unchanged {}", c.id),
             Outcome::Refused(r) => {
                 println!("refused {} {}", c.id, refusal_reason_text(r))
@@ -3009,10 +3010,6 @@ pub fn wisdom_kind_set_cmd(
         println!("dry-run: pass --yes to execute");
     }
     Ok(0)
-}
-
-fn now_ms_utc() -> i64 {
-    chrono::Utc::now().timestamp_millis()
 }
 
 // ---------------------------------------------------------------------------

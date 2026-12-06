@@ -60,20 +60,27 @@ fn cap_fifty_one_distinct_ids_refused() {
 }
 
 /// Controller disclosure pin: duplicates are DEDUPED before the cap check —
-/// 60 flags naming 50 distinct ids is accepted (dry run exits 0).
+/// 60 flags naming 50 distinct ids is accepted (dry run exits 0). F8 (Fable
+/// T4): the flags actually name 50 distinct ids now (the single-id case is
+/// the dedupe test's own shape, covered separately below/at unit level).
 #[test]
 fn duplicates_are_deduped_before_the_cap() {
     with_seeded_brain(|| {
-        seed_fact("dup-fact");
-        let mut args: Vec<&str> = vec!["wisdom", "kind", "set", "--kind", "rule"];
-        for _ in 0..50 {
-            args.push("--id");
-            args.push("dup-fact");
+        let ids: Vec<String> = (0..50).map(|i| format!("dup-fact-{i}")).collect();
+        for id in &ids {
+            seed_kind_fact(id, None, 0, 0);
         }
-        // 50 distinct-named flags + 10 more repeats of the same id = 60 flags.
-        for _ in 0..10 {
+        let idrefs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let mut args: Vec<&str> = vec!["wisdom", "kind", "set", "--kind", "rule"];
+        // Each of the 50 distinct ids once...
+        for id in &idrefs {
             args.push("--id");
-            args.push("dup-fact");
+            args.push(id);
+        }
+        // ...plus 10 more repeats of the first 10 = 60 flags / 50 distinct.
+        for id in idrefs.iter().take(10) {
+            args.push("--id");
+            args.push(id);
         }
         let (code, stdout, stderr) = out(&run_ct(&args));
         let combined = format!("{stdout}{stderr}");
@@ -169,7 +176,10 @@ fn no_filter_or_wildcard_selector_exists() {
 fn dry_run_is_default_and_does_not_mutate() {
     with_seeded_brain(|| {
         seed_kind_fact("f-dry", None, 0, 0);
-        let before = db_fingerprint();
+        // F8 (Fable T4): fingerprint the db AND the WAL sidecar — hashing
+        // only brain.db depends on a checkpoint when the last connection
+        // closes.
+        let before = db_fingerprint_with_wal();
         let (code, stdout, stderr) = out(&run_ct(&[
             "wisdom", "kind", "set", "--id", "f-dry", "--kind", "rule",
         ]));
@@ -189,9 +199,19 @@ fn dry_run_is_default_and_does_not_mutate() {
         );
         assert_eq!(
             before,
-            db_fingerprint(),
-            "dry run must not mutate the database"
+            db_fingerprint_with_wal(),
+            "dry run must not mutate the database (incl. WAL sidecar)"
         );
+        // F8 (Fable T4): a dry run writes no outbox and no audit rows.
+        let db = brain_db();
+        let outbox: i64 = db
+            .query_row("SELECT COUNT(*) FROM llm_wiki_outbox", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(outbox, 0, "dry run pushes no outbox rows");
+        let audit: i64 = db
+            .query_row("SELECT COUNT(*) FROM curated_agent_log", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(audit, 0, "dry run writes no audit rows");
     });
 }
 
@@ -251,8 +271,12 @@ fn yes_run_commits_tag_outbox_and_audit() {
         let combined = format!("{stdout}{stderr}");
         assert_eq!(code, 0, "commit succeeds: {combined}");
         assert!(
-            stdout.contains("would-write"),
-            "report shows the write: {stdout}"
+            stdout.contains("written f-go"),
+            "committed run labels the per-id line \"written\" (F7, Fable T4): {stdout}"
+        );
+        assert!(
+            !stdout.contains("would-write"),
+            "a committed run never prints would-write: {stdout}"
         );
         let db = brain_db();
         let okf: Option<String> = db
@@ -480,9 +504,10 @@ fn dry_run_on_old_schema_hints_and_does_not_migrate() {
     });
 }
 
-/// Byte-level fingerprint of brain.db PLUS the `-wal` sidecar size (F3):
-/// the db runs in WAL mode, so hashing only brain.db depends on a
-/// checkpoint when the last connection closes.
+/// Byte-level fingerprint of brain.db PLUS the `-wal` sidecar size (F3;
+/// Fable T4 F8 made this the only fingerprint helper — the WAL-less variant
+/// was removed as dead code): the db runs in WAL mode, so hashing only
+/// brain.db depends on a checkpoint when the last connection closes.
 fn db_fingerprint_with_wal() -> (Vec<u8>, u64) {
     // Checkpoint first so pending WAL frames fold into the main file.
     {
@@ -500,11 +525,4 @@ fn db_fingerprint_with_wal() -> (Vec<u8>, u64) {
         .map(|m| m.len())
         .unwrap_or(0);
     (bytes, wal)
-}
-
-/// Byte-level fingerprint of the brain db (content, not mtime) so the dry
-/// run's no-mutation assertion covers schema as well as rows.
-fn db_fingerprint() -> Vec<u8> {
-    let dir = std::env::var("CURATED_BRAIN_DIR").unwrap();
-    std::fs::read(std::path::Path::new(&dir).join("brain.db")).unwrap()
 }

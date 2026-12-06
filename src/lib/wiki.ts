@@ -83,9 +83,11 @@ async function seedOntologyManifests(entityIds: string[]): Promise<void> {
 const WIKI_TABLE_PREFIX = "llm_wiki_";
 
 /**
- * Librarian kind slugs that are manifest-independent: they are written by the
- * wisdom engine, not by ontology classification, so an ontology switch must
- * NOT clear them. Mirrors `KIND_VOCAB` in `src-tauri/src/wisdom_match.rs`
+ * Librarian kind slugs that are manifest-independent: under
+ * `schema-software-org` the engine's LLM backfill writes them too, so a
+ * switch must NOT clear rows holding one — they survive the switch because
+ * the backfill re-writes them, and this skip protects those rows mid-switch.
+ * Mirrors `KIND_VOCAB` in `src-tauri/src/wisdom_match.rs`
  * (the engine manifest's kind node types). The frontend duplicates the list
  * because no runtime export from the Rust side reaches this call site; the
  * Rust↔TS equality is pinned IN ORDER by the drift-guard vitest
@@ -98,8 +100,9 @@ const WIKI_TABLE_PREFIX = "llm_wiki_";
 export const KIND_VOCAB = ["rule", "decision", "lesson", "trap"] as const;
 
 /**
- * Null out `okf_type` on every live entry/task for `entityId` and drop its
- * manifest-derived edges (the `edges` table holds only ontology-classified
+ * Null out `okf_type` on every live entry/task for `entityId` that is NOT
+ * holding a KIND_VOCAB slug, and drop its manifest-derived edges (the
+ * `edges` table holds only ontology-classified
  * edges — see `edgeRepo.addIgnoreDuplicate`, never other kinds of links).
  *
  * Required because `runOntologyBackfill` is additive-only: without this,
