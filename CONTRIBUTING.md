@@ -80,14 +80,16 @@ message 1578462202308993221).** The supersession writer refuses only a
 supersession that is in effect; a scheduled link may be overwritten.
 Its schedule is captured in the log row's reason JSON (`scheduled`) and
 reinstated by Reverse. This is an approved divergence from rule 12's
-refusal of a scheduled link; INTENT text is not amended for it.
+refusal of a scheduled link, which rule 12's §Standing-exceptions
+exception covers.
 
 **E3 — Opt-out exception to rule 4 (contradiction-precedence spec
-§W3, errata m5).** In opted-out ingests (`index`, `chunks-only`,
-`wisdom: false`) supersession deposits are not applied, and their
-deposit status reads `pending` while the opt-out stands; the facts
-themselves keep their ingested state (rule 3). This is an approved
-divergence from rule 4's "fixed rules decide at once".
+§W3, errata m5; rulings recorded 2026-12-03).** In opted-out ingests
+(`index`, `chunks-only`, `wisdom: false`) supersession deposits are
+not applied, and their deposit status reads `pending` while the
+opt-out stands; the facts themselves keep their ingested state
+(rule 3). This is an approved divergence from rule 4's "Fixed,
+published rules decide it at once".
 
 ---
 
@@ -207,10 +209,12 @@ Engineering detail behind each INTENT rule. Cite it as "INTENT rule N
   undecidable fails closed.
 - Network gates read the raw configured mode on every call and never
   cache it. An unreadable `config.json` means no networking.
-- Strict refusals: `privacy-mode-strict: external generation is
-  disabled`, `privacy-mode-strict: external embedding is disabled`,
-  `privacy-mode-strict: downloads are disabled`. FastEmbed runs from a
-  warm local cache and refuses to fetch.
+- Strict refusals include: `privacy-mode-strict: external generation
+  is disabled`, `privacy-mode-strict: external embedding is disabled`,
+  `privacy-mode-strict: downloads are disabled`, `privacy-mode-strict:
+  synthesis aborted mid-flight — the configured endpoint is not
+  loopback`. FastEmbed runs from a warm local cache and refuses to
+  fetch.
 - Accepted boundary: CT may ask a local Ollama daemon to pull a model
   (`setup/ollama.rs`), which is loopback traffic to the user's own
   daemon.

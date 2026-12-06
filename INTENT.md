@@ -352,7 +352,7 @@ gate delivery. Quality comes from the pipeline, and corrections and
 supersession are the safety net. Users who don't want prompts aren't
 nagged.
 
-### 11. Privacy and data boundaries
+### 11. Privacy and data boundaries (stated in full in Part 2)
 
 See Part 2.
 

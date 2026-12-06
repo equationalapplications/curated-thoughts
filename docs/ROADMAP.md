@@ -180,13 +180,14 @@ two-machine benchmark (only the ingesting machine retires a fact). The
 heal → reconcile rename lands as the first commit of the step's first
 pull request (D6) — covering the Librarian job's names everywhere they
 appear: docs, user-facing messages, spec text, and the app UI (including
-the "Heal Database" button and the database heal pass, which INTENT
-names explicitly). The CLI edge is ruled (2026-12-01, D14): the Librarian database sweep
+the "Heal Database" button and the database heal pass, named in
+`CONTRIBUTING.md` §Mechanics by rule). The CLI edge is ruled (2026-12-01, D14): the Librarian database sweep
 moves to its reconcile-facing command (`ct reconcile`), with `ct heal`
 kept as a non-breaking deprecated alias pointing at it; the ontology
 repair section splits onto its own explicitly named subcommand;
-INTENT.md's mismatched `ct heal` gloss is corrected in this step so
-charter and CLI match; and persisted DB/event identifiers (such as the
+the `ct heal` gloss in `CONTRIBUTING.md` §Mechanics by rule already
+reflects this ruling; this step lands the CLI migration so code and
+charter match; and persisted DB/event identifiers (such as the
 `healed` event kind in the events table) are historical storage schema —
 stored event strings are not migrated or renamed. The spec states
 whether the deprecated alias still runs the ontology section, or the
@@ -328,7 +329,8 @@ log `records/decision-logs/2026-12-01-ct-roadmap-pr426-owner-rulings.md`
 12. **`ct heal` CLI edge (D14).** The sweep moves to `ct reconcile`
     with `ct heal` kept as a non-breaking deprecated alias; the ontology
     repair section splits onto its own explicitly named subcommand;
-    INTENT's `ct heal` gloss is corrected in step 4; persisted DB/event
+    the `ct heal` gloss in CONTRIBUTING §Mechanics by rule already
+    reflects D14; step 4 ships the CLI migration; persisted DB/event
     identifiers (the `healed` event kind) are historical storage schema
     and are never migrated or renamed.
 

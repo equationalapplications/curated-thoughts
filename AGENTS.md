@@ -23,8 +23,9 @@
   status lives in the spec's status line and LEDGER while in flight, and
   in the delivery records after merge.
 - **Where decisions live:** the spec folder while in flight; the recorded
-  decision history after merge. Standing owner rulings on gates live in
-  `CONTRIBUTING.md` (§Benchmark gates, §Standing exceptions); single-PR
+  decision history after merge. Standing owner rulings on gates and
+  rule divergences live in `CONTRIBUTING.md` (§Benchmark gates,
+  §Standing exceptions); single-PR
   waivers live in that spec's Errata and the PR body (other mentions
   are pointers, not authority).
 - **The roadmap is the plan's status carrier** (`docs/ROADMAP.md`): when

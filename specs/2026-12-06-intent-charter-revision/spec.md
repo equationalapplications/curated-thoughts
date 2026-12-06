@@ -106,6 +106,9 @@ rule number or part name, never by line number.
   number, including the former rule-12 body, engine verbs, migration notes,
   identity stamps, decision-history pointer).
 - `AGENTS.md` — authority-chain edits (bullets replaced and extended).
+- `.gitignore` — untrack work-session scratch (`.hermes/*`) while
+  keeping the deliberately tracked review/plan archives
+  (`.hermes/reviews/`, `.hermes/plans/`) addable.
 - `README.md` — add the Company in a Box tutorial link
   (https://equationalapplications.github.io/company-in-a-box-tutorial/) to the
   Integrations section (owner directive 2026-12-06; CTI was already linked
@@ -136,4 +139,8 @@ rule number or part name, never by line number.
 ## Gates
 
 Docs-only: no benchmark gate applies (no behavior, wire, or store change).
-§Review ladder applies (two independent AI reviews; CI).
+§Review ladder applies (two independent AI reviews; CI). Cycle-1
+pair: fresh-session Opus 5.5 effort-high + fresh-session Fable 5.1
+effort-high (reviewer runs archived under the lane's `.hermes/`, folded
+per-head with receipts in the PR thread; controller adjudication is the
+GLM rung per the 2026-11-27 ruling).
