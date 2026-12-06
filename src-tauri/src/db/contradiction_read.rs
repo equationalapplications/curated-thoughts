@@ -167,6 +167,28 @@ mod tests {
         }
     }
 
+    /// T4 delta r2 m1, RED-first on the clamp: a negative `limit` must clamp
+    /// to the EMPTY read — SQLite reads a negative LIMIT as UNBOUNDED, and
+    /// `ReportFilter` is shared with the app's timeline command, which never
+    /// runs the agent-path validation. `min(1000)` lifted the cap instead.
+    #[test]
+    fn report_clamps_a_negative_limit_to_the_empty_read() {
+        let conn = seeded();
+        let rows = crate::db::contradiction::report(
+            &conn,
+            &ReportFilter {
+                limit: Some(-1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rows.len(),
+            0,
+            "a negative limit is the empty read, not an unbounded one"
+        );
+    }
+
     fn refusal(conn: &Connection, filter: &ReportFilter) -> ReadRefusal {
         match run_contradictions_read(conn, filter) {
             Err(ReadError::Refused(r)) => r,

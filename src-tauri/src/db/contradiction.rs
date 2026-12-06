@@ -162,7 +162,13 @@ pub fn report(conn: &Connection, filter: &ReportFilter) -> Result<Vec<ReportRow>
           ORDER BY c.created_at DESC, c.rowid DESC
           LIMIT ?2"
     );
-    let limit = filter.limit.unwrap_or(200).min(1000);
+    // clamp, not min (T4 delta r2 m1): `limit` is i64, and SQLite reads a
+    // negative LIMIT as UNBOUNDED. The agent path validates `limit >= 1`
+    // first, but `ReportFilter` is shared with the app's timeline command,
+    // which deserializes and calls `report` directly — a negative value must
+    // clamp to the empty read (the app's existing `limit: 0` behavior), not
+    // lift the cap.
+    let limit = filter.limit.unwrap_or(200).clamp(0, 1000);
     let mut stmt = conn.prepare(&sql)?;
     let binds = params![filter.since_ms, limit, filter.before_ms, filter.before_id];
     let rows = stmt.query_map(binds, |r| {

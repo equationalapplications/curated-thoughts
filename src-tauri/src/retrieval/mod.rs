@@ -195,6 +195,17 @@ pub fn related_chunks_facade(
 /// embedding connectivity).
 pub fn mcp_error_hint(err: &anyhow::Error) -> String {
     let base = format!("{err:#}");
+    // Structured read errors pass through byte-identical (T4 delta r2 M1):
+    // appending a hint to a JSON error object corrupts it mid-string (a
+    // locked-DB failure's chain matches the arm below). The object's own
+    // `hint` field already carries the specific guidance; the arms below are
+    // for free-text errors.
+    if serde_json::from_str::<serde_json::Value>(&base)
+        .map(|v| v.get("error").is_some())
+        .unwrap_or(false)
+    {
+        return base;
+    }
     let lowered = base.to_lowercase();
     let hint = if lowered.contains(crate::embedder::EMBED_PRIVACY_REFUSAL_MSG) {
         // #393 W3: first, so no connectivity arm can claim a policy refusal.

@@ -512,7 +512,10 @@ pub struct SignatureRow {
 /// surface renders nothing), else the resolved config. Both the app wrapper
 /// ([`signature_list`]) and the agent front door ([`run_signatures_read`])
 /// call this — a change to the gate read can no longer silently diverge the
-/// app list from the agent list (T4 r1 m1).
+/// app list from the agent list (T4 r1 m1). (One CALL SITE; the gate and
+/// config stores each get their own read under it — the divergence risk the
+/// spec targets is per-crate duplication, not intra-call file reads, T4
+/// delta r2 m4.)
 fn signature_inputs(conn: &Connection) -> Option<crate::config::ContradictionConfig> {
     if !crate::config::confirmation_enabled_for_db(conn.path()) {
         return None;
@@ -694,10 +697,10 @@ pub(crate) fn signature_list_with_config(
 /// The read-only front door of [`signature_list`] for the agent surfaces
 /// (issue #440): the DD9 gate, then the mode, then (in `flag_unsigned` mode
 /// only, the one that reads `contradiction_log`) the table probe, then the
-/// list. The gate and the config are read ONCE and the SAME snapshot drives
-/// both the probe decision and the list (spec §4.3 item 6), so a config
-/// rewrite between the two cannot turn a skipped probe into a flag-mode query
-/// on an old brain. Writes and migrates nothing.
+/// list. The gate and the config resolve at ONE call site and the SAME
+/// snapshot drives both the probe decision and the list (spec §4.3 item 6),
+/// so a config rewrite between the two cannot turn a skipped probe into a
+/// flag-mode query on an old brain. Writes and migrates nothing.
 pub fn run_signatures_read(conn: &Connection) -> std::result::Result<Vec<SignatureRow>, ReadError> {
     let Some(config) = signature_inputs(conn) else {
         return Ok(Vec::new());

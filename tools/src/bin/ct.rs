@@ -589,8 +589,11 @@ enum WisdomCmd {
     Contradictions {
         #[arg(long)]
         json: bool,
-        /// Only rows created at or after this time (ms).
-        #[arg(long)]
+        /// Only rows created at or after this time (ms). Negative values are
+        /// legal (epoch-relative cursors), so clap must parse them rather
+        /// than read `-5` as a flag — same CLI/MCP parity as `--limit`
+        /// (T4 delta r2 m3).
+        #[arg(long, allow_negative_numbers = true)]
         since_ms: Option<i64>,
         /// Page size, at least 1 (default 200, at most 1000). `i64`, not `u32`,
         /// so a negative value reaches the shared validation (DD6) and returns
@@ -600,7 +603,7 @@ enum WisdomCmd {
         #[arg(long, allow_negative_numbers = true)]
         limit: Option<i64>,
         /// Cursor: `created_at` of the last row seen; needs --before-id.
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         before_ms: Option<i64>,
         /// Cursor: `id` of the last row seen; needs --before-ms.
         #[arg(long)]

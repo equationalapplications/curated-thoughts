@@ -1295,10 +1295,13 @@ pub async fn dispatch_curated_queue_list(ctx: ToolDispatchContext) -> Result<ser
     Ok(items)
 }
 
-/// A tool error for a read that served no rows. A refusal AND a failure both
-/// travel as the JSON error object the CLI prints (refusal: its own code;
-/// failure: `read_failed` + the error chain as the hint) — T4 r1 m4: free
-/// text on the failure arm was CLI/MCP divergence.
+/// A tool error for a read that served no rows. A refusal AND a failure OF
+/// THE READ ITSELF both travel as the JSON error object the CLI prints
+/// (refusal: its own code; failure: `read_failed` + the error chain as the
+/// hint) — T4 r1 m4: free text on the failure arm was CLI/MCP divergence.
+/// Outside this mapping: dispatcher-infrastructure errors (`lock_conn`,
+/// task join, a failed audit write) stay free text — they are not the read
+/// failing (T4 delta r2 m2).
 fn read_error(e: crate::db::contradiction_read::ReadError) -> anyhow::Error {
     use crate::db::contradiction_read::ReadError;
     match e {
@@ -3962,6 +3965,20 @@ mod digest_read_tests {
                 "the MCP refusal text must stay the JSON error object through the hint layer",
             );
             assert_eq!(parsed["error"], "schema_too_old");
+            // The likeliest REAL failure (T4 delta r2 M1): a locked-DB chain
+            // matches mcp_error_hint's "database is locked" arm — the hint
+            // layer must leave the object byte-identical, not append.
+            let failed = read_error(crate::db::contradiction_read::ReadError::Failed(
+                anyhow::anyhow!("could not read rows: database is locked"),
+            ));
+            let hinted = crate::retrieval::mcp_error_hint(&failed);
+            let parsed: Value = serde_json::from_str(&hinted).expect(
+                "a locked-DB failure must stay the JSON error object through the hint layer",
+            );
+            assert_eq!(parsed["error"], "read_failed");
+            assert!(parsed["hint"].as_str().unwrap().contains("database is locked"));
+            assert!(!hinted.contains("\n\nHint:"));
+            // A free-text failure carries the same object shape as the CLI.
             let failed = read_error(crate::db::contradiction_read::ReadError::Failed(
                 anyhow::anyhow!("boom"),
             ));
