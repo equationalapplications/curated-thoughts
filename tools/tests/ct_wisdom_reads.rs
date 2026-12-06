@@ -133,6 +133,13 @@ fn contradictions_refuses_bad_params_and_cursors() {
             // usage on stderr) — it reaches the shared validation and returns
             // the JSON error object with exit 1 like any other limit < 1.
             (&["--limit", "-1"][..], "invalid_params"),
+            // T4 delta r3 m3: negative --before-ms parses too (reaching the
+            // cursor check, hence unknown_cursor) instead of a clap exit-2
+            // refusal on `-10`.
+            (
+                &["--before-ms", "-10", "--before-id", "clog_none"][..],
+                "unknown_cursor",
+            ),
             (
                 &["--before-ms", "20", "--before-id", "clog_none"][..],
                 "unknown_cursor",

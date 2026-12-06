@@ -167,7 +167,9 @@ pub fn report(conn: &Connection, filter: &ReportFilter) -> Result<Vec<ReportRow>
     // first, but `ReportFilter` is shared with the app's timeline command,
     // which deserializes and calls `report` directly — a negative value must
     // clamp to the empty read (the app's existing `limit: 0` behavior), not
-    // lift the cap.
+    // lift the cap. The clamp is pinned by
+    // `report_clamps_a_negative_limit_to_the_empty_read`
+    // (contradiction_read.rs tests — the `seeded()` fixture lives there).
     let limit = filter.limit.unwrap_or(200).clamp(0, 1000);
     let mut stmt = conn.prepare(&sql)?;
     let binds = params![filter.since_ms, limit, filter.before_ms, filter.before_id];

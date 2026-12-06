@@ -3948,11 +3948,11 @@ mod digest_read_tests {
         });
     }
 
-    /// T4 r1 m4: the MCP wire shape is pinned through the hint layer — a
-    /// refusal's error text parses as the JSON error object AND survives
-    /// `mcp_error_hint` byte-identical (no refusal hint matches today; this
-    /// fails loudly if one ever starts matching), and a failure carries the
-    /// same object shape the CLI prints.
+    /// T4 r1 m4 / delta r3 m1+m5: the MCP wire shape is pinned through the
+    /// hint layer — a structured error object stays parseable JSON with any
+    /// matched hint-arm guidance folded INTO its `hint` value (never
+    /// appended), a free-text failure carries the same object shape the CLI
+    /// prints, and a no-arm failure passes through byte-identical.
     #[test]
     fn mcp_wire_shape_is_the_json_error_object_through_the_hint_layer() {
         let (_dir, ctx) = brain(FLAG, OLD);
@@ -3965,9 +3965,10 @@ mod digest_read_tests {
                 "the MCP refusal text must stay the JSON error object through the hint layer",
             );
             assert_eq!(parsed["error"], "schema_too_old");
+            assert_eq!(hinted, err.to_string(), "no arm matches a refusal: byte-identical");
             // The likeliest REAL failure (T4 delta r2 M1): a locked-DB chain
-            // matches mcp_error_hint's "database is locked" arm — the hint
-            // layer must leave the object byte-identical, not append.
+            // matches mcp_error_hint's "database is locked" arm — the object
+            // must stay parseable with the guidance folded into its hint.
             let failed = read_error(crate::db::contradiction_read::ReadError::Failed(
                 anyhow::anyhow!("could not read rows: database is locked"),
             ));
@@ -3976,9 +3977,16 @@ mod digest_read_tests {
                 "a locked-DB failure must stay the JSON error object through the hint layer",
             );
             assert_eq!(parsed["error"], "read_failed");
-            assert!(parsed["hint"].as_str().unwrap().contains("database is locked"));
+            assert!(
+                parsed["hint"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Another process may be writing"),
+                "lock guidance folded into the object's hint: {parsed}"
+            );
             assert!(!hinted.contains("\n\nHint:"));
-            // A free-text failure carries the same object shape as the CLI.
+            // A free-text failure carries the same object shape as the CLI,
+            // byte-identical (no arm matches "boom").
             let failed = read_error(crate::db::contradiction_read::ReadError::Failed(
                 anyhow::anyhow!("boom"),
             ));
@@ -3986,6 +3994,11 @@ mod digest_read_tests {
                 .expect("the MCP failure text must be the JSON error object");
             assert_eq!(parsed["error"], "read_failed");
             assert!(parsed["hint"].as_str().unwrap().contains("boom"));
+            assert_eq!(
+                crate::retrieval::mcp_error_hint(&failed),
+                failed.to_string(),
+                "no arm matches \"boom\": byte-identical"
+            );
         });
     }
 

@@ -536,13 +536,13 @@ pub fn signature_list(conn: &Connection) -> anyhow::Result<Vec<SignatureRow>> {
 }
 
 /// [`signature_list`] under a contradiction config the CALLER resolved. The
-/// agent front door ([`run_signatures_read`]) reads the confirmation gate and
-/// the contradiction config ONCE (spec §4.3 item 6: the gate and mode reads
-/// stay in ONE place), probes in flag mode, then hands this the SAME
-/// snapshot — so a config rewrite between the probe decision and the list
-/// query can never pair a skipped probe with a flag-mode `contradiction_log`
-/// query on an old brain (the missing-table race the PR #443 bot review
-/// flagged). No config reads happen here.
+/// agent front door ([`run_signatures_read`]) resolves the confirmation gate
+/// and the contradiction config at ONE call site ([`signature_inputs`]),
+/// probes in flag mode, then hands this the SAME snapshot — so a config
+/// rewrite between the probe decision and the list query can never pair a
+/// skipped probe with a flag-mode `contradiction_log` query on an old brain
+/// (the missing-table race the PR #443 bot review flagged). No config reads
+/// happen here.
 pub(crate) fn signature_list_with_config(
     conn: &Connection,
     config: &crate::config::ContradictionConfig,

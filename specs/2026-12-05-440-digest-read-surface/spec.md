@@ -1,6 +1,6 @@
 # Spec: Agent-readable read-only surface for the contradiction report and pending-signature queue (issue #440)
 
-**Status:** Implemented (rev 15; spec ladder converged rev 10, owner rulings folded rev 11, implementation T1–T8 complete, post-closeout review folds revs 13–15 — T1.5×2 + Opus r1/r2 code ladder, CodeRabbit round folded, T4 Fable full r1 (APPROVE WITH MINORS, $2.68) and delta r2 folds — all gates green at every pushed head; full closeout sweep 2026-12-05: clippy ×2 clean, src-tauri green, tools green, vitest 665 passed / 102 files. Owner rulings ①–⑥ folded 2026-12-05; owner ack on the supersession exclusion (ruling ② extension) recorded verbatim in DD3.)
+**Status:** Implemented (rev 16; spec ladder converged rev 10, owner rulings folded rev 11, implementation T1–T8 complete, post-closeout review folds revs 13–16 — T1.5×2 + Opus r1/r2 code ladder, CodeRabbit round folded, T4 Fable full r1 (APPROVE WITH MINORS, $2.68) + delta r2 ($1.42) + delta r3 ($1.35, APPROVE WITH MINORS — T4 cap 3/3, ladder converged) — all gates green at every pushed head; full closeout sweep 2026-12-05: clippy ×2 clean, src-tauri green, tools green, vitest 665 passed / 102 files. Owner rulings ①–⑥ folded 2026-12-05; owner ack on the supersession exclusion (ruling ② extension) recorded verbatim in DD3.)
 
 **Owner rulings (PR #443 review, 2026-12-05):** ① listing amendment
 approved; ② not-live routed rows EXCLUDED from `signature_list`;
@@ -241,7 +241,13 @@ with stderr usage and break `--json` consumers); the MCP params struct
 runs the same function.
 The shared validation rejects `limit` < 1 on both surfaces: a `limit`
 of 0 returns zero rows and would hang a consumer that reads the paging
-stop condition literally (§5). It is PURE — no database access — so the
+stop condition literally (§5). `limit` parses as `i64` on BOTH
+surfaces (clap with `allow_negative_numbers`, so `-1` reaches this
+validation as the JSON error object rather than a clap parse refusal)
+and `report` clamps it to `[0, 1000]` — the app's timeline command
+deserializes `ReportFilter` and calls `report` directly without this
+validation, and SQLite reads a negative LIMIT as unbounded (rev
+15/16). It is PURE — no database access — so the
 cursor-existence check (a `before_id` matching no row silently drops
 boundary rows, exactly like a lone `before_ms`) does NOT live here: it
 belongs to the report-side library function (§4.3 item 5 — placed
@@ -416,7 +422,12 @@ One shared `contradiction_log` existence probe (DD2):
 1. PRAGMA-based (`table_info('contradiction_log')` returning rows).
 2. Read-only. No migration.
 3. Own hint text (not areas-check's `UPGRADE_HINT`).
-4. Own JSON error-object shape (consistent across CLI and MCP).
+4. Own JSON error-object shape (consistent across CLI and MCP). Both
+   refusals AND failures of the read itself travel as the object on
+   every surface (failures: `read_failed` + the chain as `hint`);
+   the MCP hint layer (`mcp_error_hint`) folds any matched arm
+   guidance INTO the object's `hint` value instead of appending — the
+   object stays parseable (rev 15/16).
 5. The report surface runs through ONE public library function placed
    next to `report` — pure validation → probe → cursor-existence →
    `report`, same typed refusal — which both the CLI shell and the MCP
@@ -704,6 +715,7 @@ titles. The naming choices followed §3's bounds.
 
 ## Revision history
 
+- **Rev 16 (2026-12-05, T4 delta r3 folds — ladder CONVERGED):** Fable delta cycle 3 (final, $1.35, APPROVE WITH MINORS — 0 blockers/0 majors, 7 minors incl. 2 nits) folded: (m1) `mcp_error_hint` FOLDS matched arm guidance into a structured object's `hint` value instead of dropping it — the passthrough keeps the lock-contention guidance on MCP and the object parseable; (m2) the structured-object contract pinned in `hint_tests` (object folds guidance; context-wrapped free text still appends); (m3) negative `--before-ms` pinned in the CLI battery (reaches the cursor check, not clap exit 2); (m4) the missed "read ONCE" doc on `signature_list_with_config` softened; (m5) wire-test doc/assertions match the enrichment behaviour (byte-identical pinned for no-arm cases); (m6) pointer comment on the clamp pin's location; (m7) §4.3 item 4 and DD6 now carry the normative behaviour in the spec body. T4 cycle cap (3/3) reached — ladder converged.
 - **Rev 15 (2026-12-05, T4 delta r2 folds):** Fable delta cycle 2 ($1.42, REQUEST CHANGES — 0 blockers, 1 major, 5 minors) folded: (M1) `mcp_error_hint` passes a structured error object through byte-identical — appending a hint to `{"error":…}` corrupts it mid-string, and the locked-DB arm matched exactly that case; the wire test now covers the locked-DB failure (the likeliest real failure) and asserts no `\n\nHint:` is appended; (m1) `contradiction::report` clamps `limit` to `[0,1000]` — `ReportFilter` is shared with the app's timeline command which never validates, and SQLite reads a negative LIMIT as unbounded; RED-first test at the report level; (m2) `read_error`'s doc narrowed to failures of the read itself (dispatcher-infrastructure errors stay free text); (m3) `--since-ms`/`--before-ms` gained `allow_negative_numbers` — same CLI/MCP parity as `--limit`; (m4) the "read ONCE" wording softened to "resolve at ONE call site" (the gate and config stores each get their own read); (m5) the stale Status line updated to rev 15.
 - **Rev 14 (2026-12-05, T4 r1 folds):** Fable cycle 1 (full, $2.68, APPROVE WITH MINORS, 0 blockers/0 majors) folded: (m1) the gate+config reads now live in ONE resolver (`signature_inputs`, `Option<ContradictionConfig>`; None = DD9 off) shared by the app wrapper and the agent front door; (m3) `limit` parses as `i64` on BOTH surfaces (CLI clap arg, MCP params struct, `ReportFilter`) so a negative value reaches the shared DD6 validation and returns the JSON error object instead of a clap/serde parse refusal — pinned at all three layers (shared validator, MCP dispatch, CLI `--limit -1`); (m4) MCP read failures now carry the same `{"error":"read_failed",…}` object the CLI prints, and the refusal wire shape is pinned through `mcp_error_hint` (fails loudly if a hint ever starts matching a refusal); (m5) stale "six curated names alongside the eight existing ones" comment corrected to 19; (m6) front-door test added for the probe-PASSES arm (flag mode on a migrated brain); (m2) the superseded-in-effect exclusion is now named in the #346 errata and §4.4 (seven fixtures listed; DD3 already carried the class); the owner ack Fable required before merge was RECORDED 2026-12-05, verbatim in DD3 ("keep the exclusion — same invariant as Gate ②, only signable targets listed, matching the fact branch"). Gate receipts: clippy all-targets clean; src-tauri + tools suites green (counts in the fold commit).
 - **Rev 13 (2026-12-05, bot-review folds):** folded the PR #443 CodeRabbit round on the implemented head (`20ca14f1`): (1) §4.3 item 6's single-read rule is now enforced IN CODE — `signature_list` split into a config-taking core (`signature_list_with_config`, no config reads) plus the gate+config wrapper; `run_signatures_read` reads the gate and config ONCE and the SAME snapshot drives probe decision and list, closing the config-rewrite race that could pair a skipped probe with a flag-mode `contradiction_log` query (pinned by `signature_list_with_config_honors_the_callers_snapshot`); the routed branch's supersession probe also switched to the shape-only form (`temporal_columns_shape_only`, the forgotten-arm builder's doctrine — a corrupt scheme meta value must not fail a gate read). (2) The `digest_read_tests` module runs under a scoped env (`with_digest_brain` clears `CURATED_BRAIN_CONFIG`/`CURATED_BRAIN_DB` — an inherited value overrides the temp brain's config.json via `brain_paths_for`). (3) The investigation doc carries dated supersession banners over the pre-ruling blank-title design (§2 audit row, §5 items 2–3, §6 sign-path question). (4) The #407 read-surface spec gains §13: the dated owner-ruled exception recording ruling ③ (forgotten routed targets keep titles) against its "no surface may show a forgotten fact" rule.
