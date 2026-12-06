@@ -44,6 +44,7 @@ pub mod trusted_links;
 pub mod two_stage;
 pub mod vault;
 pub mod walk_vault;
+pub mod wisdom_kind;
 pub mod watcher;
 pub mod wiki_diagnostics;
 pub mod wiki_graph;
