@@ -1,3 +1,20 @@
+## [3.32.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.31.0...v3.32.0) (2026-12-06)
+
+### Features
+
+* **440:** T1-T4 — routed-branch not-live exclusion, read library functions (validation/probe/cursor-existence), curated_contradictions + curated_signature_list MCP tools, registry pin to 19 names ([803703b](https://github.com/equationalapplications/curated-thoughts/commit/803703b08ca47682bfa67fdc8020deac192e96bb))
+* **440:** T5-T7 — CLI ct wisdom contradictions/signatures with validation contract, queue_api/queue comment amendments, [#346](https://github.com/equationalapplications/curated-thoughts/issues/346) errata (listing amendment + not-live exclusion), docs + README MCP tables at 19 tools ([c9e47d7](https://github.com/equationalapplications/curated-thoughts/commit/c9e47d7125ad9c2b986339b6aad27c2c2b1f6b3d))
+
+### Bug Fixes
+
+* **440:** fold code opus r1 — parenthesize supersession arm (B1 regression test), restore ORDER BY, shape-gate the arm (m1) ([df0c28d](https://github.com/equationalapplications/curated-thoughts/commit/df0c28d272ffb6e434e625e8b34ed263ce44c314))
+* **440:** fold code T1.5 r1 — paging-rule docs name min(limit,1000) + cap test; test renamed to 19 tools; internal_error adjudicated (sibling precedent, follow-up candidate) ([0155dbf](https://github.com/equationalapplications/curated-thoughts/commit/0155dbf52dd102dc6f96ed4b5ad36d3054a86562))
+* **440:** fold code T1.5 r2 — exclude superseded-in-effect routed targets (ruling ② extension, owner-flagged); spec DD3/§5 updated ([f2ff58c](https://github.com/equationalapplications/curated-thoughts/commit/f2ff58c42bbfc9b11f9e93e60da84f5b176dedf8))
+* **440:** fold PR [#443](https://github.com/equationalapplications/curated-thoughts/issues/443) bot review — single-read config contract, test hermeticity, spec-sync docs ([7068db3](https://github.com/equationalapplications/curated-thoughts/commit/7068db3dfc5cc9b1f95d046a11f28cf26fc6241b)), closes [#346](https://github.com/equationalapplications/curated-thoughts/issues/346) [#407](https://github.com/equationalapplications/curated-thoughts/issues/407)
+* **440:** fold T4 delta r2 — hint layer passes structured errors untouched, report clamps negative limit, cursor args parse negatives, doc/status sync ([f0ae8a6](https://github.com/equationalapplications/curated-thoughts/commit/f0ae8a641dc9fdbb749be19268b97909152d51be))
+* **440:** fold T4 delta r3 — hint guidance folds into structured errors, contract pins, spec-body sync (T4 3/3 CONVERGED) ([fbd2b0f](https://github.com/equationalapplications/curated-thoughts/commit/fbd2b0f557ea979725ee558b5c34428f81b72b7f))
+* **440:** fold T4 Fable r1 — one gate/config resolver, i64 limit at both surfaces, MCP failure wire shape, owner ack recorded ([ac93209](https://github.com/equationalapplications/curated-thoughts/commit/ac93209c9c286d0b0da4ca0278a539617df2efca)), closes [#346](https://github.com/equationalapplications/curated-thoughts/issues/346)
+
 ## [3.31.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.30.0...v3.31.0) (2026-12-05)
 
 ### Features
