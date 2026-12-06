@@ -3840,87 +3840,122 @@ mod digest_read_tests {
         serde_json::from_str(&err.to_string()).expect("refusal is the JSON error object")
     }
 
+    /// Scoped-env wrapper for this module: config resolution honors
+    /// `CURATED_BRAIN_CONFIG`/`CURATED_BRAIN_DB`
+    /// (`retrieval::brain_paths_for`), so an inherited value would override
+    /// the temp brain's config.json and make these reads non-hermetic (PR
+    /// #443 bot review). `temp_env` is synchronous (and globally
+    /// serialized), so the runtime is built inside the redirected scope
+    /// rather than via `#[tokio::test]` — the [`with_brain`] pattern.
+    fn with_digest_brain<F: std::future::Future<Output = ()>>(body: impl FnOnce() -> F) {
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+            ],
+            || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("test runtime")
+                    .block_on(body());
+            },
+        );
+    }
+
     const OLD: &str = "DROP TABLE contradiction_log";
     const FLAG: &str = r#"{"contradiction":{"mode":"flag_unsigned"}}"#;
 
-    #[tokio::test]
-    async fn successful_reads_return_rows_and_write_one_audit_row_each() {
+    #[test]
+    fn successful_reads_return_rows_and_write_one_audit_row_each() {
         let (_dir, ctx) = brain("{}", "");
-        let report = dispatch_tool_call(&ctx, "curated_contradictions", json!({}))
-            .await
-            .unwrap();
-        assert_eq!(report[0]["id"], "clog_a");
-        assert_eq!(audit_rows(&ctx), 1);
-        let list = dispatch_tool_call(&ctx, "curated_signature_list", json!({}))
-            .await
-            .unwrap();
-        assert_eq!(list[0]["proposal_id"], "prop_r");
-        assert_eq!(audit_rows(&ctx), 2);
+        with_digest_brain(|| async {
+            let report = dispatch_tool_call(&ctx, "curated_contradictions", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(report[0]["id"], "clog_a");
+            assert_eq!(audit_rows(&ctx), 1);
+            let list = dispatch_tool_call(&ctx, "curated_signature_list", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(list[0]["proposal_id"], "prop_r");
+            assert_eq!(audit_rows(&ctx), 2);
+        });
     }
 
-    #[tokio::test]
-    async fn bad_params_and_cursors_are_refused_without_audit() {
+    #[test]
+    fn bad_params_and_cursors_are_refused_without_audit() {
         let (_dir, ctx) = brain("{}", "");
-        for (params, code) in [
-            (json!({ "before_ms": 10 }), "invalid_params"),
-            (json!({ "before_id": "clog_a" }), "invalid_params"),
-            (json!({ "limit": 0 }), "invalid_params"),
-            (
-                json!({ "before_id": "nope", "before_ms": 10 }),
-                "unknown_cursor",
-            ),
-            (
-                json!({ "before_id": "clog_a", "before_ms": 11 }),
-                "unknown_cursor",
-            ),
-        ] {
-            let got = refused(&ctx, "curated_contradictions", params.clone()).await;
-            assert_eq!(got["error"], code, "{params}");
-        }
-        assert_eq!(audit_rows(&ctx), 0);
+        with_digest_brain(|| async {
+            for (params, code) in [
+                (json!({ "before_ms": 10 }), "invalid_params"),
+                (json!({ "before_id": "clog_a" }), "invalid_params"),
+                (json!({ "limit": 0 }), "invalid_params"),
+                (
+                    json!({ "before_id": "nope", "before_ms": 10 }),
+                    "unknown_cursor",
+                ),
+                (
+                    json!({ "before_id": "clog_a", "before_ms": 11 }),
+                    "unknown_cursor",
+                ),
+            ] {
+                let got = refused(&ctx, "curated_contradictions", params.clone()).await;
+                assert_eq!(got["error"], code, "{params}");
+            }
+            assert_eq!(audit_rows(&ctx), 0);
+        });
     }
 
-    #[tokio::test]
-    async fn old_brain_refuses_the_report_and_serves_signatures_in_auto_mode() {
+    #[test]
+    fn old_brain_refuses_the_report_and_serves_signatures_in_auto_mode() {
         let (_dir, ctx) = brain("{}", OLD);
-        let got = refused(&ctx, "curated_contradictions", json!({})).await;
-        assert_eq!(got["error"], "schema_too_old");
-        assert_eq!(
-            got["hint"],
-            crate::db::contradiction_read::CONTRADICTION_LOG_HINT
-        );
-        assert_eq!(audit_rows(&ctx), 0);
-        dispatch_tool_call(&ctx, "curated_signature_list", json!({}))
-            .await
-            .unwrap();
-        assert_eq!(audit_rows(&ctx), 1);
+        with_digest_brain(|| async {
+            let got = refused(&ctx, "curated_contradictions", json!({})).await;
+            assert_eq!(got["error"], "schema_too_old");
+            assert_eq!(
+                got["hint"],
+                crate::db::contradiction_read::CONTRADICTION_LOG_HINT
+            );
+            assert_eq!(audit_rows(&ctx), 0);
+            dispatch_tool_call(&ctx, "curated_signature_list", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(audit_rows(&ctx), 1);
+        });
     }
 
-    #[tokio::test]
-    async fn old_brain_in_flag_mode_refuses_signatures() {
+    #[test]
+    fn old_brain_in_flag_mode_refuses_signatures() {
         let (_dir, ctx) = brain(FLAG, OLD);
-        let got = refused(&ctx, "curated_signature_list", json!({})).await;
-        assert_eq!(got["error"], "schema_too_old");
-        assert_eq!(audit_rows(&ctx), 0);
+        with_digest_brain(|| async {
+            let got = refused(&ctx, "curated_signature_list", json!({})).await;
+            assert_eq!(got["error"], "schema_too_old");
+            assert_eq!(audit_rows(&ctx), 0);
+        });
     }
 
-    #[tokio::test]
-    async fn confirmations_off_on_an_old_brain_lists_nothing() {
+    #[test]
+    fn confirmations_off_on_an_old_brain_lists_nothing() {
         let config = r#"{"confirmations":{"enabled":false},
                          "contradiction":{"mode":"flag_unsigned"}}"#;
         let (_dir, ctx) = brain(config, OLD);
-        let got = dispatch_tool_call(&ctx, "curated_signature_list", json!({}))
-            .await
-            .unwrap();
-        assert_eq!(got, json!([]));
+        with_digest_brain(|| async {
+            let got = dispatch_tool_call(&ctx, "curated_signature_list", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(got, json!([]));
+        });
     }
 
-    #[tokio::test]
-    async fn signature_list_failure_propagates_without_audit() {
+    #[test]
+    fn signature_list_failure_propagates_without_audit() {
         let (_dir, ctx) = brain("{}", "DROP TABLE deposit_attribution");
-        dispatch_tool_call(&ctx, "curated_signature_list", json!({}))
-            .await
-            .unwrap_err();
-        assert_eq!(audit_rows(&ctx), 0);
+        with_digest_brain(|| async {
+            dispatch_tool_call(&ctx, "curated_signature_list", json!({}))
+                .await
+                .unwrap_err();
+            assert_eq!(audit_rows(&ctx), 0);
+        });
     }
 }

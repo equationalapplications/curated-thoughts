@@ -327,3 +327,15 @@ Folded from review A and review B (both REQUEST CHANGES, independent):
 - **A-M3 / B-M4 (same finding).** Q-D5's premise was false: ordinary documents do get librarian evidence. Section 5.8 and Q-D5 are re-argued on corrected facts, the `synth_hash`/`synth_at` watermark is evaluated as the rule-3 predicate with its two open checks, and the predicate must reuse `is_deposit_path` or the `tier_backfill` two-shape SQL, never a third path rule.
 - Minors folded: A-m1 (every-hop choice named and pinned), A-m2 (SQL-derived `state`, tie-break, TEXT behavior, Q-D2 wording), A-m3 with B-M3 (clock and binding method), A-m4 (guard-test limits), A-m5 with B-m3 (inspected-and-excluded list, synthesis candidates in scope), A-m6 (path forms via the shared predicate), A-m7 (named exactly-once suite), A-n1 (calibration re-run statement), A-n2 (both pin literals, loop shape), A-n3 (bind by index), A-n4 (Q-D6 split into Q-D6/Q-D7), A-n5 (superseded-facts deposit out of scope), B-m1 (test files marked must-edit), B-m2 (`TemporalShape` flag, both-probe, `needs_now`), B-m4 (alias-variant shape guard), B-m5 (index binding, S1a/S1b query difference), B-n1 (`le` alias comment), B-n3 (`search/mod.rs:338` caller).
 - Rejected: none. B-n2 confirmed two INTENT line cites; no change needed.
+
+## 13. Post-merge amendment (PR #443, 2026-12-05)
+
+**Owner-ruled exception to "No surface may show a forgotten fact" (§7, Rules behind the matrix; Q-D4).**
+The agent-readable pending-signature listing (#440, `signature_list`'s routed branch) lists routed corrections
+whose TARGET fact is forgotten, keeping the target's title (and showing the proposed replacement body). The owner
+ruled this on the #440 PR review (ruling ③, PR #443, 2026-12-05): forgotten routed targets remain signable (the
+commit path has no forgotten filter), blanking their titles would regress the app's sign UX, and the pending
+correction is the person's own work item — it must stay visible to be resolvable. This listing is an explicit,
+owner-ruled exception to the rule above; the recall/labeled-surface rules and Q-D4's fact-row drop
+(`queue_rows_inner`, which keeps its forgotten arm) are unchanged. The #440 spec (DD3, §4.4 "NO forgotten arm is
+added") carries the implementing contract; this section records that the exception was deliberately taken.

@@ -516,6 +516,22 @@ pub fn signature_list(conn: &Connection) -> anyhow::Result<Vec<SignatureRow>> {
     if !crate::config::confirmation_enabled_for_db(conn.path()) {
         return Ok(Vec::new());
     }
+    let config = crate::config::contradiction_config_for_db(conn.path());
+    signature_list_with_config(conn, &config)
+}
+
+/// [`signature_list`] under a contradiction config the CALLER resolved. The
+/// agent front door ([`run_signatures_read`]) reads the confirmation gate and
+/// the contradiction config ONCE (spec §4.3 item 6: the gate and mode reads
+/// stay in ONE place), probes in flag mode, then hands this the SAME
+/// snapshot — so a config rewrite between the probe decision and the list
+/// query can never pair a skipped probe with a flag-mode `contradiction_log`
+/// query on an old brain (the missing-table race the PR #443 bot review
+/// flagged). No config reads happen here.
+pub(crate) fn signature_list_with_config(
+    conn: &Connection,
+    config: &crate::config::ContradictionConfig,
+) -> anyhow::Result<Vec<SignatureRow>> {
     // A supersession deposit is what the fixed rules wrote a proposal for.
     let precedence = crate::librarian::supersession::PRECEDENCE_MODEL;
     // Owner guardrail 2a, as amended by the owner ruling on PR #441
@@ -545,7 +561,8 @@ pub fn signature_list(conn: &Connection) -> anyhow::Result<Vec<SignatureRow>> {
         .collect::<rusqlite::Result<_>>()?;
 
     // Signature-flag mode (W6.2 item 2): automatic retirers of a listed kind.
-    let config = crate::config::contradiction_config_for_db(conn.path());
+    // `config` is the caller's resolved snapshot (doc comment above) — this
+    // function performs NO config reads of its own.
     if config.mode == crate::config::ContradictionMode::FlagUnsigned {
         let mut stmt = conn.prepare(
             "SELECT e.id, e.okf_type
@@ -608,7 +625,10 @@ pub fn signature_list(conn: &Connection) -> anyhow::Result<Vec<SignatureRow>> {
     // branch's doctrine) and PARENTHESIZED: SUPERSEDED_ARM_CLAUSE is a bare
     // disjunction, and an unparenthesized splice after this WHERE's AND chain
     // would OR the future-supersession disjunct against every other filter.
-    let temporal = crate::wisdom_match::temporal_columns(conn, None)?;
+    // The shape-only probe (no scheme lookup) is enough here: the arm only
+    // needs to know whether the supersession columns exist (same doctrine as
+    // the fact branch, wisdom_match.rs:928).
+    let temporal = crate::wisdom_match::temporal_columns_shape_only(conn)?;
     let superseded_arm = if temporal.has_superseded_by {
         format!(
             " AND ({})",
@@ -632,6 +652,10 @@ pub fn signature_list(conn: &Connection) -> anyhow::Result<Vec<SignatureRow>> {
             AND e.id IS NOT NULL{superseded_arm}
           ORDER BY p.created_at, p.id",
     ))?;
+    // `e.title` read as a plain String is safe BECAUSE the not-live exclusion
+    // (`e.id IS NOT NULL AND e.deleted_at IS NULL`) guarantees a live target
+    // row for every listed routed row; `title` is NOT NULL (okf_ddl.rs:17).
+    // If that exclusion is ever loosened, this read needs a fallback.
     let routed = stmt.query_map([precedence], |r| {
         let payload: String = r.get(3)?;
         let body = serde_json::from_str::<serde_json::Value>(&payload)
@@ -658,16 +682,19 @@ pub fn signature_list(conn: &Connection) -> anyhow::Result<Vec<SignatureRow>> {
 /// The read-only front door of [`signature_list`] for the agent surfaces
 /// (issue #440): the DD9 gate, then the mode, then (in `flag_unsigned` mode
 /// only, the one that reads `contradiction_log`) the table probe, then the
-/// list. Writes and migrates nothing.
+/// list. The gate and the config are read ONCE and the SAME snapshot drives
+/// both the probe decision and the list (spec §4.3 item 6), so a config
+/// rewrite between the two cannot turn a skipped probe into a flag-mode query
+/// on an old brain. Writes and migrates nothing.
 pub fn run_signatures_read(conn: &Connection) -> std::result::Result<Vec<SignatureRow>, ReadError> {
     if !crate::config::confirmation_enabled_for_db(conn.path()) {
         return Ok(Vec::new());
     }
-    let mode = crate::config::contradiction_config_for_db(conn.path()).mode;
-    if mode == crate::config::ContradictionMode::FlagUnsigned {
+    let config = crate::config::contradiction_config_for_db(conn.path());
+    if config.mode == crate::config::ContradictionMode::FlagUnsigned {
         require_contradiction_log(conn)?;
     }
-    Ok(signature_list(conn)?)
+    Ok(signature_list_with_config(conn, &config)?)
 }
 
 // ---------------------------------------------------------------------------
@@ -2001,7 +2028,10 @@ mod tests {
 
 #[cfg(test)]
 mod signature_list_tests {
-    use super::{confirm_fact_at, run_signatures_read, signature_list, SignatureRow};
+    use super::{
+        confirm_fact_at, run_signatures_read, signature_list, signature_list_with_config,
+        SignatureRow,
+    };
     use crate::chunker::{Chunk, ChunkStrategyTag};
     use crate::db::connection::{open_app_db, open_in_memory};
     use crate::db::contradiction_read::ReadError;
@@ -2699,6 +2729,29 @@ mod signature_list_tests {
             match run_signatures_read(conn) {
                 Err(ReadError::Refused(r)) => assert_eq!(r.code, "schema_too_old"),
                 other => panic!("expected the probe refusal, got {other:?}"),
+            }
+        });
+    }
+
+    /// The caller-resolved config governs (the ONE read lives in the front
+    /// door, spec §4.3 item 6): an auto snapshot serves the old brain with no
+    /// log touch; a flag snapshot hits the missing table as the raw query
+    /// error — which is exactly why the front door probes BEFORE the list,
+    /// so agents only ever see the typed refusal.
+    #[test]
+    fn signature_list_with_config_honors_the_callers_snapshot() {
+        let flag = crate::config::ContradictionConfig {
+            mode: crate::config::ContradictionMode::FlagUnsigned,
+            signature_kinds: Vec::new(),
+        };
+        // On-disk config reads auto ("{}"); the caller's snapshot wins both
+        // ways, proving no second config read happens inside the list.
+        with_old_brain("{}", |conn| {
+            let rows = signature_list_with_config(conn, &Default::default()).unwrap();
+            assert_eq!(fact_ids(&rows), ["fact_mine"]);
+            match signature_list_with_config(conn, &flag) {
+                Err(_) => {} // raw missing-table error; probe owned by the front door
+                other => panic!("expected the raw missing-table error, got {other:?}"),
             }
         });
     }

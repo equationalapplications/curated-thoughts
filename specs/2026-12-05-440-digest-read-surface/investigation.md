@@ -28,6 +28,13 @@ Read logic exists today and is reachable only from the Tauri app:
 | App commands `contradiction_reverse_cmd` / `contradiction_retire_older_cmd` | `src-tauri/src/timeline_api.rs:30,37` | Write half — stays app-only (DD11), untouched by this lane |
 | App command `signature_list_cmd` | `src-tauri/src/queue_api.rs:40` | QueueMode only |
 
+> **SUPERSEDED in part (2026-12-05, owner ruling ② on PR #443 — folded in spec rev 11, implemented in `803703b0`):** the
+> `signature_list` audit row above (and §5 items 2–3, and the §6 sign-path question) describe the pre-ruling
+> blank-title guard — "the row stays; only its title is blanked". The implemented design **excludes** not-live
+> (absent or soft-deleted) and superseded-in-effect routed targets from `signature_list` entirely; no blank-title
+> rendering exists on any surface. Authoritative text: the #440 spec DD3 / §4.4 / DD10 and the #346 errata (§4.9).
+> The wording below is retained as history — do not implement from it.
+
 Both functions already take a bare `&Connection` — an agent surface calls `report` verbatim (zero duplication, zero divergence risk). `signature_list` takes one in-lane change: the routed branch's live-target guard (above). Note also: unlike the infallible `queue_rows` (degrades to `[]`, `queue.rs:296-303`), `signature_list` is deliberately **fallible** (`queue.rs:571-573`) — the dispatcher must propagate that failure, not swallow it.
 
 ### Absence of any agent surface (verified on live binaries)
@@ -68,6 +75,10 @@ The issue's example name `curated_contradictions` and `ct wisdom contradictions 
 
 ## 5. Proposed fix directions (for the spec)
 
+> **Note (2026-12-05, bot review):** items 2–3 below still say "row stays, title blanked" / "rows stay listed,
+> titles blanked" — that is the superseded pre-ruling design (see the §2 banner above). Items 1 and 4–7 are
+> unaffected.
+
 1. New thin read commands `ct wisdom contradictions` / `ct wisdom signatures` in `tools/src/` (clap, `--json` output, read-only DB open — `SQLITE_OPEN_READ_ONLY`, never migrates —, canonical `brain.db` path from the config so the DD9 gate and flag-unsigned mode read real config: `signature_list` reads `confirmation_enabled_for_db(conn.path())` and `contradiction_config_for_db(conn.path())`, `queue.rs:514,546`). Cursor flags enforce the pair rule via ONE shared validation both surfaces call (clap `requires` in both directions as the CLI face; Fable r3 N2). Note for the spec: the `ReportFilter` doc comment (`contradiction.rs:53-54`) documents the lone-`before_ms` form as legal for the app path ("rows strictly older") — the agent surfaces are DELIBERATELY narrower, and the spec says so, so nobody "fixes" `report` to match. No `--yes` anywhere; no write path.
 2. New MCP read tools `curated_contradictions` / `curated_signature_list` registered in `mcp_server.rs` + dispatched in `tool_dispatch.rs`. `curated_contradictions` delegates to `contradiction::report` verbatim; `curated_signature_list` calls `signature_list` **with the routed-branch live-target guard added in-lane** (§2 exposure audit; semantics: the row stays, only its title is blanked). Each read's only write is its fail-closed access-audit row (§4). MCP params are their own schema-deriving structs (per tool, mirroring `CuratedQueueListParams`, `tool_dispatch.rs:1059`) — `ReportFilter` derives only `Debug, Default, Deserialize` (`contradiction.rs:49`) and is not reused for the schema; the params struct rejects a lone `before_ms`/`before_id` (§4).
 3. Amendment records (not just comment hygiene): the #440 spec carries the explicit W6.2-item-5 amendment; the same PR adds the dated errata line to the #346 spec — covering BOTH the listing amendment AND the app-visible routed-guard change (rows stay listed, titles blanked) — and fixes the mirrored comments: `queue.rs:510` ("no agent surface lists or signs" → signing app-only, listing read-only per #440) and `queue_api.rs:38`'s "App-only" comment on `signature_list_cmd`.
@@ -81,6 +92,11 @@ Out of scope: reversal/retire_older (stay app-only, DD11), signing/confirm/deny 
 ## 6. Open questions
 
 - Naming variants inside §3's bounds are the spec author's call; anything outside them (e.g. a different command family) returns to the owner with the draft PR.
+- **SUPERSEDED (2026-12-05, owner ruling ② on PR #443, extended by code review):** the open question below
+  ("keep listed as informational vs drop/flag") is ANSWERED — not-live (absent/soft-deleted) AND
+  superseded-in-effect routed targets are EXCLUDED from `signature_list`; forgotten targets keep titles (owner
+  ruling ③). See the #440 spec DD3/DD10 and §2's banner above.
+
 - **Sign path vs soft-deleted target (Fable r3 N5):** PARTIALLY ANSWERED controller-side (2026-12-05, after the r3 verdict); REFINED after the T1.5 sonnet rung: fact rows are not part of this question at all — `queue_rows_inner` filters `deleted_at IS NULL` + lifecycle + forgotten arms (`queue.rs:316-328`), so soft-deleted/forgotten FACT targets never appear in the list (the earlier "blank-titled fact row would repeat unclearably" scenario was wrong). The question is routed-only: soft-deleted routed targets are refused by BOTH paths (`confirm_fact_at` `queue.rs:688-694`; `commit_fact_update` `commit.rs:2054,2096`) yet stay listed blank-titled under the DD3 guard — an OWNER DECISION (keep listed as informational vs drop/flag); forgotten routed targets are SIGNABLE (no forgotten filter on the commit path) and only lose their title. The spec carries this as DD10 + Open questions; the owner decides at PR review.
 
 ## 7. Controller-verified evidence (Fable r1 research requests; verified 2026-12-05, item 4 re-verified after Fable r2)
