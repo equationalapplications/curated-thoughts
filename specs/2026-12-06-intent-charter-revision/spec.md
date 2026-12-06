@@ -1,6 +1,6 @@
 # Spec — INTENT charter revision: PM-readable rewrite + CONTRIBUTING eviction
 
-**Status:** Approved (owner, 2026-12-06) — in flight
+**Status:** Implemented (owner-approved 2026-12-06; in review — merge held for Kurt)
 **Lane:** thread 1574816807137841193 (Hermes HQ #general / CT repo kanban 1)
 **Kind:** docs-only. No Rust/TS code, no schema, no CI-gated behavior changes.
 
