@@ -1,0 +1,320 @@
+//! Lane 5 T3 RED-first tests: the `kind_retag` commit path
+//! (spec specs/2026-12-06-lane5-kind-tagging §B write path, §C eligibility
+//! already T1, §D audit, §E Q8 all-or-nothing). These are written FIRST —
+//! `tauri_app_lib::db::kind_retag` does not exist yet, so the initial run
+//! is a compile-absence RED; each behavioral assertion is explicit so the
+//! GREEN run must satisfy it on its own message.
+
+use rusqlite::params;
+use tauri_app_lib::db::connection::open_in_memory;
+use tauri_app_lib::db::kind_retag::kind_retag;
+use tauri_app_lib::wisdom_kind::KindTarget as CoreTarget;
+
+/// Seed one live, untyped fact row (full production DDL via open_in_memory).
+fn seed_fact(conn: &rusqlite::Connection, id: &str, okf_type: Option<&str>) {
+    seed_fact_full(conn, id, okf_type, 100, None, 0);
+}
+
+/// Variant with controlled `updated_at` and usage fields, so the skew bump
+/// and the payload-preservation assertions have distinct values to pin.
+fn seed_fact_full(
+    conn: &rusqlite::Connection,
+    id: &str,
+    okf_type: Option<&str>,
+    updated_at: i64,
+    last_accessed_at: Option<i64>,
+    access_count: i64,
+) {
+    conn.execute(
+        "INSERT INTO llm_wiki_entries (
+            id, entity_id, title, body, tags, confidence, source_type,
+            source_hash, source_ref, created_at, updated_at, last_accessed_at,
+            access_count, deleted_at, embedding_blob, embedding, okf_type
+         ) VALUES (?1, 'ent-1', ?1, ?1, '[]', 'inferred', 'librarian_inferred',
+                   NULL, NULL, 100, ?2, ?3, ?4, NULL, NULL, NULL, ?5)",
+        params![id, updated_at, last_accessed_at, access_count, okf_type],
+    )
+    .unwrap();
+}
+
+fn col(conn: &rusqlite::Connection, id: &str, col: &str) -> Option<String> {
+    conn.query_row(
+        &format!("SELECT {col} FROM llm_wiki_entries WHERE id = ?1"),
+        [id],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .unwrap()
+}
+
+fn scalar(conn: &rusqlite::Connection, sql: &str) -> i64 {
+    conn.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+fn outbox_updates(conn: &rusqlite::Connection) -> Vec<(String, String)> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT record_id, payload FROM llm_wiki_outbox
+              WHERE table_name = 'entries' AND operation = 'UPDATE'",
+        )
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+}
+
+fn audit_rows(conn: &rusqlite::Connection) -> Vec<(String, Option<String>, String)> {
+    let mut stmt = conn
+        .prepare("SELECT tool, entity_id, summary FROM curated_agent_log")
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+}
+
+fn ids(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+/// §B step 2 + §A dry-run DEFAULT: a dry run writes NOTHING — no column
+/// change, no outbox, no audit.
+#[test]
+fn dry_run_writes_nothing() {
+    let conn = open_in_memory().unwrap();
+    seed_fact(&conn, "f1", None);
+    let report = kind_retag(
+        &conn,
+        &ids(&["f1"]),
+        &CoreTarget::Set("rule".into()),
+        false,
+    )
+    .unwrap();
+    assert!(!report.executed);
+    assert_eq!(col(&conn, "f1", "okf_type"), None, "dry run: column NULL");
+    assert_eq!(outbox_updates(&conn).len(), 0, "dry run: no outbox rows");
+    assert_eq!(audit_rows(&conn).len(), 0, "dry run: no audit row");
+}
+
+/// §B step 4/5 + §B step 6 (Q5 parity): the UPDATE lands, `updated_at`
+/// bumps, and the outbox payload's `okf_type` EQUALS the column (Lane 2
+/// parity rule, mirroring commit.rs:4378-4443's shape).
+#[test]
+fn retag_updates_column_and_outbox_payload_parity() {
+    let conn = open_in_memory().unwrap();
+    seed_fact(&conn, "f1", None);
+    let report =
+        kind_retag(&conn, &ids(&["f1"]), &CoreTarget::Set("rule".into()), true).unwrap();
+    assert!(report.executed);
+    assert_eq!(report.written, vec!["f1".to_string()]);
+    assert_eq!(
+        col(&conn, "f1", "okf_type"),
+        Some("rule".into()),
+        "column carries the new kind"
+    );
+    let updated_at: i64 = conn
+        .query_row("SELECT updated_at FROM llm_wiki_entries WHERE id = 'f1'", [], |r| r.get(0))
+        .unwrap();
+    assert!(updated_at > 100, "updated_at bumped (§B step 5)");
+    let updates = outbox_updates(&conn);
+    assert_eq!(updates.len(), 1, "one outbox Update per changed row");
+    let v: serde_json::Value = serde_json::from_str(&updates[0].1).unwrap();
+    assert_eq!(
+        v["okf_type"], serde_json::json!("rule"),
+        "outbox payload okf_type must equal the column (parity)"
+    );
+    assert_eq!(updates[0].0, "f1");
+}
+
+/// §B step 6 (Q5): the payload copies the row's STORED `last_accessed_at`
+/// and `access_count` — never the builder's hard-coded null/0.
+#[test]
+fn outbox_payload_carries_stored_usage_fields() {
+    let conn = open_in_memory().unwrap();
+    seed_fact_full(&conn, "f1", None, 100, Some(555), 7);
+    kind_retag(&conn, &ids(&["f1"]), &CoreTarget::Set("trap".into()), true).unwrap();
+    let (_, payload) = &outbox_updates(&conn)[0];
+    let v: serde_json::Value = serde_json::from_str(payload).unwrap();
+    assert_eq!(v["last_accessed_at"], serde_json::json!(555), "stored last_accessed_at, not null");
+    assert_eq!(v["access_count"], serde_json::json!(7), "stored access_count, not 0");
+    // Column and payload still agree on the kind.
+    assert_eq!(col(&conn, "f1", "okf_type"), Some("trap".into()));
+    assert_eq!(v["okf_type"], serde_json::json!("trap"));
+}
+
+/// Q5 skew-safe bump: a skewed-BACK local clock must never lower the
+/// ordering token — `updated_at` = max(clock, max stored + 1) over the
+/// affected rows.
+#[test]
+fn updated_at_bump_is_skew_safe() {
+    let conn = open_in_memory().unwrap();
+    let far_future = 4_102_444_800_000i64;
+    seed_fact_full(&conn, "f1", None, far_future, None, 0);
+    seed_fact_full(&conn, "f2", None, far_future - 5, None, 0);
+    kind_retag(
+        &conn,
+        &ids(&["f1", "f2"]),
+        &CoreTarget::Set("rule".into()),
+        true,
+    )
+    .unwrap();
+    let (ua_max, ua_min): (i64, i64) = conn
+        .query_row(
+            "SELECT MAX(updated_at), MIN(updated_at) FROM llm_wiki_entries
+              WHERE id IN ('f1','f2')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(
+        ua_min > far_future,
+        "every retagged row's updated_at exceeds the stored max: max={ua_max} min={ua_min}"
+    );
+    assert_eq!(ua_max, ua_min, "all retagged rows share one bump value");
+}
+
+/// §D (Q4): ONE `curated_agent_log` row, client `ct-cli`, tool
+/// `wisdom_kind_set`, `target` None, summary `{by, to, rows, from}` with the
+/// per-id from-map holding the OLD okf_type.
+#[test]
+fn audit_row_target_none_and_from_map() {
+    let conn = open_in_memory().unwrap();
+    seed_fact(&conn, "f1", None);
+    seed_fact(&conn, "f2", Some("lesson"));
+    kind_retag(
+        &conn,
+        &ids(&["f1", "f2"]),
+        &CoreTarget::Set("rule".into()),
+        true,
+    )
+    .unwrap();
+    let rows = audit_rows(&conn);
+    assert_eq!(rows.len(), 1, "exactly ONE audit row");
+    let (tool, entity_id, summary) = &rows[0];
+    assert_eq!(tool, "wisdom_kind_set");
+    assert!(entity_id.is_none(), "target argument must be None");
+    let v: serde_json::Value = serde_json::from_str(summary).unwrap();
+    assert_eq!(v["to"], serde_json::json!("rule"));
+    assert_eq!(v["rows"], serde_json::json!(2));
+    assert_eq!(v["from"]["f1"], serde_json::Value::Null, "old NULL recorded");
+    assert_eq!(v["from"]["f2"], serde_json::json!("lesson"), "old kind recorded");
+    assert!(
+        v["by"].is_string() || v["by"].is_null(),
+        "summary carries the os_account() actor"
+    );
+    let body = summary.clone();
+    assert!(!body.contains("Body f1"), "summary holds ids/slugs, never fact text");
+}
+
+/// §B step 3 (Q8): unchanged rows are SKIPPED — no `updated_at` bump, no
+/// outbox Update, no audit entry; only the eligible rows write.
+#[test]
+fn unchanged_rows_get_no_outbox_no_audit_no_bump() {
+    let conn = open_in_memory().unwrap();
+    seed_fact(&conn, "already", Some("rule"));
+    seed_fact(&conn, "goes", None);
+    let report = kind_retag(
+        &conn,
+        &ids(&["already", "goes"]),
+        &CoreTarget::Set("rule".into()),
+        true,
+    )
+    .unwrap();
+    assert_eq!(report.unchanged, vec!["already".to_string()]);
+    assert_eq!(report.written, vec!["goes".to_string()]);
+    let updates = outbox_updates(&conn);
+    assert_eq!(updates.len(), 1, "only the changed row gets an outbox Update");
+    assert_eq!(updates[0].0, "goes");
+    assert_eq!(audit_rows(&conn).len(), 1);
+    let ua: i64 = conn
+        .query_row("SELECT updated_at FROM llm_wiki_entries WHERE id = 'already'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ua, 100, "unchanged row keeps its stored updated_at");
+}
+
+/// Q8 clear: `--clear` NULLs a kind-typed row and emits the Update with
+/// `okf_type: null`; the audit from-map holds the old kind.
+#[test]
+fn clear_nulls_column_and_payload() {
+    let conn = open_in_memory().unwrap();
+    seed_fact(&conn, "f1", Some("lesson"));
+    let report = kind_retag(&conn, &ids(&["f1"]), &CoreTarget::Clear, true).unwrap();
+    assert!(report.executed);
+    assert_eq!(col(&conn, "f1", "okf_type"), None, "clear NULLs the column");
+    let (_, payload) = &outbox_updates(&conn)[0];
+    let v: serde_json::Value = serde_json::from_str(payload).unwrap();
+    assert!(v["okf_type"].is_null(), "clear payload carries okf_type null");
+    let (_, _, summary) = &audit_rows(&conn)[0];
+    let s: serde_json::Value = serde_json::from_str(summary).unwrap();
+    assert!(s["to"].is_null(), "audit `to` is null on clear");
+    assert_eq!(s["from"]["f1"], serde_json::json!("lesson"));
+}
+
+/// §E Q8 all-or-nothing: one refused id refuses the WHOLE run — nothing is
+/// written (column, outbox, audit all untouched).
+#[test]
+fn one_refused_id_refuses_the_whole_run() {
+    let conn = open_in_memory().unwrap();
+    seed_fact(&conn, "f1", None);
+    let err = format!(
+        "{}",
+        kind_retag(
+            &conn,
+            &ids(&["f1", "absent-id"]),
+            &CoreTarget::Set("rule".into()),
+            true,
+        )
+        .unwrap_err()
+    );
+    assert!(err.contains("absent-id"), "refusal lists the refused id: {err}");
+    assert!(err.contains("refus"), "refusal explains the reason: {err}");
+    assert_eq!(col(&conn, "f1", "okf_type"), None, "rollback: column untouched");
+    assert_eq!(outbox_updates(&conn).len(), 0, "rollback: no outbox rows");
+    assert_eq!(audit_rows(&conn).len(), 0, "rollback: no audit row");
+}
+
+/// Test-plan item 10 (atomicity): a forced changed-row-count mismatch rolls
+/// back UPDATE + outbox + audit. The `RAISE(IGNORE)` trigger silently skips
+/// one targeted row.
+#[test]
+fn changed_count_mismatch_rolls_everything_back() {
+    let conn = open_in_memory().unwrap();
+    seed_fact(&conn, "f1", None);
+    seed_fact(&conn, "f2", None);
+    conn.execute_batch(
+        "CREATE TRIGGER sabotage BEFORE UPDATE OF okf_type ON llm_wiki_entries
+          WHEN OLD.id = 'f2'
+         BEGIN
+           SELECT RAISE(IGNORE);
+         END;",
+    )
+    .unwrap();
+    let err = format!(
+        "{}",
+        kind_retag(&conn, &ids(&["f1", "f2"]), &CoreTarget::Set("rule".into()), true)
+            .unwrap_err()
+    );
+    assert!(err.contains("partial") || err.contains("matched"), "{err}");
+    assert_eq!(col(&conn, "f1", "okf_type"), None, "rollback: f1 untouched");
+    assert_eq!(col(&conn, "f2", "okf_type"), None, "rollback: f2 untouched");
+    assert_eq!(outbox_updates(&conn).len(), 0);
+    assert_eq!(audit_rows(&conn).len(), 0);
+}
+
+/// §B step 3: a run whose ids are ALL unchanged writes nothing and reports
+/// success (the CLI prints an explicit nothing-to-write summary).
+#[test]
+fn all_unchanged_run_is_a_successful_no_op() {
+    let conn = open_in_memory().unwrap();
+    seed_fact(&conn, "f1", Some("rule"));
+    let report =
+        kind_retag(&conn, &ids(&["f1"]), &CoreTarget::Set("rule".into()), true).unwrap();
+    assert!(report.executed);
+    assert!(report.written.is_empty(), "nothing written");
+    assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM llm_wiki_outbox"), 0);
+    assert_eq!(audit_rows(&conn).len(), 0);
+    let ua: i64 = conn
+        .query_row("SELECT updated_at FROM llm_wiki_entries WHERE id = 'f1'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ua, 100, "no updated_at bump on a no-op run");
+}

@@ -151,16 +151,17 @@ pub fn classify(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let tm = crate::wisdom_match::temporal_columns_shape_only(conn)?;
-    // Column presence for the optional entry columns the SELECT would
-    // otherwise name unconditionally (T1 review r1 finding 3): a degraded
-    // shape missing `okf_type`/`source_type` must fail no `prepare` — the
-    // SELECT reads a literal NULL instead and RowFacts keeps None. The
-    // `source_type` probe rides the same column snapshot
-    // `temporal_columns_shape_only` already takes (minimal diff).
-    let has_source_type = crate::db::ddl_compat::existing_columns(conn, "llm_wiki_entries")?
-        .iter()
-        .any(|c| c == "source_type");
+    // N1 (ladder cycle 1 carry-forward): ONE column snapshot via
+    // `entry_recall_arms` — its `RecallArms` flags (extended in
+    // wisdom_match.rs for this fold) carry every shape bit the SELECT
+    // composes from: okf_type/source_type presence and the superseded /
+    // valid_to / forgotten arm conditions. The former second probe
+    // (`ddl_compat::existing_columns` for `source_type`) is gone; and the
+    // probe fails CLOSED now (strict_columns) instead of swallowing row
+    // errors, so a probe without an `id` column is an error, not a
+    // silent "no columns".
+    let arms = crate::wisdom_match::entry_recall_arms(conn)?;
+    let has_source_type = arms.has_source_type;
 
     // Liveness flags per row, composed from the SHARED arm text — never
     // copies. Shape-conditional exactly like `temporal_arms_sql`: a shape
@@ -171,7 +172,7 @@ pub fn classify(
     let mut sql = String::from("SELECT e.id, e.entity_id, e.deleted_at");
     let mut col = 3usize;
     let col_okf_type = col;
-    if tm.has_okf_type {
+    if arms.has_okf_type {
         sql.push_str(", e.okf_type");
     } else {
         sql.push_str(", NULL");
@@ -185,7 +186,7 @@ pub fn classify(
     }
     col += 1;
     let col_superseded = col;
-    if tm.has_superseded_by {
+    if arms.has_superseded_by {
         // NOT (SUPERSEDED_ARM_CLAUSE): supersession already in effect.
         sql.push_str(&format!(
             ", NOT ({})",
@@ -196,7 +197,7 @@ pub fn classify(
     }
     col += 1;
     let col_expired = col;
-    if tm.has_valid_to {
+    if arms.has_valid_to {
         // NOT (VALID_TO_ARM_CLAUSE): validity window still open.
         sql.push_str(&format!(
             ", NOT ({})",
@@ -207,7 +208,7 @@ pub fn classify(
     }
     col += 1;
     let col_forgotten = col;
-    if tm.has_forgotten_at {
+    if arms.has_forgotten_at {
         // C4: built ONLY from the forgotten arm's two shared event
         // subqueries (FORGOTTEN_EVENT_EXISTS_SQL / LIVE_EVENT_EXISTS_SQL) —
         // NO carve-outs. A forgotten `user_stated`, entity-root or tier_*
@@ -892,13 +893,47 @@ mod tests {
 
     #[test]
     fn run_level_refusal_over_cap_happens_before_db_read() {
-        let (_dir, conn) = conn();
+        // N3 (ladder cycle 1 carry-forward): a BARE in-memory connection —
+        // no schema at all. The cap check is classify's first statement, so
+        // the run-level refusal must still fire (proving the cap precedes
+        // any DB read: with the old seeded-schema setup this said nothing
+        // about ordering).
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
         let ids: Vec<String> = (0..51).map(|i| format!("id{i}")).collect();
         let err = classify(&conn, &ids, &target("rule"), NOW).unwrap_err();
         assert!(
             err.to_string().contains("50"),
             "cap error must mention the cap: {err}"
         );
+    }
+
+    /// N2 (ladder cycle 1 carry-forward): degraded shape — a minimal
+    /// `llm_wiki_entries` (id, entity_id, deleted_at only) and NO
+    /// `llm_wiki_events` table. classify must still answer: Eligible with
+    /// okf_type/source_type None and every liveness flag false (each
+    /// missing column drops its arm, exactly like `temporal_arms_sql`).
+    #[test]
+    fn degraded_shape_without_optional_columns_is_eligible() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE llm_wiki_entries (
+                 id TEXT PRIMARY KEY, entity_id TEXT, deleted_at INTEGER);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (id, entity_id, deleted_at)
+             VALUES ('f-min', 'ent-min', NULL)",
+            [],
+        )
+        .unwrap();
+        let out = classify(&conn, &ids(&["f-min"]), &target("rule"), NOW).unwrap();
+        assert_eq!(out.len(), 1);
+        match &out[0].outcome {
+            Outcome::Eligible { source_type } => {
+                assert!(source_type.is_none(), "no source_type column → None");
+            }
+            other => panic!("degraded shape must be Eligible, got {other:?}"),
+        }
     }
 
     #[test]

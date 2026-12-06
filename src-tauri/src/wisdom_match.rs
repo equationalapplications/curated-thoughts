@@ -513,6 +513,12 @@ pub struct RecallArms {
     pub has_okf_verified: bool,
     /// `area` column present (V30+); the brief's band predicate needs it.
     pub has_area: bool,
+    /// Lane 5 N1 fold: the remaining shape flags `classify` composes its
+    /// liveness SELECT from, exposed so ONE `entry_recall_arms` snapshot
+    /// replaces classify's two-probe column walk (see `wisdom_kind.rs`).
+    pub has_superseded_by: bool,
+    pub has_valid_to: bool,
+    pub has_forgotten_at: bool,
 }
 
 /// Public, connection-taking export of [`temporal_arms_sql`] for crates that
@@ -538,6 +544,9 @@ pub fn entry_recall_arms(conn: &Connection) -> Result<RecallArms> {
         has_okf_type: t.has_okf_type,
         has_okf_verified: cols.iter().any(|c| c == "okf_verified"),
         has_area: t.has_area,
+        has_superseded_by: t.has_superseded_by,
+        has_valid_to: t.has_valid_to,
+        has_forgotten_at: t.has_forgotten_at,
     })
 }
 
