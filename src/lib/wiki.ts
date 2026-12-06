@@ -83,6 +83,17 @@ async function seedOntologyManifests(entityIds: string[]): Promise<void> {
 const WIKI_TABLE_PREFIX = "llm_wiki_";
 
 /**
+ * Librarian kind slugs that are manifest-independent: they are written by the
+ * wisdom engine, not by ontology classification, so an ontology switch must
+ * NOT clear them. Mirrors `KIND_VOCAB` in `src-tauri/src/wisdom_match.rs`
+ * (the engine manifest's kind node types). The frontend duplicates the list
+ * because no runtime export from the Rust side reaches this call site; if
+ * either side changes, the other must follow (see the ct_wisdom_match
+ * byte-identity receipt for the Rust side of the contract).
+ */
+const KIND_VOCAB = ["rule", "decision", "lesson", "trap"] as const;
+
+/**
  * Null out `okf_type` on every live entry/task for `entityId` and drop its
  * manifest-derived edges (the `edges` table holds only ontology-classified
  * edges — see `edgeRepo.addIgnoreDuplicate`, never other kinds of links).
@@ -96,14 +107,25 @@ const WIKI_TABLE_PREFIX = "llm_wiki_";
  */
 async function clearTierTypedData(entityId: string): Promise<void> {
   const p = WIKI_TABLE_PREFIX;
+  // Librarian kind tags (KIND_VOCAB) are not manifest-derived, so the clear
+  // skips rows holding one of those slugs (spec Q6 AS FOLDED); every other
+  // typed row still clears. Values ride as parameters — never interpolated
+  // into the SQL text.
+  const vocabPlaceholders = KIND_VOCAB.map(() => "?").join(", ");
   await tauriWikiAdapter.runAsync(
-    `UPDATE ${p}entries SET okf_type = NULL WHERE entity_id = ? AND okf_type IS NOT NULL`,
-    [entityId],
+    `UPDATE ${p}entries SET okf_type = NULL ` +
+      `WHERE entity_id = ? AND okf_type IS NOT NULL ` +
+      `AND okf_type NOT IN (${vocabPlaceholders})`,
+    [entityId, ...KIND_VOCAB],
   );
   await tauriWikiAdapter.runAsync(
-    `UPDATE ${p}tasks SET okf_type = NULL WHERE entity_id = ? AND okf_type IS NOT NULL`,
-    [entityId],
+    `UPDATE ${p}tasks SET okf_type = NULL ` +
+      `WHERE entity_id = ? AND okf_type IS NOT NULL ` +
+      `AND okf_type NOT IN (${vocabPlaceholders})`,
+    [entityId, ...KIND_VOCAB],
   );
+  // Q6 AS FOLDED: the entity-wide edge delete stays — no selective edge
+  // retention (edge restoration is issue #451, out of lane).
   await tauriWikiAdapter.runAsync(
     `DELETE FROM ${p}edges WHERE entity_id = ?`,
     [entityId],
