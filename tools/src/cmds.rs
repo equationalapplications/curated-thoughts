@@ -2784,6 +2784,218 @@ pub fn wisdom_areas_rename_cmd(hub: &str, old: &str, new: &str, yes: bool) -> Re
 }
 
 // ---------------------------------------------------------------------------
+// Task T2 (spec 2026-12-06-lane5-kind-tagging §A): `ct wisdom kind set`
+// ---------------------------------------------------------------------------
+
+/// `ct wisdom kind set --id <fact_id>… (--kind <slug> | --clear) [--yes] [--json]`.
+///
+/// Thin shell in the `wisdom_areas_rename_cmd` pattern (gauntlet fix 8): a
+/// DRY RUN must not mutate the database — including SCHEMA — so
+/// `migrate_brain_db` runs ONLY on the execute path, and the preview opens
+/// the db READ-ONLY; a schema too old to answer the preview bails with an
+/// upgrade hint instead of being silently migrated. Target validation
+/// (case-sensitive KIND_VOCAB) and the 50-distinct-id cap (on the DEDUPED
+/// id list — a repeated `--id` names the same row, disclosed policy) run
+/// BEFORE any file/db touch. All-or-nothing (Q8): under `--yes` one
+/// refused id refuses the run — the full classification + refusal reasons
+/// print and the exit is non-zero. Exit codes: 0 dry-run preview / commit
+/// (including the all-unchanged nothing-to-write no-op), 1 any refusal.
+pub fn wisdom_kind_set_cmd(
+    ids: &[String],
+    kind: Option<&str>,
+    clear: bool,
+    yes: bool,
+    json: bool,
+) -> Result<i32> {
+    use tauri_app_lib::db::kind_retag::{kind_retag, refusal_reason_text};
+    use tauri_app_lib::wisdom_kind::{classify, KindTarget, Outcome};
+
+    // Door check BEFORE any file/db touch: the slug is validated against
+    // KIND_VOCAB here (case-sensitive), so `--kind Fact` fails even with no
+    // brain.db at all.
+    let target = match (kind, clear) {
+        (Some(slug), false) => KindTarget::Set(slug.to_string()),
+        (None, true) => KindTarget::Clear,
+        // clap's required single-member group makes other shapes unparseable.
+        _ => anyhow::bail!("kind set refused: exactly one of --kind <slug> / --clear"),
+    };
+    tauri_app_lib::wisdom_kind::validate_target(&target)?;
+
+    // Dedupe BEFORE the cap check (disclosed policy: a repeated `--id`
+    // names the same row) and BEFORE any db open — the cap refusal must not
+    // need the database. kind_retag re-checks both doors internally.
+    let mut seen = std::collections::HashSet::new();
+    let deduped: Vec<String> = ids
+        .iter()
+        .filter(|id| seen.insert(id.as_str()))
+        .cloned()
+        .collect();
+    if tauri_app_lib::wisdom_kind::batch_too_large(&deduped) {
+        anyhow::bail!(
+            "kind set refused: at most {} ids per run; got {} distinct (--id repeats are \
+             deduped before the cap check)",
+            tauri_app_lib::wisdom_kind::KIND_MAX_BATCH_IDS,
+            deduped.len()
+        );
+    }
+    let ids: &[String] = &deduped;
+
+    let paths = tauri_app_lib::retrieval::resolve_brain_paths();
+    if !paths.db_path.exists() {
+        anyhow::bail!(
+            "brain.db not found at {} — run ingest first",
+            paths.db_path.display()
+        );
+    }
+    if yes {
+        tauri_app_lib::db::connection::migrate_brain_db(&paths.db_path);
+    }
+    let flags = if yes {
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+    } else {
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+    };
+    let conn = rusqlite::Connection::open_with_flags(&paths.db_path, flags)
+        .map_err(|e| anyhow::anyhow!("open {}: {e}", paths.db_path.display()))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+
+    let run = |conn: &rusqlite::Connection| -> anyhow::Result<
+        tauri_app_lib::db::kind_retag::KindRetagReport,
+    > {
+        if yes {
+            kind_retag(conn, ids, &target, true)
+        } else {
+            let classifications = classify(conn, ids, &target, now_ms_utc())?;
+            let (written, unchanged, refused) = {
+                let mut written = Vec::new();
+                let mut unchanged = Vec::new();
+                let mut refused = Vec::new();
+                for c in &classifications {
+                    match &c.outcome {
+                        Outcome::Eligible { .. } => written.push(c.id.clone()),
+                        Outcome::Unchanged => unchanged.push(c.id.clone()),
+                        Outcome::Refused(r) => {
+                            refused.push((c.id.clone(), refusal_reason_text(r)))
+                        }
+                    }
+                }
+                (written, unchanged, refused)
+            };
+            Ok(tauri_app_lib::db::kind_retag::KindRetagReport {
+                executed: false,
+                classifications,
+                written,
+                unchanged,
+                refused,
+            })
+        }
+    };
+
+    let to_label = match &target {
+        KindTarget::Set(slug) => slug.clone(),
+        KindTarget::Clear => "null".to_string(),
+    };
+    let report = match run(&conn) {
+        Ok(r) => r,
+        // Gauntlet fix 8: a dry run on a too-old db bails with the upgrade
+        // hint rather than migrating underneath the preview.
+        Err(e)
+            if !yes
+                && (format!("{e:#}").contains("no such table")
+                    || format!("{e:#}").contains("no such column")) =>
+            anyhow::bail!(
+                "kind set preview impossible: {} schema is too old for the kind preview \
+                 (missing tables or columns) — run `ct ingest` (or migrate) to bring brain.db \
+                 up to date, then retry",
+                paths.db_path.display()
+            ),
+        Err(e) => {
+            // All-or-nothing refusal under --yes: print the FULL
+            // classification (advisory display re-classify — the write
+            // transaction already rolled back) plus the refusal reasons
+            // carried by the error, then exit non-zero.
+            if format!("{e:#}").contains("all-or-nothing") {
+                if let Ok(cs) = classify(&conn, ids, &target, now_ms_utc()) {
+                    for c in &cs {
+                        match &c.outcome {
+                            Outcome::Eligible { .. } => {
+                                println!("would-write {} -> {}", c.id, to_label)
+                            }
+                            Outcome::Unchanged => println!("unchanged {}", c.id),
+                            Outcome::Refused(r) => {
+                                println!("refused {} {}", c.id, refusal_reason_text(r))
+                            }
+                        }
+                    }
+                    println!("summary: nothing written (run refused)");
+                }
+            }
+            return Err(e);
+        }
+    };
+
+    if json {
+        crate::paths::print_json(&serde_json::json!({
+            "executed": report.executed,
+            "to": to_label,
+            "would_write": report.written,
+            "unchanged": report.unchanged,
+            "refused": report
+                .refused
+                .iter()
+                .map(|(id, reason)| serde_json::json!({"id": id, "reason": reason}))
+                .collect::<Vec<_>>(),
+        }));
+        return Ok(if report.refused.is_empty() { 0 } else { 1 });
+    }
+
+    for c in &report.classifications {
+        match &c.outcome {
+            Outcome::Eligible { .. } => println!("would-write {} -> {to_label}", c.id),
+            Outcome::Unchanged => println!("unchanged {}", c.id),
+            Outcome::Refused(r) => {
+                println!("refused {} {}", c.id, refusal_reason_text(r))
+            }
+        }
+    }
+    if report.written.is_empty() && report.refused.is_empty() {
+        println!(
+            "nothing to write: all {} id(s) already hold the target",
+            report.unchanged.len()
+        );
+    } else {
+        println!(
+            "summary: {} would-write, {} unchanged, {} refused{}",
+            report.written.len(),
+            report.unchanged.len(),
+            report.refused.len(),
+            if report.executed { " (written)" } else { "" }
+        );
+    }
+    if !report.refused.is_empty() {
+        anyhow::bail!(
+            "kind set refused: {} of {} id(s) refused — all-or-nothing run wrote nothing \
+             (--yes requires every id to pass)",
+            report.refused.len(),
+            report.classifications.len()
+        );
+    }
+    if report.executed && !report.written.is_empty() {
+        println!(
+            "wrote kind {to_label} to {} fact row(s)",
+            report.written.len()
+        );
+    } else if !report.executed {
+        println!("dry-run: pass --yes to execute");
+    }
+    Ok(0)
+}
+
+fn now_ms_utc() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+// ---------------------------------------------------------------------------
 // Task 4 (spec 2026-11-28-wisdom-areas-cli §4): `ct wisdom areas set`
 // ---------------------------------------------------------------------------
 
