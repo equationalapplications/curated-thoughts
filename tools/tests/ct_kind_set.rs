@@ -52,7 +52,10 @@ fn cap_fifty_one_distinct_ids_refused() {
         let (code, stdout, stderr) = out(&run_ct(&args));
         let combined = format!("{stdout}{stderr}");
         assert!(code != 0, "51 ids must be refused: {combined}");
-        assert!(combined.contains("50"), "cap error names the cap: {combined}");
+        assert!(
+            combined.contains("50"),
+            "cap error names the cap: {combined}"
+        );
     });
 }
 
@@ -78,8 +81,14 @@ fn duplicates_are_deduped_before_the_cap() {
             !combined.contains("at most 50"),
             "dedupe precedes the cap check: {combined}"
         );
-        assert_eq!(code, 0, "60 flags / 1 distinct id is a legal dry run: {combined}");
-        assert!(stdout.contains("would-write"), "dry run classifies: {stdout}");
+        assert_eq!(
+            code, 0,
+            "60 flags / 1 distinct id is a legal dry run: {combined}"
+        );
+        assert!(
+            stdout.contains("would-write"),
+            "dry run classifies: {stdout}"
+        );
     });
 }
 
@@ -112,14 +121,7 @@ fn bad_slug_refused_pre_db() {
         seed_fact("f1");
         for slug in ["Fact", "handoff", "Person"] {
             let (code, stdout, stderr) = out(&run_ct(&[
-                "wisdom",
-                "kind",
-                "set",
-                "--id",
-                "f1",
-                "--kind",
-                slug,
-                "--yes",
+                "wisdom", "kind", "set", "--id", "f1", "--kind", slug, "--yes",
             ]));
             let combined = format!("{stdout}{stderr}");
             assert!(code != 0, "slug {slug} must refuse: {combined}");
@@ -128,9 +130,11 @@ fn bad_slug_refused_pre_db() {
                 "error names the vocabulary: {combined}"
             );
             let okf: Option<String> = brain_db()
-                .query_row("SELECT okf_type FROM llm_wiki_entries WHERE id = 'f1'", [], |r| {
-                    r.get(0)
-                })
+                .query_row(
+                    "SELECT okf_type FROM llm_wiki_entries WHERE id = 'f1'",
+                    [],
+                    |r| r.get(0),
+                )
                 .unwrap();
             assert_eq!(okf, None, "bad slug must never write");
         }
@@ -151,8 +155,9 @@ fn no_filter_or_wildcard_selector_exists() {
             );
         }
         // And an attempt to use one fails at parse.
-        let (code, _o, _e) =
-            out(&run_ct(&["wisdom", "kind", "set", "--id", "f1", "--kind", "rule", "--all"]));
+        let (code, _o, _e) = out(&run_ct(&[
+            "wisdom", "kind", "set", "--id", "f1", "--kind", "rule", "--all",
+        ]));
         assert!(code != 0, "unknown selector args must fail to parse");
     });
 }
@@ -165,14 +170,28 @@ fn dry_run_is_default_and_does_not_mutate() {
     with_seeded_brain(|| {
         seed_kind_fact("f-dry", None, 0, 0);
         let before = db_fingerprint();
-        let (code, stdout, stderr) =
-            out(&run_ct(&["wisdom", "kind", "set", "--id", "f-dry", "--kind", "rule"]));
+        let (code, stdout, stderr) = out(&run_ct(&[
+            "wisdom", "kind", "set", "--id", "f-dry", "--kind", "rule",
+        ]));
         let combined = format!("{stdout}{stderr}");
         assert_eq!(code, 0, "dry run succeeds: {combined}");
-        assert!(stdout.contains("would-write"), "per-id would-write line: {stdout}");
-        assert!(stdout.contains("f-dry"), "per-id line names the id: {stdout}");
-        assert!(stdout.to_lowercase().contains("summary"), "summary line: {stdout}");
-        assert_eq!(before, db_fingerprint(), "dry run must not mutate the database");
+        assert!(
+            stdout.contains("would-write"),
+            "per-id would-write line: {stdout}"
+        );
+        assert!(
+            stdout.contains("f-dry"),
+            "per-id line names the id: {stdout}"
+        );
+        assert!(
+            stdout.to_lowercase().contains("summary"),
+            "summary line: {stdout}"
+        );
+        assert_eq!(
+            before,
+            db_fingerprint(),
+            "dry run must not mutate the database"
+        );
     });
 }
 
@@ -196,12 +215,17 @@ fn yes_run_with_one_refused_id_writes_nothing() {
         ]));
         let combined = format!("{stdout}{stderr}");
         assert!(code != 0, "one refused id refuses the run: {combined}");
-        assert!(combined.contains("absent-id"), "refused id listed: {combined}");
+        assert!(
+            combined.contains("absent-id"),
+            "refused id listed: {combined}"
+        );
         let db = brain_db();
         let okf: Option<String> = db
-            .query_row("SELECT okf_type FROM llm_wiki_entries WHERE id = 'f-ok'", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT okf_type FROM llm_wiki_entries WHERE id = 'f-ok'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(okf, None, "nothing written");
         let outbox: i64 = db
@@ -226,12 +250,17 @@ fn yes_run_commits_tag_outbox_and_audit() {
         ]));
         let combined = format!("{stdout}{stderr}");
         assert_eq!(code, 0, "commit succeeds: {combined}");
-        assert!(stdout.contains("would-write"), "report shows the write: {stdout}");
+        assert!(
+            stdout.contains("would-write"),
+            "report shows the write: {stdout}"
+        );
         let db = brain_db();
         let okf: Option<String> = db
-            .query_row("SELECT okf_type FROM llm_wiki_entries WHERE id = 'f-go'", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT okf_type FROM llm_wiki_entries WHERE id = 'f-go'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(okf, Some("rule".into()), "column carries the kind");
         let payload: String = db
@@ -244,14 +273,20 @@ fn yes_run_commits_tag_outbox_and_audit() {
             .unwrap();
         let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(v["okf_type"], serde_json::json!("rule"), "payload parity");
-        assert_eq!(v["last_accessed_at"], serde_json::json!(555), "stored usage copied");
-        assert_eq!(v["access_count"], serde_json::json!(7), "stored usage copied");
+        assert_eq!(
+            v["last_accessed_at"],
+            serde_json::json!(555),
+            "stored usage copied"
+        );
+        assert_eq!(
+            v["access_count"],
+            serde_json::json!(7),
+            "stored usage copied"
+        );
         let (tool, entity_id): (String, Option<String>) = db
-            .query_row(
-                "SELECT tool, entity_id FROM curated_agent_log",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            .query_row("SELECT tool, entity_id FROM curated_agent_log", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .unwrap();
         assert_eq!(tool, "wisdom_kind_set");
         assert!(entity_id.is_none(), "audit target None");
@@ -290,14 +325,17 @@ fn all_unchanged_is_a_no_op_success() {
 fn clear_run_nulls_the_column() {
     with_seeded_brain(|| {
         seed_kind_fact("f-clr", Some("lesson"), 0, 0);
-        let (code, stdout, stderr) =
-            out(&run_ct(&["wisdom", "kind", "set", "--id", "f-clr", "--clear", "--yes"]));
+        let (code, stdout, stderr) = out(&run_ct(&[
+            "wisdom", "kind", "set", "--id", "f-clr", "--clear", "--yes",
+        ]));
         let combined = format!("{stdout}{stderr}");
         assert_eq!(code, 0, "clear succeeds: {combined}");
         let okf: Option<String> = brain_db()
-            .query_row("SELECT okf_type FROM llm_wiki_entries WHERE id = 'f-clr'", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT okf_type FROM llm_wiki_entries WHERE id = 'f-clr'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(okf, None, "clear NULLs the column");
     });

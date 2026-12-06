@@ -2903,12 +2903,14 @@ pub fn wisdom_kind_set_cmd(
             if !yes
                 && (format!("{e:#}").contains("no such table")
                     || format!("{e:#}").contains("no such column")) =>
+        {
             anyhow::bail!(
                 "kind set preview impossible: {} schema is too old for the kind preview \
                  (missing tables or columns) — run `ct ingest` (or migrate) to bring brain.db \
                  up to date, then retry",
                 paths.db_path.display()
-            ),
+            )
+        }
         Err(e) => {
             // All-or-nothing refusal under --yes: print the FULL
             // classification (advisory display re-classify — the write

@@ -83,13 +83,7 @@ fn ids(list: &[&str]) -> Vec<String> {
 fn dry_run_writes_nothing() {
     let conn = open_in_memory().unwrap();
     seed_fact(&conn, "f1", None);
-    let report = kind_retag(
-        &conn,
-        &ids(&["f1"]),
-        &CoreTarget::Set("rule".into()),
-        false,
-    )
-    .unwrap();
+    let report = kind_retag(&conn, &ids(&["f1"]), &CoreTarget::Set("rule".into()), false).unwrap();
     assert!(!report.executed);
     assert_eq!(col(&conn, "f1", "okf_type"), None, "dry run: column NULL");
     assert_eq!(outbox_updates(&conn).len(), 0, "dry run: no outbox rows");
@@ -103,8 +97,7 @@ fn dry_run_writes_nothing() {
 fn retag_updates_column_and_outbox_payload_parity() {
     let conn = open_in_memory().unwrap();
     seed_fact(&conn, "f1", None);
-    let report =
-        kind_retag(&conn, &ids(&["f1"]), &CoreTarget::Set("rule".into()), true).unwrap();
+    let report = kind_retag(&conn, &ids(&["f1"]), &CoreTarget::Set("rule".into()), true).unwrap();
     assert!(report.executed);
     assert_eq!(report.written, vec!["f1".to_string()]);
     assert_eq!(
@@ -113,14 +106,19 @@ fn retag_updates_column_and_outbox_payload_parity() {
         "column carries the new kind"
     );
     let updated_at: i64 = conn
-        .query_row("SELECT updated_at FROM llm_wiki_entries WHERE id = 'f1'", [], |r| r.get(0))
+        .query_row(
+            "SELECT updated_at FROM llm_wiki_entries WHERE id = 'f1'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert!(updated_at > 100, "updated_at bumped (§B step 5)");
     let updates = outbox_updates(&conn);
     assert_eq!(updates.len(), 1, "one outbox Update per changed row");
     let v: serde_json::Value = serde_json::from_str(&updates[0].1).unwrap();
     assert_eq!(
-        v["okf_type"], serde_json::json!("rule"),
+        v["okf_type"],
+        serde_json::json!("rule"),
         "outbox payload okf_type must equal the column (parity)"
     );
     assert_eq!(updates[0].0, "f1");
@@ -135,8 +133,16 @@ fn outbox_payload_carries_stored_usage_fields() {
     kind_retag(&conn, &ids(&["f1"]), &CoreTarget::Set("trap".into()), true).unwrap();
     let (_, payload) = &outbox_updates(&conn)[0];
     let v: serde_json::Value = serde_json::from_str(payload).unwrap();
-    assert_eq!(v["last_accessed_at"], serde_json::json!(555), "stored last_accessed_at, not null");
-    assert_eq!(v["access_count"], serde_json::json!(7), "stored access_count, not 0");
+    assert_eq!(
+        v["last_accessed_at"],
+        serde_json::json!(555),
+        "stored last_accessed_at, not null"
+    );
+    assert_eq!(
+        v["access_count"],
+        serde_json::json!(7),
+        "stored access_count, not 0"
+    );
     // Column and payload still agree on the kind.
     assert_eq!(col(&conn, "f1", "okf_type"), Some("trap".into()));
     assert_eq!(v["okf_type"], serde_json::json!("trap"));
@@ -196,14 +202,25 @@ fn audit_row_target_none_and_from_map() {
     let v: serde_json::Value = serde_json::from_str(summary).unwrap();
     assert_eq!(v["to"], serde_json::json!("rule"));
     assert_eq!(v["rows"], serde_json::json!(2));
-    assert_eq!(v["from"]["f1"], serde_json::Value::Null, "old NULL recorded");
-    assert_eq!(v["from"]["f2"], serde_json::json!("lesson"), "old kind recorded");
+    assert_eq!(
+        v["from"]["f1"],
+        serde_json::Value::Null,
+        "old NULL recorded"
+    );
+    assert_eq!(
+        v["from"]["f2"],
+        serde_json::json!("lesson"),
+        "old kind recorded"
+    );
     assert!(
         v["by"].is_string() || v["by"].is_null(),
         "summary carries the os_account() actor"
     );
     let body = summary.clone();
-    assert!(!body.contains("Body f1"), "summary holds ids/slugs, never fact text");
+    assert!(
+        !body.contains("Body f1"),
+        "summary holds ids/slugs, never fact text"
+    );
 }
 
 /// §B step 3 (Q8): unchanged rows are SKIPPED — no `updated_at` bump, no
@@ -223,11 +240,19 @@ fn unchanged_rows_get_no_outbox_no_audit_no_bump() {
     assert_eq!(report.unchanged, vec!["already".to_string()]);
     assert_eq!(report.written, vec!["goes".to_string()]);
     let updates = outbox_updates(&conn);
-    assert_eq!(updates.len(), 1, "only the changed row gets an outbox Update");
+    assert_eq!(
+        updates.len(),
+        1,
+        "only the changed row gets an outbox Update"
+    );
     assert_eq!(updates[0].0, "goes");
     assert_eq!(audit_rows(&conn).len(), 1);
     let ua: i64 = conn
-        .query_row("SELECT updated_at FROM llm_wiki_entries WHERE id = 'already'", [], |r| r.get(0))
+        .query_row(
+            "SELECT updated_at FROM llm_wiki_entries WHERE id = 'already'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(ua, 100, "unchanged row keeps its stored updated_at");
 }
@@ -243,7 +268,10 @@ fn clear_nulls_column_and_payload() {
     assert_eq!(col(&conn, "f1", "okf_type"), None, "clear NULLs the column");
     let (_, payload) = &outbox_updates(&conn)[0];
     let v: serde_json::Value = serde_json::from_str(payload).unwrap();
-    assert!(v["okf_type"].is_null(), "clear payload carries okf_type null");
+    assert!(
+        v["okf_type"].is_null(),
+        "clear payload carries okf_type null"
+    );
     let (_, _, summary) = &audit_rows(&conn)[0];
     let s: serde_json::Value = serde_json::from_str(summary).unwrap();
     assert!(s["to"].is_null(), "audit `to` is null on clear");
@@ -266,9 +294,16 @@ fn one_refused_id_refuses_the_whole_run() {
         )
         .unwrap_err()
     );
-    assert!(err.contains("absent-id"), "refusal lists the refused id: {err}");
+    assert!(
+        err.contains("absent-id"),
+        "refusal lists the refused id: {err}"
+    );
     assert!(err.contains("refus"), "refusal explains the reason: {err}");
-    assert_eq!(col(&conn, "f1", "okf_type"), None, "rollback: column untouched");
+    assert_eq!(
+        col(&conn, "f1", "okf_type"),
+        None,
+        "rollback: column untouched"
+    );
     assert_eq!(outbox_updates(&conn).len(), 0, "rollback: no outbox rows");
     assert_eq!(audit_rows(&conn).len(), 0, "rollback: no audit row");
 }
@@ -291,8 +326,13 @@ fn changed_count_mismatch_rolls_everything_back() {
     .unwrap();
     let err = format!(
         "{}",
-        kind_retag(&conn, &ids(&["f1", "f2"]), &CoreTarget::Set("rule".into()), true)
-            .unwrap_err()
+        kind_retag(
+            &conn,
+            &ids(&["f1", "f2"]),
+            &CoreTarget::Set("rule".into()),
+            true
+        )
+        .unwrap_err()
     );
     assert!(err.contains("partial") || err.contains("matched"), "{err}");
     assert_eq!(col(&conn, "f1", "okf_type"), None, "rollback: f1 untouched");
@@ -307,14 +347,17 @@ fn changed_count_mismatch_rolls_everything_back() {
 fn all_unchanged_run_is_a_successful_no_op() {
     let conn = open_in_memory().unwrap();
     seed_fact(&conn, "f1", Some("rule"));
-    let report =
-        kind_retag(&conn, &ids(&["f1"]), &CoreTarget::Set("rule".into()), true).unwrap();
+    let report = kind_retag(&conn, &ids(&["f1"]), &CoreTarget::Set("rule".into()), true).unwrap();
     assert!(report.executed);
     assert!(report.written.is_empty(), "nothing written");
     assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM llm_wiki_outbox"), 0);
     assert_eq!(audit_rows(&conn).len(), 0);
     let ua: i64 = conn
-        .query_row("SELECT updated_at FROM llm_wiki_entries WHERE id = 'f1'", [], |r| r.get(0))
+        .query_row(
+            "SELECT updated_at FROM llm_wiki_entries WHERE id = 'f1'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(ua, 100, "no updated_at bump on a no-op run");
 }

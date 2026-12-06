@@ -31,8 +31,8 @@ use crate::db::commit::{
 use crate::db::outbox_format::OutboxOperation;
 use crate::db::proposals_review::os_account;
 use crate::wisdom_kind::{
-    batch_too_large, classify, validate_target, Classification, KindTarget, KIND_MAX_BATCH_IDS,
-    Outcome, RefusalReason,
+    batch_too_large, classify, validate_target, Classification, KindTarget, Outcome, RefusalReason,
+    KIND_MAX_BATCH_IDS,
 };
 
 const AUDIT_CLIENT: &str = "ct-cli";
@@ -201,12 +201,12 @@ pub fn kind_retag(
             in_placeholders(&written)
         );
         let mut stmt = tx.prepare(&sql)?;
-        let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![
-            Box::new(new_okf.map(str::to_string)),
-            Box::new(now_ms),
-        ];
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> =
+            vec![Box::new(new_okf.map(str::to_string)), Box::new(now_ms)];
         params.extend(written.iter().cloned().map(|id| Box::new(id) as _));
-        stmt.execute(rusqlite::params_from_iter(params.iter().map(|b| b.as_ref())))?
+        stmt.execute(rusqlite::params_from_iter(
+            params.iter().map(|b| b.as_ref()),
+        ))?
     };
     if changed != written.len() {
         bail!(
@@ -353,9 +353,7 @@ mod tests {
     #[test]
     fn cap_refusal_counts_distinct_ids_only() {
         let conn = crate::db::connection::open_in_memory().unwrap();
-        let sixty: Vec<String> = std::iter::repeat("same-id".to_string())
-            .take(60)
-            .collect();
+        let sixty: Vec<String> = (0..60).map(|_| "same-id".to_string()).collect();
         // 60 flags / 1 distinct id: dedupe precedes the cap, so this must
         // NOT be a cap refusal (it's a classify NotFound instead — the
         // schema-less connection answers after the door checks).
@@ -371,6 +369,9 @@ mod tests {
         let err = kind_retag(&conn, &fifty_one, &KindTarget::Set("rule".into()), false)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("at most 50"), "51 distinct ids trip the cap: {err}");
+        assert!(
+            err.contains("at most 50"),
+            "51 distinct ids trip the cap: {err}"
+        );
     }
 }

@@ -1311,7 +1311,11 @@ fn run(cmd: Cmd, matches: &clap::ArgMatches) -> Result<i32> {
                     yes,
                     json,
                 } => curated_thoughts_tools::cmds::wisdom_kind_set_cmd(
-                    &ids, kind.as_deref(), clear, yes, json,
+                    &ids,
+                    kind.as_deref(),
+                    clear,
+                    yes,
+                    json,
                 ),
             },
             WisdomCmd::Areas { cmd } => match cmd {
