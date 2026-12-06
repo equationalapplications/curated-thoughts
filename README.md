@@ -149,10 +149,10 @@ The repo builds two **stdio** [Model Context Protocol](https://modelcontextproto
 
 | Server | How to run | Tools |
 | --- | --- | --- |
-| **Full server** (what release bundles ship) | the app binary with `--mcp` | read + write (16) |
+| **Full server** (what release bundles ship) | the app binary with `--mcp` | read + write (19) |
 | **Read-only dev server** | `curated-thoughts-mcp` from the `tools` package | read-only (7) |
 
-**Full server tools:** `vault_semantic_search`, `vault_related_chunks`, `wiki_search`, `wiki_context`, `wiki_get_ontology`, `wiki_traverse_graph`, `curated_recall_context`, `curated_get_wiki_entry`, `curated_search_code`, `curated_proposals_list` (read); `vault_write_note`, `vault_upsert_index_entry` (write); `wisdom_deposit`, `wisdom_deposit_status`, `wisdom_propose_supersession`, `wisdom_pending` (agent wisdom deposits — append-only file writes, never direct row inserts).
+**Full server tools:** `vault_semantic_search`, `vault_related_chunks`, `wiki_search`, `wiki_context`, `wiki_get_ontology`, `wiki_traverse_graph`, `curated_recall_context`, `curated_get_wiki_entry`, `curated_search_code`, `curated_proposals_list`, `curated_queue_list`, `curated_contradictions`, `curated_signature_list` (read); `vault_write_note`, `vault_upsert_index_entry` (write); `wisdom_deposit`, `wisdom_deposit_status`, `wisdom_propose_supersession`, `wisdom_pending` (agent wisdom deposits — append-only file writes, never direct row inserts).
 
 **Read-only dev server tools:** `vault_semantic_search`, `vault_related_chunks`, `curated_recall_context`, `curated_get_wiki_entry`, `curated_search_code`, `graph_neighbors`, `curated_superpowers_setup`.
 
@@ -245,6 +245,8 @@ ct proposals review                    # the human-verification gate, headless;
 ct wisdom deposit --path immutable-source-files/agents/topic.md \
   --title "Topic" --body "..." --yes   # append-only agent wisdom deposit
 ct wisdom pending                      # deposits awaiting librarian evidence
+ct wisdom contradictions --json        # contradiction report, read-only
+ct wisdom signatures --json            # corrections awaiting a signature, read-only
 ct wisdom match --json -- <message>    # relevance-gated wisdom facts for a message (CTI live delivery)
 ct evidence regrade --yes              # re-run the V20 evidence re-grade (idempotent)
 ct trust [--list] [--revoke <path>]    # manage symlinks the ingest walker may follow

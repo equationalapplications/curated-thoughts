@@ -226,6 +226,29 @@ pub fn mcp_error_hint(err: &anyhow::Error) -> String {
         None
     };
 
+    hint_for_error_text(base, hint.map(str::to_string))
+}
+
+/// The tail of [`mcp_error_hint`]: a structured error object (a JSON text
+/// with an `error` key — every `read_error` output) must stay PARSEABLE, so
+/// appending `\n\nHint: …` to its text is off the table (T4 delta r2 M1: a
+/// locked-DB chain matches the arms and would corrupt the object
+/// mid-string). Instead the matched guidance is folded INTO the object's
+/// `hint` value, so MCP keeps both the shape and the lock-contention
+/// guidance (T4 delta r3 m1). Free-text errors keep the append.
+fn hint_for_error_text(base: String, hint: Option<String>) -> String {
+    if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&base) {
+        if v.get("error").is_some() {
+            if let Some(extra) = hint {
+                let joined = match v.get("hint").and_then(|h| h.as_str()) {
+                    Some(existing) => format!("{existing}\n\n{extra}"),
+                    None => extra,
+                };
+                v["hint"] = serde_json::Value::String(joined);
+            }
+            return v.to_string();
+        }
+    }
     hint.map(|h| format!("{base}\n\nHint: {h}")).unwrap_or(base)
 }
 
@@ -233,6 +256,37 @@ pub fn mcp_error_hint(err: &anyhow::Error) -> String {
 mod hint_tests {
     use super::*;
     use anyhow::anyhow;
+
+    /// T4 delta r3 m2: the structured-object contract is pinned HERE, where
+    /// a future editor of the arms will look — a structured error object
+    /// keeps its shape (with any matched guidance folded into `hint`, never
+    /// appended), while a context-wrapped one (free text) still gets the
+    /// append.
+    #[test]
+    fn structured_error_objects_keep_their_shape_and_fold_guidance() {
+        let err = anyhow::anyhow!(
+            serde_json::json!({
+                "error": "read_failed",
+                "hint": "could not read rows: database is locked"
+            })
+            .to_string()
+        );
+        let out = mcp_error_hint(&err);
+        let v: serde_json::Value =
+            serde_json::from_str(&out).expect("structured error must stay parseable JSON");
+        assert_eq!(v["error"], "read_failed");
+        assert!(
+            v["hint"]
+                .as_str()
+                .unwrap()
+                .contains("Another process may be writing"),
+            "matched guidance folds into the object's hint: {v}"
+        );
+        // A context-wrapped (non-JSON) error still gets the append form.
+        let err = anyhow::anyhow!("curated_signature_list failed: database is locked");
+        let out = mcp_error_hint(&err);
+        assert!(out.contains("\n\nHint: Another process may be writing"));
+    }
 
     #[test]
     fn hints_embed_privacy_refusal() {

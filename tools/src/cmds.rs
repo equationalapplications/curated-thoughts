@@ -3022,6 +3022,108 @@ pub fn wisdom_areas_set_cmd(cli: AreasSetCli<'_>) -> Result<i32> {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #440: `ct wisdom contradictions` / `ct wisdom signatures`
+// ---------------------------------------------------------------------------
+
+/// The shared shell of the two #440 reads: open `brain.db` read-only (never
+/// migrates), run the library read, print. A refusal or failure prints the
+/// JSON error object (`--json`) or its hint on stdout and returns `Ok(1)`.
+fn wisdom_read_cmd<T: serde::Serialize>(
+    json: bool,
+    read: impl FnOnce(
+        &rusqlite::Connection,
+    )
+        -> std::result::Result<Vec<T>, tauri_app_lib::db::contradiction_read::ReadError>,
+    line: impl Fn(&T) -> String,
+) -> Result<i32> {
+    use tauri_app_lib::db::contradiction_read::ReadError;
+
+    fn failed(json: bool, code: &str, hint: String) -> Result<i32> {
+        if json {
+            crate::paths::print_json(&serde_json::json!({ "error": code, "hint": hint }));
+        } else {
+            println!("{hint}");
+        }
+        Ok(1)
+    }
+
+    let paths = tauri_app_lib::retrieval::resolve_brain_paths();
+    if !paths.db_path.exists() {
+        return failed(
+            json,
+            "read_failed",
+            format!(
+                "brain.db not found at {} — run ingest first",
+                paths.db_path.display()
+            ),
+        );
+    }
+    let conn = match rusqlite::Connection::open_with_flags(
+        &paths.db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            return failed(
+                json,
+                "read_failed",
+                format!("open {}: {e}", paths.db_path.display()),
+            );
+        }
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+
+    match read(&conn) {
+        Ok(rows) => {
+            if json {
+                crate::paths::print_json(&rows);
+            } else {
+                for row in &rows {
+                    println!("{}", line(row));
+                }
+                println!("{} row(s)", rows.len());
+            }
+            Ok(0)
+        }
+        Err(ReadError::Refused(r)) => failed(json, r.code, r.hint),
+        Err(ReadError::Failed(e)) => failed(json, "read_failed", format!("{e:#}")),
+    }
+}
+
+/// `ct wisdom contradictions`: the contradiction report, newest first.
+pub fn wisdom_contradictions_cmd(
+    filter: tauri_app_lib::db::contradiction::ReportFilter,
+    json: bool,
+) -> Result<i32> {
+    wisdom_read_cmd(
+        json,
+        |conn| tauri_app_lib::db::contradiction_read::run_contradictions_read(conn, &filter),
+        |r| {
+            format!(
+                "{}  {}  {} ({})  target: {} {:?}  incoming: {} {:?}",
+                r.created_at,
+                r.id,
+                r.verdict,
+                r.reason,
+                r.target_id,
+                r.target_title.as_deref().unwrap_or(""),
+                r.incoming_id.as_deref().unwrap_or("-"),
+                r.incoming_title.as_deref().unwrap_or(""),
+            )
+        },
+    )
+}
+
+/// `ct wisdom signatures`: corrections waiting for a person's signature.
+/// Listing only; signing stays in the desktop app.
+pub fn wisdom_signatures_cmd(json: bool) -> Result<i32> {
+    wisdom_read_cmd(json, tauri_app_lib::db::queue::run_signatures_read, |r| {
+        let id = r.fact_id.as_deref().or(r.proposal_id.as_deref());
+        format!("{}  {:?}: {:?}", id.unwrap_or("-"), r.title, r.body)
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Task 7 (spec 2026-11-28-wisdom-areas-cli §5): `ct wisdom areas check`
 // ---------------------------------------------------------------------------
 

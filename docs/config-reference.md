@@ -167,6 +167,26 @@ the row exists. A pre-fix populated brain on a calibrated profile with zero
 unstamped rows is fixed at its first hooked open after the upgrade; a brain
 with unstamped rows follows item 2.
 
+## Read-only contradiction and signature commands
+
+These add no config keys. Both open `brain.db` read-only and never migrate.
+Neither signs nor reverses anything; that stays in the desktop app.
+
+- `ct wisdom contradictions [--json] [--since-ms N] [--limit N]
+  [--before-ms N --before-id S]` — the contradiction report, newest first.
+  `--limit` is at least 1 (default 200, at most 1000). The two cursor flags
+  go together and must name an existing row of this brain. To page, pass the
+  last row's `created_at` and `id` until a page has fewer rows than
+  `min(limit, 1000)` (a limit above the cap still returns at most 1000 rows).
+- `ct wisdom signatures [--json]` — corrections waiting for a signature.
+  Empty when `confirmations.enabled` is `false`. In `contradiction.mode`
+  `flag_unsigned` it also needs the `contradiction_log` table.
+
+A refusal or failure exits 1. With `--json` it prints
+`{"error": …, "hint": …}` on stdout; otherwise it prints the hint. The MCP
+tools `curated_contradictions` and `curated_signature_list` serve the same
+rows.
+
 ## Further keys
 
 `ingest.folder_ontology` (`off | strict` per prefix) and

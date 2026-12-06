@@ -1058,6 +1058,45 @@ pub struct CuratedProposalsListParams {
 #[cfg_attr(feature = "mcp-server", derive(schemars::JsonSchema))]
 pub struct CuratedQueueListParams {}
 
+/// Issue #440: filters of the read-only contradiction report. Narrower than
+/// the app's `ReportFilter`: see `validate_report_params`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "mcp-server", derive(schemars::JsonSchema))]
+pub struct CuratedContradictionsParams {
+    /// Only rows created at or after this epoch-millisecond time.
+    #[serde(default)]
+    pub since_ms: Option<i64>,
+    /// Page size, at least 1; defaults to 200, capped at 1000. `i64`, not
+    /// `u32`, so a negative value reaches the shared validation (DD6) and
+    /// returns the typed refusal instead of a serde deserialize error
+    /// (T4 r1 m3).
+    #[serde(default)]
+    pub limit: Option<i64>,
+    /// Cursor: `created_at` of the last row of the page before. Give it
+    /// together with `before_id`.
+    #[serde(default)]
+    pub before_ms: Option<i64>,
+    /// Cursor: `id` of that same row. Give it together with `before_ms`.
+    #[serde(default)]
+    pub before_id: Option<String>,
+}
+
+impl From<CuratedContradictionsParams> for crate::db::contradiction::ReportFilter {
+    fn from(p: CuratedContradictionsParams) -> Self {
+        Self {
+            since_ms: p.since_ms,
+            limit: p.limit,
+            before_ms: p.before_ms,
+            before_id: p.before_id,
+        }
+    }
+}
+
+/// Issue #440: the pending-signature queue takes no parameters.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "mcp-server", derive(schemars::JsonSchema))]
+pub struct CuratedSignatureListParams {}
+
 /// Fail-closed audit log for curated tool calls (spec §7): a failed INSERT
 /// propagates and fails the tool call, unlike the best-effort
 /// [`log_agent_access`] used by the eight pre-existing read tools
@@ -1253,6 +1292,59 @@ pub async fn dispatch_curated_queue_list(ctx: ToolDispatchContext) -> Result<ser
     .map_err(|e| anyhow::anyhow!("curated_queue_list task join error: {e}"))??;
     let items = serde_json::to_value(rows)?;
     log_curated_access_rw(&ctx, "curated_queue_list", None, "read").await?;
+    Ok(items)
+}
+
+/// A tool error for a read that served no rows. A refusal AND a failure OF
+/// THE READ ITSELF both travel as the JSON error object the CLI prints
+/// (refusal: its own code; failure: `read_failed` + the error chain as the
+/// hint) — T4 r1 m4: free text on the failure arm was CLI/MCP divergence.
+/// Outside this mapping: dispatcher-infrastructure errors (`lock_conn`,
+/// task join, a failed audit write) stay free text — they are not the read
+/// failing (T4 delta r2 m2).
+fn read_error(e: crate::db::contradiction_read::ReadError) -> anyhow::Error {
+    use crate::db::contradiction_read::ReadError;
+    match e {
+        ReadError::Refused(r) => anyhow::anyhow!(r.to_json().to_string()),
+        ReadError::Failed(e) => anyhow::anyhow!(
+            serde_json::json!({ "error": "read_failed", "hint": format!("{e:#}") }).to_string()
+        ),
+    }
+}
+
+/// Issue #440: the contradiction report, read-only. The one write is the
+/// audit row of a successful call.
+pub async fn dispatch_curated_contradictions(
+    ctx: ToolDispatchContext,
+    p: CuratedContradictionsParams,
+) -> Result<serde_json::Value> {
+    let conn = ctx.conn.clone();
+    let rows = tokio::task::spawn_blocking(move || -> Result<_> {
+        let guard = lock_conn(&conn)?;
+        crate::db::contradiction_read::run_contradictions_read(&guard, &p.into())
+            .map_err(read_error)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("curated_contradictions task join error: {e}"))??;
+    let items = serde_json::to_value(rows)?;
+    log_curated_access_rw(&ctx, "curated_contradictions", None, "read").await?;
+    Ok(items)
+}
+
+/// Issue #440: the pending-signature queue, read-only — listing only, signing
+/// stays app-only. A failed read is an error, never an empty list.
+pub async fn dispatch_curated_signature_list(
+    ctx: ToolDispatchContext,
+) -> Result<serde_json::Value> {
+    let conn = ctx.conn.clone();
+    let rows = tokio::task::spawn_blocking(move || -> Result<_> {
+        let guard = lock_conn(&conn)?;
+        crate::db::queue::run_signatures_read(&guard).map_err(read_error)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("curated_signature_list task join error: {e}"))??;
+    let items = serde_json::to_value(rows)?;
+    log_curated_access_rw(&ctx, "curated_signature_list", None, "read").await?;
     Ok(items)
 }
 
@@ -1583,6 +1675,15 @@ pub async fn dispatch_tool_call(
             let result = dispatch_curated_queue_list(ctx.clone()).await?;
             // Audit already recorded fail-closed inside the dispatcher (read op).
             Ok(result)
+        }
+        // Both audit inside the dispatcher, on success only.
+        "curated_contradictions" => {
+            let p: CuratedContradictionsParams = serde_json::from_value(params)?;
+            dispatch_curated_contradictions(ctx.clone(), p).await
+        }
+        "curated_signature_list" => {
+            let _p: CuratedSignatureListParams = serde_json::from_value(params)?;
+            dispatch_curated_signature_list(ctx.clone()).await
         }
         "wisdom_deposit" => {
             let p: crate::wisdom_deposit::WisdomDepositParams = serde_json::from_value(params)?;
@@ -3681,5 +3782,247 @@ mod recall_deposit_gate_tests {
             paths.iter().any(|p| p == "wiki/page.rs"),
             "ordinary document must stay visible, got {paths:?}"
         );
+    }
+}
+
+/// Issue #440: the two read-only tools over a file brain, served from a
+/// READ-ONLY connection as the MCP server does.
+#[cfg(test)]
+mod digest_read_tests {
+    use super::*;
+    use crate::db::connection::open_app_db;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    /// A migrated brain with `config`, one waiting correction and one log row,
+    /// then `sql`.
+    fn brain(config: &str, sql: &str) -> (TempDir, ToolDispatchContext) {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("config.json"), config).unwrap();
+        let db_path = dir.path().join("brain.db");
+        let rw = open_app_db(&db_path, None).unwrap();
+        rw.execute_batch(
+            "INSERT INTO llm_wiki_entries
+                (id, entity_id, title, body, source_type, created_at, updated_at)
+             VALUES ('fact_t', 'ent', 'Port', 'old', 'user_confirmed', 1, 1);
+             INSERT INTO documents (id, path, hash, tier) VALUES (900, '/v/r.md', 'h', 'user_doc');
+             INSERT INTO curated_proposals (id, kind, model, status, reasoning, created_at)
+             VALUES ('prop_r', 'update_entity', 'precedence-rules', 'pending',
+                     'route/human_target: r', 1);
+             INSERT INTO curated_proposal_sources (proposal_id, doc_id, role)
+             VALUES ('prop_r', 900, 'trigger');
+             INSERT INTO deposit_attribution
+                (document_path, speaker, kind, source, deposited_at)
+             VALUES ('/v/r.md', 'kurt', 'verbatim', 'discord:1', 'now');
+             INSERT INTO curated_proposal_items (id, proposal_id, item_type, target_id, payload)
+             VALUES ('item_r', 'prop_r', 'fact_update', 'fact_t', '{\"body\":\"9090\"}');
+             INSERT INTO contradiction_log
+                (id, created_at, verdict, reason, detector, target_id, incoming_id)
+             VALUES ('clog_a', 10, 'retire', 'r', 'synthesis', 'fact_t', 'i');",
+        )
+        .unwrap();
+        rw.execute_batch(sql).unwrap();
+        drop(rw);
+        let conn =
+            Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let ctx = ToolDispatchContext {
+            conn: Arc::new(Mutex::new(conn)),
+            profile: EmbedProfile::default(),
+            vault_dir: Some(dir.path().to_path_buf()),
+            client: "test".into(),
+            db_path,
+            rw_conn: Arc::new(Mutex::new(None)),
+        };
+        (dir, ctx)
+    }
+
+    fn audit_rows(ctx: &ToolDispatchContext) -> i64 {
+        ctx.conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM curated_agent_log", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    async fn refused(ctx: &ToolDispatchContext, tool: &str, params: Value) -> Value {
+        let err = dispatch_tool_call(ctx, tool, params).await.unwrap_err();
+        serde_json::from_str(&err.to_string()).expect("refusal is the JSON error object")
+    }
+
+    /// Scoped-env wrapper for this module: config resolution honors
+    /// `CURATED_BRAIN_CONFIG`/`CURATED_BRAIN_DB`
+    /// (`retrieval::brain_paths_for`), so an inherited value would override
+    /// the temp brain's config.json and make these reads non-hermetic (PR
+    /// #443 bot review). `temp_env` is synchronous (and globally
+    /// serialized), so the runtime is built inside the redirected scope
+    /// rather than via `#[tokio::test]` — the [`with_brain`] pattern.
+    fn with_digest_brain<F: std::future::Future<Output = ()>>(body: impl FnOnce() -> F) {
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+            ],
+            || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("test runtime")
+                    .block_on(body());
+            },
+        );
+    }
+
+    const OLD: &str = "DROP TABLE contradiction_log";
+    const FLAG: &str = r#"{"contradiction":{"mode":"flag_unsigned"}}"#;
+
+    #[test]
+    fn successful_reads_return_rows_and_write_one_audit_row_each() {
+        let (_dir, ctx) = brain("{}", "");
+        with_digest_brain(|| async {
+            let report = dispatch_tool_call(&ctx, "curated_contradictions", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(report[0]["id"], "clog_a");
+            assert_eq!(audit_rows(&ctx), 1);
+            let list = dispatch_tool_call(&ctx, "curated_signature_list", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(list[0]["proposal_id"], "prop_r");
+            assert_eq!(audit_rows(&ctx), 2);
+        });
+    }
+
+    #[test]
+    fn bad_params_and_cursors_are_refused_without_audit() {
+        let (_dir, ctx) = brain("{}", "");
+        with_digest_brain(|| async {
+            for (params, code) in [
+                (json!({ "before_ms": 10 }), "invalid_params"),
+                (json!({ "before_id": "clog_a" }), "invalid_params"),
+                (json!({ "limit": 0 }), "invalid_params"),
+                // T4 r1 m3: a negative limit deserializes (i64) and is caught
+                // by the shared validation, not by serde.
+                (json!({ "limit": -1 }), "invalid_params"),
+                (
+                    json!({ "before_id": "nope", "before_ms": 10 }),
+                    "unknown_cursor",
+                ),
+                (
+                    json!({ "before_id": "clog_a", "before_ms": 11 }),
+                    "unknown_cursor",
+                ),
+            ] {
+                let got = refused(&ctx, "curated_contradictions", params.clone()).await;
+                assert_eq!(got["error"], code, "{params}");
+            }
+            assert_eq!(audit_rows(&ctx), 0);
+        });
+    }
+
+    #[test]
+    fn old_brain_refuses_the_report_and_serves_signatures_in_auto_mode() {
+        let (_dir, ctx) = brain("{}", OLD);
+        with_digest_brain(|| async {
+            let got = refused(&ctx, "curated_contradictions", json!({})).await;
+            assert_eq!(got["error"], "schema_too_old");
+            assert_eq!(
+                got["hint"],
+                crate::db::contradiction_read::CONTRADICTION_LOG_HINT
+            );
+            assert_eq!(audit_rows(&ctx), 0);
+            dispatch_tool_call(&ctx, "curated_signature_list", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(audit_rows(&ctx), 1);
+        });
+    }
+
+    #[test]
+    fn old_brain_in_flag_mode_refuses_signatures() {
+        let (_dir, ctx) = brain(FLAG, OLD);
+        with_digest_brain(|| async {
+            let got = refused(&ctx, "curated_signature_list", json!({})).await;
+            assert_eq!(got["error"], "schema_too_old");
+            assert_eq!(audit_rows(&ctx), 0);
+        });
+    }
+
+    /// T4 r1 m4 / delta r3 m1+m5: the MCP wire shape is pinned through the
+    /// hint layer — a structured error object stays parseable JSON with any
+    /// matched hint-arm guidance folded INTO its `hint` value (never
+    /// appended), a free-text failure carries the same object shape the CLI
+    /// prints, and a no-arm failure passes through byte-identical.
+    #[test]
+    fn mcp_wire_shape_is_the_json_error_object_through_the_hint_layer() {
+        let (_dir, ctx) = brain(FLAG, OLD);
+        with_digest_brain(|| async {
+            let err = dispatch_tool_call(&ctx, "curated_signature_list", json!({}))
+                .await
+                .unwrap_err();
+            let hinted = crate::retrieval::mcp_error_hint(&err);
+            let parsed: Value = serde_json::from_str(&hinted).expect(
+                "the MCP refusal text must stay the JSON error object through the hint layer",
+            );
+            assert_eq!(parsed["error"], "schema_too_old");
+            assert_eq!(hinted, err.to_string(), "no arm matches a refusal: byte-identical");
+            // The likeliest REAL failure (T4 delta r2 M1): a locked-DB chain
+            // matches mcp_error_hint's "database is locked" arm — the object
+            // must stay parseable with the guidance folded into its hint.
+            let failed = read_error(crate::db::contradiction_read::ReadError::Failed(
+                anyhow::anyhow!("could not read rows: database is locked"),
+            ));
+            let hinted = crate::retrieval::mcp_error_hint(&failed);
+            let parsed: Value = serde_json::from_str(&hinted).expect(
+                "a locked-DB failure must stay the JSON error object through the hint layer",
+            );
+            assert_eq!(parsed["error"], "read_failed");
+            assert!(
+                parsed["hint"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Another process may be writing"),
+                "lock guidance folded into the object's hint: {parsed}"
+            );
+            assert!(!hinted.contains("\n\nHint:"));
+            // A free-text failure carries the same object shape as the CLI,
+            // byte-identical (no arm matches "boom").
+            let failed = read_error(crate::db::contradiction_read::ReadError::Failed(
+                anyhow::anyhow!("boom"),
+            ));
+            let parsed: Value = serde_json::from_str(&crate::retrieval::mcp_error_hint(&failed))
+                .expect("the MCP failure text must be the JSON error object");
+            assert_eq!(parsed["error"], "read_failed");
+            assert!(parsed["hint"].as_str().unwrap().contains("boom"));
+            assert_eq!(
+                crate::retrieval::mcp_error_hint(&failed),
+                failed.to_string(),
+                "no arm matches \"boom\": byte-identical"
+            );
+        });
+    }
+
+    #[test]
+    fn confirmations_off_on_an_old_brain_lists_nothing() {
+        let config = r#"{"confirmations":{"enabled":false},
+                         "contradiction":{"mode":"flag_unsigned"}}"#;
+        let (_dir, ctx) = brain(config, OLD);
+        with_digest_brain(|| async {
+            let got = dispatch_tool_call(&ctx, "curated_signature_list", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(got, json!([]));
+        });
+    }
+
+    #[test]
+    fn signature_list_failure_propagates_without_audit() {
+        let (_dir, ctx) = brain("{}", "DROP TABLE deposit_attribution");
+        with_digest_brain(|| async {
+            dispatch_tool_call(&ctx, "curated_signature_list", json!({}))
+                .await
+                .unwrap_err();
+            assert_eq!(audit_rows(&ctx), 0);
+        });
     }
 }
