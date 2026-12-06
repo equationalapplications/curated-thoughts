@@ -49,7 +49,7 @@ pub(crate) fn append(conn: &Connection, e: &LogEntry<'_>) -> Result<()> {
 #[derive(Debug, Default, Deserialize)]
 pub struct ReportFilter {
     pub since_ms: Option<i64>,
-    pub limit: Option<u32>,
+    pub limit: Option<i64>,
     /// Cursor: the `created_at` and `id` of the last row of the page before.
     /// Without `before_id`, rows strictly older than `before_ms`.
     pub before_ms: Option<i64>,

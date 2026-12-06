@@ -455,9 +455,9 @@ async fn mcp_write_note_and_index_roundtrip_over_real_surface() {
 
 // ============================================================================
 // Curated memory CRUD — all 19 tools on the main MCP server (spec §2/§8).
-// Proves tools/list exposes the six curated names alongside the eight
-// existing ones, and round-trips add -> recall -> get -> search -> update
-// -> archive through the shipping stdio surface with fail-closed audit.
+// Proves tools/list exposes the seven curated names alongside the twelve
+// existing ones (19 total), and round-trips add -> recall -> get -> search ->
+// update -> archive through the shipping stdio surface with fail-closed audit.
 // ============================================================================
 
 fn seed_curated_fixture(conn: &rusqlite::Connection) -> anyhow::Result<()> {

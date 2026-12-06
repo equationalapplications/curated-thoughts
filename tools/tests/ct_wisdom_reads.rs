@@ -129,6 +129,10 @@ fn contradictions_refuses_bad_params_and_cursors() {
             (&["--before-ms", "20"][..], "invalid_params"),
             (&["--before-id", "clog_b"][..], "invalid_params"),
             (&["--limit", "0"][..], "invalid_params"),
+            // T4 r1 m3: a negative limit is NOT a clap parse refusal (exit 2,
+            // usage on stderr) — it reaches the shared validation and returns
+            // the JSON error object with exit 1 like any other limit < 1.
+            (&["--limit", "-1"][..], "invalid_params"),
             (
                 &["--before-ms", "20", "--before-id", "clog_none"][..],
                 "unknown_cursor",

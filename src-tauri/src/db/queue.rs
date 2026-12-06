@@ -507,17 +507,29 @@ pub struct SignatureRow {
     pub source_document: Option<String>,
 }
 
+/// The ONE DD9-gate + contradiction-config resolver (spec §4.3 item 6: the
+/// gate and mode reads stay in ONE place). `None` when the gate is off (the
+/// surface renders nothing), else the resolved config. Both the app wrapper
+/// ([`signature_list`]) and the agent front door ([`run_signatures_read`])
+/// call this — a change to the gate read can no longer silently diverge the
+/// app list from the agent list (T4 r1 m1).
+fn signature_inputs(conn: &Connection) -> Option<crate::config::ContradictionConfig> {
+    if !crate::config::confirmation_enabled_for_db(conn.path()) {
+        return None;
+    }
+    Some(crate::config::contradiction_config_for_db(conn.path()))
+}
+
 /// A person's own corrections that wait for a signature. Signing is app-only
 /// (INTENT rule 2, DD11); listing is exposed read-only to agents per issue
 /// #440.
 ///
 /// Empty when `confirmations.enabled` is false (DD9).
 pub fn signature_list(conn: &Connection) -> anyhow::Result<Vec<SignatureRow>> {
-    if !crate::config::confirmation_enabled_for_db(conn.path()) {
-        return Ok(Vec::new());
+    match signature_inputs(conn) {
+        Some(config) => signature_list_with_config(conn, &config),
+        None => Ok(Vec::new()),
     }
-    let config = crate::config::contradiction_config_for_db(conn.path());
-    signature_list_with_config(conn, &config)
 }
 
 /// [`signature_list`] under a contradiction config the CALLER resolved. The
@@ -687,10 +699,9 @@ pub(crate) fn signature_list_with_config(
 /// rewrite between the two cannot turn a skipped probe into a flag-mode query
 /// on an old brain. Writes and migrates nothing.
 pub fn run_signatures_read(conn: &Connection) -> std::result::Result<Vec<SignatureRow>, ReadError> {
-    if !crate::config::confirmation_enabled_for_db(conn.path()) {
+    let Some(config) = signature_inputs(conn) else {
         return Ok(Vec::new());
-    }
-    let config = crate::config::contradiction_config_for_db(conn.path());
+    };
     if config.mode == crate::config::ContradictionMode::FlagUnsigned {
         require_contradiction_log(conn)?;
     }
@@ -2730,6 +2741,18 @@ mod signature_list_tests {
                 Err(ReadError::Refused(r)) => assert_eq!(r.code, "schema_too_old"),
                 other => panic!("expected the probe refusal, got {other:?}"),
             }
+        });
+    }
+
+    /// T4 r1 m6: the probe-PASSES arm of the front door — a migrated brain in
+    /// flag mode serves through `run_signatures_read`. A regression that
+    /// always refused in flag mode would fail here, not just in the
+    /// `signature_list` tests.
+    #[test]
+    fn signatures_read_flag_mode_serves_a_migrated_brain() {
+        with_file_brain(r#"{"contradiction":{"mode":"flag_unsigned"}}"#, |conn| {
+            seed_correction(conn, "fact_mine", "precedence-rules", "/v/a.md", true);
+            assert_eq!(fact_ids(&run_signatures_read(conn).unwrap()), ["fact_mine"]);
         });
     }
 

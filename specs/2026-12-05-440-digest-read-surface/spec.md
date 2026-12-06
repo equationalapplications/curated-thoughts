@@ -140,6 +140,16 @@ targets fixes both surfaces cleanly. Symmetry: the fact branch's
 `queue_rows_inner` already filters `deleted_at IS NULL`
 (`queue.rs:316-328`), so the routed branch now matches it.
 
+**Owner ack 2026-12-05 (PR #443 chat, verbatim, T4 r1 m2):** "1 — Keep the
+exclusion. This follows the exact same invariant as Gate ②: "Your
+corrections" (`signature_list`, across both the desktop app and the new
+CLI/MCP read surfaces) should only list corrections whose targets are
+actually signable, matching the fact branch (`lifecycle_status =
+'stable'`). Showing a row whose Sign action deterministically errors with
+"target already replaced" creates an un-clearable dead end in both the app
+UI and the CTI #124 digest diff set, while the underlying proposal remains
+intact and resolvable through normal proposal review."
+
 Per-state behavior after the exclusion:
 
 - **live target** (`deleted_at` NULL, no forgotten event) → row listed
@@ -440,13 +450,18 @@ The branch's `LEFT JOIN llm_wiki_entries e ON e.id = i.target_id`
 gains the live-target filter, and not-live rows are excluded before
 row construction: a target row that is absent (`e.id IS NULL`) or
 soft-deleted (`e.deleted_at IS NOT NULL`) drops the routed row from
-the result. Listed routed rows always have a live target, so
+the result. A target with an IN-EFFECT supersession (`superseded_by`
+set, `superseded_at <= now`) drops the row too — the T1.5 ruling-②
+extension, owner-CONFIRMED 2026-12-05 (verbatim ack in DD3, recorded at
+T4 r1 m2); a supersession
+scheduled for the future (`superseded_at > :now`) keeps the row listed.
+Listed routed rows always have a live target, so
 `e.title` is served directly (no CASE, no COALESCE wrap needed — the
 NULL-trap the earlier blank-title design worried about cannot occur).
 
 **Acceptance criteria (tests committed with the fix):**
 
-Four fixtures:
+Seven fixtures:
 
 1. **RED-first.** Target row present with `deleted_at` SET
    (archive/heal soft state) — row EXCLUDED from the result. Fails on
@@ -460,10 +475,17 @@ Four fixtures:
    `user_stated`) — row listed WITH title.
 4. **Regression pin (green on base).** Live target — row listed with
    title.
+5. **RED-first (ruling ② extension, `f2ff58c4`).** Target with an
+   in-effect supersession — row EXCLUDED.
+6. **Regression pin.** Supersession scheduled for the future — row
+   listed WITH title.
+7. **Regression pin (the B1 blocker, `df0c28d2`).** The parenthesized
+   supersession arm does not leak unrelated (resolved / non-routed)
+   proposals into the list.
 
 Errata note (§4.9 item 1) records the app-visible change: "Your
 corrections" (QueueMode) no longer lists routed corrections whose
-target was archived or healed.
+target was archived, healed, deleted, or already superseded in effect.
 
 ### 4.5 — Old-schema battery
 
@@ -682,6 +704,7 @@ titles. The naming choices followed §3's bounds.
 
 ## Revision history
 
+- **Rev 14 (2026-12-05, T4 r1 folds):** Fable cycle 1 (full, $2.68, APPROVE WITH MINORS, 0 blockers/0 majors) folded: (m1) the gate+config reads now live in ONE resolver (`signature_inputs`, `Option<ContradictionConfig>`; None = DD9 off) shared by the app wrapper and the agent front door; (m3) `limit` parses as `i64` on BOTH surfaces (CLI clap arg, MCP params struct, `ReportFilter`) so a negative value reaches the shared DD6 validation and returns the JSON error object instead of a clap/serde parse refusal — pinned at all three layers (shared validator, MCP dispatch, CLI `--limit -1`); (m4) MCP read failures now carry the same `{"error":"read_failed",…}` object the CLI prints, and the refusal wire shape is pinned through `mcp_error_hint` (fails loudly if a hint ever starts matching a refusal); (m5) stale "six curated names alongside the eight existing ones" comment corrected to 19; (m6) front-door test added for the probe-PASSES arm (flag mode on a migrated brain); (m2) the superseded-in-effect exclusion is now named in the #346 errata and §4.4 (seven fixtures listed; DD3 already carried the class); the owner ack Fable required before merge was RECORDED 2026-12-05, verbatim in DD3 ("keep the exclusion — same invariant as Gate ②, only signable targets listed, matching the fact branch"). Gate receipts: clippy all-targets clean; src-tauri + tools suites green (counts in the fold commit).
 - **Rev 13 (2026-12-05, bot-review folds):** folded the PR #443 CodeRabbit round on the implemented head (`20ca14f1`): (1) §4.3 item 6's single-read rule is now enforced IN CODE — `signature_list` split into a config-taking core (`signature_list_with_config`, no config reads) plus the gate+config wrapper; `run_signatures_read` reads the gate and config ONCE and the SAME snapshot drives probe decision and list, closing the config-rewrite race that could pair a skipped probe with a flag-mode `contradiction_log` query (pinned by `signature_list_with_config_honors_the_callers_snapshot`); the routed branch's supersession probe also switched to the shape-only form (`temporal_columns_shape_only`, the forgotten-arm builder's doctrine — a corrupt scheme meta value must not fail a gate read). (2) The `digest_read_tests` module runs under a scoped env (`with_digest_brain` clears `CURATED_BRAIN_CONFIG`/`CURATED_BRAIN_DB` — an inherited value overrides the temp brain's config.json via `brain_paths_for`). (3) The investigation doc carries dated supersession banners over the pre-ruling blank-title design (§2 audit row, §5 items 2–3, §6 sign-path question). (4) The #407 read-surface spec gains §13: the dated owner-ruled exception recording ruling ③ (forgotten routed targets keep titles) against its "no surface may show a forgotten fact" rule.
 - **Rev 12 (2026-12-05, closeout):** implementation complete (T1–T8, all gates green — see the plan/LEDGER receipts, deleted at closeout per AGENTS.md). Owner rulings ①–⑥ recorded in the header and folded: DD3/DD10 now implement the not-live + superseded-in-effect EXCLUSION (owner ruling ② extended by code review, owner-flagged at the merge ask); DD9 and the rule-8 classification are owner-confirmed. Code ladder: T1.5 haiku r1 + sonnet r2 + Opus r1 (B1 parenthesization blocker caught and fixed) + Opus delta r2 (no blockers/majors). Known accepted deviations, recorded in the PR body and LEDGER receipts (deleted here; preserved in git history and the lane session record): MCP refusal ErrorData code is `internal_error` per the 17-tool sibling precedent (follow-up issue filed); CLI refusal text goes to stdout per the plan's output contract (areas-check uses stderr); `e.title` reads rely on the not-live exclusion (comment at `queue.rs` marks the coupling).
 

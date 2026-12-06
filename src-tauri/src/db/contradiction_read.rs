@@ -85,7 +85,7 @@ pub fn validate_report_params(filter: &ReportFilter) -> Result<(), ReadRefusal> 
             "`before_ms` and `before_id` must be given together",
         ));
     }
-    if filter.limit == Some(0) {
+    if filter.limit.is_some_and(|limit| limit < 1) {
         return Err(ReadRefusal::new(
             "invalid_params",
             "`limit` must be at least 1",
@@ -181,6 +181,12 @@ mod tests {
             cursor(None, Some(10)),
             ReportFilter {
                 limit: Some(0),
+                ..Default::default()
+            },
+            // T4 r1 m3: negative limits reach the shared validation (the
+            // surfaces parse i64 precisely so this holds).
+            ReportFilter {
+                limit: Some(-1),
                 ..Default::default()
             },
         ] {

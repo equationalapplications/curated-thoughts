@@ -1066,9 +1066,12 @@ pub struct CuratedContradictionsParams {
     /// Only rows created at or after this epoch-millisecond time.
     #[serde(default)]
     pub since_ms: Option<i64>,
-    /// Page size, at least 1; defaults to 200, capped at 1000.
+    /// Page size, at least 1; defaults to 200, capped at 1000. `i64`, not
+    /// `u32`, so a negative value reaches the shared validation (DD6) and
+    /// returns the typed refusal instead of a serde deserialize error
+    /// (T4 r1 m3).
     #[serde(default)]
-    pub limit: Option<u32>,
+    pub limit: Option<i64>,
     /// Cursor: `created_at` of the last row of the page before. Give it
     /// together with `before_id`.
     #[serde(default)]
@@ -1292,13 +1295,17 @@ pub async fn dispatch_curated_queue_list(ctx: ToolDispatchContext) -> Result<ser
     Ok(items)
 }
 
-/// A tool error for a read that served no rows. A refusal travels as its
-/// JSON error object, the same one the CLI prints.
+/// A tool error for a read that served no rows. A refusal AND a failure both
+/// travel as the JSON error object the CLI prints (refusal: its own code;
+/// failure: `read_failed` + the error chain as the hint) — T4 r1 m4: free
+/// text on the failure arm was CLI/MCP divergence.
 fn read_error(e: crate::db::contradiction_read::ReadError) -> anyhow::Error {
     use crate::db::contradiction_read::ReadError;
     match e {
         ReadError::Refused(r) => anyhow::anyhow!(r.to_json().to_string()),
-        ReadError::Failed(e) => e,
+        ReadError::Failed(e) => anyhow::anyhow!(
+            serde_json::json!({ "error": "read_failed", "hint": format!("{e:#}") }).to_string()
+        ),
     }
 }
 
@@ -3891,6 +3898,9 @@ mod digest_read_tests {
                 (json!({ "before_ms": 10 }), "invalid_params"),
                 (json!({ "before_id": "clog_a" }), "invalid_params"),
                 (json!({ "limit": 0 }), "invalid_params"),
+                // T4 r1 m3: a negative limit deserializes (i64) and is caught
+                // by the shared validation, not by serde.
+                (json!({ "limit": -1 }), "invalid_params"),
                 (
                     json!({ "before_id": "nope", "before_ms": 10 }),
                     "unknown_cursor",
@@ -3932,6 +3942,33 @@ mod digest_read_tests {
             let got = refused(&ctx, "curated_signature_list", json!({})).await;
             assert_eq!(got["error"], "schema_too_old");
             assert_eq!(audit_rows(&ctx), 0);
+        });
+    }
+
+    /// T4 r1 m4: the MCP wire shape is pinned through the hint layer — a
+    /// refusal's error text parses as the JSON error object AND survives
+    /// `mcp_error_hint` byte-identical (no refusal hint matches today; this
+    /// fails loudly if one ever starts matching), and a failure carries the
+    /// same object shape the CLI prints.
+    #[test]
+    fn mcp_wire_shape_is_the_json_error_object_through_the_hint_layer() {
+        let (_dir, ctx) = brain(FLAG, OLD);
+        with_digest_brain(|| async {
+            let err = dispatch_tool_call(&ctx, "curated_signature_list", json!({}))
+                .await
+                .unwrap_err();
+            let hinted = crate::retrieval::mcp_error_hint(&err);
+            let parsed: Value = serde_json::from_str(&hinted).expect(
+                "the MCP refusal text must stay the JSON error object through the hint layer",
+            );
+            assert_eq!(parsed["error"], "schema_too_old");
+            let failed = read_error(crate::db::contradiction_read::ReadError::Failed(
+                anyhow::anyhow!("boom"),
+            ));
+            let parsed: Value = serde_json::from_str(&crate::retrieval::mcp_error_hint(&failed))
+                .expect("the MCP failure text must be the JSON error object");
+            assert_eq!(parsed["error"], "read_failed");
+            assert!(parsed["hint"].as_str().unwrap().contains("boom"));
         });
     }
 
