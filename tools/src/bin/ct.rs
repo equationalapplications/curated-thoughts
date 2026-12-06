@@ -643,9 +643,12 @@ pub struct KindTargetArg {
 enum KindCmd {
     /// Set / retype / clear the `okf_type` kind on explicit fact ids
     /// (spec 2026-12-06-lane5-kind-tagging §A/§B). No filter or wildcard
-    /// selector of any kind exists (Q11); at most 50 distinct ids per run,
+    /// selector of any kind exists (Q11); at most 50 DISTINCT ids per run,
     /// duplicates deduped before the cap check. Dry-run preview by default;
     /// `--yes` executes all-or-nothing (one refused id refuses the run).
+    /// Refused ids are listed with reasons. Eligibility: live entries only —
+    /// deleted, superseded-in-effect, expired, forgotten, foreign-type, and
+    /// container rows are refused.
     Set {
         /// The fact ids to tag (repeatable, explicit — Q11). At least one
         /// is required: an empty list is a parse refusal (F2, ladder c2).

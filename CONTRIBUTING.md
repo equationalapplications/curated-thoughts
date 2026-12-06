@@ -232,6 +232,12 @@ Engineering detail behind each INTENT rule. Cite it as "INTENT rule N
 The Rust side writes the engine's tables only with the engine's own
 states and verbs, and goes through the engine wherever the engine
 exposes the operation.
+- Exception: the kind-tagging verb (`ct wisdom kind set`) writes
+  `llm_wiki_entries.okf_type` DIRECTLY — one `UPDATE` in the same
+  transaction as the outbox and audit rows — because the engine's own
+  `updateOkfType` is not publicly exported/reachable from CT (traced
+  2026-12-06); ruled by the owner (Q3,
+  `specs/2026-12-06-lane5-kind-tagging/spec.md` Owner decisions).
 
 ### Rule 13 — Live brain
 - Tests pin `CURATED_BRAIN_CONFIG`, `CURATED_BRAIN_DB` or

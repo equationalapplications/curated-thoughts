@@ -393,4 +393,35 @@ No database migration. No schema change. `src-tauri/src/mcp_server.rs` and `src-
 
 ## Errata
 
-None.
+Delivery-time deltas recorded 2026-12-06 (T6):
+
+- **Duplicate `--id` handling** (§A silent): the implementation dedupes
+  repeated `--id` values BEFORE the 50-distinct cap check — a repeated flag
+  names the same row, so it cannot consume budget. Owner-aware (disclosed
+  in-thread, 2026-12-06); ladder cycle-2 accepted (D1).
+- **Exit codes**: the spec carries no exit table. Implementation: `0` =
+  success including the no-op (all rows unchanged, nothing written); `1` =
+  any refusal — INCLUDING a dry run whose classification contains refusals
+  (ladder cycle-2 correction) — and non-refusal errors (busy/lock,
+  count-mismatch) also exit 1 via the error path.
+- **Refusal precedence**: when several classes match, the report shows the
+  FIRST match in the order presence → deleted → superseded-in-effect →
+  expired → forgotten → container → foreign-type → unchanged (ladder
+  cycle-3: precedence approved, reason label only; write-set membership is
+  precedence-independent).
+- **Frontend `KIND_VOCAB` mirror**: §E/test-plan item 15's vocabulary
+  equality is pinned by a vitest drift guard
+  (`src/__tests__/clearTierTypedData.test.ts`) that reads
+  `src-tauri/src/wisdom_match.rs` directly. The TS list is a mirror because
+  no runtime Rust export reaches the call site (ladder cycle-3 ruling B:
+  the test is required, not an Errata item — this line documents the mirror
+  and the guard's location).
+- **Q9 clarification**: `wisdom_propose_supersession` gains no `kind`
+  parameter; supersession preserves `okf_type` onto the replacement via the
+  update path (`src-tauri/src/db/commit.rs`, test
+  `fact_update_preserves_existing_okf_type`), and retyping is the operator
+  verb on eligible rows.
+- **Sink assumption unchanged, now pinned**: CT has no inbound outbox
+  applier, and bundle Merge skips existing ids
+  (`src-tauri/src/db/bundle_apply.rs` merge-skip) — as §B already states;
+  this entry pins it.
