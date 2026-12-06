@@ -83,11 +83,14 @@ async function seedOntologyManifests(entityIds: string[]): Promise<void> {
 const WIKI_TABLE_PREFIX = "llm_wiki_";
 
 /**
- * Librarian kind slugs that are manifest-independent: under
- * `schema-software-org` the engine's LLM backfill writes them too, so a
- * switch must NOT clear rows holding one — they survive the switch because
- * the backfill re-writes them, and this skip protects those rows mid-switch.
- * Mirrors `KIND_VOCAB` in `src-tauri/src/wisdom_match.rs`
+ * Librarian kind slugs (rule/decision/lesson/trap) that must outlive a
+ * schema switch: under `schema-software-org` the engine's LLM backfill may
+ * write them too, so the clear SKIPS every row holding one of these slugs
+ * whoever wrote it. The backfill itself is additive-only and never rewrites
+ * a row that already holds a slug — survival across a switch comes from this
+ * skip, not from the backfill re-writing them (rows the clear does touch get
+ * their types added back fresh by the post-switch backfill). Mirrors
+ * `KIND_VOCAB` in `src-tauri/src/wisdom_match.rs`
  * (the engine manifest's kind node types). The frontend duplicates the list
  * because no runtime export from the Rust side reaches this call site; the
  * Rust↔TS equality is pinned IN ORDER by the drift-guard vitest
@@ -115,9 +118,9 @@ export const KIND_VOCAB = ["rule", "decision", "lesson", "trap"] as const;
 async function clearTierTypedData(entityId: string): Promise<void> {
   const p = WIKI_TABLE_PREFIX;
   // Librarian kind tags (KIND_VOCAB) are not manifest-derived, so the clear
-  // skips rows holding one of those slugs (spec Q6 AS FOLDED); every other
-  // typed row still clears. Values ride as parameters — never interpolated
-  // into the SQL text.
+  // skips every row holding one of those slugs, whoever wrote it (spec Q6 AS
+  // FOLDED); every other typed row still clears. Values ride as parameters —
+  // never interpolated into the SQL text.
   const vocabPlaceholders = KIND_VOCAB.map(() => "?").join(", ");
   await tauriWikiAdapter.runAsync(
     `UPDATE ${p}entries SET okf_type = NULL ` +

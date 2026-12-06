@@ -85,3 +85,7 @@ None.
 - **Roadmap:** `docs/ROADMAP.md` has no Lane 5 step, so no done mark is owed.
 
 **Verdict: REQUEST CHANGES** — add the item-15 rollback test (or an owner-approved Errata waiver) and fold the status-line and record fixes (2–4); the rest can ride the same fold.
+CORRECTION (Fable delta F11): the fence file cited above as "main checkout" is
+the MAIN checkout's untracked `.hermes/reviews/2026-12-06_lane5/ladder-fence.md`
+(untracked there, absent from the branch); its content is mirrored in this
+archive's header.

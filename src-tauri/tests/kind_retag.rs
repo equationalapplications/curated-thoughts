@@ -288,31 +288,100 @@ fn audit_row_target_none_and_from_map() {
     );
 }
 
-/// F6 (Fable T4, C5): a NON-TEXT `okf_type` cell (e.g. INTEGER 42) is
-/// refused with a foreign-type reason — classify reads the cell as a
-/// `Value`, never aborting with a raw rusqlite InvalidColumnType error.
+/// F6 (Fable T4, C5; Fable delta F1): a NON-TEXT `okf_type` cell is refused
+/// with a foreign-type reason — classify reads the cell as a `Value`, never
+/// aborting with a raw rusqlite InvalidColumnType error. Under the shipped
+/// DDL (`okf_type TEXT`) TEXT affinity converts any numeric write to text,
+/// so the only reachable non-TEXT shape in this column is a BLOB (`x'2A'`);
+/// the fixture asserts `typeof(okf_type) = 'blob'` FIRST so the case actually
+/// exercises the `Value::Blob` arm instead of the ordinary Text arm.
 #[test]
 fn non_text_okf_type_cell_is_refused_foreign_type() {
-    use tauri_app_lib::wisdom_kind::{classify, Outcome, RefusalReason};
+    use tauri_app_lib::wisdom_kind::{Outcome, RefusalReason, classify};
     let conn = open_in_memory().unwrap();
-    seed_fact(&conn, "int-cell", None);
+    seed_fact(&conn, "blob-cell", None);
     conn.execute(
-        "UPDATE llm_wiki_entries SET okf_type = 42 WHERE id = 'int-cell'",
+        "UPDATE llm_wiki_entries SET okf_type = x'2A' WHERE id = 'blob-cell'",
         [],
     )
     .unwrap();
+    let ty: String = conn
+        .query_row(
+            "SELECT typeof(okf_type) FROM llm_wiki_entries WHERE id = 'blob-cell'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        ty, "blob",
+        "fixture discrimination: the seeded cell must be a real BLOB, not TEXT-affinity-converted"
+    );
     let cs = classify(
         &conn,
-        &ids(&["int-cell"]),
+        &ids(&["blob-cell"]),
         &CoreTarget::Set("rule".into()),
         1_000_000,
     )
     .expect("non-TEXT cell must classify, not error");
     match &cs[0].outcome {
         Outcome::Refused(RefusalReason::ForeignType(slug)) => {
-            assert!(slug.contains("42"), "foreign-type names the cell: {slug}");
+            assert!(
+                slug.contains("<blob>"),
+                "foreign-type names the cell: {slug}"
+            );
         }
         other => panic!("expected Refused(foreign-type), got {other:?}"),
+    }
+}
+
+/// The `<integer N>` and `<real N>` arms of `okf_type_cell` are unreachable
+/// under the shipped DDL's TEXT affinity, so they are covered here against a
+/// hand-built table whose `okf_type` column has NO declared type (BLOB
+/// affinity — numbers keep their integer/real storage class).
+#[test]
+fn integer_and_real_okf_type_cells_refused_on_no_affinity_table() {
+    use tauri_app_lib::wisdom_kind::{Outcome, RefusalReason, classify};
+    let conn = open_in_memory().unwrap();
+    conn.execute_batch(
+        "DROP TABLE llm_wiki_entries;
+         CREATE TABLE llm_wiki_entries (
+            id TEXT PRIMARY KEY, entity_id TEXT, deleted_at, okf_type
+         );
+         INSERT INTO llm_wiki_entries (id, entity_id, okf_type) VALUES
+            ('int-cell', 'e', 42), ('real-cell', 'e', 4.2);",
+    )
+    .unwrap();
+    for (id, expected, ty_expected) in [
+        ("int-cell", "<integer 42>", "integer"),
+        ("real-cell", "<real 4.2>", "real"),
+    ] {
+        let ty: String = conn
+            .query_row(
+                "SELECT typeof(okf_type) FROM llm_wiki_entries WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            ty, ty_expected,
+            "fixture discrimination ({id}): cell must keep its numeric storage class"
+        );
+        let cs = classify(
+            &conn,
+            &ids(&[id]),
+            &CoreTarget::Set("rule".into()),
+            1_000_000,
+        )
+        .expect("non-TEXT cell must classify, not error");
+        match &cs[0].outcome {
+            Outcome::Refused(RefusalReason::ForeignType(slug)) => {
+                assert!(
+                    slug.contains(expected),
+                    "foreign-type names the cell ({id}): {slug}"
+                );
+            }
+            other => panic!("expected Refused(foreign-type) for {id}, got {other:?}"),
+        }
     }
 }
 

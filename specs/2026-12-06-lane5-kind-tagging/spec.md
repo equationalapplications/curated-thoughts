@@ -9,7 +9,7 @@
 
 ## How to read this draft
 
-The owner ruled on Q1–Q12. Each ruling is quoted verbatim under "Owner decisions". The body states the settled design in the present tense. One branch stays open: whether the Q6 edge fix can re-derive edges. It depends on a trace the plan must make, and the one sentence that depends on it says so.
+The owner ruled on Q1–Q12. Each ruling is quoted verbatim under "Owner decisions". The body states the settled design in the present tense. One branch stays open: whether the Q6 edge fix can re-derive edges. It depends on a trace the plan must make, and the one sentence that depends on it says so (the trace results are now recorded in the Errata, at the end of this file).
 
 "L2-Q8" means Lane 2's settled question 8: a `fact_update` never fills or changes `okf_type`. It is not Lane 5's Q8.
 
@@ -161,7 +161,7 @@ Edges follow the Q6 ruling:
 - **Fallback.** If the trace finds no such call, the edge `DELETE` at `src/lib/wiki.ts:107-110` stays unconditional, so no edge outlives the new manifest. Restoring the kept rows' edges is left to issue #451. Lane 5 does not build it.
 - **Reading.** This spec reads "clear-edges-only" in the ruling as keeping today's unconditional `DELETE`, because the ruling leaves restoration to #451. It does not read it as a selective delete for cleared rows only.
 
-The plan records the trace result. The result selects the branch and nothing else in this section changes.
+The plan records the trace result (recorded in Errata). The result selects the branch and nothing else in this section changes.
 
 This departs from the engine's reset intent, which clears every classification so none outlives a manifest that no longer declares it (`src/lib/wiki.ts:85-96`). The Q3 ruling approves the CT-side divergence for the verb. Section E's keep-kinds skip is the Q6 ruling.
 
@@ -260,7 +260,7 @@ Grounds:
 - Under a manifest that does not declare the four slugs, a row keeps a type the manifest does not know.
 - Under `schema-software-org` the engine backfill may type NULL rows with kind-vocabulary slugs on its own (manifest `:70-88`). A row an operator cleared (Q8) can be refilled by that path. This spec does not stop it.
 - **Off-lane divergence.** Tracing this reset surfaced a divergence between the app's reset and the engine's intent that is not Lane 5's to fix. It is filed as issue #451. This spec takes only the keep-kinds decision.
-- **Open branch.** Whether an existing deterministic, local, non-LLM engine call can re-derive edges is not yet traced. The plan traces it (section E).
+- **Open branch.** Whether an existing deterministic, local, non-LLM engine call can re-derive edges is not yet traced. The plan traces it (section E; the result is recorded in Errata).
 
 ### Q7 — eligibility
 
@@ -407,8 +407,8 @@ Delivery-time deltas recorded 2026-12-06 (T6):
 - **Refusal precedence**: when several classes match, the report shows the
   FIRST match in the order presence → deleted → superseded-in-effect →
   expired → forgotten → container → foreign-type → unchanged (controller
-  item 4 in `.hermes/reviews/2026-12-06_lane5/t1-review-r1.md`, concurred
-  in C1: precedence approved, reason label only; write-set membership is
+  item 4 in `.hermes/reviews/2026-12-06_lane5/t1-review-r1.md`:
+  precedence approved, reason label only; write-set membership is
   precedence-independent).
 - **Frontend `KIND_VOCAB` mirror**: §E/test-plan item 15's vocabulary
   equality is pinned by a vitest drift guard
@@ -429,10 +429,14 @@ Delivery-time deltas recorded 2026-12-06 (T6):
 - **Q6 edge trace result** (Fable T4 whole-PR review F3; the deleted plan's
   trace, recorded here): the trace selected clear-edges-only — no
   deterministic, local, non-LLM edge-derivation call exists in engine
-  9.18.0 (the classifier resolves `'auto'|'llm'`; edges come from LLM
-  proposals). The frontend clears edges with the cleared rows; restoration
-  belongs to issue #451.
+  9.18.0 (the pin when this lane's spec phase ran; the current pin is
+  9.20.1 — re-verify on bump) (the classifier resolves `'auto'|'llm'`;
+  edges come from LLM proposals). The frontend clears edges with the
+  cleared rows; restoration belongs to issue #451.
 - **`updateOkfType` trace result** (Fable T4 whole-PR review F3): not
   publicly exported — it is an internal EntryRepository method, absent from
-  the package's `index.d.ts` exports. This is the grounds for the Rule-12
-  exception recorded in CONTRIBUTING.
+  the package's `index.d.ts` exports. For the grounds of the Rule-12
+  exception, see Q3 (Owner decisions above); this entry records the trace
+  fact only.
+- **Committed-run JSON key** (Fable delta F6): a committed run keeps the
+  `would_write` key for reader stability; the text label reads `written`.

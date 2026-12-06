@@ -181,9 +181,19 @@ describe('Rust↔TS KIND_VOCAB drift guard (spec test-plan item 15)', () => {
 //
 // GREEN-BY-CONSTRUCTION DISCLOSURE: the catch block (wiki.ts:208) rolls back
 // via `setOntologyManifest` + backfill only and never re-clears, so this test
-// passes against the current code — it stays worth having because a catch
-// block regression that re-clears must fail it.
+// passes against the current code — it stays worth having because any
+// re-clear after the failure (through `clearTierTypedData`'s vocab-skip shape
+// OR the old unconditional shape) is logged and applied by the dual-shape
+// mock, so assertions (a)/(b) genuinely fail on that regression.
 describe('mid-switch backfill failure rollback (F1, Fable T4)', () => {
+  // Repeat the sibling describe's setup: this describe must not inherit the
+  // previous describe's ontology selection (Fable delta F3).
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    __resetOntologySelectionForTests();
+    await initWorkspaceId('/Users/foo/Vault');
+  });
+
   it('rollback never re-clears: no okf_type UPDATE after the failure, kind row survives, edges already deleted', async () => {
     // Order log across BOTH mocks: every adapter call and every backfill
     // call appends an event, so "no clear after the failure" is checkable.
@@ -197,15 +207,24 @@ describe('mid-switch backfill failure rollback (F1, Fable T4)', () => {
         events.push({ kind: 'delete' });
         return { changes: 0, lastInsertRowId: 0 };
       }
+      // DUAL-SHAPE mock (mirrors the sibling test at :128-132, ladder c3 F3):
+      // BOTH the new vocab-skip UPDATE and the OLD unconditional UPDATE
+      // mutate rows and log a clear event — so a catch block that re-clears
+      // in either shape is caught by assertions (a)/(b) below.
       const vocabSkip =
         /UPDATE llm_wiki_(entries|tasks) SET okf_type = NULL WHERE entity_id = \? AND okf_type IS NOT NULL AND okf_type NOT IN \(\?, \?, \?, \?\)/.exec(
           sql,
         );
-      if (vocabSkip) {
+      const oldShape =
+        vocabSkip ??
+        /UPDATE llm_wiki_(entries|tasks) SET okf_type = NULL WHERE entity_id = \? AND okf_type IS NOT NULL$/.exec(
+          sql,
+        );
+      if (oldShape) {
         events.push({ kind: 'clear' });
-        const table = vocabSkip[1];
+        const table = oldShape[1];
         const entity = String(params[0]);
-        const vocab = params.slice(1).map(String);
+        const vocab = vocabSkip ? params.slice(1).map(String) : [];
         for (const r of rows) {
           if (
             r.table === table &&
@@ -232,13 +251,14 @@ describe('mid-switch backfill failure rollback (F1, Fable T4)', () => {
     );
 
     const firstBackfill = events.findIndex((e) => e.kind === 'backfill');
-    expect(firstBackfill).toBeGreaterThan(-1, 'the mocked backfill must have been called');
+    expect(firstBackfill, 'the mocked backfill must have been called').toBeGreaterThan(-1);
     const firstDelete = events.findIndex((e) => e.kind === 'delete');
     // (c) the edge DELETE was issued BEFORE the failure.
-    expect(firstDelete).toBeGreaterThan(-1, 'edge DELETE issued before the failure');
+    expect(firstDelete, 'edge DELETE issued before the failure').toBeGreaterThan(-1);
     expect(firstDelete).toBeLessThan(firstBackfill);
     // (a) NO `SET okf_type = NULL` runs after the failure — the catch block
-    // must not re-clear during rollback.
+    // must not re-clear during rollback, in EITHER SQL shape (the dual-shape
+    // mock logs and applies both).
     const clearsAfterFailure = events
       .slice(firstBackfill + 1)
       .filter((e) => e.kind === 'clear').length;
