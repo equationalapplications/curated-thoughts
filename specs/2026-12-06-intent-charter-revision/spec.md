@@ -1,6 +1,6 @@
 # Spec — INTENT charter revision: PM-readable rewrite + CONTRIBUTING eviction
 
-**Status:** Implemented (owner-approved 2026-12-06; in review — merge held for Kurt)
+**Status:** Implemented (owner-approved 2026-12-06; merge held for owner)
 **Lane:** thread 1574816807137841193 (Hermes HQ #general / CT repo kanban 1)
 **Kind:** docs-only. No Rust/TS code, no schema, no CI-gated behavior changes.
 
@@ -131,7 +131,8 @@ rule number or part name, never by line number.
 - Opportunistic (not blocking): `src-tauri/src/privacy/mod.rs:2` cites
   `docs/superpowers/plans/2026-07-06-privacy-modes.md`, which does not exist
   at that path.
-- Stale comment quotes of the removed sentence (review MAJOR-3, follow-up):
+- Stale comment quotes of the removed sentence (review MAJOR-3, follow-up
+  **[#449](https://github.com/equationalapplications/curated-thoughts/issues/449)**):
   `src-tauri/src/inference/mod.rs:439` and
   `src-tauri/src/librarian/synthesis.rs:380` still say "strict privacy mode
   cuts all networking"; reword to cite rule 11.1/11.2 in a comment-only

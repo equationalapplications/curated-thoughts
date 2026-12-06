@@ -244,7 +244,8 @@ instead of half-processed knowledge.
 ### 4. Old facts are replaced, never erased — and only a person overrules a person
 
 When two facts disagree, a model may point out the conflict, but it never
-decides it. Fixed, published rules decide it at once:
+decides it. Fixed, published rules decide it at once (see
+`CONTRIBUTING.md` §Standing exceptions for recorded divergences):
 
 - The newer statement replaces the older one, by the date the source
   gives, or else the file's date.
