@@ -120,10 +120,10 @@ the lane worktree (not on origin); no pull request existed then.
 #327 — Done — merged 2026-12-05, PR #441, spec specs/2026-12-04-pty-human-verification-gate/spec.md
 
 *Why here:* INTENT rules 11.1–11.2 promise that Strict mode makes no
-remote connection, and today outbound embedding calls and call-time text
-generation still break that. Rules 1 and 9 (agents never write facts
-directly; agents
-only add files to their deposit folder) are safety rules too.
+remote connection, and outbound embedding calls and call-time text
+generation broke that. Rules 1 and 9 (agents never write facts
+directly; agents only add files to their deposit folder) are safety
+rules too.
 
 **Gate:** #363 items 1–4 shipped in PR #434, and #397 can start now. The
 embedding cut (#393)
@@ -131,10 +131,9 @@ shipped in PR #437; the Strict-card copy flipped in it (D5, amended
 2026-12-01), atomically with that final networking cut, and the pull
 request carries the no-egress check — `src-tauri/tests/strict_no_egress.rs`,
 a test audit showing no REMOTE networking under Strict (loopback sites
-are exempt per the survey table), keyed to INTENT
-rules 11.1–11.2 (Strict makes no remote connection), with #393 plus
-#363 items 1–4 as the
-known set. #396 is ruled a bug: the deposit ledger advances on
+are exempt per the survey table), keyed to INTENT rules 11.1–11.2
+(Strict makes no remote connection), with #393 plus #363 items 1–4 as
+the known set. #396 is ruled a bug: the deposit ledger advances on
 successful synthesis (D11); the ledger change touches ingest records, so
 it runs INTENT's two-machine benchmark too.
 #396 — Done — merged 2026-12-05, PR #439, spec

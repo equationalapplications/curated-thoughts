@@ -10,7 +10,8 @@ guarantee) and the specs win on *detail* (exactly how).
 §Change process, §Review ladder, §Benchmark gates, §Standing
 exceptions and §Mechanics by rule — are part of this charter. They rank
 with this file, above every spec, plan and prompt, and change only by
-an owner-approved pull request.
+an owner-approved pull request. Where a §Standing exceptions entry
+names a rule, that exception governs.
 
 **This file is static.** It states what CT is and must always be — not
 what has shipped. It carries no status lines, no delivery progress, no
@@ -357,10 +358,11 @@ See Part 2.
 
 ### 12. CT follows the memory engine's own meanings
 
-CT uses the memory engine's own states and operations and never invents
-its own, except where `CONTRIBUTING.md` §Standing exceptions records an
-owner-approved divergence. The detail lives in `CONTRIBUTING.md` §Mechanics by rule, Rule
-12, which carries this rule's full authority.
+CT uses the memory engine's own states and operations and never
+invents its own, except where `CONTRIBUTING.md` §Standing exceptions
+records an owner-approved divergence. The detail lives in
+`CONTRIBUTING.md` §Mechanics by rule, Rule 12, which carries this
+rule's full authority.
 
 ### 13. Nobody touches the live brain outside the app and its tools
 
@@ -442,7 +444,7 @@ Design target: about 10,000 live facts per brain.
 
 Every change starts from a written spec, grounded in an investigation of
 the real code (not memory). Spec, plan and implementation ship in one
-pull request. At least two independent reviews and green CI come before
+pull request. At least two independent AI reviews and green CI come before
 merge, and unresolved questions hold the pull request. Owner rulings are
 recorded where they bind.
 

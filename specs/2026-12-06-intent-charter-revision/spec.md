@@ -95,17 +95,17 @@ rule number or part name, never by line number.
 
 ## Deliverables
 
-- `INTENT.md` — full rewrite (461 lines): Parts 1–7; rules 1–14; privacy
+- `INTENT.md` — full rewrite: Parts 1–7; rules 1–14; privacy
   clauses 11.1–11.10 verified against `src-tauri/src/privacy/{mod,enforce}.rs`
   and the privacy UI strings; target-system caveats where behavior is
   aspiration (11.5 sync encryption note, rule 5 convergence, rule 8 filter).
-- `CONTRIBUTING.md` — new file (246 lines): §Change process, §Review ladder,
+- `CONTRIBUTING.md` — new file: §Change process, §Review ladder,
   §Benchmark gates G1–G5, §Standing exceptions (E1–E3 — E2/E3 recorded from the
   contradiction-precedence spec per review; the #396 waiver is
   NOT carried over), §Mechanics by rule (all evicted detail, arranged by rule
   number, including the former rule-12 body, engine verbs, migration notes,
   identity stamps, decision-history pointer).
-- `AGENTS.md` — authority-chain edits (two bullets replaced, one line added).
+- `AGENTS.md` — authority-chain edits (bullets replaced and extended).
 - `README.md` — add the Company in a Box tutorial link
   (https://equationalapplications.github.io/company-in-a-box-tutorial/) to the
   Integrations section (owner directive 2026-12-06; CTI was already linked
@@ -113,15 +113,15 @@ rule number or part name, never by line number.
 
 ## Non-goals / follow-ups (issues filed alongside this PR, not in it)
 
-- (a) Read-audit fail-closed gap: non-`curated_*` tools attempt the audit
+- (a) #445 — Read-audit fail-closed gap: non-`curated_*` tools attempt the audit
   write on READ-ONLY connections (`tool_dispatch.rs:1712-1718`,
   `mcp_server.rs:419-433`, `lib.rs:455-472`); `wisdom_pending` /
   `wisdom_deposit_status` write none. Sequencing: a writable audit connection
   must exist BEFORE refusal-on-failure is switched on, or every bridge/
   `wiki_*` read fails.
-- (b) Rule 8 recall filter: no `works/<project>/` enforcement found on recall
+- (b) #446 — Rule 8 recall filter: no `works/<project>/` enforcement found on recall
   paths.
-- (c) Privacy UI copy: Connected card's "nothing syncs" and Ephemeral modal's
+- (c) #447 — Privacy UI copy: Connected card's "nothing syncs" and Ephemeral modal's
   "embeddings remain local" are false under configured sync / non-local
   embeddings.
 - Opportunistic (not blocking): `src-tauri/src/privacy/mod.rs:2` cites

@@ -2,10 +2,11 @@
 
 ## Spec workflow (SDD)
 
-- **Read INTENT.md first.** INTENT wins on *intent*, specs on *detail*; a
-  spec that contradicts a rule — or the `CONTRIBUTING.md` sections INTENT
-  incorporates (§Change process, §Review ladder, §Benchmark gates,
-  §Standing exceptions, §Mechanics by rule) — is wrong until amended by an owner-approved PR.
+- **Read INTENT.md first.** INTENT wins on *intent*, specs on
+  *detail*; a spec that contradicts a rule — or the `CONTRIBUTING.md`
+  sections INTENT incorporates (§Change process, §Review ladder,
+  §Benchmark gates, §Standing exceptions, §Mechanics by rule) — is
+  wrong until amended by an owner-approved PR.
 - **Authority chain:** INTENT (with its incorporated `CONTRIBUTING.md`
   sections) beats spec beats plan beats prompt. When the spec does not
   answer a question, STOP and ask — never invent. Cite INTENT by rule
@@ -24,7 +25,8 @@
 - **Where decisions live:** the spec folder while in flight; the recorded
   decision history after merge. Standing owner rulings on gates live in
   `CONTRIBUTING.md` (§Benchmark gates, §Standing exceptions); single-PR
-  waivers live only in that spec's Errata and the PR body.
+  waivers live in that spec's Errata and the PR body (other mentions
+  are pointers, not authority).
 - **The roadmap is the plan's status carrier** (`docs/ROADMAP.md`): when
   a roadmap step completes, its dated done mark is written in the
   completing PR's cleanup commit, per that file's "How status works"

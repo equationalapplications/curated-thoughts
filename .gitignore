@@ -52,3 +52,4 @@ tools/tests/fixtures/
 src-tauri/tauri.windows.conf.json
 .hermes/*
 !.hermes/reviews/
+!.hermes/plans/

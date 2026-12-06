@@ -84,9 +84,10 @@ refusal of a scheduled link; INTENT text is not amended for it.
 
 **E3 — Opt-out exception to rule 4 (contradiction-precedence spec
 §W3, errata m5).** In opted-out ingests (`index`, `chunks-only`,
-`wisdom: false`) supersessions do not apply, and superseded facts read
-`pending` while the opt-out stands. This is an approved divergence
-from rule 4's "fixed rules decide at once".
+`wisdom: false`) supersession deposits are not applied, and their
+deposit status reads `pending` while the opt-out stands; the facts
+themselves keep their ingested state (rule 3). This is an approved
+divergence from rule 4's "fixed rules decide at once".
 
 ---
 
@@ -246,12 +247,10 @@ exposes the operation.
 
 ### Librarian naming and scale (INTENT Part 5)
 - "Heal" is the legacy name for part of reconcile (the database heal
-  pass and the app's "Heal Database" button) and is to be retired.
-  Today `ct heal` is the separate *ontology* repair command. Under
-  ruling D14 (2026-12-01) the Librarian database sweep moves to
-  `ct reconcile`, `ct heal` remains as a non-breaking deprecated alias
-  pointing at it, and ontology repair splits onto its own explicitly
-  named subcommand.
+  pass and the app's "Heal Database" button) and is to be retired. The
+  Librarian database sweep belongs to `ct reconcile`; `ct heal` is a
+  deprecated alias for it; ontology repair has its own explicitly
+  named subcommand (ruled D14, 2026-12-01).
 - Approximate nearest-neighbor search can wait until about 100,000
   facts.
 
