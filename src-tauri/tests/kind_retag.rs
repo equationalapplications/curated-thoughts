@@ -398,6 +398,112 @@ fn changed_count_mismatch_rolls_everything_back() {
     assert_eq!(audit_rows(&conn).len(), 0);
 }
 
+/// Ladder cycle-4 F3: a forced AUDIT-INSERT failure (RAISE(ABORT) trigger
+/// on curated_agent_log) must fail the whole run and roll back the column
+/// and the outbox. Item 10's RAISE(IGNORE) trigger fails at the changed-row
+/// count check, BEFORE the audit insert, so nothing exercised this leg.
+#[test]
+fn audit_insert_failure_rolls_everything_back() {
+    let conn = open_in_memory().unwrap();
+    seed_fact(&conn, "f1", None);
+    conn.execute_batch(
+        "CREATE TRIGGER sabotage BEFORE INSERT ON curated_agent_log
+         BEGIN
+           SELECT RAISE(ABORT, 'forced audit failure');
+         END;",
+    )
+    .unwrap();
+    let err = format!(
+        "{}",
+        kind_retag(&conn, &ids(&["f1"]), &CoreTarget::Set("rule".into()), true).unwrap_err()
+    );
+    assert!(
+        err.contains("audit insert"),
+        "the audit-insert leg is what failed: {err}"
+    );
+    assert_eq!(
+        col(&conn, "f1", "okf_type"),
+        None,
+        "rollback: okf_type unchanged"
+    );
+    assert_eq!(outbox_updates(&conn).len(), 0, "rollback: 0 outbox Updates");
+    assert_eq!(audit_rows(&conn).len(), 0, "rollback: 0 audit rows");
+}
+
+/// Ladder cycle-4 F5: discriminating fixture for the untouched-rows pin —
+/// seed one `queue_denials` row for the fact and snapshot BOTH tables'
+/// FULL rows (SELECT * … ORDER BY 1) before and after; `queue_denials`
+/// must be byte-identical and the entry row may drift ONLY in
+/// `okf_type` + `updated_at`.
+#[test]
+fn untouched_tables_full_row_snapshot() {
+    let conn = open_in_memory().unwrap();
+    seed_fact(&conn, "f1", None);
+    conn.execute(
+        "INSERT INTO queue_denials
+             (document_path, chunk_hash, fact_text_hash, denied_by, denied_at)
+         VALUES ('docs/f1.md', 'ck-1', 'fh-1', 'human:kurt', '2026-12-06T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+
+    let snap = |conn: &rusqlite::Connection, table: &str| -> (Vec<String>, Vec<Vec<String>>) {
+        let mut stmt = conn
+            .prepare(&format!("SELECT * FROM {table} ORDER BY 1"))
+            .unwrap();
+        let names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+        let mut rows = stmt.query([]).unwrap();
+        let mut out = Vec::new();
+        while let Some(r) = rows.next().unwrap() {
+            let mut cells = Vec::new();
+            for i in 0..names.len() {
+                let v = r.get_ref(i).unwrap();
+                cells.push(match v {
+                    rusqlite::types::ValueRef::Null => "NULL".to_string(),
+                    rusqlite::types::ValueRef::Integer(n) => n.to_string(),
+                    rusqlite::types::ValueRef::Real(f) => f.to_string(),
+                    rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+                    rusqlite::types::ValueRef::Blob(b) => format!("{b:?}"),
+                });
+            }
+            out.push(cells);
+        }
+        (names, out)
+    };
+
+    let (entry_cols, entries_before) = snap(&conn, "llm_wiki_entries");
+    let (_, denials_before) = snap(&conn, "queue_denials");
+
+    kind_retag(&conn, &ids(&["f1"]), &CoreTarget::Set("rule".into()), true).unwrap();
+
+    let (_, entries_after) = snap(&conn, "llm_wiki_entries");
+    let (_, denials_after) = snap(&conn, "queue_denials");
+    assert_eq!(
+        denials_after, denials_before,
+        "queue_denials rows are byte-identical"
+    );
+    assert_eq!(entries_before.len(), 1);
+    assert_eq!(entries_after.len(), 1, "one row in each snapshot");
+    // Column-name-ordered diff: only okf_type + updated_at may drift.
+    let mut drifted = Vec::new();
+    for (i, name) in entry_cols.iter().enumerate() {
+        if entries_before[0][i] != entries_after[0][i] {
+            drifted.push(name.clone());
+        }
+    }
+    drifted.sort();
+    assert_eq!(
+        drifted,
+        vec!["okf_type".to_string(), "updated_at".to_string()],
+        "entry row drifts ONLY in okf_type + updated_at"
+    );
+    assert_eq!(
+        col(&conn, "f1", "okf_type"),
+        Some("rule".into()),
+        "retag still lands"
+    );
+}
+
 /// §B step 3: a run whose ids are ALL unchanged writes nothing and reports
 /// success (the CLI prints an explicit nothing-to-write summary).
 #[test]
@@ -417,4 +523,86 @@ fn all_unchanged_run_is_a_successful_no_op() {
         )
         .unwrap();
     assert_eq!(ua, 100, "no updated_at bump on a no-op run");
+}
+
+/// Ladder cycle-4 F6: the refused id is a FORGOTTEN-event `user_stated`
+/// row — the eligibility refusal must cover the write path's forgotten arm,
+/// for both the dry run (execute=false) and the execute run. Each pass gets
+/// a fresh connection; both assert 0 outbox rows and 0 audit rows.
+#[test]
+fn forgotten_user_stated_row_refuses_dry_and_execute() {
+    for execute in [false, true] {
+        let conn = open_in_memory().unwrap();
+        seed_fact(&conn, "f1", None);
+        seed_fact(&conn, "stated-1", Some("lesson"));
+        conn.execute(
+            "UPDATE llm_wiki_entries SET source_type = 'user_stated'
+              WHERE id = 'stated-1'",
+            [],
+        )
+        .unwrap();
+        // One forgotten backing event, no live one: the forgotten arm fires.
+        conn.execute(
+            "INSERT INTO llm_wiki_events
+                (id, entity_id, event_type, summary, related_entry_id, created_at, forgotten_at)
+             VALUES ('ev-1', 'ent-1', 'forgotten', 'gone', 'stated-1', 100, 150)",
+            [],
+        )
+        .unwrap();
+
+        // Dry run: Ok report, refused list carries the forgotten row, and
+        // NOTHING is written. Execute run: all-or-nothing Err naming the
+        // refused row. Both leave 0 outbox rows and 0 audit rows.
+        let dry = kind_retag(
+            &conn,
+            &ids(&["f1", "stated-1"]),
+            &CoreTarget::Set("rule".into()),
+            false,
+        )
+        .unwrap_or_else(|e| panic!("execute={execute}: dry run must be Ok: {e}"));
+        assert!(!dry.executed);
+        // `written` is the WOULD-write plan; only execute=true commits it.
+        assert_eq!(dry.written, vec!["f1".to_string()]);
+        assert_eq!(
+            dry.refused,
+            vec![("stated-1".to_string(), "forgotten".to_string())],
+            "execute=false: refusal names the forgotten row"
+        );
+        if execute {
+            let err = format!(
+                "{}",
+                kind_retag(
+                    &conn,
+                    &ids(&["f1", "stated-1"]),
+                    &CoreTarget::Set("rule".into()),
+                    true,
+                )
+                .unwrap_err()
+            );
+            assert!(
+                err.contains("stated-1: forgotten") && err.contains("refused"),
+                "execute=true: all-or-nothing refusal: {err}"
+            );
+        }
+        assert_eq!(
+            col(&conn, "f1", "okf_type"),
+            None,
+            "execute={execute}: rollback leaves f1 untyped"
+        );
+        assert_eq!(
+            col(&conn, "stated-1", "okf_type"),
+            Some("lesson".into()),
+            "execute={execute}: rollback leaves the stated row's kind"
+        );
+        assert_eq!(
+            scalar(&conn, "SELECT COUNT(*) FROM llm_wiki_outbox"),
+            0,
+            "execute={execute}: 0 outbox rows"
+        );
+        assert_eq!(
+            audit_rows(&conn).len(),
+            0,
+            "execute={execute}: 0 audit rows"
+        );
+    }
 }

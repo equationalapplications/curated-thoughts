@@ -455,6 +455,41 @@ mod tests {
         }
     }
 
+    /// Ladder cycle-4 F2: the shared `wiki_fact_outbox_payload` builder
+    /// hard-codes null/0 for the usage fields — only the kind_retag
+    /// call-site overrides them from the stored row. An areas rename's
+    /// payload therefore stays null/0 even for a row with STORED usage;
+    /// pin that contract so a later "fix" on one side is a conscious choice.
+    #[test]
+    fn rename_payload_keeps_builder_usage_fields_null_and_zero() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, _) = cfg_with_hub(dir.path(), AREAS_YAML);
+        seed_entity(&conn, "ent-hub");
+        seed_fact(&conn, "fact-used", "ent-hub", Some("old"), 100);
+        conn.execute(
+            "UPDATE llm_wiki_entries SET last_accessed_at = 555, access_count = 7
+              WHERE id = 'fact-used'",
+            [],
+        )
+        .unwrap();
+
+        let report = areas_rename(&conn, &cfg, "ent-hub", "old", "new", true).unwrap();
+        assert_eq!(report.rows, 1);
+        let updates = outbox_updates(&conn);
+        assert_eq!(updates.len(), 1, "one outbox Update for the renamed row");
+        let v: serde_json::Value = serde_json::from_str(&updates[0].1).unwrap();
+        assert!(
+            v["last_accessed_at"].is_null(),
+            "shared builder leaves last_accessed_at null (override is retag-side only): {v}"
+        );
+        assert_eq!(
+            v["access_count"],
+            serde_json::json!(0),
+            "shared builder leaves access_count 0 (override is retag-side only): {v}"
+        );
+    }
+
     /// Contract item 5: ONE audit row, actor + names in the summary.
     #[test]
     fn audit_row_in_the_same_transaction() {

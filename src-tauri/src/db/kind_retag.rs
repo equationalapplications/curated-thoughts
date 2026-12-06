@@ -369,6 +369,48 @@ mod tests {
         let cut = |src: &str| src.split("#[cfg(test)]").next().unwrap().to_string();
         let verb = cut(include_str!("kind_retag.rs"));
         let classify = cut(include_str!("../wisdom_kind.rs"));
+        // F4 (ladder cycle 4): ALLOW-LIST over a banned-token list. Every
+        // `crate::` path in the cut source must resolve inside the verb's
+        // own dependency set (db::commit / outbox_format / proposals_review,
+        // the doc-link db::areas_rename, wisdom_kind, wisdom_match) — any
+        // other path, including the in-repo model layer (librarian::,
+        // embedder::, embed_scheme, embed_sweep), fails. The provider-token
+        // bans below stay as defense in depth.
+        let allowed = [
+            "crate::db::commit",
+            "crate::db::outbox_format",
+            "crate::db::proposals_review",
+            "crate::db::areas_rename", // doc link only
+            "crate::wisdom_kind",
+            "crate::wisdom_match",
+        ];
+        let crate_paths = |src: &str| -> Vec<String> {
+            let bytes = src.as_bytes();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while let Some(pos) = src[i..].find("crate::") {
+                let start = i + pos;
+                let mut end = start + "crate::".len();
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric()
+                        || bytes[end] == b'_'
+                        || bytes[end] == b':')
+                {
+                    end += 1;
+                }
+                out.push(src[start..end].trim_end_matches(':').to_string());
+                i = end;
+            }
+            out
+        };
+        for (name, src) in [("kind_retag.rs", &verb), ("wisdom_kind.rs", &classify)] {
+            for path in crate_paths(src) {
+                assert!(
+                    allowed.iter().any(|a| path.starts_with(a)),
+                    "Q10: verb module {name} references non-allow-listed crate path `{path}`"
+                );
+            }
+        }
         let banned = [
             "reqwest",
             "provider::",
@@ -379,6 +421,12 @@ mod tests {
             "ModelClient",
             "gate_model_key",
             "embed_client",
+            // F4 minimum extension: the in-repo model layer, bare-path form
+            // (crate::-prefixed forms are already caught by the allow-list).
+            "librarian::",
+            "embedder::",
+            "embed_scheme",
+            "embed_sweep",
         ];
         for token in banned {
             for (name, src) in [("kind_retag.rs", &verb), ("wisdom_kind.rs", &classify)] {

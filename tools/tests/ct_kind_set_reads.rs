@@ -65,33 +65,63 @@ fn retagged_null_row_surfaces_kind_rule_in_recall_and_brief_tier0() {
     with_scoped_brain(Some("org-1"), |checkout| {
         // A second UNTYPED repo-band fact, so tier-0 ordering is observable.
         common::seeded_fact_with_entity("fact_repo2", "hub-1", None);
+        // F1 (ladder cycle 4): make the untyped peer WIN the tier tiebreak
+        // before the retag. Brief ordering is tier asc, then `created_at`
+        // DESC, then id — both rows stamp created_at = 100, so `fact_repo`
+        // sorted ahead of `fact_repo2` by id even untyped and the ordering
+        // assertion below held vacuously. A NEWER created_at for the peer
+        // makes the pre-retag order discriminating.
+        common::brain_db()
+            .execute(
+                "UPDATE llm_wiki_entries SET created_at = 200 WHERE id = 'fact_repo2'",
+                [],
+            )
+            .unwrap();
+
+        let p = checkout.to_str().unwrap();
+        let brief_statements = |p: &str| -> Vec<Value> {
+            json_of(
+                &run_ct(&["wisdom", "brief", "--json", "--repo-path", p]),
+                "ct wisdom brief --json",
+            )["statements"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let pos_in = |statements: &[Value], id: &str| -> usize {
+            statements
+                .iter()
+                .position(|s| s["id"] == *id)
+                .unwrap_or_else(|| panic!("brief misses {id}"))
+        };
+
+        // Fixture-discrimination check: BEFORE the retag both facts are
+        // untyped tier 4, and the newer peer must sort FIRST.
+        let before = brief_statements(p);
+        let pre_rule = pos_in(&before, "fact_repo");
+        let pre_untyped = pos_in(&before, "fact_repo2");
+        assert!(
+            pre_untyped < pre_rule,
+            "fixture discriminates: newer untyped peer must sort first before the retag (untyped at {pre_untyped}, fact_repo at {pre_rule})"
+        );
+
         retag("fact_repo", "rule");
 
         checkout_recall(checkout, "fact_repo", "rule");
 
-        let p = checkout.to_str().unwrap();
-        let brief = json_of(
-            &run_ct(&["wisdom", "brief", "--json", "--repo-path", p]),
-            "ct wisdom brief --json",
-        );
-        let statements = brief["statements"].as_array().unwrap();
-        let pos = |id: &str| {
-            statements
-                .iter()
-                .position(|s| s["id"] == *id)
-                .unwrap_or_else(|| panic!("brief misses {id}: {brief}"))
-        };
-        let rule_pos = pos("fact_repo");
+        let statements = brief_statements(p);
+        let rule_pos = pos_in(&statements, "fact_repo");
         assert_eq!(
             statements[rule_pos]["kind"],
             serde_json::json!("rule"),
             "the brief statement carries the retagged kind"
         );
-        // Tier 0: the `rule` statement sorts ahead of the untyped peer.
-        let untyped_pos = pos("fact_repo2");
+        // Tier 0: the retag FLIPS the order — the `rule` statement sorts
+        // ahead of the newer untyped peer.
+        let untyped_pos = pos_in(&statements, "fact_repo2");
         assert!(
             rule_pos < untyped_pos,
-            "tier-0 placement: rule statement at {rule_pos} must precede untyped at {untyped_pos}"
+            "tier-0 placement flips the pre-retag order: rule statement at {rule_pos} must precede newer untyped peer at {untyped_pos}"
         );
     });
 }
