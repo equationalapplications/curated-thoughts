@@ -182,7 +182,7 @@ pull request (D6) — covering the Librarian job's names everywhere they
 appear: docs, user-facing messages, spec text, and the app UI (including
 the "Heal Database" button and the database heal pass, named in
 `CONTRIBUTING.md` §Mechanics by rule). The CLI edge is ruled
-(2026-12-01, D14): the Librarian database sweep
+(2026-12-01, D14): the Librarian database sweep moves
 moves to its reconcile-facing command (`ct reconcile`), with `ct heal`
 kept as a non-breaking deprecated alias pointing at it; the ontology
 repair section splits onto its own explicitly named subcommand;
