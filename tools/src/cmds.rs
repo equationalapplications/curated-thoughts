@@ -2901,7 +2901,12 @@ pub fn wisdom_kind_set_cmd(
             // machine reader gets ONE parseable object with the per-id
             // reasons instead of the text lines (F1, ladder c2), then
             // exit 1 — the same exit code, JSON-only stdout.
-            if json {
+            // F2 (ladder c3): gate the JSON arm on the SAME all-or-nothing
+            // condition the text path uses — a non-refusal error (SQLITE_BUSY
+            // on BEGIN IMMEDIATE, count-mismatch bail, audit-insert failure)
+            // must surface as `Err(e)`, not render as a refusal object with
+            // the actual error dropped.
+            if json && format!("{e:#}").contains("all-or-nothing") {
                 if let Ok(cs) = classify(&conn, ids, &target, now_ms_utc()) {
                     let mut would_write = Vec::new();
                     let mut unchanged = Vec::new();

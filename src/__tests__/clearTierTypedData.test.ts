@@ -40,7 +40,12 @@ vi.mock('../hooks/useWikiStatus', () => ({
   useWikiStatus: vi.fn(),
 }));
 
-import { initWorkspaceId, applyOntologyChange, __resetOntologySelectionForTests } from '../lib/wiki';
+import {
+  initWorkspaceId,
+  applyOntologyChange,
+  __resetOntologySelectionForTests,
+  KIND_VOCAB,
+} from '../lib/wiki';
 
 // Captured UPDATE statements for one table ('entries' | 'tasks') across all tiers.
 function updateStatements(table: 'entries' | 'tasks'): { sql: string; params: unknown[] }[] {
@@ -112,13 +117,23 @@ describe('clearTierTypedData vocab-skip (T4, spec Q6 AS FOLDED)', () => {
       { table: 'tasks', entity: 'tier_fact', okf_type: 'lesson' },
     ];
     wikiAdapterRunAsync.mockImplementation(async (sql: string, params: unknown[] = []) => {
-      const m = /UPDATE llm_wiki_(entries|tasks) SET okf_type = NULL WHERE entity_id = \? AND okf_type IS NOT NULL AND okf_type NOT IN \(\?, \?, \?, \?\)/.exec(
+      // Apply BOTH shapes: the new vocab-skip UPDATE (WHERE ... NOT IN) and
+      // the OLD unconditional UPDATE (`WHERE entity_id = ? AND okf_type IS
+      // NOT NULL`, pre-T4). Under the old code the new shape never matched
+      // but the old one did — so a RED run genuinely nulls a kind row and
+      // the GREEN run guards the vocab-skip regression (F3, ladder c3).
+      const vocabSkip = /UPDATE llm_wiki_(entries|tasks) SET okf_type = NULL WHERE entity_id = \? AND okf_type IS NOT NULL AND okf_type NOT IN \(\?, \?, \?, \?\)/.exec(
         sql,
       );
-      if (m) {
-        const table = m[1];
+      const oldShape =
+        vocabSkip ??
+        /UPDATE llm_wiki_(entries|tasks) SET okf_type = NULL WHERE entity_id = \? AND okf_type IS NOT NULL$/.exec(
+          sql,
+        );
+      if (oldShape) {
+        const table = oldShape[1];
         const entity = String(params[0]);
-        const vocab = params.slice(1).map(String);
+        const vocab = vocabSkip ? params.slice(1).map(String) : [];
         for (const r of rows) {
           if (r.table === table && r.entity === entity && r.okf_type !== null && !vocab.includes(r.okf_type))
             r.okf_type = null;
@@ -131,11 +146,29 @@ describe('clearTierTypedData vocab-skip (T4, spec Q6 AS FOLDED)', () => {
     await applyOntologyChange('schema-software-org');
     await applyOntologyChange('schema-org');
 
-    const rule = rows.find((r) => r.okf_type !== null && r.okf_type === 'rule');
+    const rule = rows.find((r) => r.okf_type === 'rule');
     expect(rule?.table).toBe('entries');
-    const lesson = rows.find((r) => r.okf_type !== null && r.okf_type === 'lesson');
+    const lesson = rows.find((r) => r.okf_type === 'lesson');
     expect(lesson?.table).toBe('tasks');
     // Ontology slug was cleared on the first switch.
     expect(rows.every((r) => r.okf_type !== 'Person')).toBe(true);
+  });
+});
+
+// F1 (ladder c3, spec §E test-plan item 15): the TypeScript KIND_VOCAB must
+// equal the Rust `pub const KIND_VOCAB` in `src-tauri/src/wisdom_match.rs`,
+// IN ORDER. We parse the Rust source at test time (no runtime export exists),
+// so adding/removing a slug on either side alone fails here.
+describe('Rust↔TS KIND_VOCAB drift guard (spec test-plan item 15)', () => {
+  it('KIND_VOCAB matches the Rust KIND_VOCAB from wisdom_match.rs', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const rustPath = path.resolve(import.meta.dirname, '../../src-tauri/src/wisdom_match.rs');
+    const src = fs.readFileSync(rustPath, 'utf8');
+    const m = /pub const KIND_VOCAB: &\[&str\] = &\[([\s\S]*?)\];/.exec(src);
+    expect(m, 'KIND_VOCAB const found in wisdom_match.rs').toBeTruthy();
+    const parsed = [...m![1].matchAll(/"([^"]+)"/g)].map((s) => s[1]);
+    expect(parsed.length, 'at least one slug parsed').toBeGreaterThan(0);
+    expect(parsed).toEqual([...KIND_VOCAB]);
   });
 });

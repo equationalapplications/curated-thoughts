@@ -87,11 +87,15 @@ const WIKI_TABLE_PREFIX = "llm_wiki_";
  * wisdom engine, not by ontology classification, so an ontology switch must
  * NOT clear them. Mirrors `KIND_VOCAB` in `src-tauri/src/wisdom_match.rs`
  * (the engine manifest's kind node types). The frontend duplicates the list
- * because no runtime export from the Rust side reaches this call site; if
- * either side changes, the other must follow (see the ct_wisdom_match
- * byte-identity receipt for the Rust side of the contract).
+ * because no runtime export from the Rust side reaches this call site; the
+ * Rust↔TS equality is pinned IN ORDER by the drift-guard vitest
+ * (`KIND_VOCAB matches the Rust KIND_VOCAB from wisdom_match.rs` in
+ * `src/__tests__/clearTierTypedData.test.ts`), which parses the Rust source —
+ * change either side without the other and that test fails.
  */
-const KIND_VOCAB = ["rule", "decision", "lesson", "trap"] as const;
+// Exported for the Rust↔TS drift-guard vitest (spec test-plan item 15);
+// see the comment above.
+export const KIND_VOCAB = ["rule", "decision", "lesson", "trap"] as const;
 
 /**
  * Null out `okf_type` on every live entry/task for `entityId` and drop its

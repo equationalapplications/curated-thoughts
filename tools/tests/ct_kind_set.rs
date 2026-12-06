@@ -385,6 +385,40 @@ fn json_yes_refusal_prints_json_listing_the_refused_id() {
     });
 }
 
+/// F2 (ladder c3): under `--json --yes`, a NON-refusal error (SQLITE_BUSY
+/// from a second writer holding the db) must NOT render as the refusal
+/// object — the JSON arm is gated on the same all-or-nothing condition the
+/// text path uses, so the raw error surfaces and the exit is non-zero.
+#[test]
+fn json_yes_busy_error_is_not_a_refusal_object() {
+    with_seeded_brain(|| {
+        seed_kind_fact("f-busy", None, 0, 0);
+        // Hold an exclusive write lock on the same brain.db file across the
+        // spawned `ct` process; its 5s busy_timeout then expires with BUSY.
+        let lock = brain_db();
+        lock.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        let (code, stdout, stderr) = out(&run_ct(&[
+            "wisdom", "kind", "set", "--id", "f-busy", "--kind", "rule", "--yes", "--json",
+        ]));
+        drop(lock);
+        assert!(code != 0, "a busy db under --json --yes must exit non-zero");
+        assert!(
+            !stdout.contains("\"executed\""),
+            "stdout must NOT be a refusal/execution object: {stdout}"
+        );
+        assert!(!stderr.is_empty(), "the raw error must surface on stderr");
+        // The run wrote nothing.
+        let okf: Option<String> = brain_db()
+            .query_row(
+                "SELECT okf_type FROM llm_wiki_entries WHERE id = 'f-busy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(okf, None, "busy run wrote nothing");
+    });
+}
+
 /// F2 (ladder c2): `--id` is required — the parse layer refuses a bare
 /// `kind set` before any file or db touch.
 #[test]
@@ -410,9 +444,12 @@ fn dry_run_on_old_schema_hints_and_does_not_migrate() {
             let db = brain_db();
             db.execute("DROP TABLE llm_wiki_entries", []).unwrap();
             db.pragma_update(None, "user_version", 1).unwrap();
-            let _: i64 = db
+            // F4 (ladder c3): a blocked checkpoint must fail, not pass
+            // silently — assert the busy flag (column 0) is 0.
+            let busy: i64 = db
                 .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
                 .unwrap();
+            assert_eq!(busy, 0, "fixture checkpoint must not be busy");
         }
         let before = db_fingerprint_with_wal();
         let (code, stdout, stderr) = out(&run_ct(&[
@@ -450,9 +487,12 @@ fn db_fingerprint_with_wal() -> (Vec<u8>, u64) {
     // Checkpoint first so pending WAL frames fold into the main file.
     {
         let db = brain_db();
-        let _: i64 = db
+        // F4 (ladder c3): a blocked checkpoint must fail the fingerprint,
+        // not pass silently — assert the busy flag (column 0) is 0.
+        let busy: i64 = db
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
             .unwrap();
+        assert_eq!(busy, 0, "fingerprint checkpoint must not be busy");
     }
     let dir = std::env::var("CURATED_BRAIN_DIR").unwrap();
     let bytes = std::fs::read(std::path::Path::new(&dir).join("brain.db")).unwrap();
