@@ -12,9 +12,9 @@ Like INTENT, this file describes the target system and is static:
 unless a line says otherwise, it states what CT must do, it carries no
 status lines or delivery progress, and it has no single-PR waivers.
 Where the code does not yet match, the gap is tracked in issues and
-specs. Implementation status lives in the spec's status
-line and LEDGER while work is in flight, and in the delivery records
-after merge. Agent-specific process — the spec-folder lifecycle and
+specs. Implementation status lives in the spec's status line and
+LEDGER while work is in flight, and in the delivery records after
+merge. Agent-specific process — the spec-folder lifecycle and
 build-disk rules — lives in `AGENTS.md`.
 
 ---
@@ -86,8 +86,8 @@ reinstated by Reverse. This is an approved divergence from rule 12's
 refusal of a scheduled link, covered by rule 12's standing-exceptions
 carve-out and the INTENT preamble.
 
-**E3 — Opt-out exception to rule 4 (contradiction-precedence spec
-§W3, errata m5; owner merge-gate rulings dated 2026-12-04).**
+**E3 — Opt-out exception to rule 4 (contradiction-precedence
+spec §W3, errata m5; owner merge-gate rulings dated 2026-12-04).**
 In opted-out ingests
 (`index`, `chunks-only`, `wisdom: false`) supersession deposits are
 not applied, and their deposit status reads `pending` while the

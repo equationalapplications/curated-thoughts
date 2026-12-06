@@ -147,7 +147,8 @@ GLM rung replaced (as that ruling allows) by a second Claude review =
 Fable 5.2 effort-high design+code review **plus** the `/code-review`
 leg (`pr-review --model sonnet --review-depth xhigh`). CodeRabbit
 rounds are triaged per-head alongside, not counted as a rung. Reviewer
-runs archived under the lane's `.hermes/`; fold receipts in the PR
+runs archived under `.hermes/reviews/2026-12-06_pr448/` (tracked);
+fold receipts in the PR
 thread. Cycle-1 verdicts: Opus REQUEST CHANGES (all folded),
 Fable REQUEST CHANGES (all folded); cycle-2 re-reviews on the amended
 tree.
