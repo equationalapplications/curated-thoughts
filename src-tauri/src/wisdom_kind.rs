@@ -1,9 +1,11 @@
 //! Kind-tagging eligibility + vocabulary core (Lane 5 T1). Pure
 //! classification of `llm_wiki_entries` rows into Eligible / Unchanged /
 //! Refused for the `ct wisdom kind set` verb (T2) and its commit path (T3).
-//!
-//! RED-first: this file starts as tests-only; the API under test is
-//! implemented in the same module after the RED evidence is captured.
+//! Target validation and the batch cap run before any DB read; the SQL
+//! liveness flags are composed from the SHARED arm text in
+//! [`crate::wisdom_match`], never hand-typed copies.
+
+use crate::wisdom_match::{FORGOTTEN_EVENT_EXISTS_SQL, LIVE_EVENT_EXISTS_SQL};
 
 /// Maximum ids per run (run-level refusal above this, checked before any DB read).
 pub const KIND_MAX_BATCH_IDS: usize = 50;
@@ -53,7 +55,9 @@ pub struct RowFacts {
     pub forgotten: bool,
 }
 
-// RED STUBS (deliberately wrong) — replaced after RED evidence capture.
+/// Validate a target before any DB read: a `Set` slug must be a
+/// KIND_VOCAB member (case-sensitive — `Fact` and `handoff` are refused).
+/// Runs before any DB read, so a bad target fails even on a broken schema.
 pub fn validate_target(t: &KindTarget) -> anyhow::Result<()> {
     if let KindTarget::Set(slug) = t {
         if !crate::wisdom_match::KIND_VOCAB.contains(&slug.as_str()) {
@@ -148,11 +152,39 @@ pub fn classify(
         return Ok(Vec::new());
     }
     let tm = crate::wisdom_match::temporal_columns_shape_only(conn)?;
+    // Column presence for the optional entry columns the SELECT would
+    // otherwise name unconditionally (T1 review r1 finding 3): a degraded
+    // shape missing `okf_type`/`source_type` must fail no `prepare` — the
+    // SELECT reads a literal NULL instead and RowFacts keeps None. The
+    // `source_type` probe rides the same column snapshot
+    // `temporal_columns_shape_only` already takes (minimal diff).
+    let has_source_type = crate::db::ddl_compat::existing_columns(conn, "llm_wiki_entries")?
+        .iter()
+        .any(|c| c == "source_type");
 
     // Liveness flags per row, composed from the SHARED arm text — never
     // copies. Shape-conditional exactly like `temporal_arms_sql`: a shape
     // missing the columns drops that arm (no such rows to refuse).
-    let mut sql = String::from("SELECT e.id, e.entity_id, e.deleted_at, e.okf_type, e.source_type");
+    // Column indices are tracked explicitly (no fixed 0..7 assumptions):
+    // every branch occupies exactly one slot so the reads below stay in
+    // step with the SELECT regardless of shape.
+    let mut sql = String::from("SELECT e.id, e.entity_id, e.deleted_at");
+    let mut col = 3usize;
+    let col_okf_type = col;
+    if tm.has_okf_type {
+        sql.push_str(", e.okf_type");
+    } else {
+        sql.push_str(", NULL");
+    }
+    col += 1;
+    let col_source_type = col;
+    if has_source_type {
+        sql.push_str(", e.source_type");
+    } else {
+        sql.push_str(", NULL");
+    }
+    col += 1;
+    let col_superseded = col;
     if tm.has_superseded_by {
         // NOT (SUPERSEDED_ARM_CLAUSE): supersession already in effect.
         sql.push_str(&format!(
@@ -162,23 +194,27 @@ pub fn classify(
     } else {
         sql.push_str(", 0");
     }
+    col += 1;
+    let col_expired = col;
     if tm.has_valid_to {
-        sql.push_str(
-            ", NOT (e.valid_to IS NULL OR (typeof(e.valid_to) IN ('integer','real') AND e.valid_to > :now))",
-        );
+        // NOT (VALID_TO_ARM_CLAUSE): validity window still open.
+        sql.push_str(&format!(
+            ", NOT ({})",
+            crate::wisdom_match::VALID_TO_ARM_CLAUSE
+        ));
     } else {
         sql.push_str(", 0");
     }
+    col += 1;
+    let col_forgotten = col;
     if tm.has_forgotten_at {
-        // C4: built ONLY from the forgotten arm's two event subqueries
-        // (wisdom_match.rs:965-968) — NO carve-outs. A forgotten
-        // `user_stated`, entity-root or tier_* row is still refused.
-        sql.push_str(
-            ", EXISTS (SELECT 1 FROM llm_wiki_events fe \
-               WHERE fe.related_entry_id = e.id AND fe.forgotten_at IS NOT NULL) \
-               AND NOT EXISTS (SELECT 1 FROM llm_wiki_events le \
-               WHERE le.related_entry_id = e.id AND le.forgotten_at IS NULL)",
-        );
+        // C4: built ONLY from the forgotten arm's two shared event
+        // subqueries (FORGOTTEN_EVENT_EXISTS_SQL / LIVE_EVENT_EXISTS_SQL) —
+        // NO carve-outs. A forgotten `user_stated`, entity-root or tier_*
+        // row is still refused.
+        sql.push_str(&format!(
+            ", {FORGOTTEN_EVENT_EXISTS_SQL} AND NOT {LIVE_EVENT_EXISTS_SQL}",
+        ));
     } else {
         sql.push_str(", 0");
     }
@@ -199,13 +235,13 @@ pub fn classify(
             in_entries: true,
             in_tasks: false,
             deleted_at: r.get(2)?,
-            okf_type: if tm.has_okf_type { r.get(3)? } else { None },
-            source_type: r.get(4)?,
+            okf_type: r.get(col_okf_type)?,
+            source_type: r.get(col_source_type)?,
             id: r.get(0)?,
             entity_id: r.get(1)?,
-            superseded_in_effect: r.get::<_, i64>(5)? != 0,
-            expired: r.get::<_, i64>(6)? != 0,
-            forgotten: r.get::<_, i64>(7)? != 0,
+            superseded_in_effect: r.get::<_, i64>(col_superseded)? != 0,
+            expired: r.get::<_, i64>(col_expired)? != 0,
+            forgotten: r.get::<_, i64>(col_forgotten)? != 0,
         };
         out.push(Classification {
             id: row.id.clone(),
@@ -790,7 +826,17 @@ mod tests {
             },
         );
         let out = classify(&conn, &ids(&["already-rule"]), &target("rule"), NOW).unwrap();
-        assert!(matches!(out[0].outcome, Outcome::Unchanged));
+        let outcome_of = |out: &[Classification], id: &str| -> Outcome {
+            out.iter()
+                .find(|c| c.id == id)
+                .unwrap_or_else(|| panic!("no classification for {id}"))
+                .outcome
+                .clone()
+        };
+        assert!(matches!(
+            outcome_of(&out, "already-rule"),
+            Outcome::Unchanged
+        ));
         // clear: kind-typed row eligible, NULL row unchanged
         let out = classify(
             &conn,
@@ -799,8 +845,49 @@ mod tests {
             NOW,
         )
         .unwrap();
-        assert!(matches!(out[0].outcome, Outcome::Eligible { .. }));
-        assert!(matches!(out[1].outcome, Outcome::Unchanged));
+        assert!(matches!(
+            outcome_of(&out, "kind-row"),
+            Outcome::Eligible { .. }
+        ));
+        assert!(matches!(outcome_of(&out, "null-row"), Outcome::Unchanged));
+    }
+
+    /// Validation runs BEFORE any DB read: even on a connection with no
+    /// schema at all, a non-vocab target must yield the validation error,
+    /// never a SQL error (test-plan item 1).
+    #[test]
+    fn classify_pre_db_validation_precedes_any_db_read() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let err = classify(&conn, &ids(&["some-id"]), &target("Fact"), NOW).unwrap_err();
+        assert!(
+            err.to_string().contains("KIND_VOCAB")
+                || err.to_string().contains("kind must be one of"),
+            "expected the validation error, got: {err}"
+        );
+    }
+
+    /// A row with BOTH a forgotten event and a live event must stay
+    /// Eligible — forgotten requires forgotten-AND-no-live (pins the
+    /// NOT EXISTS half of the C4 flag).
+    #[test]
+    fn row_with_forgotten_and_live_event_is_eligible() {
+        let (_dir, conn) = conn();
+        seed_entry(
+            &conn,
+            "mixed-events",
+            "ent-mixed",
+            &Seed {
+                source_type: "librarian_inferred",
+                ..Default::default()
+            },
+        );
+        seed_event(&conn, "ev-forgotten", "mixed-events", Some(10));
+        seed_event(&conn, "ev-live", "mixed-events", None);
+        let out = classify(&conn, &ids(&["mixed-events"]), &target("rule"), NOW).unwrap();
+        assert!(matches!(
+            out.iter().find(|c| c.id == "mixed-events").unwrap().outcome,
+            Outcome::Eligible { .. }
+        ));
     }
 
     #[test]
