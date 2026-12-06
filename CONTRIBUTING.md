@@ -80,8 +80,8 @@ message 1578462202308993221).** The supersession writer refuses only a
 supersession that is in effect; a scheduled link may be overwritten.
 Its schedule is captured in the log row's reason JSON (`scheduled`) and
 reinstated by Reverse. This is an approved divergence from rule 12's
-refusal of a scheduled link, which rule 12's §Standing-exceptions
-exception covers.
+refusal of a scheduled link, covered by rule 12's standing-exceptions
+carve-out and the INTENT preamble.
 
 **E3 — Opt-out exception to rule 4 (contradiction-precedence spec
 §W3, errata m5; rulings recorded 2026-12-03).** In opted-out ingests
