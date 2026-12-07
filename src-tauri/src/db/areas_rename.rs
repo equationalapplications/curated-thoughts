@@ -193,7 +193,8 @@ pub fn areas_rename(
     // change token the REMOTE orders on — a skewed-back local clock must
     // never LOWER it, so the bump is max(local clock, one millisecond past
     // the affected rows' max stored updated_at).
-    let now_ms = {
+    let wall_now = now_ms();
+    let bump_ms = {
         let max_stored: i64 = tx.query_row(
             &format!(
                 "SELECT COALESCE(MAX(updated_at), 0) FROM llm_wiki_entries
@@ -203,7 +204,7 @@ pub fn areas_rename(
             rusqlite::params_from_iter(ids.iter()),
             |r| r.get(0),
         )?;
-        std::cmp::max(now_ms(), max_stored.saturating_add(1))
+        std::cmp::max(wall_now, max_stored.saturating_add(1))
     };
 
     // REVIEW M1: the UPDATE is bound to the CAPTURED ids (single source of
@@ -220,7 +221,7 @@ pub fn areas_rename(
         );
         let mut stmt = tx.prepare(&sql)?;
         let mut params: Vec<Box<dyn rusqlite::ToSql>> =
-            vec![Box::new(new.to_string()), Box::new(now_ms)];
+            vec![Box::new(new.to_string()), Box::new(bump_ms)];
         params.extend(ids.iter().cloned().map(|id| Box::new(id) as _));
         stmt.execute(rusqlite::params_from_iter(params.iter().map(|b| b.as_ref())))?
     };
@@ -289,7 +290,15 @@ pub fn areas_rename(
                 &id,
                 OutboxOperation::Update,
                 payload,
-                now_ms,
+                // Issue #452: the enqueue timestamp stays on WALL-CLOCK —
+                // `bump_ms` is the ROW-version token only. Reusing the bump
+                // here let a far-future stored `updated_at` push this Update
+                // PAST a later wall-clock forget-Delete in the created_at-ASC
+                // drain (outbox drain: ORDER BY created_at ASC, rowid ASC),
+                // inverting the deletion-order requirement
+                // (restore_sync.rs:472-476). Same fix shape as `kind_retag`
+                // (PR #450).
+                wall_now,
             )?;
         }
     }
@@ -680,7 +689,11 @@ mod tests {
              (skew-safe ordering token): a={ua_a} b={ua_b} stored_max={far_future}"
         );
         assert_eq!(ua_a, ua_b, "both renamed rows share one bump value");
-        // The outbox Update carries the same monotone token.
+        // Issue #452: the bump is the ROW-version token ONLY — the outbox
+        // enqueue timestamp stays on WALL-CLOCK (below the far-future seed),
+        // so a later wall-clock forget-Delete sorts AFTER these Updates in
+        // the created_at-ASC drain. (This assertion previously pinned the
+        // buggy behavior — outbox rows carrying the bump.)
         let outbox_ms: Vec<i64> = conn
             .prepare("SELECT created_at FROM llm_wiki_outbox WHERE operation = 'UPDATE'")
             .unwrap()
@@ -689,8 +702,8 @@ mod tests {
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         assert!(
-            outbox_ms.iter().all(|&ms| ms > far_future),
-            "outbox rows carry the skew-safe token too: {outbox_ms:?}"
+            outbox_ms.iter().all(|&ms| ms <= far_future),
+            "outbox rows must NOT reuse the bump (wall-clock enqueue): {outbox_ms:?}"
         );
     }
 
