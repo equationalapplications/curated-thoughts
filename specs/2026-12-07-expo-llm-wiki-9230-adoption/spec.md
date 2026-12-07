@@ -1,6 +1,12 @@
 # Spec: expo-llm-wiki 9.23.0 adoption (OKF v0.3 columns + engine migration v20)
 
 Status: Draft — awaiting owner spec review.
+Rev 2 (2026-12-07): folded Opus review r1 (REQUEST CHANGES — 2 MAJOR,
+5 MINOR, all verified in-tree and folded: §7 rollback rewritten on the
+guard's exact-match behavior + ungated mirror; §3 Rust step pinned to the
+V33/V24 transactional shape as new slot V34; prefixed table names; no
+`expo-llm-wiki` pin; ddl_compat.rs + stamp literals in §4; bisect
+disclosure; provenance-comment note).
 Owner: Kurt VanDusen / Hermes Agent (Tessera)
 Date: 2026-12-07
 Owner directive (Kurt, Discord msg 1579557760650186876): every EA repo runs
@@ -14,9 +20,9 @@ layer was byte-unchanged in its range; THIS one is not).
 ## 1. Problem
 
 CT pins six first-party package lines at 9.20.1 while the family's latest
-lockstep release is 9.23.0. Unlike the 9.20.1 range, the engine DB layer
-CHANGED in v9.20.1..v9.23.0: migration v20 adds two nullable TEXT columns
-(`stale_after_raw`, `okf_extra`) to `entries` and `tasks`, and
+lockstep release is 9.23.0. Unlike the 9.20.1 range, the engine DB layer CHANGED in v9.20.1..v9.23.0: migration v20 adds two nullable TEXT columns
+(`stale_after_raw`, `okf_extra`) to the `entries` and `tasks` tables
+(`llm_wiki_entries`/`llm_wiki_tasks` under CT's prefixed mirror DDL), and
 `setupDatabase`'s CREATE TABLE statements gain the same columns. The moment
 CT's JS side runs the 9.23.0 engine against a real brain, that brain
 migrates to engine schema v20 — so the Rust DDL mirror, the schema-guard
@@ -30,19 +36,30 @@ has touched. This is the heavy-case pattern from
 Anchors cite origin/main `5a3b7ebb` (CT) and expo-llm-wiki tags
 `v9.20.1`/`v9.23.0`.
 
-1. Pins: `package.json` pnpm overrides (`core-llm-wiki`, `core-okf`),
-   `package.json` dependencies (`core-llm-wiki`, `react-llm-wiki`,
-   `schema-org-llm-wiki`, `schema-software-org`, plus `expo-llm-wiki` in
-   the workspace importer where present) all `"9.20.1"`;
+1. Pins: `package.json` pnpm overrides (`core-llm-wiki`, `core-okf`,
+   `package.json`:8-9), `package.json` dependencies (`core-llm-wiki`,
+   `react-llm-wiki`, `schema-org-llm-wiki`, `schema-software-org`,
+   `package.json`:50-53) all `"9.20.1"`
+   (there is NO `expo-llm-wiki` entry in `package.json` — verified);
    `src-tauri/src/db/schema_guard.rs:8`
-   `PINNED_CORE_LLM_WIKI_VERSION = "9.20.1"`.
+   `PINNED_CORE_LLM_WIKI_VERSION = "9.20.1"`. Provenance comments citing
+   the 9.20.1 dist (`commit.rs` supersede mirror, `lib.rs`
+   `trimPendingOverflow` port) STAY UNCHANGED — per the adoption
+   reference, historical "mirror taken from vX" comments are provenance,
+   not missed pins.
 2. Engine delta `git diff --name-only v9.20.1..v9.23.0 --
    packages/core/src/db/` → `migrations.ts`, `okf-trust-writes.ts`,
    `schema.ts`. `schema.ts` diff: +`stale_after_raw TEXT`, +`okf_extra
-   TEXT` on both `entries` and `tasks`. `migrations.ts` adds engine
+   TEXT` on both tables (the engine's `entries` and `tasks`;
+   `llm_wiki_entries`/`llm_wiki_tasks` under CT's prefixed mirror DDL).
+   `migrations.ts` adds engine
    migration **v20** ("OKF v0.3"): PRAGMA-guarded
-   `ALTER TABLE … ADD COLUMN` per table, idempotent, must run outside any
-   explicit transaction, no indexes, no backfill (v10 pattern).
+    `ALTER TABLE … ADD COLUMN` per table, idempotent, must run outside any
+    explicit transaction, no indexes, no backfill (v10 pattern). The
+    "outside any explicit transaction" rule is a JS-ENGINE constraint on
+    how the engine's own migration runner works — it is NOT carried to
+    CT's Rust mirror, which follows its own transactional V33 shape (see
+    §3 item 2 and §7).
 3. `okf-trust-writes.ts` delta (#510 line): corrupt okf_verified/okf_sources
    elements are now DROPPED from stored history with a per-call
    `okf_verified_corrupt_dropped` diagnostic on a per-call DiagnosticBuffer
@@ -69,8 +86,9 @@ Anchors cite origin/main `5a3b7ebb` (CT) and expo-llm-wiki tags
    `stale_after_raw` and `okf_extra` — distinct names, additive only);
    Rust-side migration list in `src-tauri/src/db/connection.rs` (existing
    pattern: `migration_vN_adds_engine_migration_M_columns`, e.g. v24 ==
-   engine migration 13). Exact next-Rust-version mapping is a plan-phase
-   pin verified against `connection.rs` before implementation.
+   engine migration 13). This PR adds the NEXT mirror slot (V34, see §3);
+   the exact const/stamp mechanics (`ENGINE9_MIRROR_VERSION` literal at
+   `connection.rs:1450`, currently 33) are pinned in the plan phase.
 8. `ddl_compat` reads the INSTALLED engine dist (node_modules) — the test
    passes only after `pnpm install` places 9.23.0, which is why the JS bump
    and the Rust mirror must land in one PR.
@@ -81,13 +99,29 @@ Anchors cite origin/main `5a3b7ebb` (CT) and expo-llm-wiki tags
    both pnpm overrides + `PINNED_CORE_LLM_WIKI_VERSION` to 9.23.0;
    regenerate `pnpm-lock.yaml`.
 2. `feat(db): mirror engine migration v20 (OKF v0.3 columns)` —
-   `LLM_WIKI_PACKAGE_DDL` entries/tasks gain `stale_after_raw TEXT` +
-   `okf_extra TEXT` in the engine's exact positions; schema-guard column
-   sets gain the same; a new Rust migration mirrors v20's semantics
-   (PRAGMA-guarded idempotent adds on both tables, outside any explicit
-   transaction, no index, no backfill); `ddl_compat` test asserts parity
-   against the installed 9.23.0 dist. RED-first: the guard/ddl pins are
-   written against 9.23.0 dist before the mirror lands.
+   `LLM_WIKI_PACKAGE_DDL` `llm_wiki_entries`/`llm_wiki_tasks` gain
+   `stale_after_raw TEXT` + `okf_extra TEXT` in the engine's exact
+   positions; schema-guard column sets gain the same; a NEW Rust mirror
+   step **V34** (next slot after the 9.18.0 mirror step, whose const
+   `ENGINE9_MIRROR_VERSION` = 33 at `connection.rs:1450` bumps to 34)
+   adds the two columns following the V33/V24 shape: lock-free snapshot;
+   only when something is missing, `BEGIN IMMEDIATE`, re-inspect under
+   the lock (the concurrent desktop/`--mcp` open race), apply, `COMMIT`;
+   stamp written gated on `MAX(version) >= 22`, on every open once
+   stamped. **The engine's "outside any explicit transaction" rule is a
+   JS-engine constraint and is NOT carried to the Rust side** — CT's
+   Rust mirror runs INSIDE the `BEGIN IMMEDIATE` transaction (copying
+   the engine's transactionless form would reopen the duplicate-column
+   race the V33 shape exists to close — Opus review r1 M2).
+   `ENGINE9_MIRROR_VERSION` bump and the fresh-brain schema-guard test's
+   literal stamp pins (31/32/33 — `connection.rs:1445-1450` note) update
+   in the same commit. `ddl_compat` asserts parity against the installed
+   9.23.0 dist (existing test; no edit expected — verified in plan).
+   RED-first: the guard/ddl pins are written against 9.23.0 dist before
+   the mirror lands. Bisect disclosure: commit 1 alone leaves `ddl_compat`
+   red until commit 2 lands (the bump moves `PINNED_CORE_LLM_WIKI_VERSION`
+   and the dist together) — acceptable PR-internal sequencing; the two
+   commits push as one PR head.
    Disclosed release consequence: `.releaserc.json` cuts a release on
    merge (patch on `chore(deps)`; the `feat(db)` commit makes it a minor
    — CT next minor).
@@ -95,8 +129,13 @@ Anchors cite origin/main `5a3b7ebb` (CT) and expo-llm-wiki tags
 ## 4. Files touched
 
 `package.json`, `pnpm-lock.yaml`, `src-tauri/src/db/schema_guard.rs`,
-`src-tauri/src/db/okf_ddl.rs`, `src-tauri/src/db/connection.rs` (migration
-+ tests), `specs/2026-12-07-expo-llm-wiki-9230-adoption/` (this folder).
+`src-tauri/src/db/okf_ddl.rs`, `src-tauri/src/db/connection.rs` (V34
+mirror step + `ENGINE9_MIRROR_VERSION` bump + fresh-brain guard test
+literal-stamp update + migration tests),
+`src-tauri/src/db/ddl_compat.rs` (NO code edit expected — the existing
+parity test re-pins against the installed 9.23.0 dist once the bump
+lands; plan phase verifies),
+`specs/2026-12-07-expo-llm-wiki-9230-adoption/` (this folder).
 
 ## 5. Rejected / deferred (separate decisions, not this PR)
 
@@ -129,11 +168,32 @@ Anchors cite origin/main `5a3b7ebb` (CT) and expo-llm-wiki tags
 
 ## 7. Rollback
 
-Revert the PR: pin returns to 9.20.1. Stranded-brain risk: a brain that
-already ran under the 9.23.0 engine carries the v20 columns; the 9.20.1
-guard would reject it. Mitigation: this PR ships mirror+guard support, so
-reverting only the CT side (not re-opening brains in a newer engine app)
-stays safe; a full rollback after v20 migration requires the additive-column
-drop path documented in the plan (columns are nullable, no indexes — safe to
-leave in place under an older guard ONLY if the guard tolerates extra
-columns; verify guard behavior in plan phase and record the verdict here).
+A plain revert of this PR to the 9.20.1 pins is safe ONLY before any brain
+has been opened by a build containing this PR. Two verified facts make a
+post-open revert unsafe (Opus review r1 M1; both verified in-tree
+2026-12-07):
+
+1. The schema guard is an EXACT-match check — it fails on missing AND on
+   extra columns (`schema_guard.rs`: `actual == expected` with a separate
+   `unexpected columns` arm; test `verify_fails_on_extra_column` pins it).
+   A brain carrying the v20 columns under the 9.20.1 guard is REFUSED.
+2. The Rust mirror step is ungated on every open (V33/V24 pattern): every
+   brain CT opens after this PR ships — including Rust-only and rootless
+   opens with no JS engine involvement — receives the v20 columns.
+
+So after any post-merge open, reverting to 9.20.1 bricks that brain on the
+old guard ("unexpected columns [okf_extra, stale_after_raw]"). Rollback
+options, in preference order:
+
+- (a) DEFAULT rollback: revert only the JS pins (`package.json` +
+  lockfile) back to 9.20.1 while KEEPING the guard + mirror changes — the
+  guard still accepts the columns and the 9.20.1 JS engine never writes
+  them. Repo state stays mixed (newer guard, older JS engine), disclosed
+  here as the accepted shape.
+- (b) Full revert requires a forward fix: shipping a guard that tolerates
+  these two specific columns — itself a code change in a new PR, never a
+  silent plan-phase afterthought.
+
+No guard-behavior verification is deferred to the plan phase: the
+exact-match behavior is verified above and this section is the recorded
+verdict.
