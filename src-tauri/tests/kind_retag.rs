@@ -711,3 +711,65 @@ fn forgotten_user_stated_row_refuses_dry_and_execute() {
         );
     }
 }
+
+/// CodeRabbit ready-review major (PR #450): the outbox enqueue timestamp
+/// stays on wall-clock — the skew-safe `updated_at` bump is the ROW-version
+/// token only. Seed a row whose stored `updated_at` is far-future
+/// (4102444800000 = 2100-01-01): the retag must bump the ROW to
+/// max_stored + 1 (4102444800001+) while the pushed outbox Update's
+/// `created_at` stays near wall-clock, so a later wall-clock forget-Delete
+/// (commit.rs:636-643) sorts AFTER it in the created_at-ASC drain
+/// (outbox/mod.rs:89) — the deletion-order requirement
+/// (restore_sync.rs:472-476) cannot invert.
+#[test]
+fn outbox_created_at_stays_wall_clock_not_the_updated_at_bump() {
+    let conn = open_in_memory().unwrap();
+    seed_fact(&conn, "future-token", None);
+    conn.execute(
+        "UPDATE llm_wiki_entries SET updated_at = 4102444800000
+          WHERE id = 'future-token'",
+        [],
+    )
+    .unwrap();
+
+    let report =
+        kind_retag(&conn, &ids(&["future-token"]), &CoreTarget::Set("rule".into()), true)
+            .unwrap();
+    assert!(report.executed);
+
+    // ROW-version token carries the bump…
+    let updated_at: i64 = conn
+        .query_row(
+            "SELECT updated_at FROM llm_wiki_entries WHERE id = 'future-token'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        updated_at >= 4102444800001,
+        "row updated_at must carry the skew-safe bump, got {updated_at}"
+    );
+
+    // …but the OUTBOX enqueue timestamp stays on wall-clock (i.e. strictly
+    // below the far-future token, within a generous wall-clock bound).
+    let wall_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let outbox_created_at: i64 = conn
+        .query_row(
+            "SELECT created_at FROM llm_wiki_outbox
+              WHERE table_name = 'entries' AND operation = 'UPDATE'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        outbox_created_at < 4102444800000,
+        "outbox created_at must NOT reuse the bump, got {outbox_created_at}"
+    );
+    assert!(
+        outbox_created_at >= 1700000000000 && outbox_created_at <= wall_now + 60_000,
+        "outbox created_at must be sane wall-clock ms, got {outbox_created_at}"
+    );
+}

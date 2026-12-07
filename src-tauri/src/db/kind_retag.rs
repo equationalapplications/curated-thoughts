@@ -224,6 +224,15 @@ pub fn kind_retag(
     // Step 5 (Q5): skew-safe bump — max(local clock, max stored + 1) over
     // the AFFECTED rows, so a skewed-back clock never lowers the ordering
     // token.
+    // CodeRabbit ready-review major (PR #450): the outbox enqueue timestamp
+    // stays on WALL-CLOCK, separate from the skew-safe `updated_at` bump.
+    // The drain orders on created_at ASC (outbox/mod.rs:89); reusing the
+    // bump here would let a far-future change token invert the ordering of
+    // a later wall-clock forget-Delete (commit.rs:636-643), breaking the
+    // deletion-order requirement (restore_sync.rs:472-476). The bump is the
+    // ROW-version token only — the UPDATE below. (Read wall-clock BEFORE
+    // the `let now_ms` binding shadows the module function.)
+    let outbox_now_ms = now_ms();
     let now_ms = {
         let max_stored: i64 = tx.query_row(
             &format!(
@@ -332,7 +341,7 @@ pub fn kind_retag(
                 &id,
                 OutboxOperation::Update,
                 payload,
-                now_ms,
+                outbox_now_ms,
             )?;
         }
         // F7 (ladder c2): the loop must push exactly one outbox row per

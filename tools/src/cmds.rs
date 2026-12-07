@@ -2763,7 +2763,7 @@ pub fn wisdom_areas_rename_cmd(hub: &str, old: &str, new: &str, yes: bool) -> Re
                     || format!("{e:#}").contains("no such column")) =>
             anyhow::bail!(
                 "rename preview impossible: {} schema is too old for the areas preview \
-                 (missing tables or columns) — run `ct ingest` (or migrate) to bring brain.db \
+                 (missing tables or columns) — run `ct ingest --yes` (or migrate) to bring brain.db \
                  up to date, then retry",
                 paths.db_path.display()
             ),
@@ -2888,7 +2888,7 @@ pub fn wisdom_kind_set_cmd(
         {
             anyhow::bail!(
                 "kind set preview impossible: {} schema is too old for the kind preview \
-                 (missing tables or columns) — run `ct ingest` (or migrate) to bring brain.db \
+                 (missing tables or columns) — run `ct ingest --yes` (or migrate) to bring brain.db \
                  up to date, then retry",
                 paths.db_path.display()
             )
