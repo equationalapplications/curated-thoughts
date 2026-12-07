@@ -192,8 +192,11 @@ pub fn areas_rename(
     // Gauntlet fix 5: skew-safe ordering token (§12.6). `updated_at` is the
     // change token the REMOTE orders on — a skewed-back local clock must
     // never LOWER it, so the bump is max(local clock, one millisecond past
-    // the affected rows' max stored updated_at).
-    let now_ms = {
+    // the affected rows' max stored updated_at). `wall_now` (captured
+    // below) feeds BOTH the bump's max and the outbox push — the bump
+    // itself never reaches the outbox (issue #452).
+    let wall_now = now_ms();
+    let bump_ms = {
         let max_stored: i64 = tx.query_row(
             &format!(
                 "SELECT COALESCE(MAX(updated_at), 0) FROM llm_wiki_entries
@@ -203,7 +206,7 @@ pub fn areas_rename(
             rusqlite::params_from_iter(ids.iter()),
             |r| r.get(0),
         )?;
-        std::cmp::max(now_ms(), max_stored.saturating_add(1))
+        std::cmp::max(wall_now, max_stored.saturating_add(1))
     };
 
     // REVIEW M1: the UPDATE is bound to the CAPTURED ids (single source of
@@ -220,7 +223,7 @@ pub fn areas_rename(
         );
         let mut stmt = tx.prepare(&sql)?;
         let mut params: Vec<Box<dyn rusqlite::ToSql>> =
-            vec![Box::new(new.to_string()), Box::new(now_ms)];
+            vec![Box::new(new.to_string()), Box::new(bump_ms)];
         params.extend(ids.iter().cloned().map(|id| Box::new(id) as _));
         stmt.execute(rusqlite::params_from_iter(params.iter().map(|b| b.as_ref())))?
     };
@@ -289,7 +292,15 @@ pub fn areas_rename(
                 &id,
                 OutboxOperation::Update,
                 payload,
-                now_ms,
+                // Issue #452: the enqueue timestamp stays on WALL-CLOCK —
+                // `bump_ms` is the ROW-version token only. Reusing the bump
+                // here let a far-future stored `updated_at` push this Update
+                // PAST a later wall-clock forget-Delete in the drain order
+                // (`ORDER BY created_at ASC, rowid ASC` in the outbox drain
+                // query), inverting the deletion-order requirement
+                // (`restore_sync::sync` step 1). Same fix shape as
+                // `kind_retag` (PR #450).
+                wall_now,
             )?;
         }
     }
@@ -316,7 +327,8 @@ pub fn areas_rename(
     Ok(report)
 }
 
-/// Milliseconds since the epoch — the `updated_at` bump value (§12.6).
+/// Milliseconds since the epoch — wall-clock source for BOTH the `updated_at`
+/// bump's lower bound (§12.6) and the outbox enqueue timestamp (issue #452).
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -680,17 +692,34 @@ mod tests {
              (skew-safe ordering token): a={ua_a} b={ua_b} stored_max={far_future}"
         );
         assert_eq!(ua_a, ua_b, "both renamed rows share one bump value");
-        // The outbox Update carries the same monotone token.
+        // Issue #452: the bump is the ROW-version token ONLY — the outbox
+        // enqueue timestamp stays on WALL-CLOCK (below the far-future seed),
+        // so a later wall-clock forget-Delete (commit::hard_delete_entries'
+        // Delete push) sorts AFTER these Updates in the drain order. (This
+        // assertion previously pinned the buggy behavior — outbox rows
+        // carrying the bump.)
         let outbox_ms: Vec<i64> = conn
-            .prepare("SELECT created_at FROM llm_wiki_outbox WHERE operation = 'UPDATE'")
+            .prepare(
+                "SELECT created_at FROM llm_wiki_outbox
+                  WHERE table_name = 'entries' AND operation = 'UPDATE'",
+            )
             .unwrap()
             .query_map([], |r| r.get(0))
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
+        // One Update per renamed row (2 here) — an empty result must fail,
+        // not silently pass the bounds below.
+        assert_eq!(outbox_ms.len(), 2, "one outbox Update per renamed row");
+        let wall_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
         assert!(
-            outbox_ms.iter().all(|&ms| ms > far_future),
-            "outbox rows carry the skew-safe token too: {outbox_ms:?}"
+            outbox_ms
+                .iter()
+                .all(|&ms| ms < far_future && (1700000000000..=wall_now + 60_000).contains(&ms)),
+            "outbox rows must stay on wall-clock (NOT the bump): {outbox_ms:?}"
         );
     }
 
