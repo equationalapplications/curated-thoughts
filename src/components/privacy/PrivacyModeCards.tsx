@@ -1,5 +1,10 @@
 import type { PrivacyMode } from "../../hooks/usePrivacyMode";
 
+// INTENT rule 11.5, verbatim. One constant so the disclosure cannot drift
+// between the two non-Strict cards and the disclosure modal (#447).
+export const SYNC_DISCLOSURE =
+  "If you configure a sync database, CT sends every brain change to it (CT adds no encryption of its own).";
+
 export const PRIVACY_MODES: {
   id: PrivacyMode;
   label: string;
@@ -15,13 +20,15 @@ export const PRIVACY_MODES: {
     id: "ephemeral",
     label: "Ephemeral cloud inference",
     summary:
-      "Vault storage stays on this device. Generation may route to an external OpenAI-compatible API, and if you configure an outside embedding service, CT sends it text to index. CT keeps no copy on those services; what each service retains is governed by its own terms. If you configure a sync database, CT sends every brain change to it (CT adds no encryption of its own).",
+      "Vault storage stays on this device. Generation may route to an external OpenAI-compatible API, and if you configure an outside embedding service, CT sends it text to index. CT keeps no copy on those services; what each service retains is governed by its own terms. " +
+      SYNC_DISCLOSURE,
   },
   {
     id: "connected",
     label: "Connected agent (Cloud Bridge)",
     summary:
-      "Everything Ephemeral allows (sending text to an outside AI or embedding service you configure), plus the Clanker Cloud Bridge: your Clanker agent may query the vault on demand over a read-only channel. Individual query results leave the machine when the agent asks, and nothing can be written back over this channel. If you configure a sync database, CT sends every brain change to it (CT adds no encryption of its own).",
+      "Everything Ephemeral allows (sending text to an outside AI or embedding service you configure), plus the Clanker Cloud Bridge: your Clanker agent may query the vault on demand over a read-only channel. Individual query results leave the machine when the agent asks, and nothing can be written back over this channel. " +
+      SYNC_DISCLOSURE,
   },
 ];
 

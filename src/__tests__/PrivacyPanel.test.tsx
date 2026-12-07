@@ -9,9 +9,14 @@ import { renderWithTheme } from "./test-utils";
 test("mode 3 label is Connected agent with read-only disclosure", async () => {
   renderWithTheme(<PrivacyPanel />);
   expect(await screen.findByText(/Connected agent/i)).toBeInTheDocument();
-  // Both non-Strict cards (Ephemeral + Connected) disclose the sync path
-  // (INTENT rule 11.5); the Strict card must not.
-  expect(screen.getAllByText(/CT sends every brain change to it/)).toHaveLength(2);
+  // Both non-Strict radio cards (Ephemeral + Connected) disclose the sync
+  // path (INTENT rule 11.5); the Strict card must not. Scoped to the cards
+  // so a future second copy of the sentence elsewhere can't skew the count.
+  expect(
+    screen
+      .getAllByText(/CT sends every brain change to it/)
+      .filter((el) => el.closest("label.privacy-option")),
+  ).toHaveLength(2);
   expect(screen.queryByText(/nothing syncs/i)).not.toBeInTheDocument();
   expect(screen.queryByText(/Full cloud sync/i)).not.toBeInTheDocument();
 });

@@ -1,4 +1,5 @@
 import { acknowledgeEphemeralDisclosure } from "../../lib/tauri";
+import { SYNC_DISCLOSURE } from "./PrivacyModeCards";
 
 interface Props {
   onAcknowledged: () => void;
@@ -38,9 +39,7 @@ export function EphemeralDisclosureModal({ onAcknowledged, onCancel }: Props) {
           <p>{EPHEMERAL_OUTLINE}</p>
           <p>
             Vault storage remains local. If you also configure an outside
-            embedding service, CT sends it text to index. If you configure a
-            sync database, CT sends every brain change to it (CT adds no
-            encryption of its own).
+            embedding service, CT sends it text to index. {SYNC_DISCLOSURE}
           </p>
         </div>
         {/* The confirming action is the only primary button in the dialog.
