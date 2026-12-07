@@ -83,8 +83,31 @@ async function seedOntologyManifests(entityIds: string[]): Promise<void> {
 const WIKI_TABLE_PREFIX = "llm_wiki_";
 
 /**
- * Null out `okf_type` on every live entry/task for `entityId` and drop its
- * manifest-derived edges (the `edges` table holds only ontology-classified
+ * Librarian kind slugs (rule/decision/lesson/trap) that must outlive a
+ * schema switch: under `schema-software-org` the engine's LLM backfill may
+ * write them too, so the clear SKIPS every row holding one of these slugs
+ * whoever wrote it. The backfill itself is additive-only and never rewrites
+ * a row that already holds a slug — survival across a switch comes from this
+ * skip, not from the backfill re-writing them (rows the clear does touch
+ * get their types added back fresh by the post-switch backfill — which
+ * does NOT run on a switch to `off`: no backfill runs, so ontology-typed
+ * rows stay cleared and kind rows keep their slug). Mirrors
+ * `KIND_VOCAB` in `src-tauri/src/wisdom_match.rs`
+ * (the engine manifest's kind node types). The frontend duplicates the list
+ * because no runtime export from the Rust side reaches this call site; the
+ * Rust↔TS equality is pinned IN ORDER by the drift-guard vitest
+ * (`KIND_VOCAB matches the Rust KIND_VOCAB from wisdom_match.rs` in
+ * `src/__tests__/clearTierTypedData.test.ts`), which parses the Rust source —
+ * change either side without the other and that test fails.
+ */
+// Exported for the Rust↔TS drift-guard vitest (spec test-plan item 15);
+// see the comment above.
+export const KIND_VOCAB = ["rule", "decision", "lesson", "trap"] as const;
+
+/**
+ * Null out `okf_type` on every live entry/task for `entityId` that is NOT
+ * holding a KIND_VOCAB slug, and drop its manifest-derived edges (the
+ * `edges` table holds only ontology-classified
  * edges — see `edgeRepo.addIgnoreDuplicate`, never other kinds of links).
  *
  * Required because `runOntologyBackfill` is additive-only: without this,
@@ -96,14 +119,26 @@ const WIKI_TABLE_PREFIX = "llm_wiki_";
  */
 async function clearTierTypedData(entityId: string): Promise<void> {
   const p = WIKI_TABLE_PREFIX;
+  // Librarian kind tags (KIND_VOCAB) ARE manifest node types — under
+  // `schema-software-org` the engine's LLM backfill may write them too —
+  // so the clear skips every row holding one of those slugs, whoever wrote
+  // it (spec Q6 AS FOLDED); every other typed row still clears. Values
+  // ride as parameters — never interpolated into the SQL text.
+  const vocabPlaceholders = KIND_VOCAB.map(() => "?").join(", ");
   await tauriWikiAdapter.runAsync(
-    `UPDATE ${p}entries SET okf_type = NULL WHERE entity_id = ? AND okf_type IS NOT NULL`,
-    [entityId],
+    `UPDATE ${p}entries SET okf_type = NULL ` +
+      `WHERE entity_id = ? AND okf_type IS NOT NULL ` +
+      `AND okf_type NOT IN (${vocabPlaceholders})`,
+    [entityId, ...KIND_VOCAB],
   );
   await tauriWikiAdapter.runAsync(
-    `UPDATE ${p}tasks SET okf_type = NULL WHERE entity_id = ? AND okf_type IS NOT NULL`,
-    [entityId],
+    `UPDATE ${p}tasks SET okf_type = NULL ` +
+      `WHERE entity_id = ? AND okf_type IS NOT NULL ` +
+      `AND okf_type NOT IN (${vocabPlaceholders})`,
+    [entityId, ...KIND_VOCAB],
   );
+  // Q6 AS FOLDED: the entity-wide edge delete stays — no selective edge
+  // retention (edge restoration is issue #451, out of lane).
   await tauriWikiAdapter.runAsync(
     `DELETE FROM ${p}edges WHERE entity_id = ?`,
     [entityId],

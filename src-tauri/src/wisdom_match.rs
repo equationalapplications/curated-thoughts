@@ -513,6 +513,12 @@ pub struct RecallArms {
     pub has_okf_verified: bool,
     /// `area` column present (V30+); the brief's band predicate needs it.
     pub has_area: bool,
+    /// Lane 5 N1 fold: the remaining shape flags `classify` composes its
+    /// liveness SELECT from, exposed so ONE `entry_recall_arms` snapshot
+    /// replaces classify's two-probe column walk (see `wisdom_kind.rs`).
+    pub has_superseded_by: bool,
+    pub has_valid_to: bool,
+    pub has_forgotten_at: bool,
 }
 
 /// Public, connection-taking export of [`temporal_arms_sql`] for crates that
@@ -538,6 +544,9 @@ pub fn entry_recall_arms(conn: &Connection) -> Result<RecallArms> {
         has_okf_type: t.has_okf_type,
         has_okf_verified: cols.iter().any(|c| c == "okf_verified"),
         has_area: t.has_area,
+        has_superseded_by: t.has_superseded_by,
+        has_valid_to: t.has_valid_to,
+        has_forgotten_at: t.has_forgotten_at,
     })
 }
 
@@ -883,6 +892,29 @@ pub(crate) fn entry_eligibility_where(t: &Temporal) -> String {
 pub const SUPERSEDED_ARM_CLAUSE: &str = "e.superseded_by IS NULL OR \
      (typeof(e.superseded_at) IN ('integer','real') AND e.superseded_at > :now)";
 
+/// The valid_to arm's clause text, aliases `e.`, binds `:now`: a row is
+/// excluded from live while a validity window is still open. Single source
+/// for BOTH the arm ([`temporal_arms_sql`]) and the kind-tagging non-live
+/// expired guard (T1 review r1 finding 1) — the #378 copy-drift class is
+/// closed by derivation, never a hand-typed twin. The `typeof` guard (same
+/// class as [`SUPERSEDED_ARM_CLAUSE`], #413) keeps a TEXT or BLOB
+/// `valid_to`, which SQLite orders above any number, from reading as a
+/// future expiry.
+pub(crate) const VALID_TO_ARM_CLAUSE: &str =
+    "e.valid_to IS NULL OR (typeof(e.valid_to) IN ('integer','real') AND e.valid_to > :now)";
+
+/// The forgotten-event half of the forgotten arm (T1 review r1 finding 2):
+/// the entry has at least one forgotten backing event. Shared by
+/// [`FORGOTTEN_ENTRY_ARM_SQL`] and the kind-tagging C4 flag so the subquery
+/// text lives once.
+pub(crate) const FORGOTTEN_EVENT_EXISTS_SQL: &str = "EXISTS (SELECT 1 FROM llm_wiki_events fe WHERE fe.related_entry_id = e.id AND fe.forgotten_at IS NOT NULL)";
+
+/// The live-event half of the forgotten arm (T1 review r1 finding 2): the
+/// entry has at least one live (never-forgotten) backing event. Shared by
+/// [`FORGOTTEN_ENTRY_ARM_SQL`] and the kind-tagging C4 flag so the subquery
+/// text lives once.
+pub(crate) const LIVE_EVENT_EXISTS_SQL: &str = "EXISTS (SELECT 1 FROM llm_wiki_events le WHERE le.related_entry_id = e.id AND le.forgotten_at IS NULL)";
+
 /// The non-live `superseded` label guard, DERIVED from the shared
 /// [`SUPERSEDED_ARM_CLAUSE`] (tier-4 fold MINOR-2): negate each disjunct —
 /// `IS NULL` → `IS NOT NULL`, and the `(typeof AND >)` group → `NOT IN` OR
@@ -929,10 +961,7 @@ pub(crate) fn temporal_arms_sql(t: &Temporal) -> String {
         sql.push_str(&format!(" AND ({SUPERSEDED_ARM_CLAUSE})"));
     }
     if t.has_valid_to {
-        sql.push_str(
-            " AND (e.valid_to IS NULL OR \
-             (typeof(e.valid_to) IN ('integer','real') AND e.valid_to > :now))",
-        );
+        sql.push_str(&format!(" AND ({VALID_TO_ARM_CLAUSE})"));
     }
     if t.has_forgotten_at {
         sql.push_str(&forgotten_entry_arm(t));
@@ -957,7 +986,13 @@ pub(crate) fn forgotten_entry_arm(t: &Temporal) -> String {
 /// regression test in `db/connection.rs` interpolates THIS, so a future
 /// edit to the arm text that loses the planner's index fails the test
 /// instead of silently regressing to a SCAN. Keep the `e.` alias — every
-/// bypass site interpolates this verbatim.
+/// bypass site interpolates this verbatim. The two event subqueries are the
+/// same text as [`FORGOTTEN_EVENT_EXISTS_SQL`] and [`LIVE_EVENT_EXISTS_SQL`]
+/// (T1 review r1 finding 2): `concat!` cannot splice `const`s, so the
+/// derivation is pinned by
+/// `forgotten_arm_contains_the_two_shared_event_subqueries` below instead
+/// of by construction — the arm and the kind-tagging C4 flag cannot drift
+/// without a failing test.
 pub(crate) const FORGOTTEN_ENTRY_ARM_SQL: &str = " AND (e.source_type = 'user_stated' \
        OR e.id = e.entity_id \
        OR e.id GLOB 'tier_*' \
@@ -5715,5 +5750,15 @@ mod tests {
         let m = run(&conn, Some(0.5), 5, &[]);
         assert_eq!(ids(&m.entries), vec!["d1"]);
         assert_eq!(m.entries[0].kind, None);
+    }
+
+    /// T1 review r1 finding 2: `concat!` cannot splice `const`s, so the
+    /// forgotten arm's derivation from the two shared event subqueries is
+    /// pinned by containment here — a drift between the arm and the
+    /// kind-tagging C4 flag fails this test.
+    #[test]
+    fn forgotten_arm_contains_the_two_shared_event_subqueries() {
+        assert!(FORGOTTEN_ENTRY_ARM_SQL.contains(&format!("OR NOT {FORGOTTEN_EVENT_EXISTS_SQL}")));
+        assert!(FORGOTTEN_ENTRY_ARM_SQL.contains(&format!("OR {LIVE_EVENT_EXISTS_SQL}")));
     }
 }

@@ -21,6 +21,7 @@ pub mod evidence_regrade;
 pub mod evidence_repair;
 pub mod heal;
 pub mod heal_ontology;
+pub mod kind_retag;
 pub mod merge_duplicates;
 pub mod migration;
 pub mod okf_ddl;

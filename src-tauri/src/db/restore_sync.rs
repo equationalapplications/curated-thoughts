@@ -470,7 +470,7 @@ pub fn sync(conn: &Connection, state: &CaptureState, now_ms: i64) -> Result<()> 
     //    intra-vault event order survives.
     //
     //    `created_at` alone does not pin the order. The drain reads
-    //    `ORDER BY created_at ASC, rowid ASC` (`outbox/mod.rs:89`), so rows
+    //    `ORDER BY created_at ASC, rowid ASC` (`outbox/mod.rs:113`), so rows
     //    sharing a millisecond drain in insertion order — and an Insert that
     //    drained after its record's Delete would resurrect a hard-deleted
     //    record on the replica. `capture` therefore reads in exactly that

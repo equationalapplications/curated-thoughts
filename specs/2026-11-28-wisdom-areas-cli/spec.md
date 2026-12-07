@@ -622,11 +622,16 @@ symbol name if a line moves.
    possible and stays rule-7-clean. Sections 4.3.7 and 7 are written
    against option (i).
 
-## 13. Errata — delivery-time records (2026-12-01, owner-confirmable)
+## 13. Errata — delivery-time records (2026-12-01, owner-CONFIRMED 2026-12-01)
 
-Rulings made during delivery (T5–T7 review cycles), each CONFIRMABLE by
-the owner — every one is a small, documented flip. Recorded here because
-the in-flight LEDGER carrying them is deleted in the same cleanup commit.
+Rulings made during delivery (T5–T7 review cycles), each confirmed by
+the owner 2026-12-01; items unchanged. The confirmation is recorded in the
+PR #409 body disposition ledger
+(https://github.com/equationalapplications/curated-thoughts/pull/409) and
+the vault handoff
+`records/handoffs/2026-12-02-handoff-ct-lane4-merged-lane5-spec-kickoff.md`.
+Recorded here because the in-flight LEDGER carrying them is deleted in the
+same cleanup commit.
 
 1. **Dot-file walk invisibility (§5.1a) — spec-literal behavior stands.**
    A delegated default (dot-entries invisible to the walk) was REVERTED at

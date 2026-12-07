@@ -585,6 +585,13 @@ enum WisdomCmd {
         #[command(subcommand)]
         cmd: AreasCmd,
     },
+    /// Kind-tagging of stored facts (spec 2026-12-06-lane5-kind-tagging §A;
+    /// rulings Q2/Q5/Q7/Q8/Q11). CLI-only surface — NO MCP tool, NO Tauri
+    /// command (Q2). Dry-run preview by default; `--yes` executes.
+    Kind {
+        #[command(subcommand)]
+        cmd: KindCmd,
+    },
     /// The contradiction report, newest first (read-only).
     Contradictions {
         #[arg(long)]
@@ -612,6 +619,48 @@ enum WisdomCmd {
     /// Corrections waiting for a person's signature (read-only; signing is
     /// app-only).
     Signatures {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// The kind target: exactly one of `--kind <slug>` / `--clear` (spec §A).
+/// The clap ArgGroup enforces required + multiple=false at PARSE time, so
+/// neither `--kind X --clear` nor a missing target ever reaches the runner.
+#[derive(clap::Args, Debug)]
+#[group(required = true, multiple = false)]
+pub struct KindTargetArg {
+    /// The new kind slug — validated against KIND_VOCAB (case-sensitive)
+    /// before any database read.
+    #[arg(long)]
+    kind: Option<String>,
+    /// Clear the kind back to NULL (Q8).
+    #[arg(long)]
+    clear: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum KindCmd {
+    /// Set / retype / clear the `okf_type` kind on explicit fact ids
+    /// (spec 2026-12-06-lane5-kind-tagging §A/§B). No filter or wildcard
+    /// selector of any kind exists (Q11); at most 50 DISTINCT ids per run,
+    /// duplicates deduped before the cap check. Dry-run preview by default;
+    /// `--yes` executes all-or-nothing (one refused id refuses the run).
+    /// Refused ids are listed with reasons. Eligibility: live entries only —
+    /// deleted, superseded-in-effect, expired, forgotten, foreign-type, and
+    /// container rows are refused.
+    Set {
+        /// The fact ids to tag (repeatable, explicit — Q11). At least one
+        /// is required: an empty list is a parse refusal (F2, ladder c2).
+        #[arg(long = "id", required = true)]
+        ids: Vec<String>,
+        #[command(flatten)]
+        target: KindTargetArg,
+        /// Execute. Without it: read-only preview (nothing written,
+        /// including schema — the db opens READ-ONLY).
+        #[arg(long)]
+        yes: bool,
+        /// Print the report as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -1259,6 +1308,20 @@ fn run(cmd: Cmd, matches: &clap::ArgMatches) -> Result<i32> {
             WisdomCmd::Signatures { json } => {
                 curated_thoughts_tools::cmds::wisdom_signatures_cmd(json)
             }
+            WisdomCmd::Kind { cmd } => match cmd {
+                KindCmd::Set {
+                    ids,
+                    target: KindTargetArg { kind, clear },
+                    yes,
+                    json,
+                } => curated_thoughts_tools::cmds::wisdom_kind_set_cmd(
+                    &ids,
+                    kind.as_deref(),
+                    clear,
+                    yes,
+                    json,
+                ),
+            },
             WisdomCmd::Areas { cmd } => match cmd {
                 AreasCmd::Rename { hub, old, new, yes } => {
                     curated_thoughts_tools::cmds::wisdom_areas_rename_cmd(&hub, &old, &new, yes)

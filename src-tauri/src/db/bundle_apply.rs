@@ -1560,6 +1560,44 @@ mod tests {
         assert_eq!(facts, 1);
     }
 
+    /// Two-machine obligation (spec §Two-machine test obligations,
+    /// `bundle_apply.rs` Merge-skip at :448-452): machine B's bundle import
+    /// does NOT overwrite a locally retagged row's okf_type — the existing
+    /// row is skipped id-first — and the bundle's kind is not carried onto
+    /// a row B already holds. Pins the skip for the kind column.
+    #[test]
+    fn merge_skip_preserves_a_local_retag() {
+        let mut conn = open_in_memory().unwrap();
+        apply_import(&mut conn, &sample_bundle(), ImportMode::Merge).unwrap();
+        // Machine B's operator retags the row locally.
+        conn.execute(
+            "UPDATE llm_wiki_entries SET okf_type = 'trap' WHERE id = 'fact_1'",
+            [],
+        )
+        .unwrap();
+
+        // The same bundle (whose fact_1 carries NO kind) re-imports.
+        let result = apply_import(&mut conn, &sample_bundle(), ImportMode::Merge).unwrap();
+        assert_eq!(
+            result.facts_skipped, 1,
+            "the held fact is skipped, not rewritten"
+        );
+        assert_eq!(result.facts_added, 0);
+
+        let okf: Option<String> = conn
+            .query_row(
+                "SELECT okf_type FROM llm_wiki_entries WHERE id = 'fact_1'",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap();
+        assert_eq!(
+            okf.as_deref(),
+            Some("trap"),
+            "the local retag survives the bundle import"
+        );
+    }
+
     #[test]
     fn merge_tuple_dedup_for_profile0_events() {
         let mut conn = open_in_memory().unwrap();

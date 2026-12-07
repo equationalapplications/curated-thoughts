@@ -49,6 +49,7 @@ pub mod wiki_diagnostics;
 pub mod wiki_graph;
 pub mod wisdom_brief;
 pub mod wisdom_deposit;
+pub mod wisdom_kind;
 pub mod wisdom_match;
 
 use crate::embedder::embed_batch;
