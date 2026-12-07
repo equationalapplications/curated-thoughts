@@ -1,6 +1,13 @@
 # Spec: expo-llm-wiki 9.23.0 adoption (OKF v0.3 columns + engine migration v20)
 
 Status: Draft — awaiting owner spec review.
+Rev 6 (2026-12-07): folded Fable r2 (APPROVE WITH NITS — 0 BLOCKER /
+0 MAJOR; T4 converged at 2 cycles): §6 restored the FULL tools suite
+(ci.yml:127; drift target annotated as the mac-leg subset); bisect
+disclosure corrected (TS suite green at both commits — const moves with
+the bump; schema-shape diff is type+name only); MAX-tail assert cite
+broadened to all sites; §5 deferral now carries tracking card t_5c3efdeb;
+§6 item 7 resolved to "existing cases cover the no-op proof post-regen".
 Rev 5 (2026-12-07): folded Fable r1 (REQUEST CHANGES — 0 BLOCKER /
 2 MAJOR / 3 MINOR + 3 RESEARCH_REQUESTs, all premises verified in-tree /
 engine-source by the controller before folding): V34 redesigned as a NEW
@@ -158,8 +165,10 @@ Anchors cite origin/main `5a3b7ebb` (CT) and expo-llm-wiki tags
    either breaks fresh-brain stamping (a fresh brain would never carry
    33, which `schema_guard.rs:416-430` requires) or, under a separate
    const, the `MAX(version) == ENGINE9_MIRROR_VERSION` tail asserts
-   (`connection.rs:3855`, `:5888-5895`). Existing-test edits IN THIS
-   COMMIT: re-point the MAX-tail asserts to the new const, add a slot
+   (`connection.rs:3855`, `:5888-5895`, and siblings). Existing-test edits IN THIS
+   COMMIT: re-point ALL `MAX(version) == ENGINE9_MIRROR_VERSION` tail
+   asserts to the new const (grep-located; more sites than any two
+   cites — Fable r2 N2), add a slot
    sibling assert (`OKF_V03_MIRROR_VERSION == 33 + 1`), extend the
    fresh-brain stamp literals to 31–34
    (`schema_guard.rs:416-428`), regenerate
@@ -179,11 +188,13 @@ Anchors cite origin/main `5a3b7ebb` (CT) and expo-llm-wiki tags
    last-migration stamp as `ENGINE_9_18_0_SCHEMA_VERSION = "19"`
    (:50) and asserts it at :156/:163/:316 after the real `setup()` —
    9.23.0 stamps "20", so the const/assertions move in commit 1.
-   Bisect disclosure: commit 1 alone leaves `ddl_compat` AND the three
-   engine9-setup-compat assertions red (bump + test move together) until
-   commit 2 lands; commit 2 alone reds the migrated-fixture drift gate
-   until the fixture regen above — acceptable PR-internal sequencing; the
-   two commits push as one PR head.
+   Bisect disclosure (corrected per Fable r2 N1): commit 1 alone leaves
+   `ddl_compat` red until commit 2 lands (bump + mirror move together);
+   the stamp const moves WITH the bump in commit 1, so the TS suite
+   stays green at BOTH commits (the suite's schema-shape diff compares
+   type+name only — `schemaObjects` — so the column adds cannot redden
+   it, and the migrated-fixture drift gate regen ships inside commit 2
+   itself).
    Disclosed release consequence: `.releaserc.json` cuts a release on
    merge (patch on `chore(deps)`; the `feat(db)` commit makes it a minor
    — CT next minor; `draftRelease: true` at `.releaserc.json:98` — the
@@ -230,8 +241,11 @@ lands; plan phase verifies),
   rewrite of the same row. ACCEPTED for this PR (storage-only adoption;
   the guard-clean goal needs presence, not carry-through), explicitly
   disclosed here; carrying the columns through Rust writers + reading
-  them in Rust readers is scoped into the deferred OKF v0.3 lane above,
-  which this finding now triggers as a real fast-follow.
+  them in Rust readers is tracked on kanban card **`t_5c3efdeb`**
+  ("OKF v0.3 fast-follow: carry stale_after_raw/okf_extra through CT
+  Rust row-rebuilding writers", curated-thoughts board), which this
+  finding triggered as a real fast-follow alongside the deferred OKF
+  v0.3 exporter/importer lane.
 - **Porting the engine's corrupt-drop trust-write diagnostics** (#510):
   pattern adoption is a separate decision per
   `references/engine-version-adoption.md` — port only if CT's Rust
@@ -267,13 +281,17 @@ engine-bump gate):
    `ci.yml:138-139`): `cargo test --manifest-path src-tauri/Cargo.toml
    --features test-utils,mcp-server --test engine_source_ref_gate
    -- --ignored --test-threads=1`.
-6. Tools drift target (`ci.yml:201`): `cargo test --manifest-path
-   tools/Cargo.toml --test drift -- --test-threads=1`.
-7. Recommended new TS case (Fable r1 M2 remedy): a
-   `engine9-setup-compat` case asserting "stamped 19 → 20 over the
-   Rust-chain schema with the v20 columns already present" — proves
-   v20's PRAGMA guard no-ops after the Rust mirror (the real desktop
-   order).
+6. FULL tools suite (Linux CI leg, `ci.yml:127`): `cargo test
+   --manifest-path tools/Cargo.toml -- --test-threads=1` — the crate is
+   exposed to this change (its tests hand-roll `llm_wiki_entries`/
+   `llm_wiki_tasks` DDL and schema-guard references). The
+   `--test drift -- --test-threads=1` target (`ci.yml:201`) is the
+   macOS leg's deliberately reduced subset, not a substitute.
+7. Desktop-order no-op proof (Fable r2 N4 resolution): already covered
+   by the existing `engine9-setup-compat` cases (:150/:159 run `setup()`
+   over the Rust-chain schema and assert the stamp) once commit 2's
+   fixture regen places the v20 columns in the migrated fixture — no new
+   case required; the implementer verifies both cases green at commit 2.
 
 ## 7. Rollback
 
