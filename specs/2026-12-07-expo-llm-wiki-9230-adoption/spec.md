@@ -1,6 +1,10 @@
 # Spec: expo-llm-wiki 9.23.0 adoption (OKF v0.3 columns + engine migration v20)
 
 Status: Draft — awaiting owner spec review.
+Rev 4 (2026-12-07): Opus delta r3 APPROVE WITH NITS — 2 mechanical nits
+folded controller-side (leftover :1450 cite → :1451; §4 connection.rs
+entry no longer lists the stamp-test edit, which is schema_guard.rs's
+plan-phase pin). 0 BLOCKER / 0 MAJOR — Opus phase converged at 3 cycles.
 Rev 3 (2026-12-07): folded Opus delta r2 (REQUEST CHANGES — 1 MAJOR + 1
 NIT, both premise-verified in-tree: §7 rewritten as two rollback planes —
 full git revert is the CI-green source rollback, JS-pins-only revert
@@ -108,7 +112,7 @@ Anchors cite origin/main `5a3b7ebb` (CT) and expo-llm-wiki tags
    `stale_after_raw TEXT` + `okf_extra TEXT` in the engine's exact
    positions; schema-guard column sets gain the same; a NEW Rust mirror
    step **V34** (next slot after the 9.18.0 mirror step, whose const
-   `ENGINE9_MIRROR_VERSION` = 33 at `connection.rs:1450` bumps to 34)
+   `ENGINE9_MIRROR_VERSION` = 33 at `connection.rs:1451` bumps to 34)
    adds the two columns following the V33/V24 shape: lock-free snapshot;
    only when something is missing, `BEGIN IMMEDIATE`, re-inspect under
    the lock (the concurrent desktop/`--mcp` open race), apply, `COMMIT`;
@@ -142,8 +146,7 @@ Anchors cite origin/main `5a3b7ebb` (CT) and expo-llm-wiki tags
 (column sets + the stamp-literal fresh-brain test at :416-428 — extend
 to 34 is a plan-phase pin),
 `src-tauri/src/db/okf_ddl.rs`, `src-tauri/src/db/connection.rs` (V34
-mirror step + `ENGINE9_MIRROR_VERSION` bump + fresh-brain guard test
-literal-stamp update + migration tests),
+mirror step + `ENGINE9_MIRROR_VERSION` bump + migration tests),
 `src-tauri/src/db/ddl_compat.rs` (NO code edit expected — the existing
 parity test re-pins against the installed 9.23.0 dist once the bump
 lands; plan phase verifies),
