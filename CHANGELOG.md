@@ -1,3 +1,9 @@
+## [3.33.2](https://github.com/equationalapplications/curated-thoughts/compare/v3.33.1...v3.33.2) (2026-12-07)
+
+### Bug Fixes
+
+* **mcp:** curated read refusals surface as invalid_params (-32602), not internal_error ([9946527](https://github.com/equationalapplications/curated-thoughts/commit/9946527db9a5a508635a930143073a255356c3e2))
+
 ## [3.33.1](https://github.com/equationalapplications/curated-thoughts/compare/v3.33.0...v3.33.1) (2026-12-07)
 
 ### Bug Fixes
