@@ -29,6 +29,48 @@ impl std::fmt::Display for UnknownToolError {
 
 impl std::error::Error for UnknownToolError {}
 
+/// Typed caller refusal for curated read tools so JSON-RPC-facing surfaces can
+/// classify it WITHOUT string matching (issue #444): refusals are caller-side
+/// errors (`invalid_params` / `unknown_cursor` / `schema_too_old`) and must
+/// surface as invalid_params (-32602), never internal_error (-32603).
+/// Display is the same JSON error object the refusal contract has always
+/// carried, so text consumers (the `refused()` test shape, CLI stdout) see
+/// byte-identical output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallerRefusal {
+    code: &'static str,
+    body: String,
+}
+
+impl CallerRefusal {
+    /// The JSON error object (`{"error": code, "hint": ...}`) as text.
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+
+    /// The refusal code (`invalid_params`, `unknown_cursor`, `schema_too_old`).
+    pub fn code(&self) -> &'static str {
+        self.code
+    }
+}
+
+impl std::fmt::Display for CallerRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.body)
+    }
+}
+
+impl std::error::Error for CallerRefusal {}
+
+impl From<crate::db::contradiction_read::ReadRefusal> for CallerRefusal {
+    fn from(r: crate::db::contradiction_read::ReadRefusal) -> Self {
+        Self {
+            code: r.code,
+            body: r.to_json().to_string(),
+        }
+    }
+}
+
 fn normalize_path_lexically(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
@@ -1302,10 +1344,14 @@ pub async fn dispatch_curated_queue_list(ctx: ToolDispatchContext) -> Result<ser
 /// Outside this mapping: dispatcher-infrastructure errors (`lock_conn`,
 /// task join, a failed audit write) stay free text — they are not the read
 /// failing (T4 delta r2 m2).
-fn read_error(e: crate::db::contradiction_read::ReadError) -> anyhow::Error {
+pub(crate) fn read_error(e: crate::db::contradiction_read::ReadError) -> anyhow::Error {
     use crate::db::contradiction_read::ReadError;
     match e {
-        ReadError::Refused(r) => anyhow::anyhow!(r.to_json().to_string()),
+        // Issue #444: keep the refusal TYPED so the JSON-RPC surfaces (MCP,
+        // Cloud Bridge) can classify it as a caller error (-32602 / BadParams)
+        // without string matching. Display is the same JSON error object the
+        // old string-flattening produced — text consumers see identical bytes.
+        ReadError::Refused(r) => anyhow::Error::new(CallerRefusal::from(r)),
         ReadError::Failed(e) => anyhow::anyhow!(
             serde_json::json!({ "error": "read_failed", "hint": format!("{e:#}") }).to_string()
         ),
@@ -3946,6 +3992,44 @@ mod digest_read_tests {
             assert_eq!(got["error"], "schema_too_old");
             assert_eq!(audit_rows(&ctx), 0);
         });
+    }
+
+    /// Issue #444 RED pin: a caller refusal must survive dispatch as a TYPED
+    /// error (downcast-able), not a flattened string, so the JSON-RPC surfaces
+    /// can emit invalid_params (-32602) instead of internal_error (-32603).
+    #[test]
+    fn caller_refusals_downcast_through_the_dispatch_error_chain() {
+        let (_dir, ctx) = brain(FLAG, OLD);
+        with_digest_brain(|| async {
+            let err = dispatch_tool_call(&ctx, "curated_signature_list", json!({}))
+                .await
+                .unwrap_err();
+            let refusal = err
+                .downcast_ref::<CallerRefusal>()
+                .expect("refusal must stay typed through the dispatch error chain");
+            let got: Value = serde_json::from_str(refusal.body())
+                .expect("refusal body stays the JSON error object");
+            assert_eq!(got["error"], "schema_too_old");
+            assert_eq!(
+                got["hint"],
+                crate::db::contradiction_read::CONTRADICTION_LOG_HINT
+            );
+            assert_eq!(refusal.code(), "schema_too_old");
+        });
+    }
+
+    /// Issue #444 negative control: a genuine read FAILURE is a server fault
+    /// even when its text matches a hint arm ("database is locked") — it must
+    /// NOT downcast to CallerRefusal, so wrappers keep internal_error (-32603).
+    #[test]
+    fn genuine_read_failures_stay_server_errors_not_caller_refusals() {
+        let failed = read_error(crate::db::contradiction_read::ReadError::Failed(
+            anyhow::anyhow!("database is locked"),
+        ));
+        assert!(
+            failed.downcast_ref::<CallerRefusal>().is_none(),
+            "a Failed read must not classify as a caller refusal"
+        );
     }
 
     /// T4 r1 m4 / delta r3 m1+m5: the MCP wire shape is pinned through the

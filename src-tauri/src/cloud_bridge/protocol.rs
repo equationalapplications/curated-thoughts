@@ -60,6 +60,14 @@ pub fn classify_dispatch_error(err: &anyhow::Error) -> TaskErrorCode {
         .is_some()
     {
         TaskErrorCode::UnknownTool
+    } else if err
+        .downcast_ref::<crate::tool_dispatch::CallerRefusal>()
+        .is_some()
+    {
+        // Issue #444: a caller refusal (invalid_params / unknown_cursor /
+        // schema_too_old) is caller-side, caller-fixable state — BadParams,
+        // not Internal. Typed downcast, never substring matching.
+        TaskErrorCode::BadParams
     } else if err.downcast_ref::<serde_json::Error>().is_some() {
         TaskErrorCode::BadParams
     } else {
@@ -168,5 +176,28 @@ mod tests {
             .unwrap_err()
             .into();
         assert_eq!(classify_dispatch_error(&err), TaskErrorCode::BadParams);
+    }
+
+    /// Issue #444: a caller refusal classifies as BadParams BY TYPE — the same
+    /// typed refusal the MCP surface maps to invalid_params (-32602) — not by
+    /// substring matching on the message.
+    #[test]
+    fn classify_caller_refusal_as_bad_params_by_type_not_string() {
+        let refusal = crate::db::contradiction_read::ReadRefusal {
+            code: "schema_too_old",
+            hint: "brain schema is too old".into(),
+        };
+        let err: anyhow::Error = crate::tool_dispatch::CallerRefusal::from(refusal).into();
+        assert_eq!(classify_dispatch_error(&err), TaskErrorCode::BadParams);
+    }
+
+    /// Issue #444 negative control: a genuine read FAILURE stays Internal even
+    /// when its text matches a hint arm ("database is locked").
+    #[test]
+    fn classify_read_failure_as_internal_even_when_text_matches_hint_arms() {
+        let err = crate::tool_dispatch::read_error(
+            crate::db::contradiction_read::ReadError::Failed(anyhow::anyhow!("database is locked")),
+        );
+        assert_eq!(classify_dispatch_error(&err), TaskErrorCode::Internal);
     }
 }
