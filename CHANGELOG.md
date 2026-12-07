@@ -1,3 +1,20 @@
+## [3.33.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.32.0...v3.33.0) (2026-12-07)
+
+### Features
+
+* **cli:** ct wisdom kind set verb (Lane 5 T2) ([4ebe712](https://github.com/equationalapplications/curated-thoughts/commit/4ebe7124abf75638e303f7865b6495469d700532))
+* **db:** kind_retag commit path (Lane 5 T3) ([6fa77e1](https://github.com/equationalapplications/curated-thoughts/commit/6fa77e1d7cea382b9a8c6dbabf52c86a803c4411))
+* **wisdom:** kind-tagging eligibility core (T1) ([65f5567](https://github.com/equationalapplications/curated-thoughts/commit/65f5567b4a0082b52861512460902bbcee5d08de))
+
+### Bug Fixes
+
+* **frontend:** keep librarian kind tags through ontology switches (T4) ([7d76b20](https://github.com/equationalapplications/curated-thoughts/commit/7d76b20f9f52fa506b5581a880f51089dd99b5af))
+* **kind-set:** fold Fable T4 whole-PR findings — item-15 rollback test, typed refusal error, non-TEXT okf_type refusal, record fixes (review fable-t4) ([05f73d2](https://github.com/equationalapplications/curated-thoughts/commit/05f73d24e4d6d396d5b6bac8132bc59799e61764))
+* **kind-set:** fold ladder cycle-2 findings 1-7 into kind tagging ([8443162](https://github.com/equationalapplications/curated-thoughts/commit/8443162df7c64f2711c51f4a15e7237c11974e30))
+* **kind-set:** fold ladder cycle-3 findings — vocab drift test, json error masking, test honesty (review c3) ([0582c7d](https://github.com/equationalapplications/curated-thoughts/commit/0582c7d0179bcee88b4a11db8b990c1fee895a22))
+* **kind-set:** outbox enqueue timestamp on wall-clock, separate from the updated_at bump (CodeRabbit ready-review major) ([2c22f22](https://github.com/equationalapplications/curated-thoughts/commit/2c22f227a302e1ca165fdd2c2b153d176ee2498d))
+* **wisdom:** fold T1 review r1 — shared valid_to + forgotten-event constants, shape-graceful select, comment/test hygiene (review r1) ([ee6b377](https://github.com/equationalapplications/curated-thoughts/commit/ee6b3772c9a9129ea72aad1ec7c4c24ceba0aa4e))
+
 ## [3.32.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.31.0...v3.32.0) (2026-12-06)
 
 ### Features
