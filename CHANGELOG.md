@@ -1,3 +1,11 @@
+## [3.33.1](https://github.com/equationalapplications/curated-thoughts/compare/v3.33.0...v3.33.1) (2026-12-07)
+
+### Bug Fixes
+
+* **areas:** keep the outbox enqueue timestamp on wall-clock, not the skew-safe bump ([#452](https://github.com/equationalapplications/curated-thoughts/issues/452)) ([e757d59](https://github.com/equationalapplications/curated-thoughts/commit/e757d59114e303c24cf4dc7a37677d3e8d4dfe4a)), closes [#450](https://github.com/equationalapplications/curated-thoughts/issues/450)
+* **privacy:** make UI privacy copy honestly describe enforced behavior ([#447](https://github.com/equationalapplications/curated-thoughts/issues/447)) ([202b1e4](https://github.com/equationalapplications/curated-thoughts/commit/202b1e44ce50df7211b988bc8e791c37de4bd22d))
+* **privacy:** retention sentence keeps INTENT 11.3's service qualifier ([#447](https://github.com/equationalapplications/curated-thoughts/issues/447)) ([5c29c91](https://github.com/equationalapplications/curated-thoughts/commit/5c29c91e27b1504bed2b34c7e64f6629538b6620))
+
 ## [3.33.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.32.0...v3.33.0) (2026-12-07)
 
 ### Features
