@@ -192,7 +192,9 @@ pub fn areas_rename(
     // Gauntlet fix 5: skew-safe ordering token (§12.6). `updated_at` is the
     // change token the REMOTE orders on — a skewed-back local clock must
     // never LOWER it, so the bump is max(local clock, one millisecond past
-    // the affected rows' max stored updated_at).
+    // the affected rows' max stored updated_at). `wall_now` (captured
+    // below) feeds BOTH the bump's max and the outbox push — the bump
+    // itself never reaches the outbox (issue #452).
     let wall_now = now_ms();
     let bump_ms = {
         let max_stored: i64 = tx.query_row(
@@ -293,11 +295,11 @@ pub fn areas_rename(
                 // Issue #452: the enqueue timestamp stays on WALL-CLOCK —
                 // `bump_ms` is the ROW-version token only. Reusing the bump
                 // here let a far-future stored `updated_at` push this Update
-                // PAST a later wall-clock forget-Delete in the created_at-ASC
-                // drain (outbox drain: ORDER BY created_at ASC, rowid ASC),
-                // inverting the deletion-order requirement
-                // (restore_sync.rs:472-476). Same fix shape as `kind_retag`
-                // (PR #450).
+                // PAST a later wall-clock forget-Delete in the drain order
+                // (`ORDER BY created_at ASC, rowid ASC` in the outbox drain
+                // query), inverting the deletion-order requirement
+                // (`restore_sync::sync` step 1). Same fix shape as
+                // `kind_retag` (PR #450).
                 wall_now,
             )?;
         }
@@ -691,9 +693,10 @@ mod tests {
         assert_eq!(ua_a, ua_b, "both renamed rows share one bump value");
         // Issue #452: the bump is the ROW-version token ONLY — the outbox
         // enqueue timestamp stays on WALL-CLOCK (below the far-future seed),
-        // so a later wall-clock forget-Delete sorts AFTER these Updates in
-        // the created_at-ASC drain. (This assertion previously pinned the
-        // buggy behavior — outbox rows carrying the bump.)
+        // so a later wall-clock forget-Delete (commit::hard_delete_entries'
+        // Delete push) sorts AFTER these Updates in the drain order. (This
+        // assertion previously pinned the buggy behavior — outbox rows
+        // carrying the bump.)
         let outbox_ms: Vec<i64> = conn
             .prepare("SELECT created_at FROM llm_wiki_outbox WHERE operation = 'UPDATE'")
             .unwrap()
@@ -701,9 +704,18 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
+        // One Update per renamed row (2 here) — an empty result must fail,
+        // not silently pass the bounds below.
+        assert_eq!(outbox_ms.len(), 2, "one outbox Update per renamed row");
+        let wall_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
         assert!(
-            outbox_ms.iter().all(|&ms| ms <= far_future),
-            "outbox rows must NOT reuse the bump (wall-clock enqueue): {outbox_ms:?}"
+            outbox_ms
+                .iter()
+                .all(|&ms| ms < far_future && (1700000000000..=wall_now + 60_000).contains(&ms)),
+            "outbox rows must stay on wall-clock (NOT the bump): {outbox_ms:?}"
         );
     }
 

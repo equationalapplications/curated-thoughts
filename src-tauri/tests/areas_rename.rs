@@ -8,9 +8,10 @@
 //!
 //! Hazard (issue #452): a row stored with a far-future `updated_at`
 //! (skewed clock) made the outbox Update's `created_at` far-future too, so
-//! a later wall-clock forget-Delete (commit.rs:636-643) drains BEFORE the
-//! older Update in the `created_at ASC` drain order (outbox/mod.rs:113) —
-//! inverting the deletion-order requirement (restore_sync.rs:472-476).
+//! a later wall-clock forget-Delete (`commit::hard_delete_entries`) drains
+//! BEFORE the older Update in the drain order (`ORDER BY created_at ASC,
+//! rowid ASC` in the outbox drain query) — inverting the deletion-order
+//! requirement (`restore_sync::sync` step 1).
 
 use rusqlite::params;
 use tauri_app_lib::config::WisdomConfig;
