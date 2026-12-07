@@ -8,6 +8,29 @@ use tracing::dispatcher::Dispatch;
 use crate::retrieval;
 use crate::tool_dispatch::{self, ToolDispatchContext};
 
+/// Issue #444: map a dispatch error to the right JSON-RPC code BY TYPE, not
+/// by substring. A [`tool_dispatch::CallerRefusal`] (invalid_params,
+/// unknown_cursor, schema_too_old) is caller-side, caller-fixable state and
+/// surfaces as invalid_params (-32602) with the JSON error object as the
+/// message. The issue's caller-refusal list explicitly includes
+/// `schema_too_old`: a local brain predating a table is a deterministic
+/// refusal (run the desktop app once to migrate), not a server fault.
+/// Everything else — a failed read, lock contention, IO — is a real server
+/// failure and stays internal_error (-32603) with the hint layer's text.
+/// (Surfaces differ on non-refusal caller mistakes: the Cloud Bridge passes
+/// UNTYPED params, so the mid-dispatch typed decode is the caller's first
+/// validation there and its serde_json arm maps that to BadParams — a
+/// malformed frame is dropped earlier and never reaches the classifier.
+/// Over MCP, rmcp has already decoded the typed params before dispatch, so
+/// a mid-dispatch decode failure here is infrastructure and -32603 is right.)
+fn dispatch_error_data(e: anyhow::Error) -> rmcp::ErrorData {
+    if let Some(refusal) = e.downcast_ref::<tool_dispatch::CallerRefusal>() {
+        rmcp::ErrorData::invalid_params(refusal.body().to_string(), None)
+    } else {
+        rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None)
+    }
+}
+
 #[derive(Clone)]
 struct VaultMcpServer {
     ctx: ToolDispatchContext,
@@ -28,7 +51,7 @@ impl VaultMcpServer {
             .map_err(|e| rmcp::ErrorData::internal_error(format!("params encode: {e}"), None))?;
         let result = tool_dispatch::dispatch_tool_call(&self.ctx, "vault_semantic_search", value)
             .await
-            .map_err(|e| rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None))?;
+            .map_err(dispatch_error_data)?;
         serde_json::to_string(&result)
             .map_err(|e| rmcp::ErrorData::internal_error(format!("json encode: {e}"), None))
     }
@@ -46,7 +69,7 @@ impl VaultMcpServer {
             .map_err(|e| rmcp::ErrorData::internal_error(format!("params encode: {e}"), None))?;
         let result = tool_dispatch::dispatch_tool_call(&self.ctx, "vault_related_chunks", value)
             .await
-            .map_err(|e| rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None))?;
+            .map_err(dispatch_error_data)?;
         serde_json::to_string(&result)
             .map_err(|e| rmcp::ErrorData::internal_error(format!("json encode: {e}"), None))
     }
@@ -64,7 +87,7 @@ impl VaultMcpServer {
             .map_err(|e| rmcp::ErrorData::internal_error(format!("params encode: {e}"), None))?;
         let result = tool_dispatch::dispatch_tool_call(&self.ctx, "wiki_search", value)
             .await
-            .map_err(|e| rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None))?;
+            .map_err(dispatch_error_data)?;
         serde_json::to_string(&result)
             .map_err(|e| rmcp::ErrorData::internal_error(format!("json encode: {e}"), None))
     }
@@ -82,7 +105,7 @@ impl VaultMcpServer {
             .map_err(|e| rmcp::ErrorData::internal_error(format!("params encode: {e}"), None))?;
         let result = tool_dispatch::dispatch_tool_call(&self.ctx, "wiki_context", value)
             .await
-            .map_err(|e| rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None))?;
+            .map_err(dispatch_error_data)?;
         serde_json::to_string(&result)
             .map_err(|e| rmcp::ErrorData::internal_error(format!("json encode: {e}"), None))
     }
@@ -100,7 +123,7 @@ impl VaultMcpServer {
             .map_err(|e| rmcp::ErrorData::internal_error(format!("params encode: {e}"), None))?;
         let result = tool_dispatch::dispatch_tool_call(&self.ctx, "wiki_get_ontology", value)
             .await
-            .map_err(|e| rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None))?;
+            .map_err(dispatch_error_data)?;
         serde_json::to_string(&result)
             .map_err(|e| rmcp::ErrorData::internal_error(format!("json encode: {e}"), None))
     }
@@ -118,7 +141,7 @@ impl VaultMcpServer {
             .map_err(|e| rmcp::ErrorData::internal_error(format!("params encode: {e}"), None))?;
         let result = tool_dispatch::dispatch_tool_call(&self.ctx, "wiki_traverse_graph", value)
             .await
-            .map_err(|e| rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None))?;
+            .map_err(dispatch_error_data)?;
         serde_json::to_string(&result)
             .map_err(|e| rmcp::ErrorData::internal_error(format!("json encode: {e}"), None))
     }
@@ -136,7 +159,7 @@ impl VaultMcpServer {
             .map_err(|e| rmcp::ErrorData::internal_error(format!("params encode: {e}"), None))?;
         let result = tool_dispatch::dispatch_tool_call(&self.ctx, "vault_write_note", value)
             .await
-            .map_err(|e| rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None))?;
+            .map_err(dispatch_error_data)?;
         serde_json::to_string(&result)
             .map_err(|e| rmcp::ErrorData::internal_error(format!("json encode: {e}"), None))
     }
@@ -155,9 +178,7 @@ impl VaultMcpServer {
         let result =
             tool_dispatch::dispatch_tool_call(&self.ctx, "vault_upsert_index_entry", value)
                 .await
-                .map_err(|e| {
-                    rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None)
-                })?;
+                .map_err(dispatch_error_data)?;
         serde_json::to_string(&result)
             .map_err(|e| rmcp::ErrorData::internal_error(format!("json encode: {e}"), None))
     }
@@ -175,7 +196,7 @@ impl VaultMcpServer {
             .map_err(|e| rmcp::ErrorData::internal_error(format!("params encode: {e}"), None))?;
         let result = tool_dispatch::dispatch_tool_call(&self.ctx, "curated_recall_context", value)
             .await
-            .map_err(|e| rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None))?;
+            .map_err(dispatch_error_data)?;
         serde_json::to_string(&result)
             .map_err(|e| rmcp::ErrorData::internal_error(format!("json encode: {e}"), None))
     }
@@ -193,7 +214,7 @@ impl VaultMcpServer {
             .map_err(|e| rmcp::ErrorData::internal_error(format!("params encode: {e}"), None))?;
         let result = tool_dispatch::dispatch_tool_call(&self.ctx, "curated_get_wiki_entry", value)
             .await
-            .map_err(|e| rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None))?;
+            .map_err(dispatch_error_data)?;
         serde_json::to_string(&result)
             .map_err(|e| rmcp::ErrorData::internal_error(format!("json encode: {e}"), None))
     }
@@ -211,7 +232,7 @@ impl VaultMcpServer {
             .map_err(|e| rmcp::ErrorData::internal_error(format!("params encode: {e}"), None))?;
         let result = tool_dispatch::dispatch_tool_call(&self.ctx, "curated_search_code", value)
             .await
-            .map_err(|e| rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None))?;
+            .map_err(dispatch_error_data)?;
         serde_json::to_string(&result)
             .map_err(|e| rmcp::ErrorData::internal_error(format!("json encode: {e}"), None))
     }
@@ -229,7 +250,7 @@ impl VaultMcpServer {
             .map_err(|e| rmcp::ErrorData::internal_error(format!("params encode: {e}"), None))?;
         let result = tool_dispatch::dispatch_tool_call(&self.ctx, "curated_proposals_list", value)
             .await
-            .map_err(|e| rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None))?;
+            .map_err(dispatch_error_data)?;
         serde_json::to_string(&result)
             .map_err(|e| rmcp::ErrorData::internal_error(format!("json encode: {e}"), None))
     }
@@ -247,7 +268,7 @@ impl VaultMcpServer {
             .map_err(|e| rmcp::ErrorData::internal_error(format!("params encode: {e}"), None))?;
         let result = tool_dispatch::dispatch_tool_call(&self.ctx, "curated_queue_list", value)
             .await
-            .map_err(|e| rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None))?;
+            .map_err(dispatch_error_data)?;
         serde_json::to_string(&result)
             .map_err(|e| rmcp::ErrorData::internal_error(format!("json encode: {e}"), None))
     }
@@ -265,7 +286,7 @@ impl VaultMcpServer {
             .map_err(|e| rmcp::ErrorData::internal_error(format!("params encode: {e}"), None))?;
         let result = tool_dispatch::dispatch_tool_call(&self.ctx, "curated_contradictions", value)
             .await
-            .map_err(|e| rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None))?;
+            .map_err(dispatch_error_data)?;
         serde_json::to_string(&result)
             .map_err(|e| rmcp::ErrorData::internal_error(format!("json encode: {e}"), None))
     }
@@ -283,7 +304,7 @@ impl VaultMcpServer {
             .map_err(|e| rmcp::ErrorData::internal_error(format!("params encode: {e}"), None))?;
         let result = tool_dispatch::dispatch_tool_call(&self.ctx, "curated_signature_list", value)
             .await
-            .map_err(|e| rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None))?;
+            .map_err(dispatch_error_data)?;
         serde_json::to_string(&result)
             .map_err(|e| rmcp::ErrorData::internal_error(format!("json encode: {e}"), None))
     }
@@ -301,7 +322,7 @@ impl VaultMcpServer {
             .map_err(|e| rmcp::ErrorData::internal_error(format!("params encode: {e}"), None))?;
         let result = tool_dispatch::dispatch_tool_call(&self.ctx, "wisdom_deposit", value)
             .await
-            .map_err(|e| rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None))?;
+            .map_err(dispatch_error_data)?;
         serde_json::to_string(&result)
             .map_err(|e| rmcp::ErrorData::internal_error(format!("json encode: {e}"), None))
     }
@@ -319,7 +340,7 @@ impl VaultMcpServer {
             .map_err(|e| rmcp::ErrorData::internal_error(format!("params encode: {e}"), None))?;
         let result = tool_dispatch::dispatch_tool_call(&self.ctx, "wisdom_deposit_status", value)
             .await
-            .map_err(|e| rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None))?;
+            .map_err(dispatch_error_data)?;
         serde_json::to_string(&result)
             .map_err(|e| rmcp::ErrorData::internal_error(format!("json encode: {e}"), None))
     }
@@ -338,9 +359,7 @@ impl VaultMcpServer {
         let result =
             tool_dispatch::dispatch_tool_call(&self.ctx, "wisdom_propose_supersession", value)
                 .await
-                .map_err(|e| {
-                    rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None)
-                })?;
+                .map_err(dispatch_error_data)?;
         serde_json::to_string(&result)
             .map_err(|e| rmcp::ErrorData::internal_error(format!("json encode: {e}"), None))
     }
@@ -353,9 +372,7 @@ impl VaultMcpServer {
         let result =
             tool_dispatch::dispatch_tool_call(&self.ctx, "wisdom_pending", serde_json::json!({}))
                 .await
-                .map_err(|e| {
-                    rmcp::ErrorData::internal_error(retrieval::mcp_error_hint(&e), None)
-                })?;
+                .map_err(dispatch_error_data)?;
         serde_json::to_string(&result)
             .map_err(|e| rmcp::ErrorData::internal_error(format!("json encode: {e}"), None))
     }
@@ -449,4 +466,48 @@ async fn async_run() -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("MCP server task ended with error: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod error_mapping_tests {
+    use super::dispatch_error_data;
+    use crate::db::contradiction_read::{ReadError, ReadRefusal};
+    use crate::tool_dispatch::read_error;
+
+    /// Issue #444: refusals — INCLUDING schema_too_old — map to invalid_params
+    /// (-32602), with the JSON error object (code + hint) intact as the message
+    /// so clients can still parse the machine-readable refusal.
+    #[test]
+    fn caller_refusals_map_to_invalid_params_with_json_body_intact() {
+        let err = read_error(ReadError::Refused(ReadRefusal {
+            code: "schema_too_old",
+            hint: "run the desktop app once to migrate the brain".into(),
+        }));
+        let e = dispatch_error_data(err);
+        assert_eq!(e.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(e.code.0, -32602);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&e.message).expect("message stays the JSON error object");
+        assert_eq!(parsed["error"], "schema_too_old");
+        assert_eq!(
+            parsed["hint"],
+            "run the desktop app once to migrate the brain"
+        );
+    }
+
+    /// Issue #444 negative control: a genuine read failure is a server fault
+    /// even when its text matches a hint arm ("database is locked") — it stays
+    /// internal_error (-32603) and keeps the hint-layer guidance.
+    #[test]
+    fn genuine_read_failures_stay_internal_error() {
+        let err = read_error(ReadError::Failed(anyhow::anyhow!("database is locked")));
+        let e = dispatch_error_data(err);
+        assert_eq!(e.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert_eq!(e.code.0, -32603);
+        assert!(
+            e.message.contains("locked"),
+            "hint-layer guidance must survive on the failure arm, got: {}",
+            e.message
+        );
+    }
 }
