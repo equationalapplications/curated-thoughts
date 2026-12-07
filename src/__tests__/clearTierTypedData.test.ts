@@ -179,12 +179,12 @@ describe('Rust↔TS KIND_VOCAB drift guard (spec test-plan item 15)', () => {
 // a kept kind row holding its slug, and (c) leave the edge DELETE already
 // issued (edges-cleared outcome, per the Q6 folded branch).
 //
-// GREEN-BY-CONSTRUCTION DISCLOSURE: the catch block (wiki.ts:208) rolls back
+// GREEN-BY-CONSTRUCTION DISCLOSURE: the catch block (wiki.ts:217) rolls back
 // via `setOntologyManifest` + backfill only and never re-clears, so this test
 // passes against the current code — it stays worth having because any
 // re-clear after the failure (through `clearTierTypedData`'s vocab-skip shape
-// OR the old unconditional shape) is logged via the mock's `sql.includes`
-// detection and applied by the dual-shape mock, so assertions (a)/(b)
+// OR the old unconditional shape) is logged via the mock's regex detection
+// and applied by the dual-shape mock, so assertions (a)/(b)
 // genuinely fail on that regression.
 describe('mid-switch backfill failure rollback (F1, Fable T4)', () => {
   // Repeat the sibling describe's setup: this describe must not inherit the
@@ -208,12 +208,16 @@ describe('mid-switch backfill failure rollback (F1, Fable T4)', () => {
         events.push({ kind: 'delete' });
         return { changes: 0, lastInsertRowId: 0 };
       }
-      // ANY-SHAPE DETECTION (fable-confirm F6; final delta F6): log a clear
-      // event for ANY okf_type-to-NULL statement (`/okf_type\s*=\s*NULL/i`,
-      // whatever its WHERE shape or literal case) — a
-      // THIRD-shape re-clear is DETECTED (event logged → the zero-events
-      // assertion below can fail) even if not applied.
-      if (/okf_type\s*=\s*NULL/i.test(sql)) {
+      // ANY-SHAPE DETECTION (fable-confirm F6; final delta F6; final2 F5):
+      // log a clear event for ANY okf_type-to-NULL statement — any
+      // LITERAL-NULL shape (`/okf_type\s*=\s*NULL/i`, whatever its WHERE
+      // shape or literal case) AND the parameter-bound shape
+      // (`okf_type = ?` with a null param, the form kind_retag.rs uses) —
+      // so a THIRD-shape re-clear is DETECTED (event logged → the
+      // zero-events assertion below can fail) even if not applied.
+      const paramNull =
+        /okf_type\s*=\s*\?/.test(sql) && params.some((p) => p === null || p === undefined);
+      if (/okf_type\s*=\s*NULL/i.test(sql) || paramNull) {
         events.push({ kind: 'clear' });
       }
       // DUAL-SHAPE mock (mirrors the sibling test at :128-132, ladder c3 F3):
@@ -265,9 +269,10 @@ describe('mid-switch backfill failure rollback (F1, Fable T4)', () => {
     expect(firstDelete).toBeLessThan(firstBackfill);
     // (a) NO okf_type-clearing UPDATE runs after the failure — the catch
     // block must not re-clear during rollback, in ANY SQL shape (the mock
-    // detects `/okf_type\s*=\s*NULL/i` — including `SET x = ?, okf_type =
-    // NULL` and lowercase `null` — and the dual-shape mock applies both
-    // known shapes).
+    // detects literal-NULL and parameter-bound NULL via
+    // `/okf_type\s*=\s*NULL/i` + the `okf_type = ?`-with-null-param probe —
+    // including `SET x = ?, okf_type = NULL` and lowercase `null` — and the
+    // dual-shape mock applies both known shapes).
     const clearsAfterFailure = events
       .slice(firstBackfill + 1)
       .filter((e) => e.kind === 'clear').length;

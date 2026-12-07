@@ -432,32 +432,37 @@ Delivery-time deltas recorded 2026-12-06 (T6):
   main review checkout while `package.json` pinned 9.20.1 (pinned since
   `bed8bfa4`, 2026-11-28 — BEFORE this lane began, so "re-verify on bump"
   was owed immediately, not on a future bump). Both traces were re-run
-  2026-12-06 on the pinned 9.20.1. NO existing deterministic, local,
-  non-LLM engine call can be reused for edge restoration: the engine's
-  `systemOne.edges: 'auto'` mode does engage a CLASSIFIER EDGE SCREEN when
-  the classifier step runs and an explicit `minConfidence.edges` floor is
-  set, and confident "yes" answers (`p > 0.5 && p >= floor`) apply the edge
-  with NO LLM proposal — but that step fails the owner's Q6 condition
-  ("an existing deterministic, local (non-LLM) engine call") on three
-  grounds: (a) it is a PRIVATE step inside `_runClassifierBackfill`, not an
-  exported call; (b) edge outcomes are evaluated ONLY for typing-ACCEPTED
-  (previously untyped) facts (`testing-DS_d9qmP.d.ts:4645-4659`) — the
-  KIND_VOCAB rows a switch keeps are typed and never visited; (c) it is
-  probability-scored, not deterministic (`index.d.ts:238-242`). LLM-
-  proposal-gated remains true OF CT AS CONFIGURED: CT never sets
-  `systemOne.edges`, and the switch path forces `classifier: 'llm'`
-  (`src/lib/wiki.ts:198`, comment at `:194`). The clear-edges-only branch
-  premise HOLDS on 9.20.1 on these grounds. The frontend clears edges with
-  the cleared rows; restoration belongs to issue #451.
+  2026-12-06 on the pinned 9.20.1 (install verified = pin). NO existing
+  deterministic, local, non-LLM engine call can be reused for edge
+  restoration: the engine's `systemOne.edges: 'auto'` mode does engage a
+  CLASSIFIER EDGE SCREEN when the classifier step runs and an explicit
+  `minConfidence.edges` floor is set, and confident "yes" answers
+  (`p > 0.5 && p >= floor`) apply the edge with NO LLM proposal — but that
+  step fails the owner's Q6 condition ("an existing deterministic, local
+  (non-LLM) engine call") on three grounds: (a) it is NOT separately
+  callable — it runs only inside the public `runOntologyBackfill` pass,
+  over that pass's untyped candidates; (b) edge outcomes are evaluated
+  ONLY for typing-ACCEPTED (previously untyped) facts
+  (`testing-DS_d9qmP.d.ts:4645-4659`) — the KIND_VOCAB rows a switch keeps
+  are typed and never visited; (c) it is probability-scored, not
+  deterministic — confident yes/no thresholds with an uncertain band that
+  falls through to the generative step
+  (`testing-DS_d9qmP.d.ts:4652-4655`). LLM-proposal-gated remains true OF
+  CT AS CONFIGURED: CT never sets `systemOne.edges` (unset resolves to
+  `'llm'` per `index.d.ts:238-242`), and the switch path forces
+  `classifier: 'llm'` (`src/lib/wiki.ts:197`, comment at `:194`). The
+  clear-edges-only branch premise HOLDS on 9.20.1 on these grounds. The
+  frontend clears edges with the cleared rows; restoration belongs to
+  issue #451.
 - **`updateOkfType` trace result** (Fable T4 whole-PR review F3; re-traced
-  on the pinned 9.20.1, 2026-12-06): not publicly exported — `index.d.ts`
-  has ZERO occurrences of `updateOkfType` AND of `EntryRepository`; the
-  symbol lives only in `dist/testing-DS_d9qmP.d.ts`. That dist file IS
-  publicly reachable: the package exports a `./testing` subpath whose
-  `WikiMemoryTestAccess` exposes `entryRepo: EntryRepository` — marked
-  "not part of the supported consumer API". The accurate statement is
-  therefore: not exported from the supported API; reachable only through
-  the unsupported `./testing` escape hatch. For the grounds of
+  on the pinned 9.20.1, 2026-12-06): NOT exported from the supported API —
+  reachable only through the unsupported `./testing` escape hatch. The
+  supported entry point `dist/index.d.ts` has ZERO occurrences of
+  `updateOkfType` AND of `EntryRepository`. The package does export a
+  `./testing` subpath (its entry `dist/testing.d.ts` re-exports from the
+  shared chunk `testing-DS_d9qmP.d.ts`), whose `WikiMemoryTestAccess`
+  exposes `entryRepo: EntryRepository` — marked "not part of the
+  supported consumer API". For the grounds of
   the Rule-12 exception, see Q3 (Owner decisions above); this entry
   records the trace fact only.
 - **Committed-run JSON key** (Fable delta F6; Fable confirm F7 rewords the
