@@ -327,7 +327,8 @@ pub fn areas_rename(
     Ok(report)
 }
 
-/// Milliseconds since the epoch — the `updated_at` bump value (§12.6).
+/// Milliseconds since the epoch — wall-clock source for BOTH the `updated_at`
+/// bump's lower bound (§12.6) and the outbox enqueue timestamp (issue #452).
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -698,7 +699,10 @@ mod tests {
         // assertion previously pinned the buggy behavior — outbox rows
         // carrying the bump.)
         let outbox_ms: Vec<i64> = conn
-            .prepare("SELECT created_at FROM llm_wiki_outbox WHERE operation = 'UPDATE'")
+            .prepare(
+                "SELECT created_at FROM llm_wiki_outbox
+                  WHERE table_name = 'entries' AND operation = 'UPDATE'",
+            )
             .unwrap()
             .query_map([], |r| r.get(0))
             .unwrap()
