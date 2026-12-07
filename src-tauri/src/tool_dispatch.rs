@@ -4059,7 +4059,8 @@ mod digest_read_tests {
                 .unwrap_err();
             let hinted = crate::retrieval::mcp_error_hint(&err);
             let parsed: Value = serde_json::from_str(&hinted).expect(
-                "the MCP refusal text must stay the JSON error object through the hint layer",
+                "the hint layer keeps a structured refusal parseable JSON (pass-through property; \
+                 production MCP maps refusals typed — see mcp_server::error_mapping_tests)",
             );
             assert_eq!(parsed["error"], "schema_too_old");
             assert_eq!(hinted, err.to_string(), "no arm matches a refusal: byte-identical");

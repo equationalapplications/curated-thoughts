@@ -17,10 +17,12 @@ use crate::tool_dispatch::{self, ToolDispatchContext};
 /// refusal (run the desktop app once to migrate), not a server fault.
 /// Everything else — a failed read, lock contention, IO — is a real server
 /// failure and stays internal_error (-32603) with the hint layer's text.
-/// (Surfaces differ on non-refusal caller mistakes: the Cloud Bridge maps its
-/// own frame-layer serde decode failures to BadParams; over MCP, rmcp decodes
-/// typed params BEFORE dispatch, so a mid-dispatch decode failure is
-/// infrastructure and -32603 is right here.)
+/// (Surfaces differ on non-refusal caller mistakes: the Cloud Bridge passes
+/// UNTYPED params, so the mid-dispatch typed decode is the caller's first
+/// validation there and its serde_json arm maps that to BadParams — a
+/// malformed frame is dropped earlier and never reaches the classifier.
+/// Over MCP, rmcp has already decoded the typed params before dispatch, so
+/// a mid-dispatch decode failure here is infrastructure and -32603 is right.)
 fn dispatch_error_data(e: anyhow::Error) -> rmcp::ErrorData {
     if let Some(refusal) = e.downcast_ref::<tool_dispatch::CallerRefusal>() {
         rmcp::ErrorData::invalid_params(refusal.body().to_string(), None)

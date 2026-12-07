@@ -68,9 +68,10 @@ pub fn classify_dispatch_error(err: &anyhow::Error) -> TaskErrorCode {
         // schema_too_old) is caller-side, caller-fixable state — BadParams,
         // not Internal. Typed downcast, never substring matching. Today this
         // arm is future-proofing only: `dispatch_tool_call` denies every
-        // `curated_*` / `wisdom_*` tool to `clanker-bridge` clients (the only
-        // CallerRefusal producers) before any dispatcher runs — so the bridge
-        // never actually saw refusals land in Internal.
+        // `curated_*` / `wisdom_*` tool — including the two CallerRefusal
+        // producers, `curated_contradictions` and `curated_signature_list` —
+        // to `clanker-bridge` clients before any dispatcher runs, so the
+        // bridge has never seen refusals land in Internal.
         TaskErrorCode::BadParams
     } else if err.downcast_ref::<serde_json::Error>().is_some() {
         TaskErrorCode::BadParams
