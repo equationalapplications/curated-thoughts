@@ -1,6 +1,18 @@
 # Spec: expo-llm-wiki 9.23.0 adoption (OKF v0.3 columns + engine migration v20)
 
 Status: Draft — awaiting owner spec review.
+Rev 5 (2026-12-07): folded Fable r1 (REQUEST CHANGES — 0 BLOCKER /
+2 MAJOR / 3 MINOR + 3 RESEARCH_REQUESTs, all premises verified in-tree /
+engine-source by the controller before folding): V34 redesigned as a NEW
+const (`OKF_V03_MIRROR_VERSION = 34`, `ENGINE9_MIRROR_VERSION` = 33
+FROZEN — bump would break the ==33 / ==SSO9_RETYPE+1 pins and fresh-brain
+stamping); §6 made CI-verbatim (full-suite form, engine_source_ref_gate,
+tools drift); engine9-setup-compat stamp const ("19"→"20") + migrated
+fixture regen assigned to their commits with corrected bisect disclosure;
+§2.5 import surface completed (wiki.ts setup + ingestDocument);
+§5 writer disposition for the new columns (reachable via
+wiki.ingestDocument; Rust carry-through accepted-absent, scoped to the
+deferred OKF v0.3 lane — owner-flagged).
 Rev 4 (2026-12-07): Opus delta r3 APPROVE WITH NITS — 2 mechanical nits
 folded controller-side (leftover :1450 cite → :1451; §4 connection.rs
 entry no longer lists the stamp-test edit, which is schema_guard.rs's
@@ -61,6 +73,11 @@ Anchors cite origin/main `5a3b7ebb` (CT) and expo-llm-wiki tags
    `schema.ts`. `schema.ts` diff: +`stale_after_raw TEXT`, +`okf_extra
    TEXT` on both tables (the engine's `entries` and `tasks`;
    `llm_wiki_entries`/`llm_wiki_tasks` under CT's prefixed mirror DDL).
+   Position receipt: in BOTH tables the two columns are APPENDED as the
+   final two columns (entries: after `derived_events`; tasks: after
+   `okf_usage_window`) — Fable r1 RESEARCH_REQUEST 3, resolved against
+   the v9.23.0 `setupDatabase` text 2026-12-07; `ddl_compat` enforces
+   parity regardless.
    `migrations.ts` adds engine
    migration **v20** ("OKF v0.3"): PRAGMA-guarded
     `ALTER TABLE … ADD COLUMN` per table, idempotent, must run outside any
@@ -68,7 +85,13 @@ Anchors cite origin/main `5a3b7ebb` (CT) and expo-llm-wiki tags
     "outside any explicit transaction" rule is a JS-ENGINE constraint on
     how the engine's own migration runner works — it is NOT carried to
     CT's Rust mirror, which follows its own transactional V33 shape (see
-    §3 item 2 and §7).
+    §3 item 2 and §7). The engine stamps `llm_wiki_meta.schema_version`
+    to its last migration ("19" at 9.18.0, "20" at 9.23.0) on `setup()`
+    — `src/__tests__/engine9-setup-compat.test.ts` asserts exactly this
+    against the real dist, so that test's version const moves in commit 1
+    (see §3 item 2). v20's PRAGMA guard no-ops when the columns already
+    exist (idempotent by construction — verified against the v9.23.0
+    source, Fable r1 RESEARCH_REQUEST 1).
 3. `okf-trust-writes.ts` delta (#510 line): corrupt okf_verified/okf_sources
    elements are now DROPPED from stored history with a per-call
    `okf_verified_corrupt_dropped` diagnostic on a per-call DiagnosticBuffer
@@ -78,9 +101,14 @@ Anchors cite origin/main `5a3b7ebb` (CT) and expo-llm-wiki tags
    `schema-software-org`, `expo-llm-wiki`, `core-llm-tools` all publish
    `9.23.0`. The `core-llm-wiki`/`core-okf` override pair moves together.
 5. CT's JS import surface is untouched by the delta features: CT imports
-   `createWiki` + types only (`src/lib/wikiAdapter.ts`,
+   `createWiki` + types only — `src/lib/wiki.ts:1` (`createWiki` from
+   `react-llm-wiki`; runtime `setup()` at :539/:548-552/:605-606 is the
+   call site that triggers engine schema v20 on a real brain;
+   `ingestDocumentByPath` at :352-364 routes document ingest through the
+   engine — see §5 for the writer disposition this creates),
+   `src/lib/ontology.ts:5` (type imports), `src/lib/wikiAdapter.ts`,
    `src/lib/ontologySeed.ts`, `src/__tests__/engine9-setup-compat.test.ts`,
-   `scripts/engine-setup-probe.mjs`). Zero call sites for the new engine
+   `scripts/engine-setup-probe.mjs`. Zero call sites for the NEW engine
    APIs (export-continue filters #522, `pushDroppedDiagnostic` surface) in
    `src/` and `src-tauri/src/` — grep-verified 2026-12-07.
 6. Age gates do not block: `pnpm-workspace.yaml`
@@ -95,9 +123,12 @@ Anchors cite origin/main `5a3b7ebb` (CT) and expo-llm-wiki tags
    `stale_after_raw` and `okf_extra` — distinct names, additive only);
    Rust-side migration list in `src-tauri/src/db/connection.rs` (existing
    pattern: `migration_vN_adds_engine_migration_M_columns`, e.g. v24 ==
-   engine migration 13). This PR adds the NEXT mirror slot (V34, see §3);
-   the exact const/stamp mechanics (`ENGINE9_MIRROR_VERSION` literal at
-   `connection.rs:1451`, currently 33) are pinned in the plan phase.
+   engine migration 13). This PR adds a NEW mirror slot 34 under a NEW
+   const (see §3 item 2 — Fable r1 M1: `ENGINE9_MIRROR_VERSION` = 33 at
+   `connection.rs:1451` is FROZEN; released builds already stamp 33 and
+   tests pin both `== 33` and `== SSO9_RETYPE_VERSION + 1`); the exact
+   const/apply/stamp mechanics are pinned in the plan phase against the
+   §3 item 2 design.
 8. `ddl_compat` reads the INSTALLED engine dist (node_modules) — the test
    passes only after `pnpm install` places 9.23.0, which is why the JS bump
    and the Rust mirror must land in one PR.
@@ -110,43 +141,67 @@ Anchors cite origin/main `5a3b7ebb` (CT) and expo-llm-wiki tags
 2. `feat(db): mirror engine migration v20 (OKF v0.3 columns)` —
    `LLM_WIKI_PACKAGE_DDL` `llm_wiki_entries`/`llm_wiki_tasks` gain
    `stale_after_raw TEXT` + `okf_extra TEXT` in the engine's exact
-   positions; schema-guard column sets gain the same; a NEW Rust mirror
-   step **V34** (next slot after the 9.18.0 mirror step, whose const
-   `ENGINE9_MIRROR_VERSION` = 33 at `connection.rs:1451` bumps to 34)
-   adds the two columns following the V33/V24 shape: lock-free snapshot;
-   only when something is missing, `BEGIN IMMEDIATE`, re-inspect under
-   the lock (the concurrent desktop/`--mcp` open race), apply, `COMMIT`;
+   positions (final two columns of each table — see §2 item 2);
+   schema-guard column sets gain the same; a NEW mirror step
+   **V34** lands under a NEW const `OKF_V03_MIRROR_VERSION = 34` with its
+   own column table and apply fn (V33/V24 shape: lock-free snapshot; only
+   when something is missing, `BEGIN IMMEDIATE`, re-inspect under the
+   lock — the concurrent desktop/`--mcp` open race — apply, `COMMIT`;
    stamp written gated on `MAX(version) >= 22`, on every open once
-   stamped. **The engine's "outside any explicit transaction" rule is a
-   JS-engine constraint and is NOT carried to the Rust side** — CT's
-   Rust mirror runs INSIDE the `BEGIN IMMEDIATE` transaction (copying
-   the engine's transactionless form would reopen the duplicate-column
-   race the V33 shape exists to close — Opus review r1 M2).
-   `ENGINE9_MIRROR_VERSION` (connection.rs:1451) bump and the
-   fresh-brain schema-guard test's literal stamp pins — which live in
-   `schema_guard.rs:416-428` (`WHERE version IN (31, 32, 33)` + a
-   matching loop; the `connection.rs:1449-1450` note only POINTS at
-   them) — are checked against V34 in the plan phase: the test asserts
-   31/32/33 EXIST, so an additive V34 may need no edit there; extending
-   it to 34 is a plan-phase pin. `ddl_compat` asserts parity against the
-   installed
+   stamped), called immediately after `apply_engine9_mirror`
+   (`connection.rs:878`). **`ENGINE9_MIRROR_VERSION` = 33
+   (`connection.rs:1451`) stays FROZEN** (Fable r1 M1): released builds
+   already stamp 33 (V27 renumber precedent, `connection.rs:831-833`; the
+   const's own doc scopes "bump this const" to a pre-merge renumber,
+   `connection.rs:1445-1450`), and tests pin `== 33` and
+   `== SSO9_RETYPE_VERSION + 1` (`connection.rs:8026-8028`) — bumping
+   either breaks fresh-brain stamping (a fresh brain would never carry
+   33, which `schema_guard.rs:416-430` requires) or, under a separate
+   const, the `MAX(version) == ENGINE9_MIRROR_VERSION` tail asserts
+   (`connection.rs:3855`, `:5888-5895`). Existing-test edits IN THIS
+   COMMIT: re-point the MAX-tail asserts to the new const, add a slot
+   sibling assert (`OKF_V03_MIRROR_VERSION == 33 + 1`), extend the
+   fresh-brain stamp literals to 31–34
+   (`schema_guard.rs:416-428`), regenerate
+   `src-tauri/src/db/testdata/ct-engine9-migrated.llm_wiki.schema.sql`
+   with `CT_REGEN_FIXTURES=1` (the V34 ALTERs change the migrated-fixture
+   dump; drift gate `engine9_migrated_schema_fixture_is_current`,
+   `connection.rs:8627-8642`). **The engine's "outside any explicit
+   transaction" rule is a JS-engine constraint and is NOT carried to the
+   Rust side** — CT's Rust mirror runs INSIDE the `BEGIN IMMEDIATE`
+   transaction (copying the engine's transactionless form would reopen
+   the duplicate-column race the V33 shape exists to close — Opus review
+   r1 M2). `ddl_compat` asserts parity against the installed
    9.23.0 dist (existing test; no edit expected — verified in plan).
    RED-first: the guard/ddl pins are written against 9.23.0 dist before
-   the mirror lands. Bisect disclosure: commit 1 alone leaves `ddl_compat`
-   red until commit 2 lands (the bump moves `PINNED_CORE_LLM_WIKI_VERSION`
-   and the dist together) — acceptable PR-internal sequencing; the two
-   commits push as one PR head.
+   the mirror lands. JS-side test assignment (commit 1, Fable r1 M2):
+   `src/__tests__/engine9-setup-compat.test.ts` pins the engine's
+   last-migration stamp as `ENGINE_9_18_0_SCHEMA_VERSION = "19"`
+   (:50) and asserts it at :156/:163/:316 after the real `setup()` —
+   9.23.0 stamps "20", so the const/assertions move in commit 1.
+   Bisect disclosure: commit 1 alone leaves `ddl_compat` AND the three
+   engine9-setup-compat assertions red (bump + test move together) until
+   commit 2 lands; commit 2 alone reds the migrated-fixture drift gate
+   until the fixture regen above — acceptable PR-internal sequencing; the
+   two commits push as one PR head.
    Disclosed release consequence: `.releaserc.json` cuts a release on
    merge (patch on `chore(deps)`; the `feat(db)` commit makes it a minor
-   — CT next minor).
+   — CT next minor; `draftRelease: true` at `.releaserc.json:98` — the
+   release cuts as a DRAFT release).
 
 ## 4. Files touched
 
 `package.json`, `pnpm-lock.yaml`, `src-tauri/src/db/schema_guard.rs`
-(column sets + the stamp-literal fresh-brain test at :416-428 — extend
-to 34 is a plan-phase pin),
+(column sets + the fresh-brain stamp literals at :416-428, extended to
+31–34 in commit 2),
 `src-tauri/src/db/okf_ddl.rs`, `src-tauri/src/db/connection.rs` (V34
-mirror step + `ENGINE9_MIRROR_VERSION` bump + migration tests),
+mirror step under `OKF_V03_MIRROR_VERSION` + existing-test edits: MAX-tail
+assert re-points + slot sibling assert + migration tests),
+`src-tauri/src/db/testdata/ct-engine9-migrated.llm_wiki.schema.sql`
+(regenerated with `CT_REGEN_FIXTURES=1` in commit 2 — drift gate
+`engine9_migrated_schema_fixture_is_current`),
+`src/__tests__/engine9-setup-compat.test.ts` (commit 1: engine
+last-migration stamp const/assertions "19" → "20"),
 `src-tauri/src/db/ddl_compat.rs` (NO code edit expected — the existing
 parity test re-pins against the installed 9.23.0 dist once the bump
 lands; plan phase verifies),
@@ -160,6 +215,23 @@ lands; plan phase verifies),
   v0.3 writer/parser is a standalone feature lane with its own spec; this
   PR adopts only the STORAGE columns so brains opened by the 9.23.0 engine
   remain guard-clean. CT's export default stays `llm-wiki/2`.
+- **Writer disposition for the new columns (Fable r1 m3, escalated on
+  resolved RESEARCH_REQUEST 2)**: the 9.23.0 engine's ordinary
+  Entry/Task repository upserts carry `stale_after_raw`/`okf_extra`
+  (engine `EntryRepository.ts:381/442/625/656`, `TaskRepository.ts`),
+  and those upserts ARE reachable from CT — `wiki.ingestDocument`
+  (`src/lib/wiki.ts:364`). A document whose frontmatter carries an
+  unparseable `stale_after` or keys the 9.23.0 parser does not map can
+  populate them on ingest; otherwise they stay NULL. CT's Rust
+  row-rebuilding paths use explicit column lists (supersede mirror in
+  `commit.rs`, `restore_sync.rs`, `bundle_io.rs`, `bundle_apply.rs`,
+  `tasks.rs`, `entities.rs`) and neither read nor carry the two columns —
+  an engine-written value would be silently dropped by a later Rust
+  rewrite of the same row. ACCEPTED for this PR (storage-only adoption;
+  the guard-clean goal needs presence, not carry-through), explicitly
+  disclosed here; carrying the columns through Rust writers + reading
+  them in Rust readers is scoped into the deferred OKF v0.3 lane above,
+  which this finding now triggers as a real fast-follow.
 - **Porting the engine's corrupt-drop trust-write diagnostics** (#510):
   pattern adoption is a separate decision per
   `references/engine-version-adoption.md` — port only if CT's Rust
@@ -168,18 +240,40 @@ lands; plan phase verifies),
   it becomes a fast-follow lane, not this PR.
 - **Export-continue filters (#522)**: zero CT call sites; no adoption work.
 
-## 6. Test plan (CI-exact, on the PR head, in order)
+## 6. Test plan (CI-verbatim, on the PR head, in order)
 
-1. `pnpm install` regen; grep `pnpm-lock.yaml`: no `9.20.1` resolution
+Commands copied verbatim from `.github/workflows/ci.yml` (Fable r1 m1 —
+the prior list was not CI-exact: no `--lib` variant, and it omitted the
+engine-bump gate):
+
+1. `pnpm install` regen (CI form: `pnpm install --frozen-lockfile`,
+   `ci.yml:60`); grep `pnpm-lock.yaml`: no `9.20.1` resolution
    remains on the six lines; overrides + importers at 9.23.0.
 2. `pnpm test` (includes `engine9-setup-compat` against the REAL 9.23.0
    dist) and `pnpm typecheck`, then `pnpm build` (CI frontend job runs the
    full build).
-3. `cargo clippy` both manifests, CI form (`--features test-utils` for
-   src-tauri, `-D warnings`), shared `CARGO_TARGET_DIR`.
-4. `cargo test --features test-utils --lib` (src-tauri) — including the
-   new v20-migration tests and `ddl_compat` vs installed 9.23.0 dist.
-5. `cargo test` (tools crate) — zero failures.
+3. `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets
+   --features test-utils -- -D warnings` and
+   `cargo clippy --manifest-path tools/Cargo.toml --all-targets
+   -- -D warnings` (both manifests, `ci.yml:102/:109`), shared
+   `CARGO_TARGET_DIR`.
+4. FULL src-tauri suite, CI form (`ci.yml:112`) — NOT a `--lib` run:
+   `cargo test --manifest-path src-tauri/Cargo.toml --features
+   test-utils,mcp-server -- --test-threads=1` — includes the new
+   V34-migration tests, `ddl_compat` vs installed 9.23.0 dist, the
+   migrated-fixture drift gate (post-regen), the stamp-literal and
+   MAX-tail assert updates.
+5. Engine-bump gate (the gate that exists for THIS change class,
+   `ci.yml:138-139`): `cargo test --manifest-path src-tauri/Cargo.toml
+   --features test-utils,mcp-server --test engine_source_ref_gate
+   -- --ignored --test-threads=1`.
+6. Tools drift target (`ci.yml:201`): `cargo test --manifest-path
+   tools/Cargo.toml --test drift -- --test-threads=1`.
+7. Recommended new TS case (Fable r1 M2 remedy): a
+   `engine9-setup-compat` case asserting "stamped 19 → 20 over the
+   Rust-chain schema with the v20 columns already present" — proves
+   v20's PRAGMA guard no-ops after the Rust mirror (the real desktop
+   order).
 
 ## 7. Rollback
 
