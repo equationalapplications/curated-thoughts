@@ -3,10 +3,16 @@ import { invoke } from "@tauri-apps/api/core";
 import { PrivacyPanel } from "../components/settings/PrivacyPanel";
 import { renderWithTheme } from "./test-utils";
 
+// #447 — the old copy promised "nothing syncs"; with a sync database
+// configured, sync runs in Connected (INTENT rule 11.5). Pin the honest
+// sentence instead, and pin the old promise's absence.
 test("mode 3 label is Connected agent with read-only disclosure", async () => {
   renderWithTheme(<PrivacyPanel />);
   expect(await screen.findByText(/Connected agent/i)).toBeInTheDocument();
-  expect(screen.getByText(/nothing syncs/i)).toBeInTheDocument();
+  // Both non-Strict cards (Ephemeral + Connected) disclose the sync path
+  // (INTENT rule 11.5); the Strict card must not.
+  expect(screen.getAllByText(/CT sends every brain change to it/)).toHaveLength(2);
+  expect(screen.queryByText(/nothing syncs/i)).not.toBeInTheDocument();
   expect(screen.queryByText(/Full cloud sync/i)).not.toBeInTheDocument();
 });
 

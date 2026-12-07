@@ -3,6 +3,12 @@
 // landed every remote path is gated under Strict (R4/R5, residuals closed
 // at the owner gate), so the card must not disclaim cloud embeddings
 // anymore. Render test + data assertions so neither layer can drift.
+// #447 — the Ephemeral and Connected card summaries must honestly describe
+// what the enforced code does: external embeddings may leave in Ephemeral
+// (privacy/enforce.rs allows_external_embedding, ruling R3), sync runs in
+// every non-Strict mode when a sync database is configured (outbox
+// network_allowed; INTENT rule 11.5), and CT makes no remote-retention
+// promise (INTENT rule 11.3). Verbatim pins so copy cannot drift.
 import { describe, it, expect } from "vitest";
 import { render, screen } from "@testing-library/react";
 import { PrivacyModeCards, PRIVACY_MODES } from "../components/privacy/PrivacyModeCards";
@@ -32,5 +38,42 @@ describe("PrivacyModeCards Strict-card flip (W7/AC7.1)", () => {
     const card = screen.getByRole("radio", { name: /Strict/ }).closest("label");
     expect(card).toHaveTextContent("Nothing leaves this device.");
     expect(card).toHaveTextContent("direct model downloads are blocked");
+  });
+});
+
+const SYNC_SENTENCE =
+  "If you configure a sync database, CT sends every brain change to it (CT adds no encryption of its own).";
+
+describe("PrivacyModeCards honest copy (#447)", () => {
+  it("the Ephemeral summary is exactly the honest copy", () => {
+    const ephemeral = PRIVACY_MODES.find((m) => m.id === "ephemeral");
+    expect(ephemeral?.summary).toBe(
+      "Vault storage stays on this device. Generation may route to an external OpenAI-compatible API, and if you configure an outside embedding service, CT sends it text to index. CT keeps no copy of what it sends; what each service retains is governed by its own terms. " +
+        SYNC_SENTENCE,
+    );
+  });
+
+  it("the Connected summary is exactly the honest copy", () => {
+    const connected = PRIVACY_MODES.find((m) => m.id === "connected");
+    expect(connected?.summary).toBe(
+      "Ephemeral inference plus the Clanker Cloud Bridge: your Clanker agent may query the vault on demand over a read-only channel. Individual query results leave the machine when the agent asks, and nothing can be written back over this channel. " +
+        SYNC_SENTENCE,
+    );
+  });
+
+  it("no card claims sync never happens or embeddings stay local in Ephemeral", () => {
+    for (const m of PRIVACY_MODES) {
+      expect(m.summary).not.toContain("nothing syncs");
+      expect(m.summary).not.toContain("never stored remotely");
+      expect(m.summary).not.toContain("Local storage and embeddings");
+    }
+  });
+
+  it("renders the sync disclosure on the Connected card", () => {
+    render(<PrivacyModeCards mode="connected" onChange={() => {}} />);
+    const card = screen.getByRole("radio", { name: /Connected/ }).closest("label");
+    expect(card).toHaveTextContent(
+      "CT sends every brain change to it (CT adds no encryption of its own)",
+    );
   });
 });

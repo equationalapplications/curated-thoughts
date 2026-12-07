@@ -15,13 +15,13 @@ export const PRIVACY_MODES: {
     id: "ephemeral",
     label: "Ephemeral cloud inference",
     summary:
-      "Local storage and embeddings; generation may route to an external OpenAI-compatible API. Sent context is transient and never stored remotely.",
+      "Vault storage stays on this device. Generation may route to an external OpenAI-compatible API, and if you configure an outside embedding service, CT sends it text to index. CT keeps no copy of what it sends; what each service retains is governed by its own terms. If you configure a sync database, CT sends every brain change to it (CT adds no encryption of its own).",
   },
   {
     id: "connected",
     label: "Connected agent (Cloud Bridge)",
     summary:
-      "Ephemeral inference plus the Clanker Cloud Bridge: your Clanker agent may query the vault on demand over a read-only channel. Individual query results leave the machine when the agent asks; nothing syncs, nothing is stored remotely as a copy of the brain, and nothing can be written back over this channel.",
+      "Ephemeral inference plus the Clanker Cloud Bridge: your Clanker agent may query the vault on demand over a read-only channel. Individual query results leave the machine when the agent asks, and nothing can be written back over this channel. If you configure a sync database, CT sends every brain change to it (CT adds no encryption of its own).",
   },
 ];
 

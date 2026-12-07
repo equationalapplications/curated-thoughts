@@ -6,7 +6,7 @@ interface Props {
 }
 
 const EPHEMERAL_OUTLINE =
-  "The librarian sends your synthesis prompt plus retrieved document chunks to the configured external API. Chunks are quoted in context; nothing is stored on the remote service beyond the transient request.";
+  "The librarian sends your synthesis prompt plus retrieved document chunks to the configured external API. Chunks are quoted in context. CT keeps no copy of what it sends; what the service itself retains is governed by its own terms.";
 
 export function EphemeralDisclosureModal({ onAcknowledged, onCancel }: Props) {
   const handleAcknowledge = async () => {
@@ -37,8 +37,10 @@ export function EphemeralDisclosureModal({ onAcknowledged, onCancel }: Props) {
         <div className="dialog-body">
           <p>{EPHEMERAL_OUTLINE}</p>
           <p>
-            Embeddings and vault storage remain local. Only generation requests
-            use the external API.
+            Vault storage remains local. If you also configure an outside
+            embedding service, CT sends it text to index. If you configure a
+            sync database, CT sends every brain change to it (CT adds no
+            encryption of its own).
           </p>
         </div>
         {/* The confirming action is the only primary button in the dialog.
