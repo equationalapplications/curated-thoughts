@@ -66,7 +66,11 @@ pub fn classify_dispatch_error(err: &anyhow::Error) -> TaskErrorCode {
     {
         // Issue #444: a caller refusal (invalid_params / unknown_cursor /
         // schema_too_old) is caller-side, caller-fixable state — BadParams,
-        // not Internal. Typed downcast, never substring matching.
+        // not Internal. Typed downcast, never substring matching. Today this
+        // arm is future-proofing only: `dispatch_tool_call` denies every
+        // `curated_*` / `wisdom_*` tool to `clanker-bridge` clients (the only
+        // CallerRefusal producers) before any dispatcher runs — so the bridge
+        // never actually saw refusals land in Internal.
         TaskErrorCode::BadParams
     } else if err.downcast_ref::<serde_json::Error>().is_some() {
         TaskErrorCode::BadParams

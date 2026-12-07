@@ -236,6 +236,10 @@ pub fn mcp_error_hint(err: &anyhow::Error) -> String {
 /// mid-string). Instead the matched guidance is folded INTO the object's
 /// `hint` value, so MCP keeps both the shape and the lock-contention
 /// guidance (T4 delta r3 m1). Free-text errors keep the append.
+/// (#444 r2: typed caller REFUSALS never reach this layer any more —
+/// `read_error` wraps them in `CallerRefusal` and the JSON-RPC surfaces map
+/// the type straight to invalid_params — so only failures and sidecar
+/// retrieval errors flow through here.)
 fn hint_for_error_text(base: String, hint: Option<String>) -> String {
     if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&base) {
         if v.get("error").is_some() {

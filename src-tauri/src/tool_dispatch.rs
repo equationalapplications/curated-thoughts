@@ -34,8 +34,9 @@ impl std::error::Error for UnknownToolError {}
 /// errors (`invalid_params` / `unknown_cursor` / `schema_too_old`) and must
 /// surface as invalid_params (-32602), never internal_error (-32603).
 /// Display is the same JSON error object the refusal contract has always
-/// carried, so text consumers (the `refused()` test shape, CLI stdout) see
-/// byte-identical output.
+/// carried, so text consumers see byte-identical output. (The `ct` CLI is NOT
+/// one — it matches `ReadError` directly in `tools/src/cmds.rs` and never
+/// goes through `read_error`.)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallerRefusal {
     code: &'static str,
@@ -3893,6 +3894,14 @@ mod digest_read_tests {
 
     async fn refused(ctx: &ToolDispatchContext, tool: &str, params: Value) -> Value {
         let err = dispatch_tool_call(ctx, tool, params).await.unwrap_err();
+        // Issue #444 (T4 r1 m3): EVERY refusal must stay typed through the
+        // chain, not just schema_too_old — a future re-wrap to
+        // `anyhow!("...: {e}")` would silently regress the wire back to
+        // internal_error (-32603).
+        assert!(
+            err.downcast_ref::<CallerRefusal>().is_some(),
+            "refusal must stay typed (CallerRefusal) for the -32602 mapping: {err}"
+        );
         serde_json::from_str(&err.to_string()).expect("refusal is the JSON error object")
     }
 
@@ -4032,11 +4041,15 @@ mod digest_read_tests {
         );
     }
 
-    /// T4 r1 m4 / delta r3 m1+m5: the MCP wire shape is pinned through the
-    /// hint layer — a structured error object stays parseable JSON with any
-    /// matched hint-arm guidance folded INTO its `hint` value (never
-    /// appended), a free-text failure carries the same object shape the CLI
-    /// prints, and a no-arm failure passes through byte-identical.
+    /// T4 r1 m4 / delta r3 m1+m5 (#444 r2): the hint layer's own contract —
+    /// a structured error object stays parseable JSON with any matched
+    /// hint-arm guidance folded INTO its `hint` value (never appended), a
+    /// free-text failure carries the same object shape the CLI prints, and a
+    /// no-arm failure passes through byte-identical. Since #444, caller
+    /// REFUSALS bypass this layer on the MCP surface (typed -> invalid_params,
+    /// pinned by `error_mapping_tests` + the typed `refused()` helper), so
+    /// the refusal half here pins the hint layer's pass-through property, not
+    /// the production MCP wire; the `read_failed` half is still the live wire.
     #[test]
     fn mcp_wire_shape_is_the_json_error_object_through_the_hint_layer() {
         let (_dir, ctx) = brain(FLAG, OLD);
