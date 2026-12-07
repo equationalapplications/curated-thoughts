@@ -8,7 +8,7 @@ import { render, screen } from "@testing-library/react";
 import { EphemeralDisclosureModal } from "../components/privacy/EphemeralDisclosureModal";
 
 const OUTLINE =
-  "The librarian sends your synthesis prompt plus retrieved document chunks to the configured external API. Chunks are quoted in context. CT keeps no copy of what it sends; what the service itself retains is governed by its own terms.";
+  "The librarian sends your synthesis prompt plus retrieved document chunks to the configured external API. Chunks are quoted in context. CT keeps no copy on the outside service; what the service itself retains is governed by its own terms.";
 
 describe("EphemeralDisclosureModal honest disclosure (#447)", () => {
   it("the outline makes no remote-retention promise", () => {

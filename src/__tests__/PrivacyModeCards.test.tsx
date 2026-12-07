@@ -48,7 +48,7 @@ describe("PrivacyModeCards honest copy (#447)", () => {
   it("the Ephemeral summary is exactly the honest copy", () => {
     const ephemeral = PRIVACY_MODES.find((m) => m.id === "ephemeral");
     expect(ephemeral?.summary).toBe(
-      "Vault storage stays on this device. Generation may route to an external OpenAI-compatible API, and if you configure an outside embedding service, CT sends it text to index. CT keeps no copy of what it sends; what each service retains is governed by its own terms. " +
+      "Vault storage stays on this device. Generation may route to an external OpenAI-compatible API, and if you configure an outside embedding service, CT sends it text to index. CT keeps no copy on those services; what each service retains is governed by its own terms. " +
         SYNC_SENTENCE,
     );
   });
@@ -56,9 +56,22 @@ describe("PrivacyModeCards honest copy (#447)", () => {
   it("the Connected summary is exactly the honest copy", () => {
     const connected = PRIVACY_MODES.find((m) => m.id === "connected");
     expect(connected?.summary).toBe(
-      "Ephemeral inference plus the Clanker Cloud Bridge: your Clanker agent may query the vault on demand over a read-only channel. Individual query results leave the machine when the agent asks, and nothing can be written back over this channel. " +
+      "Everything Ephemeral allows (sending text to an outside AI or embedding service you configure), plus the Clanker Cloud Bridge: your Clanker agent may query the vault on demand over a read-only channel. Individual query results leave the machine when the agent asks, and nothing can be written back over this channel. " +
         SYNC_SENTENCE,
     );
+  });
+
+  it("the retention sentence keeps INTENT 11.3's on-the-service qualifier", () => {
+    // The Ephemeral card restates the retention sentence; Connected inherits
+    // it through "Everything Ephemeral allows" (INTENT 11.4) and is held by
+    // its exact-string pin above.
+    const ephemeral = PRIVACY_MODES.find((m) => m.id === "ephemeral");
+    expect(ephemeral?.summary).toContain("keeps no copy on");
+    // The blanket form reads as "CT retains nothing anywhere", which is
+    // false: embedding text stays locally as searchable chunks.
+    for (const m of PRIVACY_MODES) {
+      expect(m.summary).not.toContain("CT keeps no copy of what it sends");
+    }
   });
 
   it("no card claims sync never happens or embeddings stay local in Ephemeral", () => {

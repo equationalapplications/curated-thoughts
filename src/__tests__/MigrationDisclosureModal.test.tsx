@@ -18,4 +18,11 @@ describe("MigrationDisclosureModal honest copy (#447)", () => {
     render(<MigrationDisclosureModal onAcknowledged={() => {}} />);
     expect(screen.queryByText(/nothing syncs/i)).not.toBeInTheDocument();
   });
+
+  it("names the embedding path for migrated users who never see the Ephemeral card", () => {
+    render(<MigrationDisclosureModal onAcknowledged={() => {}} />);
+    expect(
+      screen.getByText(/sending text to an outside AI or embedding service/i),
+    ).toBeInTheDocument();
+  });
 });

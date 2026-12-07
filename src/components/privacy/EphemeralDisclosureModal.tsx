@@ -6,7 +6,7 @@ interface Props {
 }
 
 const EPHEMERAL_OUTLINE =
-  "The librarian sends your synthesis prompt plus retrieved document chunks to the configured external API. Chunks are quoted in context. CT keeps no copy of what it sends; what the service itself retains is governed by its own terms.";
+  "The librarian sends your synthesis prompt plus retrieved document chunks to the configured external API. Chunks are quoted in context. CT keeps no copy on the outside service; what the service itself retains is governed by its own terms.";
 
 export function EphemeralDisclosureModal({ onAcknowledged, onCancel }: Props) {
   const handleAcknowledge = async () => {
