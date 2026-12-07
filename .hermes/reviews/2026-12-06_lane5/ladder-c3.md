@@ -1,5 +1,5 @@
 # Ladder cycle 3 — T3 Opus (claude-opus-5-5, fresh ctx, 4 turns, $0.50)
-# Scope: delta 8443162d^..7d76b20f (C2-fold + T4). VERDICT: REQUEST CHANGES.
+# Scope: delta 8443162d..7d76b20f (C2-fold + T4). VERDICT: REQUEST CHANGES.
 # F1 blocking: KIND_VOCAB drift test required by spec item 15 (ruling B: must land in PR).
 # F2 fold-introduced: json arm hides non-refusal errors. F3/F4 nits.
 # Ruling A: downgrade fixture ADEQUATE, accepted, no Errata.
@@ -7,7 +7,7 @@
 
 VERDICT: REQUEST CHANGES
 
-**Ladder cycle 3: C2-fold plus T4, delta `8443162d^..7d76b20f`.** This was a read-only review: I ran no cargo or pnpm and made no writes. All seven cycle-2 findings are folded correctly. One change blocks approval. T4 leaves out the drift test that spec §E requires, and its report says "Deviations: None". There is also one minor defect introduced by the fold, plus two nits on test and report honesty. The fix is small and mechanical.
+**Ladder cycle 3: C2-fold plus T4, delta `8443162d..7d76b20f`.** This was a read-only review: I ran no cargo or pnpm and made no writes. All seven cycle-2 findings are folded correctly. One change blocks approval. T4 leaves out the drift test that spec §E requires, and its report says "Deviations: None". There is also one minor defect introduced by the fold, plus two nits on test and report honesty. The fix is small and mechanical.
 
 ## C2-fold verification
 
@@ -93,3 +93,5 @@ VERDICT: REQUEST CHANGES
 - The test costs about 10 lines (see finding 1's fix).
 
 **Exit condition:** findings 1 and 2 are fixed with tests, and findings 3 and 4 are folded or explicitly deferred in LEDGER. After that, T3 approves with no further ladder cycle needed; a controller diff check of the fix is enough.
+
+Correction (2026-12-06): the recorded range should read `8443162d^..7d76b20f` — `8443162d..` silently excluded the C2-fold commit from the review scope.

@@ -443,6 +443,46 @@ fn json_yes_busy_error_is_not_a_refusal_object() {
     });
 }
 
+/// F7 (fable confirm): a committed `--json --yes` run prints ONE parseable
+/// JSON object with `executed == true` AND keeps the `would_write` key —
+/// one key for both modes (Errata: committed-run JSON key; the text label
+/// reads `written`).
+#[test]
+fn json_yes_committed_run_reports_executed_with_would_write_key() {
+    with_seeded_brain(|| {
+        seed_kind_fact("f-json-ok", None, 0, 0);
+        let (code, stdout, stderr) = out(&run_ct(&[
+            "wisdom",
+            "kind",
+            "set",
+            "--id",
+            "f-json-ok",
+            "--kind",
+            "rule",
+            "--yes",
+            "--json",
+        ]));
+        let combined = format!("{stdout}{stderr}");
+        assert_eq!(code, 0, "committed run exits zero: {combined}");
+        let v: serde_json::Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("stdout must be ONE JSON object ({e}): {stdout:?}"));
+        assert_eq!(v["executed"], serde_json::json!(true), "committed: {v}");
+        assert!(
+            v.get("would_write").is_some(),
+            "committed run keeps the would_write key: {v}"
+        );
+        // The run actually wrote the kind.
+        let okf: Option<String> = brain_db()
+            .query_row(
+                "SELECT okf_type FROM llm_wiki_entries WHERE id = 'f-json-ok'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(okf.as_deref(), Some("rule"), "committed run wrote the kind");
+    });
+}
+
 /// F2 (ladder c2): `--id` is required — the parse layer refuses a bare
 /// `kind set` before any file or db touch.
 #[test]

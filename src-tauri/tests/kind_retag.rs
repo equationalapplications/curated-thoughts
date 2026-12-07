@@ -719,7 +719,7 @@ fn forgotten_user_stated_row_refuses_dry_and_execute() {
 /// max_stored + 1 (4102444800001+) while the pushed outbox Update's
 /// `created_at` stays near wall-clock, so a later wall-clock forget-Delete
 /// (commit.rs:636-643) sorts AFTER it in the created_at-ASC drain
-/// (outbox/mod.rs:89) — the deletion-order requirement
+/// (outbox/mod.rs:113) — the deletion-order requirement
 /// (restore_sync.rs:472-476) cannot invert.
 #[test]
 fn outbox_created_at_stays_wall_clock_not_the_updated_at_bump() {

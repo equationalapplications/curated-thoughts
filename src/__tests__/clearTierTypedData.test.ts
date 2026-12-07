@@ -207,10 +207,16 @@ describe('mid-switch backfill failure rollback (F1, Fable T4)', () => {
         events.push({ kind: 'delete' });
         return { changes: 0, lastInsertRowId: 0 };
       }
+      // ANY-SHAPE DETECTION (fable-confirm F6): log a clear event for ANY
+      // `SET okf_type = NULL` statement, whatever its WHERE shape — a
+      // THIRD-shape re-clear is DETECTED (event logged → the zero-events
+      // assertion below can fail) even if not applied.
+      if (sql.includes('SET okf_type = NULL')) {
+        events.push({ kind: 'clear' });
+      }
       // DUAL-SHAPE mock (mirrors the sibling test at :128-132, ladder c3 F3):
       // BOTH the new vocab-skip UPDATE and the OLD unconditional UPDATE
-      // mutate rows and log a clear event — so a catch block that re-clears
-      // in either shape is caught by assertions (a)/(b) below.
+      // mutate rows — the exact-shape regexes govern ROW MUTATION only.
       const vocabSkip =
         /UPDATE llm_wiki_(entries|tasks) SET okf_type = NULL WHERE entity_id = \? AND okf_type IS NOT NULL AND okf_type NOT IN \(\?, \?, \?, \?\)/.exec(
           sql,
@@ -221,7 +227,6 @@ describe('mid-switch backfill failure rollback (F1, Fable T4)', () => {
           sql,
         );
       if (oldShape) {
-        events.push({ kind: 'clear' });
         const table = oldShape[1];
         const entity = String(params[0]);
         const vocab = vocabSkip ? params.slice(1).map(String) : [];

@@ -226,14 +226,14 @@ pub fn kind_retag(
     // token.
     // CodeRabbit ready-review major (PR #450): the outbox enqueue timestamp
     // stays on WALL-CLOCK, separate from the skew-safe `updated_at` bump.
-    // The drain orders on created_at ASC (outbox/mod.rs:89); reusing the
+    // The drain orders on created_at ASC (outbox/mod.rs:113); reusing the
     // bump here would let a far-future change token invert the ordering of
     // a later wall-clock forget-Delete (commit.rs:636-643), breaking the
     // deletion-order requirement (restore_sync.rs:472-476). The bump is the
     // ROW-version token only — the UPDATE below. (Read wall-clock BEFORE
-    // the `let now_ms` binding shadows the module function.)
+    // the `bump_ms` block reads the clock again for the max.)
     let outbox_now_ms = now_ms();
-    let now_ms = {
+    let bump_ms = {
         let max_stored: i64 = tx.query_row(
             &format!(
                 "SELECT COALESCE(MAX(updated_at), 0) FROM llm_wiki_entries
@@ -262,7 +262,7 @@ pub fn kind_retag(
         );
         let mut stmt = tx.prepare(&sql)?;
         let mut params: Vec<Box<dyn rusqlite::ToSql>> =
-            vec![Box::new(new_okf.map(str::to_string)), Box::new(now_ms)];
+            vec![Box::new(new_okf.map(str::to_string)), Box::new(bump_ms)];
         params.extend(written.iter().cloned().map(|id| Box::new(id) as _));
         stmt.execute(rusqlite::params_from_iter(
             params.iter().map(|b| b.as_ref()),

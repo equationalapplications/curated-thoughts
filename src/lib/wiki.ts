@@ -88,8 +88,11 @@ const WIKI_TABLE_PREFIX = "llm_wiki_";
  * write them too, so the clear SKIPS every row holding one of these slugs
  * whoever wrote it. The backfill itself is additive-only and never rewrites
  * a row that already holds a slug — survival across a switch comes from this
- * skip, not from the backfill re-writing them (rows the clear does touch get
- * their types added back fresh by the post-switch backfill). Mirrors
+ * skip, not from the backfill re-writing them (rows the clear does touch
+ * get their types added back fresh by the post-switch backfill — which
+ * does NOT run on a switch to `off`: that switch routes through the clear
+ * without reclassifying, which is why the clear skips the kind-slug rows
+ * it can and the operator-slug rows are simply left cleared). Mirrors
  * `KIND_VOCAB` in `src-tauri/src/wisdom_match.rs`
  * (the engine manifest's kind node types). The frontend duplicates the list
  * because no runtime export from the Rust side reaches this call site; the
@@ -117,10 +120,11 @@ export const KIND_VOCAB = ["rule", "decision", "lesson", "trap"] as const;
  */
 async function clearTierTypedData(entityId: string): Promise<void> {
   const p = WIKI_TABLE_PREFIX;
-  // Librarian kind tags (KIND_VOCAB) are not manifest-derived, so the clear
-  // skips every row holding one of those slugs, whoever wrote it (spec Q6 AS
-  // FOLDED); every other typed row still clears. Values ride as parameters —
-  // never interpolated into the SQL text.
+  // Librarian kind tags (KIND_VOCAB) ARE manifest node types — under
+  // `schema-software-org` the engine's LLM backfill may write them too —
+  // so the clear skips every row holding one of those slugs, whoever wrote
+  // it (spec Q6 AS FOLDED); every other typed row still clears. Values
+  // ride as parameters — never interpolated into the SQL text.
   const vocabPlaceholders = KIND_VOCAB.map(() => "?").join(", ");
   await tauriWikiAdapter.runAsync(
     `UPDATE ${p}entries SET okf_type = NULL ` +

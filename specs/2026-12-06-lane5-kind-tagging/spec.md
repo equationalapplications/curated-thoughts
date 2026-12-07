@@ -9,7 +9,7 @@
 
 ## How to read this draft
 
-The owner ruled on Q1–Q12. Each ruling is quoted verbatim under "Owner decisions". The body states the settled design in the present tense. One branch stays open: whether the Q6 edge fix can re-derive edges. It depends on a trace the plan must make, and the one sentence that depends on it says so (the trace results are now recorded in the Errata, at the end of this file).
+The owner ruled on Q1–Q12. Each ruling is quoted verbatim under "Owner decisions". The body states the settled design in the present tense. The one formerly-open branch — whether the Q6 edge fix can re-derive edges — was traced and CLOSED clear-edges-only; the trace results are recorded in the Errata, at the end of this file.
 
 "L2-Q8" means Lane 2's settled question 8: a `fact_update` never fills or changes `okf_type`. It is not Lane 5's Q8.
 
@@ -260,7 +260,7 @@ Grounds:
 - Under a manifest that does not declare the four slugs, a row keeps a type the manifest does not know.
 - Under `schema-software-org` the engine backfill may type NULL rows with kind-vocabulary slugs on its own (manifest `:70-88`). A row an operator cleared (Q8) can be refilled by that path. This spec does not stop it.
 - **Off-lane divergence.** Tracing this reset surfaced a divergence between the app's reset and the engine's intent that is not Lane 5's to fix. It is filed as issue #451. This spec takes only the keep-kinds decision.
-- **Open branch.** Whether an existing deterministic, local, non-LLM engine call can re-derive edges is not yet traced. The plan traces it (section E; the result is recorded in Errata).
+- **Formerly-open branch (traced, closed).** Whether an existing deterministic, local, non-LLM engine call can re-derive edges was traced by the plan; the result was NO such call — the clear-edges-only branch was selected (recorded in the Errata, at the end of this file).
 
 ### Q7 — eligibility
 
@@ -426,17 +426,31 @@ Delivery-time deltas recorded 2026-12-06 (T6):
   applier, and bundle Merge skips existing ids
   (`src-tauri/src/db/bundle_apply.rs` merge-skip) — as §B already states;
   this entry pins it.
-- **Q6 edge trace result** (Fable T4 whole-PR review F3; the deleted plan's
-  trace, recorded here): the trace selected clear-edges-only — no
-  deterministic, local, non-LLM edge-derivation call exists in engine
-  9.18.0 (the pin when this lane's spec phase ran; the current pin is
-  9.20.1 — re-verify on bump) (the classifier resolves `'auto'|'llm'`;
-  edges come from LLM proposals). The frontend clears edges with the
-  cleared rows; restoration belongs to issue #451.
-- **`updateOkfType` trace result** (Fable T4 whole-PR review F3): not
-  publicly exported — it is an internal EntryRepository method, absent from
-  the package's `index.d.ts` exports. For the grounds of the Rule-12
-  exception, see Q3 (Owner decisions above); this entry records the trace
-  fact only.
-- **Committed-run JSON key** (Fable delta F6): a committed run keeps the
-  `would_write` key for reader stability; the text label reads `written`.
+- **Q6 edge trace result** (Fable T4 whole-PR review F3; Fable confirm F1
+  corrects the history): the trace selected clear-edges-only. The plan's
+  original trace ran against a STALE 9.18.0 `node_modules` install in the
+  main review checkout while `package.json` pinned 9.20.1 (pinned since
+  `bed8bfa4`, 2026-11-28 — BEFORE this lane began, so "re-verify on bump"
+  was owed immediately, not on a future bump). Both traces were re-run
+  2026-12-06 on the pinned 9.20.1 (install verified = pin): NO
+  deterministic, local, non-LLM edge-derivation export exists —
+  `resolveSystemOneEdges` resolves `'auto' | 'llm'` (`index.d.ts:238-242`)
+  and `ONTOLOGY_BACKFILL_SYSTEM_PROMPT` has the LLM proposing edges
+  ("optionally propose edges to related facts by title"), so edge writes
+  are LLM-proposal-gated. The clear-edges-only branch premise HOLDS on
+  9.20.1. The frontend clears edges with the cleared rows; restoration
+  belongs to issue #451.
+- **`updateOkfType` trace result** (Fable T4 whole-PR review F3; re-traced
+  on the pinned 9.20.1, 2026-12-06): not publicly exported — `index.d.ts`
+  has ZERO occurrences of `updateOkfType` AND of `EntryRepository`; the
+  symbol lives only in `dist/testing-DS_d9qmP.d.ts`. For the grounds of
+  the Rule-12 exception, see Q3 (Owner decisions above); this entry
+  records the trace fact only.
+- **Committed-run JSON key** (Fable delta F6; Fable confirm F7 rewords the
+  reason): a committed run keeps the `would_write` key — one key for both
+  modes; the text label reads `written`.
+- **Committed-run outbox enqueue timestamp** (Fable confirm F3): the
+  enqueue timestamp is WALL-CLOCK, while the drain orders on
+  `created_at ASC` (`src-tauri/src/outbox/mod.rs:113`); the skew-safe bump
+  stays the ROW-version token (`updated_at`) only. The sibling defect in
+  areas_rename is tracked in issue #452.
