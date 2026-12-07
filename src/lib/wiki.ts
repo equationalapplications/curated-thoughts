@@ -90,9 +90,8 @@ const WIKI_TABLE_PREFIX = "llm_wiki_";
  * a row that already holds a slug — survival across a switch comes from this
  * skip, not from the backfill re-writing them (rows the clear does touch
  * get their types added back fresh by the post-switch backfill — which
- * does NOT run on a switch to `off`: that switch routes through the clear
- * without reclassifying, which is why the clear skips the kind-slug rows
- * it can and the operator-slug rows are simply left cleared). Mirrors
+ * does NOT run on a switch to `off`: no backfill runs, so ontology-typed
+ * rows stay cleared and kind rows keep their slug). Mirrors
  * `KIND_VOCAB` in `src-tauri/src/wisdom_match.rs`
  * (the engine manifest's kind node types). The frontend duplicates the list
  * because no runtime export from the Rust side reaches this call site; the

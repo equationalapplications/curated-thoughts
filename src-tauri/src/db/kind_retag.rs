@@ -230,9 +230,9 @@ pub fn kind_retag(
     // bump here would let a far-future change token invert the ordering of
     // a later wall-clock forget-Delete (commit.rs:636-643), breaking the
     // deletion-order requirement (restore_sync.rs:472-476). The bump is the
-    // ROW-version token only — the UPDATE below. (Read wall-clock BEFORE
-    // the `bump_ms` block reads the clock again for the max.)
-    let outbox_now_ms = now_ms();
+    // ROW-version token only — the UPDATE below; the wall clock (read once,
+    // `wall_now`) feeds both the bump's max and the outbox push.
+    let wall_now = now_ms();
     let bump_ms = {
         let max_stored: i64 = tx.query_row(
             &format!(
@@ -243,7 +243,7 @@ pub fn kind_retag(
             rusqlite::params_from_iter(written.iter()),
             |r| r.get(0),
         )?;
-        std::cmp::max(now_ms(), max_stored.saturating_add(1))
+        std::cmp::max(wall_now, max_stored.saturating_add(1))
     };
 
     // Step 4: ONE IN-list UPDATE bound to the classified eligible ids; a
@@ -341,13 +341,17 @@ pub fn kind_retag(
                 &id,
                 OutboxOperation::Update,
                 payload,
-                outbox_now_ms,
+                wall_now,
             )?;
         }
         // F7 (ladder c2): the loop must push exactly one outbox row per
         // eligible id (the count-checked UPDATE above already guarantees the
         // SELECT matches, so this is a cheap invariant, not a control flow).
-        debug_assert_eq!(pushed_rows, written.len(), "outbox rows must equal written ids");
+        debug_assert_eq!(
+            pushed_rows,
+            written.len(),
+            "outbox rows must equal written ids"
+        );
     }
 
     // Step 7 (Q4/D): ONE audit row, SAME transaction, target None (a run can

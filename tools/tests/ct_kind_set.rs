@@ -467,9 +467,10 @@ fn json_yes_committed_run_reports_executed_with_would_write_key() {
         let v: serde_json::Value = serde_json::from_str(stdout.trim())
             .unwrap_or_else(|e| panic!("stdout must be ONE JSON object ({e}): {stdout:?}"));
         assert_eq!(v["executed"], serde_json::json!(true), "committed: {v}");
-        assert!(
-            v.get("would_write").is_some(),
-            "committed run keeps the would_write key: {v}"
+        assert_eq!(
+            v["would_write"],
+            serde_json::json!(["f-json-ok"]),
+            "committed run keeps would_write with the actually-written id: {v}"
         );
         // The run actually wrote the kind.
         let okf: Option<String> = brain_db()
@@ -517,13 +518,7 @@ fn dry_run_on_old_schema_hints_and_does_not_migrate() {
         }
         let before = db_fingerprint_with_wal();
         let (code, stdout, stderr) = out(&run_ct(&[
-            "wisdom",
-            "kind",
-            "set",
-            "--id",
-            "f-old",
-            "--kind",
-            "rule",
+            "wisdom", "kind", "set", "--id", "f-old", "--kind", "rule",
         ]));
         let combined = format!("{stdout}{stderr}");
         assert!(code != 0, "old-schema dry run refuses: {combined}");
