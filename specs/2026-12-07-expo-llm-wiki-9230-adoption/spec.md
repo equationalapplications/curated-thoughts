@@ -1,6 +1,11 @@
 # Spec: expo-llm-wiki 9.23.0 adoption (OKF v0.3 columns + engine migration v20)
 
 Status: Draft — awaiting owner spec review.
+Rev 3 (2026-12-07): folded Opus delta r2 (REQUEST CHANGES — 1 MAJOR + 1
+NIT, both premise-verified in-tree: §7 rewritten as two rollback planes —
+full git revert is the CI-green source rollback, JS-pins-only revert
+STRUCK as non-viable (ddl_compat drift); stamp test cite corrected to
+schema_guard.rs:416-428, const to connection.rs:1451).
 Rev 2 (2026-12-07): folded Opus review r1 (REQUEST CHANGES — 2 MAJOR,
 5 MINOR, all verified in-tree and folded: §7 rollback rewritten on the
 guard's exact-match behavior + ungated mirror; §3 Rust step pinned to the
@@ -88,7 +93,7 @@ Anchors cite origin/main `5a3b7ebb` (CT) and expo-llm-wiki tags
    pattern: `migration_vN_adds_engine_migration_M_columns`, e.g. v24 ==
    engine migration 13). This PR adds the NEXT mirror slot (V34, see §3);
    the exact const/stamp mechanics (`ENGINE9_MIRROR_VERSION` literal at
-   `connection.rs:1450`, currently 33) are pinned in the plan phase.
+   `connection.rs:1451`, currently 33) are pinned in the plan phase.
 8. `ddl_compat` reads the INSTALLED engine dist (node_modules) — the test
    passes only after `pnpm install` places 9.23.0, which is why the JS bump
    and the Rust mirror must land in one PR.
@@ -113,9 +118,14 @@ Anchors cite origin/main `5a3b7ebb` (CT) and expo-llm-wiki tags
    Rust mirror runs INSIDE the `BEGIN IMMEDIATE` transaction (copying
    the engine's transactionless form would reopen the duplicate-column
    race the V33 shape exists to close — Opus review r1 M2).
-   `ENGINE9_MIRROR_VERSION` bump and the fresh-brain schema-guard test's
-   literal stamp pins (31/32/33 — `connection.rs:1445-1450` note) update
-   in the same commit. `ddl_compat` asserts parity against the installed
+   `ENGINE9_MIRROR_VERSION` (connection.rs:1451) bump and the
+   fresh-brain schema-guard test's literal stamp pins — which live in
+   `schema_guard.rs:416-428` (`WHERE version IN (31, 32, 33)` + a
+   matching loop; the `connection.rs:1449-1450` note only POINTS at
+   them) — are checked against V34 in the plan phase: the test asserts
+   31/32/33 EXIST, so an additive V34 may need no edit there; extending
+   it to 34 is a plan-phase pin. `ddl_compat` asserts parity against the
+   installed
    9.23.0 dist (existing test; no edit expected — verified in plan).
    RED-first: the guard/ddl pins are written against 9.23.0 dist before
    the mirror lands. Bisect disclosure: commit 1 alone leaves `ddl_compat`
@@ -128,7 +138,9 @@ Anchors cite origin/main `5a3b7ebb` (CT) and expo-llm-wiki tags
 
 ## 4. Files touched
 
-`package.json`, `pnpm-lock.yaml`, `src-tauri/src/db/schema_guard.rs`,
+`package.json`, `pnpm-lock.yaml`, `src-tauri/src/db/schema_guard.rs`
+(column sets + the stamp-literal fresh-brain test at :416-428 — extend
+to 34 is a plan-phase pin),
 `src-tauri/src/db/okf_ddl.rs`, `src-tauri/src/db/connection.rs` (V34
 mirror step + `ENGINE9_MIRROR_VERSION` bump + fresh-brain guard test
 literal-stamp update + migration tests),
@@ -168,31 +180,35 @@ lands; plan phase verifies),
 
 ## 7. Rollback
 
-A plain revert of this PR to the 9.20.1 pins is safe ONLY before any brain
-has been opened by a build containing this PR. Two verified facts make a
-post-open revert unsafe (Opus review r1 M1; both verified in-tree
-2026-12-07):
+Two failure planes, both verified in-tree 2026-12-07 (Opus review r1 M1 +
+r2 finding 1):
 
-1. The schema guard is an EXACT-match check — it fails on missing AND on
-   extra columns (`schema_guard.rs`: `actual == expected` with a separate
-   `unexpected columns` arm; test `verify_fails_on_extra_column` pins it).
-   A brain carrying the v20 columns under the 9.20.1 guard is REFUSED.
-2. The Rust mirror step is ungated on every open (V33/V24 pattern): every
-   brain CT opens after this PR ships — including Rust-only and rootless
-   opens with no JS engine involvement — receives the v20 columns.
+**Binary plane (users running an older build):** the schema guard is an
+EXACT-match check — it fails on missing AND on extra columns
+(`schema_guard.rs`: `actual == expected` with a separate
+`unexpected columns` arm; test `verify_fails_on_extra_column` pins it) —
+and the Rust mirror step is ungated on every open (V33/V24 pattern), so
+every brain CT opens after this PR ships receives the v20 columns. A
+brain opened post-merge and then reopened under a pre-merge build is
+REFUSED ("unexpected columns [okf_extra, stale_after_raw]"). No change
+inside this PR can lift that for already-migrated brains; recovery is
+the guard's own message path: reopen in a build carrying this PR
+("upgrade Curated Thoughts") or restore from backup.
 
-So after any post-merge open, reverting to 9.20.1 bricks that brain on the
-old guard ("unexpected columns [okf_extra, stale_after_raw]"). Rollback
-options, in preference order:
-
-- (a) DEFAULT rollback: revert only the JS pins (`package.json` +
-  lockfile) back to 9.20.1 while KEEPING the guard + mirror changes — the
-  guard still accepts the columns and the 9.20.1 JS engine never writes
-  them. Repo state stays mixed (newer guard, older JS engine), disclosed
-  here as the accepted shape.
-- (b) Full revert requires a forward fix: shipping a guard that tolerates
-  these two specific columns — itself a code change in a new PR, never a
-  silent plan-phase afterthought.
+**Source plane (reverting on main):**
+- A FULL git revert (JS pins + guard + mirror + DDL all back to the
+  9.20.1 shape) IS a CI-green source state — `ddl_compat` compares the
+  Rust mirror against the installed dist, and both sides return to the
+  9.20.1 shape together — but it re-arms the binary-plane refusal above
+  for any brain already migrated.
+- A JS-pins-ONLY revert is NOT a viable source state (supersedes Rev 2's
+  rollback option (a), introduced by the r1 M1 fold): `ddl_compat`
+  fails on the v20-shaped mirror vs the installed 9.20.1 dist
+  ("DDL drift — update okf_ddl.rs or pin package version"), and
+  `PINNED_CORE_LLM_WIKI_VERSION` either drifts from the installed dist
+  or misstates the schema the guard enforces. Not CI-green; struck.
+- A forward fix (a guard tolerating these two specific columns) is a
+  separate code-change PR, never a plan-phase afterthought.
 
 No guard-behavior verification is deferred to the plan phase: the
 exact-match behavior is verified above and this section is the recorded
