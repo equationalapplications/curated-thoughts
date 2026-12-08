@@ -1,10 +1,10 @@
 # LEDGER — access-pair-carry (issue #459)
 
-Receipts for [`plan.md`](plan.md) rev 2 against [`spec.md`](spec.md) rev 4.
+Receipts for [`plan.md`](plan.md) rev 2 against [`spec.md`](spec.md) rev 5.
 Transient scaffolding that stays in-tree for this PR under the owner-directed
 single-PR waiver (spec §4, §10 Errata).
 
-## Build-location divergence (Step 0.1 controller ruling, OQ1)
+## Build-location divergence (Step 0.1 controller adjudication, OQ1) — PENDING OWNER SIGN-OFF (spec §10 Rev 5)
 
 Every cargo invocation in this lane used
 `CARGO_TARGET_DIR=/mnt/kv-work/build/cargo/curated-thoughts` (absolute),
@@ -12,8 +12,9 @@ with `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0`, and ran through
 `~/.hermes/bin/heavy-build --need-mb 3500 --mem-high 4500 --mem-max 6000`.
 This is a recorded divergence from the AGENTS.md
 `<repo-root>/.cargo-shared-target/` line. The reason is warm-cache reuse on
-the shared kv-work seat (ruling 3). No `.cargo-shared-target/` was created
-in the worktree.
+the shared kv-work seat. It is a controller adjudication, NOT an owner
+ruling — the waiver needs owner sign-off before merge (spec §10 Rev 5).
+No `.cargo-shared-target/` was created in the worktree.
 
 ## T0 — Resource prelude
 
@@ -115,9 +116,10 @@ the literal `OkfV03Cols::`.
    `--lib outbox`): **PASS** at head `0aba78ff` — full CI run green,
    all 8 checks, rust-ubuntu included (run 48111526792). The gate
    cannot be reproduced locally (no Postgres service in the lane
-   workspace); the remote CI run is the receipt. The later fold commits
-   touch docs and comments only; the final head re-confirms via CI
-   before the post-merge flip.
+   workspace); the remote CI run is the receipt. The final PR head must
+   show green CI BEFORE MERGE; that final-head run ID is recorded in
+   the PR body, not here (this file is frozen under the in-tree
+   waiver).
 
 ## Post-session sweep
 

@@ -3,7 +3,7 @@
 Status: In progress
 
 - Lane: issue #459. Branch: `lane/459-fabricated-clear`. Base: `36c770f0` (release 3.35.0).
-- Authority: [`spec.md`](spec.md) rev 4, status **reviewed-rev-4**
+- Authority: [`spec.md`](spec.md) rev 5, status **reviewed-rev-5**
   (owner design approval 2026-12-08).
 - Inventory: [`investigation.md`](investigation.md) S1-S9.
 - Receipts: `LEDGER.md` in this folder. The implementer creates it at T0.
@@ -253,8 +253,10 @@ printf 'RELEASED 2026-12-08 CT lane #459 access-pair-carry — gates done\n' \
    follow-through commit flips BOTH the spec and plan status lines to
    `Implemented` (the `63e69bb5` pattern; spec §4 and §10 Rev 5).
 4. The PR body must add:
-   - the waiver note (AGENTS.md lifecycle line waived for this PR only; owner msg 1579886211403616338);
-   - the spec costs: authoring `$1.36` (`spec-author-out.json`), review r1 `$1.81` (`spec-review-r1-out.json`), both under `.superpowers/sdd/access-pair-carry/`.
+    - the waiver note (AGENTS.md lifecycle line waived for this PR only; owner msg 1579886211403616338);
+    - **the build-location waiver (spec §10 Rev 5, controller adjudication; owner sign-off required before merge)**;
+    - the delta-review verdict lines (round 1 APPROVE WITH MINORS $0.78/9t; round 2 REQUEST CHANGES $0.38/5t; round 3 verdict at final head) so the verdicts survive beyond the scratch workspace;
+    - the spec costs: authoring `$1.36` (`spec-author-out.json`), review r1 `$1.81` (`spec-review-r1-out.json`), both under `.superpowers/sdd/access-pair-carry/`.
 5. The PR stays draft. The owner decides when to un-draft.
 6. The owner decides when to merge.
 
