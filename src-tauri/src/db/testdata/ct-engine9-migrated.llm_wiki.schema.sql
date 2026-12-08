@@ -155,7 +155,7 @@ CREATE TABLE llm_wiki_entries (
   superseded_by TEXT,
   superseded_at INTEGER
 , tier TEXT NULL
-    CHECK (tier IN ('fact', 'wisdom') OR tier IS NULL), embed_scheme TEXT NOT NULL DEFAULT 'raw', area TEXT NULL, source_pointer TEXT, prior_valid_to INTEGER, derived_events TEXT);
+    CHECK (tier IN ('fact', 'wisdom') OR tier IS NULL), embed_scheme TEXT NOT NULL DEFAULT 'raw', area TEXT NULL, source_pointer TEXT, prior_valid_to INTEGER, derived_events TEXT, stale_after_raw TEXT, okf_extra TEXT);
 
 -- object: table llm_wiki_events
 CREATE TABLE llm_wiki_events (
@@ -237,7 +237,7 @@ CREATE TABLE llm_wiki_tasks (
   okf_sources TEXT,
   okf_verified TEXT,
   okf_usage_window TEXT
-);
+, stale_after_raw TEXT, okf_extra TEXT);
 
 -- object: table llm_wiki_vector_removals
 CREATE TABLE llm_wiki_vector_removals (

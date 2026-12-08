@@ -876,6 +876,7 @@ fn migrate(conn: &Connection, vault_root: Option<VaultRoots>, db_dir: Option<&Pa
     // fire only on `deleted_at` updates or entry deletes and the re-type
     // does neither — it UPDATEs other columns of surviving rows only.
     apply_engine9_mirror(conn)?;
+    apply_okf_v03_mirror(conn)?;
 
     // Deposit-time attribution index (user-confirmation-queue Task 1, spec
     // rev 4.1 §1/D4): the deposit file's frontmatter is authoritative; this
@@ -1450,6 +1451,11 @@ pub(crate) const SSO9_RETYPE_VERSION: i64 = SSO9_REFRESH_VERSION + 1;
 /// additionally pins 31/32/33 as literals, as historical fact.
 pub(crate) const ENGINE9_MIRROR_VERSION: i64 = 33;
 
+/// Slot of the OKF v0.3 mirror step (engine migration v20): the next free slot
+/// after the frozen 33; released builds already stamp 33. A literal, so a
+/// renumber is one visible edit here.
+pub(crate) const OKF_V03_MIRROR_VERSION: i64 = 34;
+
 /// Columns the 9.18.0 engine adds by `ALTER TABLE` in migrations v16/v18/v19
 /// — `(table, column, declared type)`, the type copied verbatim from the
 /// engine's ALTER text (`dist/index.js` of core-llm-wiki 9.18.0):
@@ -1613,6 +1619,86 @@ fn apply_engine9_mirror(conn: &Connection) -> Result<()> {
         conn.execute(
             "INSERT OR IGNORE INTO schema_version (version) VALUES (?1)",
             [ENGINE9_MIRROR_VERSION],
+        )?;
+    }
+    Ok(())
+}
+
+/// Columns the 9.23.0 engine adds in migration v20 (OKF v0.3) —
+/// `(table, column, declared type)`, the types verbatim from the
+/// `migrations.ts` v20 `ALTER TABLE ... ADD COLUMN ... TEXT` statements.
+const OKF_V03_MIRROR_COLUMNS: &[(&str, &str, &str)] = &[
+    ("llm_wiki_entries", "stale_after_raw", "TEXT"),
+    ("llm_wiki_entries", "okf_extra", "TEXT"),
+    ("llm_wiki_tasks", "stale_after_raw", "TEXT"),
+    ("llm_wiki_tasks", "okf_extra", "TEXT"),
+];
+
+/// The [`OKF_V03_MIRROR_COLUMNS`] entries this database still lacks.
+fn okf_v03_missing(conn: &Connection) -> Result<Vec<(&'static str, &'static str, &'static str)>> {
+    let mut missing = Vec::new();
+    for &(table, column, decl) in OKF_V03_MIRROR_COLUMNS {
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+            [table, column],
+            |r| r.get(0),
+        )?;
+        if n == 0 {
+            missing.push((table, column, decl));
+        }
+    }
+    Ok(missing)
+}
+
+/// V34 body: mirror core-llm-wiki 9.23.0 engine migration v20 (OKF v0.3
+/// columns). Same shape as [`apply_engine9_mirror`]: ungated lock-free
+/// snapshot; only when something is missing, `BEGIN IMMEDIATE`, re-inspect
+/// under the lock (the concurrent desktop/`--mcp` open race), apply, `COMMIT`;
+/// any error rolls back and propagates. The stamp is written on every open
+/// once `MAX(version) >= 22`.
+fn apply_okf_v03_mirror(conn: &Connection) -> Result<()> {
+    if !okf_v03_missing(conn)?.is_empty() {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let applied = (|| -> Result<Vec<String>> {
+            let mut added = Vec::new();
+            for (table, column, decl) in okf_v03_missing(conn)? {
+                conn.execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"),
+                    [],
+                )?;
+                added.push(format!("{table}.{column}"));
+            }
+            Ok(added)
+        })();
+        match applied.and_then(|added| {
+            conn.execute_batch("COMMIT;")?;
+            Ok(added)
+        }) {
+            Ok(added) => {
+                if !added.is_empty() {
+                    // stderr: under `--mcp` stdout is the JSON-RPC channel.
+                    eprintln!(
+                        "[ct::migrate] okf v0.3 mirror (slot {OKF_V03_MIRROR_VERSION}): added \
+                         columns [{}]",
+                        added.join(", ")
+                    );
+                }
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
+    }
+    let stamped_now: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+        [],
+        |r| r.get(0),
+    )?;
+    if stamped_now >= 22 {
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_version (version) VALUES (?1)",
+            [OKF_V03_MIRROR_VERSION],
         )?;
     }
     Ok(())
@@ -3852,7 +3938,7 @@ mod tests {
         let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, ENGINE9_MIRROR_VERSION);
+        assert_eq!(v, OKF_V03_MIRROR_VERSION, "V34 is the stamp tail");
 
         // One-shot backfill semantics: an indexed row was backfilled from `hash`;
         // embed_key got NO migration backfill (NULL until a writer stamps it).
@@ -5889,10 +5975,10 @@ mod tests {
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            version, ENGINE9_MIRROR_VERSION,
-            "V22 then V23 then V24 then V25 then V26 then V27 then V28 then V29 \
-             then V30 then V33 (engine9 mirror, V22-gated; sso9 31/32 skip \
-             in-memory) must be stamped when the migration runs"
+            version, OKF_V03_MIRROR_VERSION,
+            "V34 is the tail: V22 then V23 then V24 then V25 then V26 then V27 then V28 then V29 \
+             then V30 then V33 (engine9 mirror) then V34 (OKF v0.3 mirror; V22-gated, \
+             sso9 31/32 skip in-memory) must be stamped when the migration runs"
         );
 
         let rewritten_path: String = conn
@@ -5936,10 +6022,10 @@ mod tests {
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            version, ENGINE9_MIRROR_VERSION,
+            version, OKF_V03_MIRROR_VERSION,
             "rooted open stamps 26 (ontology gate wave), 27 (embed scheme), \
              28 (two-stage columns), 29 (adjudication hold), 30 (area) and \
-             33 (engine9 mirror; sso9 31/32 skip in-memory); MAX must be 33",
+             33 (engine9 mirror; sso9 31/32 skip in-memory); V34 (OKF v0.3 mirror) is the tail, MAX must be 34",
         );
 
         let agents: String = conn
@@ -6210,8 +6296,8 @@ mod tests {
         );
         assert_eq!(
             max_version(&conn),
-            ENGINE9_MIRROR_VERSION,
-            "rooted open stamps 22..29, V30 and V33 (the latter two gated on V22)"
+            OKF_V03_MIRROR_VERSION,
+            "rooted open stamps 22..29, V30, V33 and V34 (the tail; the last three gated on V22)"
         );
     }
 
@@ -8022,10 +8108,95 @@ mod tests {
         .unwrap()
     }
 
+    const OKF_V03_COLUMNS_UNDER_TEST: [(&str, &str); 4] = [
+        ("llm_wiki_entries", "stale_after_raw"),
+        ("llm_wiki_entries", "okf_extra"),
+        ("llm_wiki_tasks", "stale_after_raw"),
+        ("llm_wiki_tasks", "okf_extra"),
+    ];
+
+    fn okf_v03_stamp_rows(conn: &Connection) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM schema_version WHERE version = ?1",
+            [OKF_V03_MIRROR_VERSION],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Seed one row per table, then rewind to the pre-v20 shape.
+    fn okf_v03_seed_and_drop(conn: &Connection) {
+        engine9_seed_entry(conn, "okf1");
+        conn.execute(
+            "INSERT INTO llm_wiki_tasks (id, entity_id, description, created_at, updated_at)
+             VALUES ('okf1', 'ent_e9', 'd', 1, 1)",
+            [],
+        )
+        .unwrap();
+        for (table, column) in OKF_V03_COLUMNS_UNDER_TEST {
+            conn.execute(&format!("ALTER TABLE {table} DROP COLUMN {column}"), [])
+                .unwrap();
+        }
+    }
+
+    fn okf_v03_assert_restored(conn: &Connection) {
+        for (table, column) in OKF_V03_COLUMNS_UNDER_TEST {
+            let decl: String = conn
+                .query_row(
+                    "SELECT type FROM pragma_table_info(?1) WHERE name = ?2",
+                    [table, column],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|e| panic!("{table}.{column} must be re-added: {e}"));
+            assert_eq!(decl, "TEXT", "{table}.{column}");
+            let value: Option<String> = conn
+                .query_row(
+                    &format!("SELECT {column} FROM {table} WHERE id = 'okf1'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(value, None, "{table}.{column} backfills NULL");
+        }
+    }
+
+    #[test]
+    fn migration_v34_adds_engine_migration_20_columns() {
+        let conn = open_in_memory().unwrap();
+        okf_v03_seed_and_drop(&conn);
+
+        migrate(&conn, None, None).expect("migrate must upgrade a pre-v20 database");
+
+        okf_v03_assert_restored(&conn);
+        // Rootless opens cap at 21: the mirror runs, the stamp does not.
+        assert_eq!(okf_v03_stamp_rows(&conn), 0, "rootless open must not stamp V34");
+    }
+
+    #[test]
+    fn migration_v34_stamps_rooted_opens_once() {
+        let (tmp, conn) = engine9_migrated_fixture();
+        assert_eq!(okf_v03_stamp_rows(&conn), 1, "rooted open stamps V34");
+        okf_v03_seed_and_drop(&conn);
+        conn.execute(
+            "DELETE FROM schema_version WHERE version = ?1",
+            [OKF_V03_MIRROR_VERSION],
+        )
+        .unwrap();
+
+        migrate_open_db(&conn, Some(tmp.path())).expect("rooted re-run");
+        okf_v03_assert_restored(&conn);
+        assert_eq!(okf_v03_stamp_rows(&conn), 1, "stamp re-writes");
+
+        migrate_open_db(&conn, Some(tmp.path())).expect("idempotent re-open");
+        okf_v03_assert_restored(&conn);
+        assert_eq!(okf_v03_stamp_rows(&conn), 1, "exactly one V34 row");
+    }
+
     #[test]
     fn engine9_mirror_slot_is_one_past_the_sso9_retype_slot() {
         assert_eq!(ENGINE9_MIRROR_VERSION, 33);
         assert_eq!(ENGINE9_MIRROR_VERSION, SSO9_RETYPE_VERSION + 1);
+        assert_eq!(OKF_V03_MIRROR_VERSION, ENGINE9_MIRROR_VERSION + 1);
     }
 
     /// Spec §5 test 2 (Rust half): an existing 8.0.2-shape brain passes the
@@ -8274,7 +8445,10 @@ mod tests {
                     let conn = Connection::open(&path).unwrap();
                     conn.execute_batch("PRAGMA busy_timeout = 5000;").unwrap();
                     barrier.wait();
-                    apply_engine9_mirror(&conn).map_err(|e| e.to_string())
+                    // Open-path order: the guard also needs the V34 columns.
+                    apply_engine9_mirror(&conn)
+                        .and_then(|()| apply_okf_v03_mirror(&conn))
+                        .map_err(|e| e.to_string())
                 })
             })
             .collect();
@@ -8518,7 +8692,8 @@ mod tests {
             fnames.difference(&mnames).collect::<Vec<_>>(),
             mnames.difference(&fnames).collect::<Vec<_>>()
         );
-        const ALTERED: &[&str] = &["llm_wiki_entries", "llm_wiki_events"];
+        // `llm_wiki_tasks`: ALTERed by the V34 (OKF v0.3) mirror.
+        const ALTERED: &[&str] = &["llm_wiki_entries", "llm_wiki_events", "llm_wiki_tasks"];
         for (key, fsql) in &fm {
             let (kind, name) = key;
             if kind == "table" && ALTERED.contains(&name.as_str()) {
