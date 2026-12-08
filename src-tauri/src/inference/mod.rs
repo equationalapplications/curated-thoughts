@@ -436,8 +436,10 @@ fn initialize_provider_inner(
     match config.provider {
         GenerationProviderKind::Unconfigured => Ok(GenerationProvider::Unconfigured),
         GenerationProviderKind::External => {
-            // INTENT rule 11.1: Strict sends nothing to any other computer
-            // (rule 11.2 decides locality from the address alone). Fail
+            // INTENT rule 11.1: Strict sends nothing to any other computer.
+            // This arm refuses by mode alone — it never inspects the
+            // address, so even a loopback External URL is refused under
+            // Strict (stricter than rules 11.1/11.2 require). Fail
             // closed: if the privacy state cannot be resolved (corrupt
             // config, unresolvable brain path), treat it as Strict. Same
             // stable refusal message as the save-time gate — callers and
