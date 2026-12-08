@@ -72,6 +72,40 @@ test("Esc cancels the disclosure and the wizard stays on the privacy step", asyn
   });
 });
 
+test("a held action that rejects is logged, never surfaced as an unhandled rejection", async () => {
+  mockPrivacy("strict", false);
+  const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  // set_privacy_mode rejects after acknowledgement (ack succeeds).
+  vi.mocked(invoke).mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+    if (cmd === "get_privacy_mode") {
+      return Promise.resolve({
+        mode: "strict",
+        chosen: true,
+        needs_migration_disclosure: false,
+        ephemeral_disclosure_acknowledged: false,
+      });
+    }
+    if (cmd === "acknowledge_ephemeral_disclosure") return Promise.resolve();
+    if (cmd === "set_privacy_mode") {
+      return Promise.reject(new Error("mode write failed"));
+    }
+    return Promise.resolve(null);
+  });
+  const onNext = vi.fn();
+  renderWithTheme(<StepPrivacy onNext={onNext} />);
+  await screen.findByText(/Choose your privacy posture/i);
+  fireEvent.click(screen.getByLabelText(/Ephemeral cloud inference/i));
+  fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+  await screen.findByRole("dialog", { name: /What leaves your machine/i });
+  fireEvent.click(
+    within(screen.getByRole("dialog")).getByRole("button", { name: "Continue" }),
+  );
+  await waitFor(() => expect(errorSpy).toHaveBeenCalled());
+  expect(onNext).not.toHaveBeenCalled();
+  expect(String(errorSpy.mock.calls[0]?.[0])).toContain("#455");
+  errorSpy.mockRestore();
+});
+
 test("Strict selection advances the wizard without a modal", async () => {
   mockPrivacy("strict", false);
   const onNext = vi.fn();
