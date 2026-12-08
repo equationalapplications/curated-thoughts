@@ -76,7 +76,7 @@ test("a held action that rejects is logged, never surfaced as an unhandled rejec
   mockPrivacy("strict", false);
   const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
   // set_privacy_mode rejects after acknowledgement (ack succeeds).
-  vi.mocked(invoke).mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+  vi.mocked(invoke).mockImplementation((cmd: string) => {
     if (cmd === "get_privacy_mode") {
       return Promise.resolve({
         mode: "strict",
