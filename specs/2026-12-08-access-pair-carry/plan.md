@@ -250,7 +250,8 @@ printf 'RELEASED 2026-12-08 CT lane #459 access-pair-carry — gates done\n' \
 2. `plan.md` and `LEDGER.md` stay in-tree. Do NOT delete them. This is
    the owner-directed single-PR waiver (spec §4, §10 Errata).
 3. Keep the spec status line `Reviewed` in this PR. The post-merge
-   follow-through commit flips it to `Implemented` (the `63e69bb5` pattern).
+   follow-through commit flips BOTH the spec and plan status lines to
+   `Implemented` (the `63e69bb5` pattern; spec §4 and §10 Rev 5).
 4. The PR body must add:
    - the waiver note (AGENTS.md lifecycle line waived for this PR only; owner msg 1579886211403616338);
    - the spec costs: authoring `$1.36` (`spec-author-out.json`), review r1 `$1.81` (`spec-review-r1-out.json`), both under `.superpowers/sdd/access-pair-carry/`.

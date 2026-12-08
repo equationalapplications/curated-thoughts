@@ -1391,8 +1391,9 @@ pub(crate) struct OkfV03Cols {
 
 impl OkfV03Cols {
     /// The writer is the authority for the row's full content and holds
-    /// no access data: a fresh-id INSERT, a task row (tasks carry no
-    /// access columns), or a bundle task import. It binds the access
+    /// no access data: a fresh-id INSERT (fact or task) or a bundle
+    /// task-import row. Task SNAPSHOT emitters are NOT legal sites —
+    /// they take `from_task_row` (the Q1 ruling). It binds the access
     /// pair `{None, 0}`. NEVER legal at a fact snapshot emitter (spec
     /// §2.3) — there it fabricates an explicit clear on the wire.
     pub(crate) const fn absent_at_writer() -> Self {

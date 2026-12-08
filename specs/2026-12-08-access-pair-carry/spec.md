@@ -1,5 +1,5 @@
 ---
-status: reviewed-rev-4
+status: reviewed-rev-5
 date: 2026-12-08
 lane: issue #459 (access-pair-carry), branch `lane/459-fabricated-clear`
 ---
@@ -346,6 +346,24 @@ The ruling is folded into §3.1, §3.2, and §3.3.
 
 ## 10. Errata
 
+Rev 5 (2026-12-08, delta-review folds; round 1 VERDICT: APPROVE WITH
+MINORS 0 MAJOR at \$0.78/9 turns, round 2 VERDICT: REQUEST CHANGES on
+one authority-attribution defect at \$0.38/5 turns — receipts in the
+controller's lane workspace `.superpowers/sdd/access-pair-carry/` in
+the lane worktree, untracked scratch): §4 adds `investigation.md` to
+the artifacts the PR carries (it was committed from the start; the
+omission was a list error). The build-location divergence is recorded
+HERE as a **controller adjudication (plan Step 0.1, OQ1)**: this lane
+builds at `/mnt/kv-work/build/cargo/curated-thoughts` instead of
+`<repo-root>/.cargo-shared-target/`. The adjudication extends ruling
+3's venue discipline (kv-work is the ruled build-and-monitor drive; the
+warm-cache seat survives across lanes, and the owner's 2026-12-08
+warm-cache-preservation message refers to this seat) but does NOT claim
+owner authority for the location itself: AGENTS.md's canonical location
+still stands, and this waiver needs owner sign-off before merge. The
+post-merge follow-through commit flips BOTH the spec and the plan
+status lines to `Implemented`.
+
 Rev 4 (2026-12-08, plan review r1 folds; review VERDICT: APPROVE, no
 MAJOR, 6 minors, findings at
 `.superpowers/sdd/access-pair-carry/plan-review-r1-findings.md`): the
@@ -356,19 +374,6 @@ the `from_task_row` switch at `tasks.rs:205`, while its `:419` sibling
 (`OUTBOX_TEST_DATABASE_URL`, set by the CI step). Frontmatter status
 advanced to `reviewed-rev-4` (it had trailed at rev 3 after the rev-4
 body folds; this entry corrects both).
-
-Rev 5 (2026-12-08, delta-review folds; review VERDICT: APPROVE WITH
-MINORS, 0 BLOCKER, 0 MAJOR, findings at
-`.superpowers/sdd/access-pair-carry/delta-review-out.json`, \$0.78/9
-turns): §4 adds `investigation.md` to the artifacts the PR carries (it
-was committed from the start; the omission was a list error). The
-build-location divergence is now recorded HERE as the authority
-surface: this lane builds at `/mnt/kv-work/build/cargo/curated-thoughts`
-instead of `<repo-root>/.cargo-shared-target/`, authorized as part of
-ruling 3's resource discipline (kv-work is the ruled build-and-monitor
-drive; the warm-cache seat survives across lanes). The post-merge
-follow-through commit flips BOTH the spec and the plan status lines to
-`Implemented`.
 
 Rev 3 (2026-12-08, spec review r1 folds; review VERDICT: APPROVE, no
 MAJOR, findings at `.superpowers/sdd/access-pair-carry/spec-review-r1-findings.md`):
