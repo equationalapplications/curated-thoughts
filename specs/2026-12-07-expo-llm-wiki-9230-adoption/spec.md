@@ -1,6 +1,6 @@
 # Spec: expo-llm-wiki 9.23.0 adoption (OKF v0.3 columns + engine migration v20)
 
-Status: Draft — awaiting owner spec review.
+Status: Implemented (merged to main 2026-12-08 as PR #456, merge commit `beed4d68`).
 Rev 6 (2026-12-07): folded Fable r2 (APPROVE WITH NITS — 0 BLOCKER /
 0 MAJOR; T4 converged at 2 cycles): §6 restored the FULL tools suite
 (ci.yml:127; drift target annotated as the mac-leg subset); bisect
