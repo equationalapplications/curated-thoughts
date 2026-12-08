@@ -1401,6 +1401,7 @@ impl OkfV03Cols {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn wiki_fact_outbox_payload(
     id: &str,
     entity_id: &str,
