@@ -1,5 +1,5 @@
 ---
-status: draft-rev-1
+status: draft-rev-2 (Q0/Q1 resolved)
 date: 2026-12-08
 lane: t_5c3efdeb (okf-v03-carry)
 authored-by: opus (effort high, Gate-1 authoring run, $4.00 cap)
@@ -110,8 +110,8 @@ They are not brain writers and are out of scope.
   The new row already inherits `okf_type`, `area`, and `tier` from the
   target (`NewRowContent`, `:2229-2238`; tier at `:2301-2322`). It does
   **not** inherit `stale_after`, `lifecycle_status`, or the other OKF
-  v0.2 columns. Whether the new row should inherit `stale_after_raw` /
-  `okf_extra` is owner question **Q1** (§8).
+  v0.2 columns. Whether the new row inherits `stale_after_raw` / `okf_extra` was
+  owner question **Q1** — RESOLVED: no inheritance (§8).
 - Bundle import (`bundle_apply.rs:499`/`:624`):
   - Merge mode skips existing ids (`fact_exists`, `:184-186`, used at
     `:450`).
@@ -303,9 +303,9 @@ impl OkfV03Cols {
   `rg 'OkfV03Cols::ABSENT_AT_WRITER' src-tauri/src` outside `#[cfg(test)]`
   must return exactly the new-row sites from §2.3 (5 builder calls), the
   INSERT binds of §2.2 (`:1902`, `:2544`, `tasks.rs:100`,
-  `bundle_apply.rs:499`, `:624`), and `:2345`'s bind **only if Q1
-  resolves to "do not inherit"**. Any other hit is a review-blocking
-  defect.
+  `bundle_apply.rs:499`, `:624`), and `:2345`'s bind (**Q1 RESOLVED:
+  do-not-inherit**, owner 2026-12-08). Any other hit is a
+  review-blocking defect.
 - `from_row` reads with `r.get::<_, Option<String>>`. That is the same
   read posture as the existing `okf_sources` / `okf_verified` columns,
   so a non-UTF-8 value fails the transaction the same way those columns
@@ -355,12 +355,10 @@ Changes:
   `&OkfV03Cols` read from the row. The targeted UPDATE at `:2175` is
   **unchanged**.
 - `supersede_with_new_row` (INSERT `:2345-2350`): the column list gains
-  the two columns. Bind per **Q1**:
-  - Default (pending owner): `ABSENT_AT_WRITER`, matching the
-    non-inheritance of `stale_after` (§2.2).
-  - Alternative: inherit. Read both from the old row in the existing
-    SELECT at `:2307-2322` and add them to `NewRowContent`
-    (`:2229-2238`).
+  the two columns. Bind `ABSENT_AT_WRITER` — **Q1 RESOLVED
+  (do-not-inherit, owner 2026-12-08)**, matching the non-inheritance of
+  `stale_after` (§2.2); the superseded old row preserves its values
+  locally and its `Update` snapshot carries them.
 
   Both outbox rows go through `fact_row_outbox_payload` (`:2385`;
   Task 2).
@@ -615,22 +613,20 @@ All tests use `open_in_memory()` or temp dirs (INTENT rule 13). The live
 - Rows written while the carry was live keep their values; nothing needs
   migrating.
 
-## 8. Owner questions (block `Reviewed`; AGENTS.md "STOP and ask")
+## 8. Owner questions — RESOLVED (rev 2, owner 2026-12-08)
 
-- **Q0, scope reading of "all 16 writers."** The ruling's "16 local
-  SQLite Rust row-rebuilding writers" does not match the code: 6
-  production INSERTs, 8 test seeds, and 14 builder calls (§2.1, §2.3).
-  This spec reads the ruling's intent as two things:
-  - local `brain.db` never loses engine-written values to a Rust write;
-  - every Rust-emitted snapshot carries them.
+Both questions were answered by the owner as recommended; recorded here
+verbatim-in-substance and folded into the body (§2.2, §3.2, Task 1).
 
-  It therefore scopes to the 6 INSERTs plus all 14 emitters, and makes
-  no change at the test seeds. Confirm or amend.
-- **Q1, supersede inheritance** (`commit.rs:2345`). Should a
-  body-changing replacement row inherit the target's `stale_after_raw` /
-  `okf_extra`?
-  - Default (recommended): **no**. This matches the existing
-    non-inheritance of `stale_after` and the other OKF v0.2 columns. The
-    old row keeps its values, and its `Update` payload now carries them.
-  - Alternative: **yes**, like `okf_type` and `area` (`:2229-2238`).
-````
+- **Q0 — scope reading of "all 16 writers": CONFIRMED.** Scope to the
+  6 production INSERTs + all 14 outbox payload emitters (5 new-row
+  emitters + 9 snapshot emitters), leaving the `#[cfg(test)]` seed
+  INSERTs untouched. The census verification + the `OkfV03Cols`
+  no-`Default` design with the `ABSENT_AT_WRITER` rg audit invariant
+  close the fabricated-clear hazard.
+- **Q1 — supersede inheritance: CONFIRMED do-NOT-inherit.**
+  `supersede_with_new_row` (`commit.rs:2345`) binds
+  `OkfV03Cols::ABSENT_AT_WRITER` on the newly minted replacement row,
+  matching `stale_after` and the other OKF v0.2 columns; the superseded
+  old row preserves its `stale_after_raw` / `okf_extra` values locally
+  and in its `Update` outbox snapshot.
