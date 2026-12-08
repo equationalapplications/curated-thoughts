@@ -46,3 +46,11 @@ its aggregate counts (grep "test result:" aggregation per curated-thoughts-test-
   folded as spec rev 6 (controller-side wording fold, $0 code change).
   Verdict + JSON: `impl-r1.verdict.md` / `impl-r1.json` (archived in-repo,
   same commit as the fold).
+- [IMPL-R2] Delta rung (`--delta impl-r1.verdict.md`, same wrapper, effort low,
+  cap $0.60) — **APPROVE**, $0.2756 / 7 turns, session
+  1b4a4dca-d25f-4894-8ad5-2f59b8249fb5, EXIT=0 — 2026-12-08. Both r1 findings
+  verified fixed (17 total with per-function counts matching the code;
+  frontmatter `reviewed-rev-6` / body Status agree); regression check clean
+  (rev-4 history "11 hits" is a dated record, superseded by rev 6).
+  **Implementation review ladder CONVERGED — APPROVE. Ladder spend $0.68**
+  (r1 $0.4040 + r2 $0.2756). Verdict + JSON archived in-repo same commit.
