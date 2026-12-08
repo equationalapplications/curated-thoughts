@@ -242,7 +242,8 @@ pub fn areas_rename(
             "SELECT id, entity_id, title, body, tags, confidence, source_type, source_hash,
                     source_ref, okf_type, okf_sources, okf_verified, okf_usage_window,
                     created_at, updated_at, deleted_at, lifecycle_status, stale_after,
-                    generated_by, last_verified_at, last_verified_by, area
+                    generated_by, last_verified_at, last_verified_by, area,
+                    stale_after_raw, okf_extra
                FROM llm_wiki_entries
               WHERE area = ?1 AND id IN ({placeholders2})"
         );
@@ -259,6 +260,7 @@ pub fn areas_rename(
             let id: String = r.get(0)?;
             let entity_id: String = r.get(1)?;
             let tags_raw: String = r.get(4)?;
+            let okf_v03 = crate::db::commit::OkfV03Cols::from_row(r, 22)?;
             let payload = wiki_fact_outbox_payload(
                 &id,
                 &entity_id,
@@ -285,6 +287,7 @@ pub fn areas_rename(
                 temporals
                     .get(&id)
                     .ok_or(rusqlite::Error::QueryReturnedNoRows)?,
+                &okf_v03,
             );
             push_entries_outbox(
                 &tx,
@@ -405,6 +408,41 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap()
+    }
+
+    /// Task 6 RED (spec §4 Task 6): the areas-rename snapshot emitter must
+    /// carry the rows' engine-written okf v0.3 values. RED on main.
+    #[test]
+    fn areas_rename_okf_v03_snapshot_carries_engine_written() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, _) = cfg_with_hub(dir.path(), AREAS_YAML);
+        seed_entity(&conn, "ent-hub");
+        seed_fact(&conn, "fact-area", "ent-hub", Some("old"), 100);
+        conn.execute(
+            "UPDATE llm_wiki_entries SET stale_after_raw = ?1, okf_extra = ?2 WHERE id = 'fact-area'",
+            rusqlite::params!["2027-05-01", r#"{"a":3}"#],
+        )
+        .unwrap();
+
+        let report = areas_rename(&conn, &cfg, "ent-hub", "old", "new", true).unwrap();
+        assert_eq!(report.rows, 1);
+        let updates = outbox_updates(&conn);
+        let payload: serde_json::Value = updates
+            .iter()
+            .find(|(id, _)| id == "fact-area")
+            .map(|(_, p)| serde_json::from_str(p).unwrap())
+            .expect("the renamed row emits an Update");
+        assert_eq!(
+            payload["stale_after_raw"],
+            serde_json::json!("2027-05-01"),
+            "rename snapshot must carry engine-written stale_after_raw: {payload}"
+        );
+        assert_eq!(
+            payload["okf_extra"],
+            serde_json::json!(r#"{"a":3}"#),
+            "rename snapshot must carry engine-written okf_extra: {payload}"
+        );
     }
 
     /// Contract item 1 (gate-5 MAJOR-1): the rename spans the WHOLE merge

@@ -1361,6 +1361,46 @@ pub(crate) fn integer_or_absent(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// OKF v0.3 storage columns (engine migration v20, CT V34), carried
+/// verbatim. Deliberately NO `Default` impl and PRIVATE fields: a snapshot
+/// emitter must read the row (`from_row`) or be a fresh-id writer
+/// (`absent_at_writer`) — never mint a NULL pair any other way
+/// (spec rev 5 §3.2; review r1-M1/r2).
+pub(crate) struct OkfV03Cols {
+    stale_after_raw: Option<String>,
+    okf_extra: Option<String>,
+}
+
+impl OkfV03Cols {
+    /// The writer is the authority for the row's full content and holds
+    /// none: a fresh-id INSERT, or a bundle import whose profile cannot
+    /// carry v0.3 fields. NEVER legal at a snapshot emitter (spec §2.3) —
+    /// there it fabricates an explicit clear on the wire.
+    pub(crate) const fn absent_at_writer() -> Self {
+        Self { stale_after_raw: None, okf_extra: None }
+    }
+
+    /// Read the pair from a row whose SELECT appends
+    /// `stale_after_raw, okf_extra` starting at column `first`.
+    pub(crate) fn from_row(
+        r: &rusqlite::Row<'_>,
+        first: usize,
+    ) -> rusqlite::Result<Self> {
+        Ok(Self {
+            stale_after_raw: r.get(first)?,
+            okf_extra: r.get(first + 1)?,
+        })
+    }
+
+    pub(crate) fn stale_after_raw(&self) -> Option<&str> {
+        self.stale_after_raw.as_deref()
+    }
+
+    pub(crate) fn okf_extra(&self) -> Option<&str> {
+        self.okf_extra.as_deref()
+    }
+}
+
 pub(crate) fn wiki_fact_outbox_payload(
     id: &str,
     entity_id: &str,
@@ -1385,6 +1425,7 @@ pub(crate) fn wiki_fact_outbox_payload(
     last_verified_by: Option<&str>,
     area: Option<&str>,
     temporal: &FactTemporal,
+    okf_v03: &OkfV03Cols,
 ) -> serde_json::Value {
     serde_json::json!({
         "valid_from": temporal.valid_from,
@@ -1413,6 +1454,8 @@ pub(crate) fn wiki_fact_outbox_payload(
         "updated_at": updated_at,
         "last_accessed_at": null,
         "access_count": 0,
+        "stale_after_raw": okf_v03.stale_after_raw(),
+        "okf_extra": okf_v03.okf_extra(),
         "deleted_at": deleted_at,
     })
 }
@@ -1437,6 +1480,7 @@ pub(crate) fn wiki_task_outbox_payload(
     generated_by: Option<&str>,
     last_verified_at: Option<i64>,
     last_verified_by: Option<&str>,
+    okf_v03: &OkfV03Cols,
 ) -> serde_json::Value {
     serde_json::json!({
         "id": id,
@@ -1457,6 +1501,8 @@ pub(crate) fn wiki_task_outbox_payload(
         "generated_by": generated_by,
         "last_verified_at": last_verified_at,
         "last_verified_by": last_verified_by,
+        "stale_after_raw": okf_v03.stale_after_raw(),
+        "okf_extra": okf_v03.okf_extra(),
     })
 }
 
@@ -1903,8 +1949,8 @@ fn commit_fact_add(
             id, entity_id, title, body, tags, confidence, source_type,
             source_hash, source_ref, okf_type, created_at, updated_at, last_accessed_at,
             access_count, deleted_at, embedding_blob, embed_scheme, embedding, tier, area,
-            valid_from
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?10, NULL, 0, NULL, ?11, ?12, NULL, ?13, ?14, ?15)",
+            valid_from, stale_after_raw, okf_extra
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?10, NULL, 0, NULL, ?11, ?12, NULL, ?13, ?14, ?15, ?16, ?17)",
         params![
             fact_id,
             ctx.entity_id,
@@ -1921,6 +1967,9 @@ fn commit_fact_add(
             tier,
             area,
             valid_from,
+            // Fresh-id INSERT: writer-authoritative, engine holds nothing.
+            OkfV03Cols::absent_at_writer().stale_after_raw(),
+            OkfV03Cols::absent_at_writer().okf_extra(),
         ],
     )?;
 
@@ -1978,6 +2027,7 @@ fn commit_fact_add(
                 valid_from,
                 ..Default::default()
             },
+            &OkfV03Cols::absent_at_writer(),
         ),
         ctx.now_ms,
     )?;
@@ -2011,7 +2061,8 @@ fn commit_fact_update(
 
     // (source_ref, created_at, body, source_hash, okf_type, okf_sources,
     //  okf_verified, okf_usage_window, lifecycle_status, stale_after,
-    //  generated_by, last_verified_at, last_verified_by, area)
+    //  generated_by, last_verified_at, last_verified_by, area,
+    //  OkfV03Cols) — the v0.3 pair read via from_row(r, 14) (spec §4 Task 1).
     type WikiFactRow = Option<(
         String,
         i64,
@@ -2027,6 +2078,7 @@ fn commit_fact_update(
         Option<i64>,
         Option<String>,
         Option<String>,
+        OkfV03Cols,
     )>;
 
     // Transitive fact closure (r13-m3, review finding): the target row may
@@ -2049,7 +2101,7 @@ fn commit_fact_update(
                         body,
                         source_hash, okf_type, okf_sources, okf_verified, okf_usage_window,
                         lifecycle_status, stale_after, generated_by,
-                        last_verified_at, last_verified_by, area
+                        last_verified_at, last_verified_by, area, stale_after_raw, okf_extra
                  FROM llm_wiki_entries
                  WHERE id = ? AND entity_id IN ({cluster_placeholders}) AND deleted_at IS NULL"
             ),
@@ -2072,6 +2124,7 @@ fn commit_fact_update(
                     r.get(11)?,
                     r.get(12)?,
                     r.get(13)?,
+                    OkfV03Cols::from_row(r, 14)?,
                 ))
             },
         )
@@ -2091,6 +2144,7 @@ fn commit_fact_update(
         existing_last_verified_at,
         existing_last_verified_by,
         existing_area,
+        existing_okf_v03,
     )) = existing
     else {
         bail!("fact_update target not found: {fact_id}");
@@ -2211,6 +2265,7 @@ fn commit_fact_update(
             existing_last_verified_by.as_deref(),
             existing_area.as_deref(),
             &FactTemporal::load(conn, fact_id)?,
+            &existing_okf_v03,
         ),
         ctx.now_ms,
     )?;
@@ -2346,8 +2401,8 @@ fn supersede_with_new_row(
             id, entity_id, title, body, tags, confidence, source_type,
             source_hash, source_ref, okf_type, created_at, updated_at, last_accessed_at,
             access_count, deleted_at, embedding_blob, embed_scheme, embedding, tier, area,
-            valid_from
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?10, NULL, 0, NULL, ?11, ?12, NULL, ?13, ?14, ?15)",
+            valid_from, stale_after_raw, okf_extra
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?10, NULL, 0, NULL, ?11, ?12, NULL, ?13, ?14, ?15, ?16, ?17)",
         params![
             new_id,
             ctx.entity_id,
@@ -2364,6 +2419,10 @@ fn supersede_with_new_row(
             tier,
             new.area,
             valid_from,
+            // Q1 (do-not-inherit): the replacement row binds absent, same
+            // as the other v0.2 columns (owner ruling, 2026-12-08).
+            OkfV03Cols::absent_at_writer().stale_after_raw(),
+            OkfV03Cols::absent_at_writer().okf_extra(),
         ],
     )?;
     let unanchored = !evidence_has_live_chunk(conn, &evidence_json)?;
@@ -2543,9 +2602,18 @@ fn commit_task_add(
     conn.execute(
         "INSERT INTO llm_wiki_tasks (
             id, entity_id, description, status, priority,
-            created_at, updated_at, resolved_at, deleted_at
-         ) VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?5, NULL, NULL)",
-        params![task_id, ctx.entity_id, description, priority, ctx.now_ms],
+            created_at, updated_at, resolved_at, deleted_at, stale_after_raw, okf_extra
+         ) VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?5, NULL, NULL, ?6, ?7)",
+        params![
+            task_id,
+            ctx.entity_id,
+            description,
+            priority,
+            ctx.now_ms,
+            // Fresh-id INSERT: writer-authoritative.
+            OkfV03Cols::absent_at_writer().stale_after_raw(),
+            OkfV03Cols::absent_at_writer().okf_extra(),
+        ],
     )?;
 
     push_tasks_outbox(
@@ -2574,6 +2642,7 @@ fn commit_task_add(
             None,
             None,
             None,
+            &OkfV03Cols::absent_at_writer(),
         ),
         ctx.now_ms,
     )?;
@@ -4314,6 +4383,7 @@ mod tests {
             "librarian_inferred", None, "src", None, None, None, None, 100, 100,
             None, Some("stable"), None, None, None, None, Some("deploy"),
             &FactTemporal::default(),
+            &OkfV03Cols::absent_at_writer(),
         );
         assert_eq!(payload["area"], serde_json::json!("deploy"));
 
@@ -4322,10 +4392,147 @@ mod tests {
             "librarian_inferred", None, "src", None, None, None, None, 100, 100,
             None, Some("stable"), None, None, None, None, None,
             &FactTemporal::default(),
+            &OkfV03Cols::absent_at_writer(),
         );
         assert!(
             payload.as_object().unwrap().contains_key("area") && payload["area"].is_null(),
             "whole-repo area serializes null; key presence is the §8.3 promise (r1 m3)"
+        );
+    }
+
+    /// ===== OKF v0.3 carry (spec rev 5, PR #458) — Task 1 RED tests =====
+    /// Engine-written `stale_after_raw` / `okf_extra` must survive Rust
+    /// row-rebuilding writers and ride the outbox payloads. RED on main:
+    /// the payload builders do not emit the keys yet.
+    fn seed_engine_written_okf_v03(conn: &Connection, id: &str) {
+        conn.execute(
+            "UPDATE llm_wiki_entries SET stale_after_raw = ?1, okf_extra = ?2 WHERE id = ?3",
+            ["2027-01-15", r#"{"frontmatter":"kept"}"#, id],
+        )
+        .unwrap();
+    }
+
+    fn outbox_payload_for(conn: &Connection, record_id: &str) -> serde_json::Value {
+        let raw: String = conn
+            .query_row(
+                "SELECT payload FROM llm_wiki_outbox
+                 WHERE table_name = 'entries' AND record_id = ?1",
+                [record_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    /// Body-unchanged arm: the targeted UPDATE keeps the row and the
+    /// snapshot payload at :2190 must carry the engine-written values
+    /// (spec §4 Task 1 / §2.3). RED on main: keys absent from payload.
+    #[test]
+    fn fact_update_metadata_payload_carries_engine_written_okf_v03() {
+        let conn = open_in_memory().unwrap();
+        seed_entity(&conn, "ent-v03a", "Existing", "Summary", 100);
+        seed_fact_row(&conn, "fact_v03a", "ent-v03a", "The original body.");
+        seed_engine_written_okf_v03(&conn, "fact_v03a");
+
+        let mut ctx = test_ctx("ent-v03a");
+        let item = test_item("item-v03a", "fact_update", Some("fact_v03a"));
+        let payload = serde_json::json!({ "body": "The original body.", "tags": ["t"] });
+        commit_fact_update(&conn, &mut ctx, &item, &payload).unwrap();
+
+        let outbox = outbox_payload_for(&conn, "fact_v03a");
+        assert_eq!(
+            outbox["stale_after_raw"],
+            serde_json::json!("2027-01-15"),
+            "snapshot payload must carry engine-written stale_after_raw: {outbox}"
+        );
+        assert_eq!(
+            outbox["okf_extra"],
+            serde_json::json!(r#"{"frontmatter":"kept"}"#),
+            "snapshot payload must carry engine-written okf_extra: {outbox}"
+        );
+    }
+
+    /// Supersede path (body change -> supersede_with_new_row): the OLD
+    /// row's Update snapshot must carry its engine-written values
+    /// (spec §4 Task 1 / §2.3, Q1 companion). RED on main.
+    #[test]
+    fn supersede_old_row_update_payload_carries_okf_v03() {
+        let conn = open_in_memory().unwrap();
+        seed_entity(&conn, "ent-v03b", "Existing", "Summary", 100);
+        seed_fact_row(&conn, "fact_v03b", "ent-v03b", "The original body.");
+        seed_engine_written_okf_v03(&conn, "fact_v03b");
+
+        let mut ctx = test_ctx("ent-v03b");
+        let item = test_item("item-v03b", "fact_update", Some("fact_v03b"));
+        let payload = serde_json::json!({ "body": "A totally new body." });
+        commit_fact_update(&conn, &mut ctx, &item, &payload).unwrap();
+        let new_id = ctx.committed.last().unwrap().record_id.clone();
+        assert_ne!(new_id, "fact_v03b");
+
+        let old_outbox = outbox_payload_for(&conn, "fact_v03b");
+        assert_eq!(
+            old_outbox["stale_after_raw"],
+            serde_json::json!("2027-01-15"),
+            "old row's Update snapshot carries stale_after_raw: {old_outbox}"
+        );
+        assert_eq!(
+            old_outbox["okf_extra"],
+            serde_json::json!(r#"{"frontmatter":"kept"}"#),
+            "old row's Update snapshot carries okf_extra: {old_outbox}"
+        );
+    }
+
+    /// Supersede path guard: the NEW row is writer-authoritative for its
+    /// full content, so its Insert payload must carry BOTH keys present
+    /// as explicit null (spec §2.2 / §3.1; Q1 do-not-inherit). RED on
+    /// main: keys absent from payload.
+    #[test]
+    fn supersede_new_row_insert_payload_okf_v03_explicit_null() {
+        let conn = open_in_memory().unwrap();
+        seed_entity(&conn, "ent-v03c", "Existing", "Summary", 100);
+        seed_fact_row(&conn, "fact_v03c", "ent-v03c", "The original body.");
+        seed_engine_written_okf_v03(&conn, "fact_v03c");
+
+        let mut ctx = test_ctx("ent-v03c");
+        let item = test_item("item-v03c", "fact_update", Some("fact_v03c"));
+        let payload = serde_json::json!({ "body": "A totally new body." });
+        commit_fact_update(&conn, &mut ctx, &item, &payload).unwrap();
+        let new_id = ctx.committed.last().unwrap().record_id.clone();
+
+        let new_outbox = outbox_payload_for(&conn, &new_id);
+        assert!(
+            new_outbox.as_object().unwrap().contains_key("stale_after_raw")
+                && new_outbox["stale_after_raw"].is_null(),
+            "new row Insert carries stale_after_raw as explicit null (Q1: no inherit): {new_outbox}"
+        );
+        assert!(
+            new_outbox.as_object().unwrap().contains_key("okf_extra")
+                && new_outbox["okf_extra"].is_null(),
+            "new row Insert carries okf_extra as explicit null (Q1: no inherit): {new_outbox}"
+        );
+    }
+
+    /// Task 2 RED: `fact_row_outbox_payload` (drafts.rs) is the shared
+    /// snapshot builder — 8 emitters ride it. Its payloads must carry
+    /// engine-written okf v0.3 values (spec §4 Task 2). RED on main.
+    #[test]
+    fn fact_row_outbox_payload_okf_v03_carries_engine_written_keys() {
+        let conn = open_in_memory().unwrap();
+        seed_entity(&conn, "ent-v03d", "Existing", "Summary", 100);
+        seed_fact_row(&conn, "fact_v03d", "ent-v03d", "Stable body.");
+        seed_engine_written_okf_v03(&conn, "fact_v03d");
+
+        let payload =
+            crate::db::drafts::fact_row_outbox_payload(&conn, "fact_v03d", "ent-v03d").unwrap();
+        assert_eq!(
+            payload["stale_after_raw"],
+            serde_json::json!("2027-01-15"),
+            "shared snapshot builder must carry stale_after_raw: {payload}"
+        );
+        assert_eq!(
+            payload["okf_extra"],
+            serde_json::json!(r#"{"frontmatter":"kept"}"#),
+            "shared snapshot builder must carry okf_extra: {payload}"
         );
     }
 

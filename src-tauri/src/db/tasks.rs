@@ -99,9 +99,18 @@ pub fn create_task(conn: &mut Connection, entity_id: &str, description: &str) ->
     tx.execute(
         "INSERT INTO llm_wiki_tasks (
             id, entity_id, description, status, priority,
-            created_at, updated_at, resolved_at, deleted_at
-         ) VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?5, NULL, NULL)",
-        params![task_id, resolved, description, priority, now_ms],
+            created_at, updated_at, resolved_at, deleted_at, stale_after_raw, okf_extra
+         ) VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?5, NULL, NULL, ?6, ?7)",
+        params![
+            task_id,
+            resolved,
+            description,
+            priority,
+            now_ms,
+            // Fresh-id INSERT: writer-authoritative.
+            crate::db::commit::OkfV03Cols::absent_at_writer().stale_after_raw(),
+            crate::db::commit::OkfV03Cols::absent_at_writer().okf_extra(),
+        ],
     )?;
 
     push_tasks_outbox(
@@ -137,6 +146,7 @@ pub fn create_task(conn: &mut Connection, entity_id: &str, description: &str) ->
             None,
             None,
             None,
+            &crate::db::commit::OkfV03Cols::absent_at_writer(),
         ),
         now_ms,
     )?;
@@ -172,7 +182,7 @@ pub fn set_task_status(conn: &mut Connection, task_id: &str, status: &str) -> Re
             "SELECT id, entity_id, description, priority, created_at,
                     okf_type, okf_sources, okf_verified, okf_usage_window,
                     lifecycle_status, stale_after, generated_by,
-                    last_verified_at, last_verified_by
+                    last_verified_at, last_verified_by, stale_after_raw, okf_extra
              FROM llm_wiki_tasks
              WHERE id = ?1 AND deleted_at IS NULL",
             [task_id],
@@ -192,6 +202,7 @@ pub fn set_task_status(conn: &mut Connection, task_id: &str, status: &str) -> Re
                     r.get::<_, Option<String>>(11)?,
                     r.get::<_, Option<i64>>(12)?,
                     r.get::<_, Option<String>>(13)?,
+                    crate::db::commit::OkfV03Cols::from_row(r, 14)?,
                 ))
             },
         )
@@ -211,6 +222,7 @@ pub fn set_task_status(conn: &mut Connection, task_id: &str, status: &str) -> Re
         existing_generated_by,
         existing_last_verified_at,
         existing_last_verified_by,
+        existing_okf_v03,
     )) = task
     else {
         bail!("task not found or archived: {task_id}");
@@ -247,6 +259,7 @@ pub fn set_task_status(conn: &mut Connection, task_id: &str, status: &str) -> Re
             existing_generated_by.as_deref(),
             existing_last_verified_at,
             existing_last_verified_by.as_deref(),
+            &existing_okf_v03,
         ),
         now_ms,
     )?;
@@ -267,7 +280,7 @@ pub fn archive_task(conn: &mut Connection, task_id: &str) -> Result<()> {
             "SELECT id, entity_id, description, status, priority, created_at, updated_at, resolved_at,
                     okf_type, okf_sources, okf_verified, okf_usage_window,
                     lifecycle_status, stale_after, generated_by,
-                    last_verified_at, last_verified_by
+                    last_verified_at, last_verified_by, stale_after_raw, okf_extra
              FROM llm_wiki_tasks
              WHERE id = ?1 AND deleted_at IS NULL",
             [task_id],
@@ -290,6 +303,7 @@ pub fn archive_task(conn: &mut Connection, task_id: &str) -> Result<()> {
                     r.get::<_, Option<String>>(14)?,
                     r.get::<_, Option<i64>>(15)?,
                     r.get::<_, Option<String>>(16)?,
+                    crate::db::commit::OkfV03Cols::from_row(r, 17)?,
                 ))
             },
         )
@@ -312,6 +326,7 @@ pub fn archive_task(conn: &mut Connection, task_id: &str) -> Result<()> {
         existing_generated_by,
         existing_last_verified_at,
         existing_last_verified_by,
+        existing_okf_v03,
     )) = task
     else {
         bail!("task not found or already archived: {task_id}");
@@ -346,6 +361,7 @@ pub fn archive_task(conn: &mut Connection, task_id: &str) -> Result<()> {
             existing_generated_by.as_deref(),
             existing_last_verified_at,
             existing_last_verified_by.as_deref(),
+            &existing_okf_v03,
         ),
         now_ms,
     )?;
@@ -382,6 +398,65 @@ mod tests {
             |r| r.get(0),
         )
         .unwrap()
+    }
+
+    fn outbox_payload(conn: &Connection, record_id: &str, operation: &str) -> serde_json::Value {
+        let raw: String = conn
+            .query_row(
+                "SELECT payload FROM llm_wiki_outbox
+                 WHERE record_id = ?1 AND table_name = 'tasks' AND operation = ?2",
+                params![record_id, operation],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    /// Task 4 RED (spec §4 Task 4): create_task mints a fresh id — writer
+    /// authoritative — so its Insert payload must carry BOTH keys present as
+    /// explicit null. RED on main: keys absent.
+    #[test]
+    fn create_task_okf_v03_insert_payload_explicit_null() {
+        let mut conn = open_in_memory().unwrap();
+        let ent = make_entity(&mut conn);
+        let task = create_task(&mut conn, &ent, "Do the thing").unwrap();
+        let payload = outbox_payload(&conn, &task.id, "INSERT");
+        assert!(
+            payload.as_object().unwrap().contains_key("stale_after_raw")
+                && payload["stale_after_raw"].is_null(),
+            "create_task Insert carries stale_after_raw as explicit null: {payload}"
+        );
+        assert!(
+            payload.as_object().unwrap().contains_key("okf_extra")
+                && payload["okf_extra"].is_null(),
+            "create_task Insert carries okf_extra as explicit null: {payload}"
+        );
+    }
+
+    /// Task 4 RED: set_task_status is a snapshot emitter — its Update
+    /// payload must carry the row's engine-written values. RED on main.
+    #[test]
+    fn set_task_status_okf_v03_snapshot_carries_engine_written() {
+        let mut conn = open_in_memory().unwrap();
+        let ent = make_entity(&mut conn);
+        let task = create_task(&mut conn, &ent, "Check me").unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_tasks SET stale_after_raw = ?1, okf_extra = ?2 WHERE id = ?3",
+            params!["2027-02-01", r#"{"x":"y"}"#, &task.id],
+        )
+        .unwrap();
+        set_task_status(&mut conn, &task.id, "done").unwrap();
+        let payload = outbox_payload(&conn, &task.id, "UPDATE");
+        assert_eq!(
+            payload["stale_after_raw"],
+            serde_json::json!("2027-02-01"),
+            "status snapshot must carry engine-written stale_after_raw: {payload}"
+        );
+        assert_eq!(
+            payload["okf_extra"],
+            serde_json::json!(r#"{"x":"y"}"#),
+            "status snapshot must carry engine-written okf_extra: {payload}"
+        );
     }
 
     #[test]

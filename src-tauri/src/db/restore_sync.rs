@@ -653,7 +653,7 @@ fn reassert_entries(conn: &Connection, now_ms: i64) -> Result<()> {
                 source_ref, okf_type, okf_sources, okf_verified, okf_usage_window,
                 created_at, updated_at, deleted_at, lifecycle_status, stale_after,
                 generated_by, last_verified_at, last_verified_by, area,
-                valid_from, superseded_by, superseded_at
+                valid_from, superseded_by, superseded_at, stale_after_raw, okf_extra
            FROM llm_wiki_entries",
     )?;
     struct Row {
@@ -680,11 +680,13 @@ fn reassert_entries(conn: &Connection, now_ms: i64) -> Result<()> {
         last_verified_by: Option<String>,
         area: Option<String>,
         temporal: crate::db::commit::FactTemporal,
+        okf_v03: crate::db::commit::OkfV03Cols,
     }
     let rows = stmt
         .query_map([], |r| {
             Ok(Row {
                 temporal: crate::db::commit::FactTemporal::from_row(r, 22)?,
+                okf_v03: crate::db::commit::OkfV03Cols::from_row(r, 25)?,
                 id: r.get(0)?,
                 entity_id: r.get(1)?,
                 title: r.get(2)?,
@@ -738,6 +740,7 @@ fn reassert_entries(conn: &Connection, now_ms: i64) -> Result<()> {
             row.last_verified_by.as_deref(),
             row.area.as_deref(),
             &row.temporal,
+            &row.okf_v03,
         );
         crate::db::commit::push_entries_outbox(
             conn,
@@ -756,7 +759,7 @@ fn reassert_tasks(conn: &Connection, now_ms: i64) -> Result<()> {
         "SELECT id, entity_id, description, status, priority, created_at, updated_at,
                 resolved_at, deleted_at, okf_type, okf_sources, okf_verified,
                 okf_usage_window, lifecycle_status, stale_after, generated_by,
-                last_verified_at, last_verified_by
+                last_verified_at, last_verified_by, stale_after_raw, okf_extra
            FROM llm_wiki_tasks",
     )?;
     #[allow(clippy::type_complexity)]
@@ -779,6 +782,7 @@ fn reassert_tasks(conn: &Connection, now_ms: i64) -> Result<()> {
         Option<String>,
         Option<i64>,
         Option<String>,
+        crate::db::commit::OkfV03Cols,
     )> = stmt
         .query_map([], |r| {
             Ok((
@@ -800,6 +804,7 @@ fn reassert_tasks(conn: &Connection, now_ms: i64) -> Result<()> {
                 r.get(15)?,
                 r.get(16)?,
                 r.get(17)?,
+                crate::db::commit::OkfV03Cols::from_row(r, 18)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -825,6 +830,7 @@ fn reassert_tasks(conn: &Connection, now_ms: i64) -> Result<()> {
             t.15.as_deref(),
             t.16,
             t.17.as_deref(),
+            &t.18,
         );
         crate::db::commit::push_tasks_outbox(
             conn,
@@ -1064,6 +1070,49 @@ mod tests {
             payload["area"],
             serde_json::json!("deploy"),
             "reasserted payload must carry the seeded area, got: {payload}"
+        );
+    }
+
+    /// Task 5 RED (spec §4 Task 5): the reassert path re-pushes every row on
+    /// restore — a seeded engine-written okf v0.3 value must survive into the
+    /// reasserted Insert payload (r1-m2: from_row(r, 25)). RED on main.
+    #[test]
+    fn reasserted_payload_carries_seeded_okf_v03() {
+        let live = open_in_memory().unwrap();
+        seed(&live);
+        let state = capture(&live).unwrap();
+
+        let restored = open_in_memory().unwrap();
+        restored
+            .execute(
+                "INSERT INTO llm_wiki_entries (id, entity_id, title, body, created_at, updated_at,
+                                                stale_after_raw, okf_extra)
+                 VALUES ('fact_v03r', 'ent_r', 'T', 'B', 1, 1, '2027-03-01', '{\"k\":1}')",
+                [],
+            )
+            .unwrap();
+
+        sync(&restored, &state, 1000).unwrap();
+
+        let raw: String = restored
+            .query_row(
+                "SELECT payload FROM llm_wiki_outbox
+                 WHERE table_name = 'entries' AND record_id = 'fact_v03r'
+                   AND operation = 'INSERT'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            payload["stale_after_raw"],
+            serde_json::json!("2027-03-01"),
+            "reasserted payload must carry the seeded stale_after_raw, got: {payload}"
+        );
+        assert_eq!(
+            payload["okf_extra"],
+            serde_json::json!("{\"k\":1}"),
+            "reasserted payload must carry the seeded okf_extra, got: {payload}"
         );
     }
 

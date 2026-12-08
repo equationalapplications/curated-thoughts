@@ -503,8 +503,8 @@ pub fn apply_import(
                     okf_sources, okf_verified, okf_usage_window,
                     last_verified_at, last_verified_by,
                     created_at, updated_at, last_accessed_at,
-                    access_count, deleted_at
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
+                    access_count, deleted_at, stale_after_raw, okf_extra
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
                 params![
                     fact_id,
                     target_entity_id,
@@ -529,6 +529,11 @@ pub fn apply_import(
                     fact.last_accessed_at,
                     fact.access_count,
                     fact.deleted_at,
+                    // Import mints a fresh id; the llm-wiki/1|2 profile
+                    // cannot carry v0.3 fields — writer-authoritative NULL
+                    // (spec §2.2; the v0.3 importer lane parses them later).
+                    crate::db::commit::OkfV03Cols::absent_at_writer().stale_after_raw(),
+                    crate::db::commit::OkfV03Cols::absent_at_writer().okf_extra(),
                 ],
             )?;
             push_entries_outbox(
@@ -564,6 +569,7 @@ pub fn apply_import(
                     // Bundles carry no temporal columns: the INSERT left
                     // them NULL.
                     &Default::default(),
+                    &crate::db::commit::OkfV03Cols::absent_at_writer(),
                 ),
                 now_ms,
             )?;
@@ -626,8 +632,8 @@ pub fn apply_import(
                     created_at, updated_at, resolved_at, deleted_at, okf_type,
                     lifecycle_status, stale_after, generated_by,
                     okf_sources, okf_verified, okf_usage_window,
-                    last_verified_at, last_verified_by
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                    last_verified_at, last_verified_by, stale_after_raw, okf_extra
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
                 params![
                     task_id,
                     target_entity_id,
@@ -647,6 +653,9 @@ pub fn apply_import(
                     task.okf_usage_window,
                     task.last_verified_at,
                     task.last_verified_by,
+                    // Import mints a fresh id; profile cannot carry v0.3.
+                    crate::db::commit::OkfV03Cols::absent_at_writer().stale_after_raw(),
+                    crate::db::commit::OkfV03Cols::absent_at_writer().okf_extra(),
                 ],
             )?;
             push_tasks_outbox(
@@ -673,6 +682,7 @@ pub fn apply_import(
                     task.generated_by.as_deref(),
                     task.last_verified_at,
                     task.last_verified_by.as_deref(),
+                    &crate::db::commit::OkfV03Cols::absent_at_writer(),
                 ),
                 now_ms,
             )?;
@@ -1390,6 +1400,37 @@ mod tests {
         assert_eq!(
             bundle_area_summary_line(0),
             "0 facts imported; bundles carry no area; all land whole-repo"
+        );
+    }
+
+    /// Task 3 RED (spec §4 Task 3; §2.2): a bundle import mints a fresh id —
+    /// the profile (llm-wiki/1|2) cannot carry v0.3 fields, so the writer is
+    /// authoritative and the Insert payload must carry BOTH keys present as
+    /// explicit null (preserved-absent on apply). RED on main: keys absent.
+    #[test]
+    fn bundle_import_okf_v03_explicit_null_is_intended() {
+        let mut conn = open_in_memory().unwrap();
+        let result = apply_import(&mut conn, &sample_bundle(), ImportMode::Merge).unwrap();
+        assert_eq!(result.facts_added, 1);
+        let raw: String = conn
+            .query_row(
+                "SELECT payload FROM llm_wiki_outbox
+                 WHERE table_name = 'entries' AND record_id = 'fact_1'
+                   AND operation = 'INSERT'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            payload.as_object().unwrap().contains_key("stale_after_raw")
+                && payload["stale_after_raw"].is_null(),
+            "bundle import Insert must carry stale_after_raw as explicit null: {payload}"
+        );
+        assert!(
+            payload.as_object().unwrap().contains_key("okf_extra")
+                && payload["okf_extra"].is_null(),
+            "bundle import Insert must carry okf_extra as explicit null: {payload}"
         );
     }
 
