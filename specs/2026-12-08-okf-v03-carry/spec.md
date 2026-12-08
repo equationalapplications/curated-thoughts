@@ -1,5 +1,5 @@
 ---
-status: draft-rev-4 (review-r2 folded)
+status: draft-rev-5 (review-r3 folded)
 date: 2026-12-08
 lane: t_5c3efdeb (okf-v03-carry)
 authored-by: opus (effort high, Gate-1 authoring run, $4.00 cap)
@@ -12,7 +12,15 @@ controller-note: >
 
 # Spec: carry `stale_after_raw` / `okf_extra` through CT's Rust writers and outbox payloads
 
-Status: Draft — rev 4 (post review-r2 fold)
+Status: Draft — rev 5 (post review-r3 fold)
+Rev 5 (2026-12-08): fold review r3 delta (Opus, REQUEST CHANGES,
+$0.3731/1 turn, cap $0.60) — `commit_fact_update` REMOVED from the
+§3.2 audit list (it is a snapshot emitter: it reads `from_row`, never
+mints `absent_at_writer()`; the r2 rewrite had wrongly listed it, which
+would have made the gate approve an explicit-clear at `:2190`);
+Tasks 3/4 switched to the inline-at-both wording (the rev-4 edit for
+them was lost to a controller tooling error — reviewer caught it);
+audit cutoffs restated as "the `#[cfg(test)]` line at audit time".
 Rev 4 (2026-12-08): fold review r2 delta (Opus, REQUEST CHANGES,
 $0.3788/1 turn, cap $0.60) — audit form SETTLED: inline constructor at
 BOTH the bind and the builder call, 11 hits (no `let` reuse; Tasks 1/3
@@ -337,8 +345,6 @@ impl OkfV03Cols {
   because the lines shift as the edit adds binds above them:
   - `commit.rs` `commit_fact_add` — INSERT bind + builder call
     (pre-edit `:1902` / `:1948`)
-  - `commit.rs` `commit_fact_update`, body-unchanged arm — builder
-    call only (pre-edit `:2190`)
   - `commit.rs` `supersede_with_new_row` — INSERT bind (pre-edit
     `:2345`; Q1 do-not-inherit, owner 2026-12-08)
   - `commit.rs` `commit_task_add` — INSERT bind + builder call
@@ -351,10 +357,11 @@ impl OkfV03Cols {
     (pre-edit `:624` / `:657`)
   Total: **11 production hits**. Test hits do not count against the
   gate: the §7.1 step-5 procedure discards every hit at or below the
-  file's `#[cfg(test)]` line (pre-edit: `commit.rs:3894`,
-  `drafts.rs:156`, `queue.rs:1124`, `bundle_apply.rs:1267`,
-  `tasks.rs:357`, `wisdom.rs:599`, `areas_rename.rs:336`,
-  `kind_retag.rs:410`, `restore_sync.rs:841`, `entities.rs:897`);
+  file's `#[cfg(test)]` line **at audit time** (the pre-edit cutoffs —
+  `commit.rs:3894`, `drafts.rs:156`, `queue.rs:1124`,
+  `bundle_apply.rs:1267`, `tasks.rs:357`, `wisdom.rs:599`,
+  `areas_rename.rs:336`, `kind_retag.rs:410`, `restore_sync.rs:841`,
+  `entities.rs:897` — are locators only and move as the edit lands);
   every remaining hit must map to the function list above. Any other
   non-test hit is a review-blocking defect — and with private fields +
   only two constructors, a NULL pair can no longer be minted any other
@@ -466,10 +473,12 @@ RED tests:
 Changes:
 - Entry INSERT (`:499-507`): the column list gains
   `stale_after_raw, okf_extra`. VALUES grows to `?24, ?25`, bound from
-  `OkfV03Cols::absent_at_writer()`, which is also passed to the builder
-  at `:539`.
-- Task INSERT (`:624-630`): same. VALUES `?19, ?20`; builder call at
-  `:657`.
+  `OkfV03Cols::absent_at_writer()` written INLINE, and the constructor
+  written INLINE again at the builder call `:539` (audit form: no
+  shared `let`, §3.2).
+- Task INSERT (`:624-630`): same. VALUES `?19, ?20`, bound INLINE, and
+  the constructor written INLINE again at the builder call `:657`
+  (audit form: no shared `let`, §3.2).
 - Add a comment at both binds: the `llm-wiki/1|2` profiles cannot carry
   v0.3 fields. Carrying them is the OKF v0.3 importer lane (#456 spec
   §5), which will swap `absent_at_writer()` for parsed values.
@@ -495,8 +504,9 @@ Tests:
 Changes:
 - `create_task` INSERT (`:100-103`): the column list gains the two
   columns. VALUES `(…, NULL, NULL, ?6, ?7)` bound from
-  `OkfV03Cols::absent_at_writer()`, which is also passed to the builder
-  at `:112`.
+  `OkfV03Cols::absent_at_writer()` written INLINE, and the constructor
+  written INLINE again at the builder call `:112` (audit form: no
+  shared `let`, §3.2).
 - `set_task_status`: append the two columns to the SELECT at
   `:172-175`, grow the tuple (`:180-195`) and the destructure
   (`:199-214`), and pass them at `:231`. The UPDATE at `:222` is
