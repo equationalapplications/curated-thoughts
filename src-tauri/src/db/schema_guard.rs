@@ -5,7 +5,7 @@ use rusqlite::Connection;
 use std::collections::BTreeSet;
 
 /// Pinned `package.json` dependency — keep in sync with `@equationalapplications/core-llm-wiki`.
-pub const PINNED_CORE_LLM_WIKI_VERSION: &str = "9.23.0";
+pub const PINNED_CORE_LLM_WIKI_VERSION: &str = "9.23.1";
 
 /// Expected column set for one `llm_wiki_*` table. Lifetime-generic so tests
 /// can feed expectations loaded from a data fixture (`verify_schema_with`).
