@@ -51,7 +51,7 @@ Two corrections to the investigation:
   cannot serve them, because the task table has no access columns.
   §3.2 carries the owner's Q1 ruling (new `from_task_row`).
 - **C2 — no bundle struct default.** `bundle_apply.rs:1353-1354` is a
-  test fixture (the file's `#[cfg(test)]` starts at `:1277`). The parsed
+  test fixture (the file's test module starts at `:1277`). The parsed
   pair lives on `WikiFact` at `src-tauri/src/okf/types.rs:113-114`. The
   bundle parser fills that pair. This spec does not change the parser.
 
@@ -125,7 +125,10 @@ untouched. The audit must find `from_task_row` only at `tasks.rs:205`,
 - S1 `commit_fact_add` (`commit.rs:1998`, bind `:1972-1973`, payload
   `:2031`), S2 `supersede_with_new_row` (bind `:2425-2426`), and
   `commit_task_add` (`:2615-2616`, `:2646`) keep `absent_at_writer()`.
-  The extended constructor binds the fresh access pair `{None, 0}`.
+  The fresh access pair `{None, 0}` reaches the payload only. The INSERT
+  SQL keeps its literal `NULL, 0` (for example `commit.rs:2406`). The
+  implementer must add NO new INSERT binds; the `absent_at_writer` count
+  stays at 14.
 - S2's UPDATE payload for the old row goes through the S3 helper
   (`commit.rs:2445`). The old row keeps its stored pair on the wire.
 - S8 bundle fact import (`bundle_apply.rs:544`): the binds at `:535-536`
@@ -136,20 +139,22 @@ untouched. The audit must find `from_task_row` only at `tasks.rs:205`,
 - `wiki_fact_outbox_payload` keeps its parameter list. The
   `#[allow(clippy::too_many_arguments)]` at `commit.rs:1404` must stay.
 
-Constructor count audit after the change (production code only, owner
-ruling 2, msg 1579886211403616338): the four counts are **14
+Constructor count audit after the change (production code only; owner
+rev-2 direction, msg 1579886211403616338): the four counts are **14
 `absent_at_writer`, 3 `from_bundle_profile`, 6 `from_row`, 3
 `from_task_row` — 26 total, conserving #458's 17 + 9 = 26**. The
 mechanical check is `rg -n 'OkfV03Cols::' src-tauri/src` with every
-file's `mod tests` block excluded. Do NOT approximate the exclusion as
-"below the first `#[cfg(test)]` line": `bundle_apply.rs` gates a helper
-with `#[cfg(test)]` at `:21` while its test module starts at `:1277`,
-and `commit.rs`'s `mod tests` (`:3964`) runs to end of file. A naive
-rule silently drops genuine production refs and re-derives wrong
-counts; verify each surviving hit against the §3.2/§3.3 site tables.
-Any `from_bundle_profile` hit outside the bundle fact import, or any
-`from_task_row` hit outside the three task emitters, is a
-review-blocking defect.
+`#[cfg(test)] mod` block excluded. Do NOT approximate the exclusion as
+"below the first `#[cfg(test)]` line". Two traps make the naive rule
+wrong. `bundle_apply.rs` gates a helper with `#[cfg(test)]` at `:21`,
+but its test module starts at `:1277`. `commit.rs` has two test
+modules: `mod tests` `:3964-10596` and `mod source_ref_grounded_tests`
+`:10604` to end of file. A naive rule silently drops genuine production
+refs or misses the second module. The implementer must verify each
+surviving hit against the §3.2/§3.3 site tables. Any
+`from_bundle_profile` hit outside the bundle fact import is a
+review-blocking defect. Any `from_task_row` hit outside the three task
+emitters is a review-blocking defect.
 
 ## 4. Files touched
 
@@ -167,9 +172,12 @@ Production code, plus the `mod tests` block in the same file:
 
 No other file changes. One PR carries this spec, `plan.md`, `LEDGER.md`,
 and the implementation. `plan.md` and `LEDGER.md` stay archived in-tree
-with the PR (the #456/#458 incumbent); the post-merge follow-through
-commit flips the status line to `Implemented` on main, mirroring
-`63e69bb5` (PR #458). No pre-merge cleanup commit deletes them.
+with the PR. The post-merge follow-through commit flips the status line
+to `Implemented` on main, mirroring `63e69bb5` (PR #458). No pre-merge
+cleanup commit deletes them. This is a single-PR waiver of the
+AGENTS.md lifecycle line ("plan.md and LEDGER.md are transient
+scaffolding deleted in the same-PR cleanup commit"), directed by the
+owner (msg 1579886211403616338) and recorded in Errata and the PR body.
 
 ## 5. Test plan
 
@@ -205,11 +213,16 @@ RED tests (each must fail today on the hard-coded `null`/`0`):
    path's fact row with `last_accessed_at = 555` and
    `access_count = 7`. Run the synthesis `Update`. Assert the payload
    carries `555` and `7`.
+7. New end-to-end test for ruling 2. Drive `supersede_with_new_row` on
+   a fact row seeded with `last_accessed_at = 555` and
+   `access_count = 7`. Assert the newly minted row's `Insert` payload
+   carries `"last_accessed_at": null` and `"access_count": 0`. Assert
+   the old row's `Update` payload carries `555` and `7`.
 
 The distinct values `555` and `7` are mandatory in every RED test. Both
 columns are SQLite integers, so a reversed `SELECT` order would swap
-them silently whenever `last_accessed_at` is non-null; two distinct
-non-zero values catch the swap. Together, RED tests 1-6 plus the
+them silently whenever `last_accessed_at` is non-null. Two distinct
+non-zero values catch the swap. Together, RED tests 1-7 plus the
 kind_retag guard pin all six `from_row` `SELECT` statements (S3, S4,
 S5, S6, S7, S9).
 
@@ -221,32 +234,48 @@ GUARD tests (pass before and after):
 - A `commit_fact_add` payload still emits `"last_accessed_at": null`
   and `"access_count": 0`. A fresh row has no access data, so the
   explicit values are true.
+- `set_task_status_okf_v03_snapshot_carries_engine_written`
+  (`tasks.rs:439`) and its sibling at `tasks.rs:419`. They pin the
+  `from_task_row` switch at `tasks.rs:205`.
+- A task payload assertion: a `wiki_task_outbox_payload` output carries
+  NO `last_accessed_at` key and NO `access_count` key.
+- A `reassert_tasks` payload assertion (`restore_sync.rs:807`): the
+  v0.3 keys still arrive, the access keys still do not.
 
 Gates (CI form, serial). Before each cargo run, the implementer must
-export an absolute `CARGO_TARGET_DIR` and check free disk (AGENTS.md):
+export an absolute `CARGO_TARGET_DIR` and check free disk (AGENTS.md).
+Ruling 3 (§8) makes the resource discipline binding: claim
+`heavy-build.owner` before any cold rebuild, keep the live
+`~/.brain/brain.db` closed, hold `/mnt/kv-work` above 30 GB free, and
+preserve the warm cargo cache.
 
 1. `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --features test-utils -- -D warnings`.
    CI runs clippy remotely. Run it locally before push. PR #458 lost its
    `#[allow(clippy::too_many_arguments)]` and failed this gate.
 2. `cargo test --manifest-path src-tauri/Cargo.toml --features test-utils,mcp-server -- --test-threads=1`.
-3. The audit: `rg -n 'OkfV03Cols::' src-tauri/src` with every file's
-   `mod tests` block excluded (the exclusion recipe and its two traps
-   are pinned in §3.3). The survivors must match the §3.3 counts —
+3. The audit: `rg -n 'OkfV03Cols::' src-tauri/src` with every
+   `#[cfg(test)] mod` block excluded (the recipe and its two traps are
+   pinned in §3.3). The survivors must match the §3.3 counts —
    14 / 3 / 6 / 3 = 26 — and the site tables. Any `from_bundle_profile`
-   hit outside the bundle fact import, or any `from_task_row` hit
-   outside the three task emitters, is a review-blocking defect.
+   hit outside the bundle fact import is a review-blocking defect. Any
+   `from_task_row` hit outside the three task emitters is one too.
+4. Remote-only gate: the "Outbox Postgres integration tests" CI step
+   (`ci.yml:152`, `--lib outbox`, needs `DATABASE_URL`). It is the only
+   CI job that exercises the Postgres side of the changed payload
+   content. It runs remotely; it is not part of the local chain.
 
 All tests use `open_in_memory()` or temp dirs. The live
 `~/.brain/brain.db` stays closed (INTENT rule 13).
 
 Benchmark gates: none is triggered. This change alters no recall,
 injection, ingest, reconcile, or `ct wisdom brief` path (G1-G3). It
-adds no networked path (G5). G4 applies only when a benchmark runs.
+adds or alters no networked path; only the payload content changes
+(G5). G4 applies only when a benchmark runs.
 
 ## 6. Out of scope
 
-- `postgres.rs:51-61`: the downstream consumer reads
-  `wiki_outbox_events` JSONB as-is. No change.
+- `src-tauri/src/outbox/postgres.rs:51-61`: the downstream consumer
+  reads `wiki_outbox_events` JSONB as-is. No change.
 - Bundle profile parsing (`llm-wiki/1|2` into `WikiFact`). No change.
 - DB schema: the columns already exist on `llm_wiki_entries`. No
   migration.
@@ -261,7 +290,7 @@ adds no networked path (G5). G4 applies only when a benchmark runs.
 ## 7. Rejected alternatives
 
 - **Rename `absent_at_writer` to `fresh_at_writer`.** We rejected the
-  rename because it churns 14+ call sites for a cosmetic gain. The owner
+  rename because it churns 14 call sites for a cosmetic gain. The owner
   may still ask for the name.
 - **Keep the call-site override and copy it to each emitter.** We
   rejected this because owner ruling 1 folds the override into the
@@ -314,11 +343,30 @@ The ruling is folded into §3.1, §3.2, and §3.3.
 
 ## 10. Errata
 
+Rev 3 (2026-12-08, spec review r1 folds; review VERDICT: APPROVE, no
+MAJOR, findings at `.superpowers/sdd/access-pair-carry/spec-review-r1-findings.md`):
+§3.3 writer wording fixed (INSERT SQL keeps its literal `NULL, 0`; no
+new INSERT binds); the count-audit label renamed to "owner rev-2
+direction"; the commit.rs trap corrected (two test modules:
+`mod tests` `:3964-10596`, `mod source_ref_grounded_tests` `:10604` to
+end of file); §2 C2 wording fixed; §5 gained RED test 7 (end-to-end
+supersede for ruling 2), named task-emitter guards plus a no-access-key
+assertion, the ruling-3 resource preamble, the remote-only Postgres
+gate (`ci.yml:152`), and the corrected G5 wording; §6 `postgres.rs`
+path corrected to `src-tauri/src/outbox/postgres.rs:51-61`.
+
+**Single-PR waiver:** §4's closeout (plan.md and LEDGER.md archived
+in-tree, post-merge `Implemented` flip) waives the AGENTS.md lifecycle
+line "transient scaffolding deleted in the same-PR cleanup commit" for
+this PR only, per owner direction (msg 1579886211403616338). The waiver
+is also recorded in the PR body. A separate issue tracks an AGENTS.md
+amendment so the incumbent practice becomes written procedure.
+
 Rev 2 (2026-12-08, owner-directed folds, msgs 1579886204705308942 +
 1579886211403616338): Q1 ruled and folded (§3.1/§3.2/§3.3); §4 closeout
-aligned with the #456/#458 incumbent (plan + LEDGER archived in-tree,
-post-merge `Implemented` flip); §5 corrected the S3 coverage claim and
-added RED tests 5 (S4) and 6 (S5) with mandatory distinct values so all
-six `from_row` SELECTs are pinned; the constructor-count audit states
-all four counts (14/3/6/3 = 26) and the two exclusion traps. Rev 2
-carries the owner's design approval; status line is `Reviewed`.
+aligned with the #456/#458 incumbent; §5 corrected the S3 coverage
+claim and added RED tests 5 (S4) and 6 (S5) with mandatory distinct
+values so all six `from_row` SELECTs are pinned; the constructor-count
+audit states all four counts (14/3/6/3 = 26) and the two exclusion
+traps. Rev 2 carries the owner's design approval; status line is
+`Reviewed`.
