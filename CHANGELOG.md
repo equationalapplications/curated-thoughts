@@ -1,3 +1,9 @@
+## [3.35.2](https://github.com/equationalapplications/curated-thoughts/compare/v3.35.1...v3.35.2) (2026-12-08)
+
+### Bug Fixes
+
+* **outbox:** carry stored last_accessed_at/access_count through fact snapshots ([#459](https://github.com/equationalapplications/curated-thoughts/issues/459)) ([c10fd95](https://github.com/equationalapplications/curated-thoughts/commit/c10fd955ca6760f39648ac537b3781da5739de36))
+
 ## [3.35.1](https://github.com/equationalapplications/curated-thoughts/compare/v3.35.0...v3.35.1) (2026-12-08)
 
 ### Bug Fixes
