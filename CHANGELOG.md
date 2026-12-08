@@ -1,3 +1,13 @@
+## [3.35.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.34.0...v3.35.0) (2026-12-08)
+
+### Features
+
+* **db:** carry okf v0.3 stale_after_raw/okf_extra through Rust row writers and outbox payloads (spec rev 5, [#458](https://github.com/equationalapplications/curated-thoughts/issues/458)) ([ffc7e32](https://github.com/equationalapplications/curated-thoughts/commit/ffc7e321778bff3f1fe09832997c5af5be516461))
+
+### Bug Fixes
+
+* **ci:** restore #[allow(clippy::too_many_arguments)] on wiki_fact_outbox_payload — dropped accidentally in ffc7e321; rust-ubuntu clippy -D warnings failed 24/7 ([#458](https://github.com/equationalapplications/curated-thoughts/issues/458)) ([4648790](https://github.com/equationalapplications/curated-thoughts/commit/4648790eb64f4b0176a93f93b700bfc45fd7d66b))
+
 ## [3.34.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.33.2...v3.34.0) (2026-12-08)
 
 ### Features
