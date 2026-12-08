@@ -1697,7 +1697,7 @@ fn apply_okf_v03_mirror(conn: &Connection) -> Result<()> {
     )?;
     if stamped_now >= 22 {
         conn.execute(
-            "INSERT OR REPLACE INTO schema_version (version) VALUES (?1)",
+            "INSERT OR IGNORE INTO schema_version (version) VALUES (?1)",
             [OKF_V03_MIRROR_VERSION],
         )?;
     }
@@ -5977,8 +5977,8 @@ mod tests {
         assert_eq!(
             version, OKF_V03_MIRROR_VERSION,
             "V34 is the tail: V22 then V23 then V24 then V25 then V26 then V27 then V28 then V29 \
-             then V30 then V33 (engine9 mirror, V22-gated; sso9 31/32 skip \
-             in-memory) must be stamped when the migration runs"
+             then V30 then V33 (engine9 mirror) then V34 (OKF v0.3 mirror; V22-gated, \
+             sso9 31/32 skip in-memory) must be stamped when the migration runs"
         );
 
         let rewritten_path: String = conn
