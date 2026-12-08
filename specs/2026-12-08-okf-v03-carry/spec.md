@@ -1,5 +1,5 @@
 ---
-status: draft-rev-2 (Q0/Q1 resolved)
+status: draft-rev-4 (review-r2 folded)
 date: 2026-12-08
 lane: t_5c3efdeb (okf-v03-carry)
 authored-by: opus (effort high, Gate-1 authoring run, $4.00 cap)
@@ -12,7 +12,15 @@ controller-note: >
 
 # Spec: carry `stale_after_raw` / `okf_extra` through CT's Rust writers and outbox payloads
 
-Status: Draft — rev 3 (post review-r1 fold)
+Status: Draft — rev 4 (post review-r2 fold)
+Rev 4 (2026-12-08): fold review r2 delta (Opus, REQUEST CHANGES,
+$0.3788/1 turn, cap $0.60) — audit form SETTLED: inline constructor at
+BOTH the bind and the builder call, 11 hits (no `let` reuse; Tasks 1/3
+amended); audit sites identified by file+function, not line numbers
+(lines shift under the edit); step-5 filter replaced by per-file
+`mod tests` line cutoffs (grep -v could never match); Task 2 queue
+test renamed (it lives in queue.rs); §3.2 illustrative block collapsed
+to one impl, consistent `pub(crate)`.
 Rev 3 (2026-12-08): fold review r1 (Opus doc-mode, REQUEST CHANGES,
 $1.235 / 28 turns, cap $2.00) — M1: `OkfV03Cols` fields made private,
 `absent_at_writer()` / `from_row` are the only constructors, audit
@@ -288,31 +296,31 @@ Introduce a carry struct in `commit.rs` next to `FactTemporal`:
 
 ```rust
 /// OKF v0.3 storage columns (engine migration v20, CT V34), carried
-/// verbatim. Deliberately NO `Default` impl: a snapshot emitter must
-/// read the row (`from_row`), never default it.
+/// verbatim. Deliberately NO `Default` impl and PRIVATE fields: a
+/// snapshot emitter must read the row (`from_row`), never default or
+/// mint a NULL pair (struct-literal bypass killed; review r1-M1/r2).
 pub(crate) struct OkfV03Cols {
     stale_after_raw: Option<String>,
     okf_extra: Option<String>,
 }
 impl OkfV03Cols {
-    /// The ONLY two constructors (review gate M1, spec-r1): a snapshot
-    /// emitter cannot build a NULL pair silently — private fields kill
-    /// the struct-literal bypass, and there is no `Default`.
-    pub(crate) const fn absent_at_writer() -> Self;
-    pub(crate) fn from_row(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Self>;
-    pub(crate) fn stale_after_raw(&self) -> Option<&str>;
-    pub(crate) fn okf_extra(&self) -> Option<&str>;
-}
-// (illustrative — implementation:)
-impl OkfV03Cols {
-    /// `absent_at_writer()` semantics (was `ABSENT_AT_WRITER`): the row
-    /// has no value BECAUSE this writer is the authority for the row's
-    /// full content and holds none: a fresh-id INSERT, or a bundle import
-    /// whose profile cannot carry v0.3 fields. NEVER legal at a snapshot
-    /// emitter (spec §2.3) — there it fabricates an explicit clear on
-    /// the wire.
-    // const fn absent_at_writer() -> Self { Self { stale_after_raw: None, okf_extra: None };
-    pub fn from_row(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Self>;
+    /// The ONLY constructors + accessors (all `pub(crate)`):
+    /// `absent_at_writer()` — the writer is the authority for the row's
+    /// full content and holds none: a fresh-id INSERT, or a bundle
+    /// import whose profile cannot carry v0.3 fields. NEVER legal at a
+    /// snapshot emitter (spec §2.3) — there it fabricates an explicit
+    /// clear on the wire.
+    pub(crate) const fn absent_at_writer() -> Self {
+        Self { stale_after_raw: None, okf_extra: None }
+    }
+    pub(crate) fn from_row(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            stale_after_raw: r.get(first)?,
+            okf_extra: r.get(first + 1)?,
+        })
+    }
+    pub(crate) fn stale_after_raw(&self) -> Option<&str> { self.stale_after_raw.as_deref() }
+    pub(crate) fn okf_extra(&self) -> Option<&str> { self.okf_extra.as_deref() }
 }
 ```
 
@@ -320,20 +328,37 @@ impl OkfV03Cols {
   `#[allow(clippy::too_many_arguments)]` already exists. The signature
   change is compile-atomic: the compiler enumerates every caller, so no
   emitter can be missed silently.
-- **Audit invariant (review gate, r1-M1 precise form):**
-  `rg -n 'OkfV03Cols::absent_at_writer' src-tauri/src` must return
-  EXACTLY these 11 production hits, one per production site —
-  `commit.rs`: `:1902` (fact_add INSERT bind), `:1948` (fact_add
-  builder call), `:2345` (supersede INSERT bind; Q1 do-not-inherit,
-  owner 2026-12-08), `:2544` (task INSERT bind), `:2556` (task builder
-  call); `tasks.rs`: `:100` (INSERT bind), `:112` (builder call);
-  `bundle_apply.rs`: `:499` (entry INSERT bind), `:539` (builder
-  call), `:624` (task INSERT bind), `:657` (builder call).
-  Hits inside `#[cfg(test)] mod tests` do NOT count and are expected
-  (shape tests may name the constructor); the §7.1 step-5 command
-  filters them. Any non-test hit outside the 11-site list is a
-  review-blocking defect — and with private fields + only two
-  constructors, a NULL pair can no longer be minted any other way.
+- **Audit invariant (review gate, r2 form — binding).** The call FORM
+  is fixed by this spec: `OkfV03Cols::absent_at_writer()` is written
+  INLINE at BOTH the INSERT bind and the builder call of each site —
+  never via a shared `let` (a per-function `let` would halve the hits
+  and gut the gate). The pre-edit line numbers below are for locating
+  the site today; the GATE identifies each site by file + function
+  because the lines shift as the edit adds binds above them:
+  - `commit.rs` `commit_fact_add` — INSERT bind + builder call
+    (pre-edit `:1902` / `:1948`)
+  - `commit.rs` `commit_fact_update`, body-unchanged arm — builder
+    call only (pre-edit `:2190`)
+  - `commit.rs` `supersede_with_new_row` — INSERT bind (pre-edit
+    `:2345`; Q1 do-not-inherit, owner 2026-12-08)
+  - `commit.rs` `commit_task_add` — INSERT bind + builder call
+    (pre-edit `:2544` / `:2556`)
+  - `tasks.rs` `create_task` — INSERT bind + builder call (pre-edit
+    `:100` / `:112`)
+  - `bundle_apply.rs` entry import — INSERT bind + builder call
+    (pre-edit `:499` / `:539`)
+  - `bundle_apply.rs` task import — INSERT bind + builder call
+    (pre-edit `:624` / `:657`)
+  Total: **11 production hits**. Test hits do not count against the
+  gate: the §7.1 step-5 procedure discards every hit at or below the
+  file's `#[cfg(test)]` line (pre-edit: `commit.rs:3894`,
+  `drafts.rs:156`, `queue.rs:1124`, `bundle_apply.rs:1267`,
+  `tasks.rs:357`, `wisdom.rs:599`, `areas_rename.rs:336`,
+  `kind_retag.rs:410`, `restore_sync.rs:841`, `entities.rs:897`);
+  every remaining hit must map to the function list above. Any other
+  non-test hit is a review-blocking defect — and with private fields +
+  only two constructors, a NULL pair can no longer be minted any other
+  way.
 - `from_row` reads with `r.get::<_, Option<String>>`. That is the same
   read posture as the existing `okf_sources` / `okf_verified` columns,
   so a non-UTF-8 value fails the transaction the same way those columns
@@ -373,10 +398,13 @@ Changes:
   (`:1421`).
 - `commit_fact_add` (INSERT `:1902-1907`, builder call `:1948`): the
   column list gains `stale_after_raw, okf_extra`. VALUES gains `?16, ?17`,
-  bound from `OkfV03Cols::absent_at_writer()` (the same binding is passed
-  to the builder).
+  bound from `OkfV03Cols::absent_at_writer()` written INLINE, and the
+  constructor written INLINE again at the builder call `:1948` (audit
+  form: no shared `let`, §3.2).
 - `commit_task_add` (INSERT `:2544-2547`, builder call `:2556`): same
-  shape. VALUES `(… , NULL, NULL, ?6, ?7)` bound from `OkfV03Cols::absent_at_writer()`.
+  shape. VALUES `(… , NULL, NULL, ?6, ?7)` bound from
+  `OkfV03Cols::absent_at_writer()` written INLINE, and the constructor
+  written INLINE again at the builder call `:2556` (audit form, §3.2).
 - `commit_fact_update`, body-unchanged arm (builder call `:2190`):
   append the two columns to the SELECT at `:2048-2052`, extend
   `WikiFactRow` (`:2015-2030`) and the destructure, and pass
@@ -427,7 +455,7 @@ RED tests:
   `mod tests`, `:156-157`): seed a draft entry plus engine values, run
   `promote_draft`, and assert the `Update` payload carries both values.
   **RED on main.**
-- A dedicated test `promote_draft_okf_v03_queue_confirm_carries_keys`
+- A dedicated test `queue_confirm_okf_v03_carries_keys`
   wrapping the one-line assertion on the queue confirm path (`queue.rs`
   `mod tests`, `:1124-1125`), so the helper's most-used caller is
   pinned end-to-end AND its RED receipt is capturable by the §7.1
@@ -606,12 +634,13 @@ Commands:
    `--manifest-path`.
 4. Outbox gate (`ci.yml:152`):
    `cargo test --manifest-path src-tauri/Cargo.toml --features test-utils,mcp-server --lib outbox -- --test-threads=1`.
-5. The audit grep (§3.2):
-   `rg -n 'OkfV03Cols::absent_at_writer' src-tauri/src | grep -v ' mod tests'`
-   (if the mod-tests filter under-matches, eyeball the remainder
-   against the 11-site list — the list is the gate, not the grep).
-   Every non-test hit must be on the 11-site list; any other hit is a
-   review-blocking defect.
+5. The audit procedure (§3.2): run
+   `rg -n 'OkfV03Cols::absent_at_writer' src-tauri/src`, then for each
+   file discard every hit AT OR BELOW that file's `#[cfg(test)]`
+   line-number cutoff (a `grep -v ' mod tests'` can never match — the
+   matching line never contains that string; this was review r2's
+   finding). Every surviving hit must map to the 11-site file+function
+   list in §3.2; any other hit is a review-blocking defect.
 6. Not required: `engine_source_ref_gate` (no engine bump), `tools/`
    (no shared code touched).
 
