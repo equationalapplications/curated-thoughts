@@ -653,7 +653,8 @@ fn reassert_entries(conn: &Connection, now_ms: i64) -> Result<()> {
                 source_ref, okf_type, okf_sources, okf_verified, okf_usage_window,
                 created_at, updated_at, deleted_at, lifecycle_status, stale_after,
                 generated_by, last_verified_at, last_verified_by, area,
-                valid_from, superseded_by, superseded_at, stale_after_raw, okf_extra
+                valid_from, superseded_by, superseded_at, stale_after_raw, okf_extra,
+                last_accessed_at, access_count
            FROM llm_wiki_entries",
     )?;
     struct Row {
@@ -804,7 +805,7 @@ fn reassert_tasks(conn: &Connection, now_ms: i64) -> Result<()> {
                 r.get(15)?,
                 r.get(16)?,
                 r.get(17)?,
-                crate::db::commit::OkfV03Cols::from_row(r, 18)?,
+                crate::db::commit::OkfV03Cols::from_task_row(r, 18)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1113,6 +1114,93 @@ mod tests {
             payload["okf_extra"],
             serde_json::json!("{\"k\":1}"),
             "reasserted payload must carry the seeded okf_extra, got: {payload}"
+        );
+    }
+
+    /// Issue #459 RED 3 (S9): the reassert path is a snapshot emitter — the
+    /// reasserted entry payload must carry the STORED usage pair, not a
+    /// fabricated null/0 clear.
+    #[test]
+    fn reasserted_payload_carries_stored_usage_fields() {
+        let live = open_in_memory().unwrap();
+        seed(&live);
+        let state = capture(&live).unwrap();
+
+        let restored = open_in_memory().unwrap();
+        restored
+            .execute(
+                "INSERT INTO llm_wiki_entries (id, entity_id, title, body, created_at, updated_at,
+                                                last_accessed_at, access_count)
+                 VALUES ('fact_used', 'ent_r', 'T', 'B', 1, 1, 555, 7)",
+                [],
+            )
+            .unwrap();
+
+        sync(&restored, &state, 1000).unwrap();
+
+        let raw: String = restored
+            .query_row(
+                "SELECT payload FROM llm_wiki_outbox
+                 WHERE table_name = 'entries' AND record_id = 'fact_used'
+                   AND operation = 'INSERT'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            payload["last_accessed_at"],
+            serde_json::json!(555),
+            "reasserted payload must carry the stored last_accessed_at, got: {payload}"
+        );
+        assert_eq!(
+            payload["access_count"],
+            serde_json::json!(7),
+            "reasserted payload must carry the stored access_count, got: {payload}"
+        );
+    }
+
+    /// Issue #459 GUARD E: the reasserted TASK payload carries the v0.3 keys
+    /// and NO usage keys — the task wire format does not change.
+    #[test]
+    fn reasserted_task_payload_has_v03_keys_and_no_usage_keys() {
+        let live = open_in_memory().unwrap();
+        seed(&live);
+        let state = capture(&live).unwrap();
+
+        let restored = open_in_memory().unwrap();
+        restored
+            .execute(
+                "INSERT INTO llm_wiki_tasks (id, entity_id, description, created_at, updated_at,
+                                              stale_after_raw, okf_extra)
+                 VALUES ('task_v03r', 'ent_r', 'do it', 1, 1, '2027-03-01', '{\"k\":1}')",
+                [],
+            )
+            .unwrap();
+
+        sync(&restored, &state, 1000).unwrap();
+
+        let raw: String = restored
+            .query_row(
+                "SELECT payload FROM llm_wiki_outbox
+                 WHERE table_name = 'tasks' AND record_id = 'task_v03r'
+                   AND operation = 'INSERT'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let obj = payload.as_object().expect("task payload is an object");
+        assert!(obj.contains_key("stale_after_raw"), "v0.3 key present: {payload}");
+        assert!(obj.contains_key("okf_extra"), "v0.3 key present: {payload}");
+        assert_eq!(payload["stale_after_raw"], serde_json::json!("2027-03-01"));
+        assert!(
+            !obj.contains_key("last_accessed_at"),
+            "task payload must carry NO last_accessed_at key: {payload}"
+        );
+        assert!(
+            !obj.contains_key("access_count"),
+            "task payload must carry NO access_count key: {payload}"
         );
     }
 

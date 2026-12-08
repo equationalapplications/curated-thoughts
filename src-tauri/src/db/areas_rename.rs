@@ -243,7 +243,7 @@ pub fn areas_rename(
                     source_ref, okf_type, okf_sources, okf_verified, okf_usage_window,
                     created_at, updated_at, deleted_at, lifecycle_status, stale_after,
                     generated_by, last_verified_at, last_verified_by, area,
-                    stale_after_raw, okf_extra
+                    stale_after_raw, okf_extra, last_accessed_at, access_count
                FROM llm_wiki_entries
               WHERE area = ?1 AND id IN ({placeholders2})"
         );
@@ -505,13 +505,13 @@ mod tests {
         }
     }
 
-    /// Ladder cycle-4 F2: the shared `wiki_fact_outbox_payload` builder
-    /// hard-codes null/0 for the usage fields — only the kind_retag
-    /// call-site overrides them from the stored row. An areas rename's
-    /// payload therefore stays null/0 even for a row with STORED usage;
-    /// pin that contract so a later "fix" on one side is a conscious choice.
+    /// Issue #459 carry contract: the shared `wiki_fact_outbox_payload`
+    /// builder reads the usage pair from the carry struct, which a snapshot
+    /// emitter fills from the stored row. An areas rename's payload must
+    /// therefore carry the STORED `last_accessed_at` / `access_count` —
+    /// never a fabricated null/0 clear on the wire.
     #[test]
-    fn rename_payload_keeps_builder_usage_fields_null_and_zero() {
+    fn rename_payload_carries_stored_usage_fields() {
         let conn = open_in_memory().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let (cfg, _) = cfg_with_hub(dir.path(), AREAS_YAML);
@@ -529,14 +529,15 @@ mod tests {
         let updates = outbox_updates(&conn);
         assert_eq!(updates.len(), 1, "one outbox Update for the renamed row");
         let v: serde_json::Value = serde_json::from_str(&updates[0].1).unwrap();
-        assert!(
-            v["last_accessed_at"].is_null(),
-            "shared builder leaves last_accessed_at null (override is retag-side only): {v}"
+        assert_eq!(
+            v["last_accessed_at"],
+            serde_json::json!(555),
+            "rename snapshot must carry the stored last_accessed_at: {v}"
         );
         assert_eq!(
             v["access_count"],
-            serde_json::json!(0),
-            "shared builder leaves access_count 0 (override is retag-side only): {v}"
+            serde_json::json!(7),
+            "rename snapshot must carry the stored access_count: {v}"
         );
     }
 

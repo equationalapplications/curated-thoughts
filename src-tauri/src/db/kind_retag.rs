@@ -7,9 +7,9 @@
 //! `updated_at` bump (Q5, step 5), one IN-list UPDATE of `okf_type` +
 //! `updated_at` with a changed-count check (step 4), one full-row outbox
 //! `Update` per changed row whose payload `okf_type` EQUALS the column
-//! (Lane 2 parity; the payload copies the row's STORED `last_accessed_at` /
-//! `access_count` over the shared builder's hard-coded null/0 — the override
-//! sits HERE, the shared builder is untouched, step 6), and ONE
+//! (Lane 2 parity; the shared carry struct carries the row's STORED
+//! `last_accessed_at` / `access_count` into the shared builder, so the
+//! payload replays the stored pair, step 6), and ONE
 //! `curated_agent_log` audit row with `target` None and a
 //! `{by, to, rows, from}` summary (Q4/D, step 7). All-or-nothing (Q8): any
 //! refused id refuses the whole run; unchanged rows are skipped — no bump,
@@ -278,17 +278,17 @@ pub fn kind_retag(
 
     // Step 6 (Q5): re-select the changed rows and push one full-row outbox
     // `Update` per row. The payload's `okf_type` is the NEW value (parity
-    // with the column), and the row's STORED `last_accessed_at` /
-    // `access_count` override the shared builder's hard-coded null/0 — the
-    // override sits at THIS call site; `wiki_fact_outbox_payload` itself is
-    // untouched, so `areas rename` keeps its current payload.
+    // with the column), and the shared carry struct reads the row's STORED
+    // `last_accessed_at` / `access_count` (with the v0.3 pair) so the shared
+    // builder emits the stored values — every fact snapshot emitter carries
+    // them the same way (issue #459).
     {
         let sql = format!(
             "SELECT id, entity_id, title, body, tags, confidence, source_type, source_hash,
                     source_ref, okf_type, okf_sources, okf_verified, okf_usage_window,
                     created_at, updated_at, deleted_at, lifecycle_status, stale_after,
                     generated_by, last_verified_at, last_verified_by, area,
-                    last_accessed_at, access_count, stale_after_raw, okf_extra
+                    stale_after_raw, okf_extra, last_accessed_at, access_count
                FROM llm_wiki_entries
               WHERE id IN ({})",
             in_placeholders(&written)
@@ -302,11 +302,11 @@ pub fn kind_retag(
             let id: String = r.get(0)?;
             let entity_id: String = r.get(1)?;
             let tags_raw: String = r.get(4)?;
-            let okf_v03 = crate::db::commit::OkfV03Cols::from_row(r, 24)?;
+            let okf_v03 = crate::db::commit::OkfV03Cols::from_row(r, 22)?;
             // The column was JUST updated, so re-read okf_type for the
             // payload — column and payload carry the same value by
             // construction (commit.rs:1891-1917 parity shape).
-            let mut payload = wiki_fact_outbox_payload(
+            let payload = wiki_fact_outbox_payload(
                 &id,
                 &entity_id,
                 &r.get::<_, String>(2)?,
@@ -334,9 +334,6 @@ pub fn kind_retag(
                     .ok_or(rusqlite::Error::QueryReturnedNoRows)?,
                 &okf_v03,
             );
-            // Q5 override: stored usage fields, NEVER the builder's null/0.
-            payload["last_accessed_at"] = serde_json::json!(r.get::<_, Option<i64>>(22)?);
-            payload["access_count"] = serde_json::json!(r.get::<_, i64>(23)?);
             push_entries_outbox(
                 &tx,
                 &entity_id,

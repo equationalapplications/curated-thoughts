@@ -45,7 +45,8 @@ pub(crate) fn fact_row_outbox_payload(
                 COALESCE(source_ref, ''), okf_type, okf_sources, okf_verified,
                 okf_usage_window, created_at, updated_at, deleted_at,
                 lifecycle_status, stale_after, generated_by,
-                last_verified_at, last_verified_by, area, stale_after_raw, okf_extra
+                last_verified_at, last_verified_by, area, stale_after_raw, okf_extra,
+                last_accessed_at, access_count
            FROM llm_wiki_entries WHERE id = ?1 AND entity_id = ?2",
         params![entry_id, entity_id],
         |r| {
@@ -195,6 +196,32 @@ mod tests {
     }
 
     const NOW: i64 = 1_758_500_000_000;
+
+    /// Issue #459 RED 2 (S3): the shared row→payload helper is a snapshot
+    /// emitter — it must carry the STORED usage pair, not a fabricated clear.
+    #[test]
+    fn fact_row_outbox_payload_carries_stored_usage_fields() {
+        let conn = open_in_memory().unwrap();
+        seed(&conn, "fact_use", "tier_fact", "stable", None);
+        conn.execute(
+            "UPDATE llm_wiki_entries SET last_accessed_at = 555, access_count = 7
+              WHERE id = 'fact_use'",
+            [],
+        )
+        .unwrap();
+
+        let v = fact_row_outbox_payload(&conn, "fact_use", "tier_fact").unwrap();
+        assert_eq!(
+            v["last_accessed_at"],
+            serde_json::json!(555),
+            "snapshot must carry the stored last_accessed_at: {v}"
+        );
+        assert_eq!(
+            v["access_count"],
+            serde_json::json!(7),
+            "snapshot must carry the stored access_count: {v}"
+        );
+    }
 
     #[test]
     fn promotes_draft_appends_trust_and_pushes_update_outbox_row() {
