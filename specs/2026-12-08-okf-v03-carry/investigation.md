@@ -65,8 +65,81 @@ Golden fixtures (`outbox_format.rs`, 4.19.0-era) carry no v0.3 keys.
 Decision needed: on the Postgres side, does a snapshot whose JSON lacks
 `stale_after_raw`/`okf_extra` mean preserved-absent (never overwrite or
 default an existing value; keys stay absent when absent at source)?
-Recommendation recorded in the lane thread; ruling to be folded here verbatim
-as a dated revision before spec authoring dispatch.
+
+## REV 2 — OWNER RULING (2026-12-08, Kurt VanDusen, folded verbatim)
+
+**Ruling: Approve `preserved-absent` for omitted JSON keys — with an explicit
+distinction between "key absent" vs. "key present as `null`".**
+
+Pin these two exact semantics in `investigation.md` before dispatching the
+Gate-1 Opus spec run:
+
+1. **Postgres apply semantics (`absent key` vs `explicit null`):**
+   - **Key omitted from snapshot JSON (`!(payload ? 'stale_after_raw')` / key
+     absent):** **Preserved-absent** — leave the existing Postgres column
+     value untouched so older `V33` peers or pre-schema-bump snapshots never
+     wipe populated `OKF v0.3` data.
+   - **Key present with explicit `null` (`{"stale_after_raw": null}`):**
+     **Explicit clear** — set the Postgres column to `NULL` (never conflate
+     omitted key with explicit `null`, otherwise fixing a bad `stale_after`
+     date or removing extra frontmatter keys could never clear a previously
+     synced value).
+2. **Verify whether the `4.19.0` outbox wire contract actually forbids
+   emitting the two keys today, or only pins golden test fixtures:**
+   - All **16 local SQLite Rust row-rebuilding writers** must carry
+     `stale_after_raw` and `okf_extra` end-to-end in this PR so local
+     `brain.db` never drops them (closing the gap before we upgrade our
+     dogfood binary from `3.33.1` to `3.34.x`).
+   - For **outbox serialization**: check whether the `4.19.0` wire contract
+     strictly rejects/pins exact JSON keys (making wire-omission +
+     `preserved-absent` necessary until the sync contract bumps, with the
+     non-null→`NULL` sync limitation explicitly documented), OR whether
+     optional fields are valid on the wire and carry-through can emit them
+     cleanly right now. Make sure the spec states the verified wire-contract
+     constraint explicitly rather than assuming.
+
+Keep live `~/.brain/brain.db` untouched (still on `3.33.1` / `V33`).
+
+## REV 2 — CONTROLLER WIRE-CONTRACT VERIFICATION (2026-12-08, pre-dispatch)
+
+Ruling item 2 verified against the worktree @ `8a36c7e4` + installed engine
+`@equationalapplications/core-llm-wiki@9.23.0` dist. **Result: the wire
+contract does NOT forbid emitting the two keys — carry-through can emit them
+cleanly right now.** Evidence:
+
+1. **CT outbox transport is schema-blind** (`src-tauri/src/outbox/mod.rs`):
+   `fetch_pending` (line ~112) selects `payload` and parses it as opaque
+   `serde_json::Value` — no key filtering, no key-set validation; only
+   malformed-JSON and unexpected-null guards exist. `sync_batch` feeds
+   `OutboxEvent`s verbatim to the `Sink` trait.
+2. **Engine outbox passes payloads through verbatim** (dist `index.js`):
+   `outbox.push` stages the payload JSON as-is into the outbox table;
+   `fetchPending` is `SELECT *`. No key-set validation anywhere in the
+   push/fetch path.
+3. **The 4.19.0 golden fixtures pin TESTS ONLY, not the wire**
+   (`outbox_format.rs:90` comment "captured from core-llm-wiki@4.19.0
+   repository outbox pushes"; the `push_*_matches_golden_fixture` tests at
+   `:362-404` are self-referential round-trips — `entry_insert_params()`
+   uses `entry_insert_payload()` itself as the payload and asserts the
+   staged row reads back identically). No assertion anywhere rejects extra
+   keys on the wire.
+4. **CT's Rust payload builders are the only pin point**: `wiki_fact_outbox_payload`
+   (`commit.rs:1364`) carries a fixed key set — it already emits 20+
+   optional keys including computed `stale_after` (epoch i64) but NOT
+   `stale_after_raw` (raw string) nor `okf_extra`; `wiki_task_outbox_payload`
+   (`commit.rs:1421`) likewise. Adding keys here is the same class of change
+   as the existing optional keys (e.g. `area`, carried since V30).
+
+Consequence for the spec (state explicitly): CT-side emission is unblocked
+and IN SCOPE for this PR (all 16 writers + both payload builders end-to-end,
+per the ruling). The Postgres-side apply implementation of the
+preserved-absent / explicit-null ruling is the companion cloud-consumer
+adoption — OUT of this repo, tracked for the cloud side; this PR documents
+the contract, it does not implement the server apply.
+
+Scope note per the ruling: "all 16 writers" = the 16 verified production
+row-rebuilding sites listed above (the carry-safe targeted UPDATEs are not
+row rebuilds and already leave the columns untouched).
 
 ## Constraints / guardrails (inherited from #456, still binding)
 
