@@ -12,7 +12,7 @@ controller-note: >
 
 # Spec: carry `stale_after_raw` / `okf_extra` through CT's Rust writers and outbox payloads
 
-Status: Reviewed — rev 6 (rev 5 owner-approved 2026-12-08, verbatim record on PR #458; implementation landed GREEN `ffc7e321`; impl review r1 folded)
+Status: Implemented (merged to main 2026-12-08 as PR #458, merge commit `807d780b`).
 Rev 6 (2026-12-08): fold implementation review r1 (Opus doc-mode vs
 landed tree, REQUEST CHANGES, $0.4040/9 turns, cap $0.60) — MAJOR:
 the §3.2 gate total said "11 production hits" but the inline-at-both
