@@ -45,7 +45,7 @@ pub(crate) fn fact_row_outbox_payload(
                 COALESCE(source_ref, ''), okf_type, okf_sources, okf_verified,
                 okf_usage_window, created_at, updated_at, deleted_at,
                 lifecycle_status, stale_after, generated_by,
-                last_verified_at, last_verified_by, area
+                last_verified_at, last_verified_by, area, stale_after_raw, okf_extra
            FROM llm_wiki_entries WHERE id = ?1 AND entity_id = ?2",
         params![entry_id, entity_id],
         |r| {
@@ -68,6 +68,7 @@ pub(crate) fn fact_row_outbox_payload(
             let generated_by: Option<String> = r.get(16)?;
             let last_verified_by: Option<String> = r.get(18)?;
             let area: Option<String> = r.get(19)?;
+            let okf_v03 = crate::db::commit::OkfV03Cols::from_row(r, 20)?;
             Ok(wiki_fact_outbox_payload(
                 entry_id,
                 entity_id,
@@ -92,6 +93,7 @@ pub(crate) fn fact_row_outbox_payload(
                 last_verified_by.as_deref(),
                 area.as_deref(),
                 &temporal,
+                &okf_v03,
             ))
         },
     )?)

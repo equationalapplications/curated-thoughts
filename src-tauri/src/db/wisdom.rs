@@ -418,7 +418,7 @@ pub fn update_wisdom_in_tx(
                 "SELECT tags, confidence, source_type, COALESCE(source_ref, ''), created_at,
                         source_hash, okf_type, okf_sources, okf_verified, okf_usage_window,
                         lifecycle_status, stale_after, generated_by,
-                        last_verified_at, last_verified_by, area
+                        last_verified_at, last_verified_by, area, stale_after_raw, okf_extra
                  FROM llm_wiki_entries
                  WHERE id = ? AND entity_id IN ({placeholders}) AND deleted_at IS NULL"
             ),
@@ -445,6 +445,7 @@ pub fn update_wisdom_in_tx(
                     r.get::<_, Option<i64>>(13)?,
                     r.get::<_, Option<String>>(14)?,
                     r.get::<_, Option<String>>(15)?,
+                    crate::db::commit::OkfV03Cols::from_row(r, 16)?,
                 ))
             },
         )
@@ -466,6 +467,7 @@ pub fn update_wisdom_in_tx(
         existing_last_verified_at,
         existing_last_verified_by,
         existing_area,
+        existing_okf_v03,
     )) = existing
     else {
         bail!("wisdom not found or archived: {wisdom_id}");
@@ -528,6 +530,7 @@ pub fn update_wisdom_in_tx(
             existing_last_verified_by.as_deref(),
             existing_area.as_deref(),
             &crate::db::commit::FactTemporal::load(tx, wisdom_id)?,
+            &existing_okf_v03,
         ),
         now_ms,
     )?;
@@ -601,6 +604,40 @@ mod tests {
     use super::*;
     use crate::db::connection::{open_in_memory, AppDb};
     use crate::db::entities::{create_entity, get_entity, CreateEntityInput};
+    /// Task 6 RED (spec §4 Task 6): the wisdom body-rewrite snapshot emitter
+    /// must carry the row's engine-written okf v0.3 values. RED on main.
+    #[test]
+    fn update_wisdom_okf_v03_snapshot_carries_engine_written() {
+        let mut conn = open_in_memory().unwrap();
+        let ent = make_entity(&mut conn);
+        let fact = seed_fact(&conn, &ent, "Original wisdom body.");
+        conn.execute(
+            "UPDATE llm_wiki_entries SET stale_after_raw = ?1, okf_extra = ?2 WHERE id = ?3",
+            params!["2027-04-01", r#"{"w":2}"#, &fact.id],
+        )
+        .unwrap();
+        update_wisdom(&mut conn, &ent, &fact.id, "Rewritten body.").unwrap();
+        let raw: String = conn
+            .query_row(
+                "SELECT payload FROM llm_wiki_outbox
+                 WHERE table_name = 'entries' AND record_id = ?1 AND operation = 'UPDATE'",
+                [&fact.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            payload["stale_after_raw"],
+            serde_json::json!("2027-04-01"),
+            "wisdom snapshot must carry engine-written stale_after_raw: {payload}"
+        );
+        assert_eq!(
+            payload["okf_extra"],
+            serde_json::json!(r#"{"w":2}"#),
+            "wisdom snapshot must carry engine-written okf_extra: {payload}"
+        );
+    }
+
     // -------------------------------------------------------------------------
     // pre-existing tests
     // -------------------------------------------------------------------------

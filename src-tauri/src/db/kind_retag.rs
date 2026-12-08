@@ -288,7 +288,7 @@ pub fn kind_retag(
                     source_ref, okf_type, okf_sources, okf_verified, okf_usage_window,
                     created_at, updated_at, deleted_at, lifecycle_status, stale_after,
                     generated_by, last_verified_at, last_verified_by, area,
-                    last_accessed_at, access_count
+                    last_accessed_at, access_count, stale_after_raw, okf_extra
                FROM llm_wiki_entries
               WHERE id IN ({})",
             in_placeholders(&written)
@@ -302,6 +302,7 @@ pub fn kind_retag(
             let id: String = r.get(0)?;
             let entity_id: String = r.get(1)?;
             let tags_raw: String = r.get(4)?;
+            let okf_v03 = crate::db::commit::OkfV03Cols::from_row(r, 24)?;
             // The column was JUST updated, so re-read okf_type for the
             // payload — column and payload carry the same value by
             // construction (commit.rs:1891-1917 parity shape).
@@ -331,6 +332,7 @@ pub fn kind_retag(
                 temporals
                     .get(&id)
                     .ok_or(rusqlite::Error::QueryReturnedNoRows)?,
+                &okf_v03,
             );
             // Q5 override: stored usage fields, NEVER the builder's null/0.
             payload["last_accessed_at"] = serde_json::json!(r.get::<_, Option<i64>>(22)?);
@@ -525,6 +527,57 @@ mod tests {
         assert!(
             err.contains("at most 50"),
             "51 distinct ids trip the cap: {err}"
+        );
+    }
+
+    /// Task 6 RED (spec §4 Task 6): the kind-retag snapshot emitter must
+    /// carry the rows' engine-written okf v0.3 values. RED on main.
+    #[test]
+    fn kind_retag_okf_v03_snapshot_carries_engine_written() {
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (
+                id, entity_id, title, body, tags, confidence, source_type,
+                source_hash, source_ref, created_at, updated_at, last_accessed_at,
+                access_count, deleted_at, embedding_blob, embedding,
+                stale_after_raw, okf_extra
+             ) VALUES ('kept', 'ent-1', 'kept', 'kept', '[]', 'inferred',
+                       'librarian_inferred', NULL, NULL, 100, 100, NULL, 0,
+                       NULL, NULL, NULL, '2027-06-01', '{\"k\":4}')",
+            [],
+        )
+        .unwrap();
+        let report = kind_retag(
+            &conn,
+            &["kept".to_string()],
+            &KindTarget::Set("rule".into()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            report.written,
+            vec!["kept".to_string()],
+            "the retagged row emits an Update"
+        );
+        let raw: String = conn
+            .query_row(
+                "SELECT payload FROM llm_wiki_outbox
+                 WHERE table_name = 'entries' AND record_id = 'kept'
+                   AND operation = 'UPDATE'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            payload["stale_after_raw"],
+            serde_json::json!("2027-06-01"),
+            "retag snapshot must carry engine-written stale_after_raw: {payload}"
+        );
+        assert_eq!(
+            payload["okf_extra"],
+            serde_json::json!(r#"{"k":4}"#),
+            "retag snapshot must carry engine-written okf_extra: {payload}"
         );
     }
 
