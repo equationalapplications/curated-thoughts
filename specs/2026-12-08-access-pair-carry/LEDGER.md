@@ -4,7 +4,7 @@ Receipts for [`plan.md`](plan.md) rev 2 against [`spec.md`](spec.md) rev 5.
 Transient scaffolding that stays in-tree for this PR under the owner-directed
 single-PR waiver (spec §4, §10 Errata).
 
-## Build-location divergence (Step 0.1 controller adjudication, OQ1) — PENDING OWNER SIGN-OFF (spec §10 Rev 5)
+## Build-location divergence (Step 0.1 controller adjudication, OQ1) — PENDING OWNER SIGN-OFF at PR time (spec §10 Rev 5; the sign-off is recorded in the PR body)
 
 Every cargo invocation in this lane used
 `CARGO_TARGET_DIR=/mnt/kv-work/build/cargo/curated-thoughts` (absolute),
@@ -118,13 +118,14 @@ the literal `OkfV03Cols::`.
    cannot be reproduced locally (no Postgres service in the lane
    workspace); the remote CI run is the receipt. The final PR head must
    show green CI BEFORE MERGE; that final-head run ID is recorded in
-   the PR body, not here (this file is frozen under the in-tree
-   waiver).
+   the PR body, not here (receipts in this file are not amended after
+   the gates).
 
 ## Post-session sweep
 
 - `du -sh /mnt/kv-work/build/cargo/curated-thoughts`: 9.8G after the gates.
-  It is kept as the warm seat for sibling lanes (ruling 3), and nothing was deleted.
+  It is kept as the warm seat for sibling lanes (ruling 3 preservation
+  discipline), and nothing was deleted.
 - `df -h /mnt/kv-work`: 94G free.
 - No stray `target/` dir exists in the worktree, and no `.cargo-shared-target/` exists.
 - `heavy-build.owner` was released with the `RELEASED … gates done` line.

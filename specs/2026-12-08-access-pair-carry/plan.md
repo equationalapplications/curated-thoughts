@@ -55,9 +55,9 @@ df -h /mnt/kv-work                    # must show >= 30G free
 CONTROLLER RULING (OPEN-QUESTION 1, adjudicated 2026-12-08): this lane
 uses `/mnt/kv-work/build/cargo/curated-thoughts` for every cargo
 invocation, as written in Step 0.1. The worktree already sits on
-`/mnt/kv-work`, so the canonical location would land there too. The
-deciding reason is warm-cache reuse under ruling 3. The shared seat on
-kv-work survives across lanes; the repo-root seat does not (the
+`/mnt/kv-work`, so the canonical location would land there too. The deciding reason is warm-cache reuse, extending ruling 3's venue
+discipline (controller adjudication, not owner authority). The shared
+seat on kv-work survives across lanes; the repo-root seat does not (the
 2026-12-08 disk pass deleted it). This is a recorded divergence
 from the AGENTS.md build-location line. The implementer must note the
 divergence in `LEDGER.md` and the PR body.
@@ -246,17 +246,18 @@ printf 'RELEASED 2026-12-08 CT lane #459 access-pair-carry — gates done\n' \
    - the T10 pass/fail counts;
    - the audit survivor list;
    - the remote CI result;
-   - the build-location divergence note (Step 0.1 ruling).
+   - the build-location divergence note (Step 0.1 controller adjudication).
 2. `plan.md` and `LEDGER.md` stay in-tree. Do NOT delete them. This is
    the owner-directed single-PR waiver (spec §4, §10 Errata).
 3. Keep the spec status line `Reviewed` in this PR. The post-merge
    follow-through commit flips BOTH the spec and plan status lines to
-   `Implemented` (the `63e69bb5` pattern; spec §4 and §10 Rev 5).
+   `Implemented` (the `63e69bb5` pattern; spec §4 and §10 Rev 5) and
+   updates or strikes the LEDGER "PENDING OWNER SIGN-OFF" heading.
 4. The PR body must add:
-    - the waiver note (AGENTS.md lifecycle line waived for this PR only; owner msg 1579886211403616338);
-    - **the build-location waiver (spec §10 Rev 5, controller adjudication; owner sign-off required before merge)**;
-    - the delta-review verdict lines (round 1 APPROVE WITH MINORS $0.78/9t; round 2 REQUEST CHANGES $0.38/5t; round 3 verdict at final head) so the verdicts survive beyond the scratch workspace;
-    - the spec costs: authoring `$1.36` (`spec-author-out.json`), review r1 `$1.81` (`spec-review-r1-out.json`), both under `.superpowers/sdd/access-pair-carry/`.
+   - the waiver note (AGENTS.md lifecycle line waived for this PR only; owner msg 1579886211403616338);
+   - **the build-location waiver (spec §10 Rev 5, controller adjudication; owner sign-off required before merge)**;
+   - the delta-review verdict lines (round 1 APPROVE WITH MINORS $0.78/9t; round 2 REQUEST CHANGES $0.38/5t; round 3 REQUEST CHANGES $0.35/5t; round 4 APPROVE WITH MINORS $0.33/5t — CONVERGED), recorded in the PR body, not here;
+   - the spec costs: authoring `$1.36` (`spec-author-out.json`), review r1 `$1.81` (`spec-review-r1-out.json`), both under `.superpowers/sdd/access-pair-carry/`.
 5. The PR stays draft. The owner decides when to un-draft.
 6. The owner decides when to merge.
 
