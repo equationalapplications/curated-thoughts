@@ -1,15 +1,12 @@
 ---
-status: reviewed-rev-5
+status: Implemented (PR #460 merged, merge commit `adfe994e87160781b86902ec02eb1bf3a64f124a`)
 date: 2026-12-08
 lane: issue #459 (access-pair-carry), branch `lane/459-fabricated-clear`
 ---
 
 # Spec: carry the stored `last_accessed_at` / `access_count` pair through fact outbox snapshots
 
-Status: Reviewed (owner approval on design 2026-12-08, Discord msgs
-1579886204705308942 + 1579886211403616338; rev-2 folds landed first)
-
-Owner: Kurt VanDusen. Lane: issue #459. Base: `36c770f0` (release 3.35.0).
+Status: Implemented (merged to main 2026-12-08 as PR #460, merge commit `adfe994e87160781b86902ec02eb1bf3a64f124a`).
 Source: `specs/2026-12-08-access-pair-carry/investigation.md` (the
 controller-verified site inventory S1-S9). Authority: INTENT rule 5
 (machines share one set of facts), rule 12, rule 13;

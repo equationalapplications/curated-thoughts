@@ -1,6 +1,6 @@
 # Plan — access-pair-carry (issue #459)
 
-Status: In progress
+Status: Implemented (merged to main 2026-12-08 as PR #460, merge commit `adfe994e87160781b86902ec02eb1bf3a64f124a`).
 
 - Lane: issue #459. Branch: `lane/459-fabricated-clear`. Base: `36c770f0` (release 3.35.0).
 - Authority: [`spec.md`](spec.md) rev 5, status **reviewed-rev-5**

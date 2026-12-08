@@ -4,7 +4,7 @@ Receipts for [`plan.md`](plan.md) rev 2 against [`spec.md`](spec.md) rev 5.
 Transient scaffolding that stays in-tree for this PR under the owner-directed
 single-PR waiver (spec §4, §10 Errata).
 
-## Build-location divergence (Step 0.1 controller adjudication, OQ1) — PENDING OWNER SIGN-OFF at PR time (spec §10 Rev 5; the sign-off is recorded in the PR body)
+## Build-location divergence (Step 0.1 controller adjudication, OQ1) — SIGNED OFF (owner msg 1579917759129845962, 2026-12-08)
 
 Every cargo invocation in this lane used
 `CARGO_TARGET_DIR=/mnt/kv-work/build/cargo/curated-thoughts` (absolute),
@@ -12,8 +12,8 @@ with `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0`, and ran through
 `~/.hermes/bin/heavy-build --need-mb 3500 --mem-high 4500 --mem-max 6000`.
 This is a recorded divergence from the AGENTS.md
 `<repo-root>/.cargo-shared-target/` line. The reason is warm-cache reuse on
-the shared kv-work seat. It is a controller adjudication, NOT an owner
-ruling — the waiver needs owner sign-off before merge (spec §10 Rev 5).
+the shared kv-work seat. It is a controller adjudication; the owner SIGNED OFF on
+2026-12-08 (msg 1579917759129845962).
 No `.cargo-shared-target/` was created in the worktree.
 
 ## T0 — Resource prelude
