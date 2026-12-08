@@ -77,11 +77,14 @@ into an ordered plan for the open issues.
   `build.yml` runs the Tauri release build; pull-request CI has no
   npm↔crate alignment check. **PLANNED** until it lands, then a
   permanent gate.
-- **Spec-folder tidiness.** No `plan.md` or `LEDGER.md` stays on `main`
-  after a merge, and every merged spec's status line tells the truth
-  (AGENTS.md lifecycle). *Why:* a stale "Draft" or a leftover ledger
-  misleads the next reader about what shipped. *Current state:* the known
-  violations are corrected in PR #426 (owner ruling D7 of 2026-12-01,
+- **Spec-folder tidiness.** `plan.md` + `LEDGER.md` are archived in-tree
+  with their PR and are NOT deleted pre-merge; after merge, a follow-through
+  commit on main flips the spec's status line to `Implemented` (citing the
+  merge commit), so every merged spec's status line tells the truth
+  (AGENTS.md lifecycle, amended by #462). *Why:* a stale "Draft" or a
+  leftover ledger misleads the next reader about what shipped. *Current
+  state:* the three known violations were corrected under the prior
+  transient-scaffolding rule in PR #426 (owner ruling D7 of 2026-12-01,
   extended by the owner in the same session to the engine9x folder; the
   third folder rests on the AGENTS.md lifecycle rule and was found by
   the Fable round): `specs/2026-11-13-working-memory-age/` — honest status line,
@@ -89,7 +92,9 @@ into an ordered plan for the open issues.
   status line records PR #379 merged 2026-11-25 Eastern (`02f05b8e`);
   and `specs/2026-11-28-expo-llm-wiki-9.20-bump-fmt-ci/` — status line
   corrected to PR #411's 2026-11-28 Eastern merge, found by the Fable
-  round with the same stale line the other two had.
+  round with the same stale line the other two had. From the #462
+  amendment onward, spec folders archive their plan and ledger in-tree
+  with the merge instead of deleting them.
 
 ## The plan
 
