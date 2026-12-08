@@ -36,27 +36,30 @@ Task order: T0 (RED battery) → T1 (carry struct) → T2-T8 (fact sites, spec
 
 ```bash
 pgrep -af cargo                       # must be empty, or queue behind the owner
-# claim ~/.hermes/resource-coordination/heavy-build.owner (heavy-build procedure)
+# claim the ownership marker BEFORE the first cargo command:
+printf 'CLAIMED 2026-12-08 CT lane #459 access-pair-carry (impl run)\n' \
+  > ~/.hermes/resource-coordination/heavy-build.owner
 export CARGO_TARGET_DIR=/mnt/kv-work/build/cargo/curated-thoughts   # absolute
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 df -h /mnt/kv-work                    # must show >= 30G free
 ```
 
-- The first build is cold. The implementer must preserve the warm cache.
-  Never delete it without a stated reason (ruling 3).
+- The shared seat may already hold a warm cache from a sibling lane.
+  The implementer must preserve it. Never delete it without a stated
+  reason (ruling 3). This lane's own first build on it is cold.
 - The live `~/.brain/brain.db` stays closed. All tests use
   `open_in_memory()` or temp dirs (INTENT rule 13).
 - On `Bus error` or `ENOSPC`, STOP and report (AGENTS.md). Do not delete caches.
 
 CONTROLLER RULING (OPEN-QUESTION 1, adjudicated 2026-12-08): this lane
 uses `/mnt/kv-work/build/cargo/curated-thoughts` for every cargo
-invocation, as written in Step 0.1. AGENTS.md's canonical-location rule
-exists to prevent split multi-GB build trees on the home disk (the Oct
-2026 disk-full incidents). The heavy-build procedure (2026-10-28
-amendment) moves build payloads to the kv-work drive, and ruling 3
-pins the df floor on `/mnt/kv-work`. One target dir, absolute path,
-never a second tree — the AGENTS.md intent, honored on the kv-work
-drive.
+invocation, as written in Step 0.1. The worktree already sits on
+`/mnt/kv-work`, so the canonical location would land there too. The
+deciding reason is warm-cache reuse under ruling 3. The shared seat on
+kv-work survives across lanes; the repo-root seat does not (the
+2026-12-08 disk pass deleted it). This is a recorded divergence
+from the AGENTS.md build-location line. The implementer must note the
+divergence in `LEDGER.md` and the PR body.
 
 **Step 0.2 — Write ALL tests before any production edit.** The tests use
 only existing APIs, so the tests-only state compiles.
@@ -115,7 +118,8 @@ File: `src-tauri/src/db/commit.rs`.
 7. In `wiki_fact_outbox_payload`, replace the literals at `:1456-1457`
    with the two getters. Keep the key positions and the parameter list (I5).
 8. Rewrite the struct doc comment (`:1364-1368`). It must state the four
-   constructors and where each is legal (spec §3.1 table).
+   constructors and where each is legal (spec §3.1 table). The rewritten
+   comment must not contain the literal `OkfV03Cols::` (audit rule, T10.3).
 
 Verify: T1 compiles alone, but the suite fails until T2-T9 land. The
 four-column `from_row` reads past the end of each unextended SELECT at run
@@ -136,6 +140,8 @@ Each SELECT change appends `last_accessed_at, access_count` after
 | T7 | S8 | `src-tauri/src/db/bundle_apply.rs:535-536`, `:572` | Constructor switch (see below). | n/a | RED 4 |
 | T8 | S9 | `src-tauri/src/db/restore_sync.rs:652-656` | Append the pair to the SELECT. | 25 at `:689` (unchanged) | RED 3 |
 
+Every RED pin asserts `555` and `7`.
+
 **T5 detail (S6).**
 
 1. Move `last_accessed_at, access_count` from before `stale_after_raw`
@@ -145,7 +151,8 @@ Each SELECT change appends `last_accessed_at, access_count` after
 4. Change `let mut payload` (`:309`) to `let payload`. Clippy fails on `unused_mut` otherwise.
 5. Rewrite the step-6 comment (`:279-284`) and the module doc sentence
    (`:9-12`, spec cites `:10-11`). Both must state that the shared carry
-   struct carries the stored pair.
+   struct carries the stored pair. The rewritten comments must not
+   contain the literal `OkfV03Cols::` (audit rule, T10.3).
 6. The rewritten docs must add no `crate::` path. The allow-list test at
    `kind_retag.rs:424-444` scans the module source above `#[cfg(test)]`.
 
@@ -155,6 +162,8 @@ Each SELECT change appends `last_accessed_at, access_count` after
 #458 inline-at-both form. Update the comment at `:532-534` to name the
 parsed pair. The bundle task import (`:657-658`, `:685`) keeps
 `absent_at_writer()`. The local INSERT binds at `:529-530` stay (spec §6).
+The rewritten comment at `:532-534` must not contain the literal
+`OkfV03Cols::` (audit rule, T10.3).
 
 **S1/S2 (spec §3.3).** `commit_fact_add` (`:1972-1973`, `:2031`),
 `supersede_with_new_row` (`:2425-2426`), and `commit_task_add`
@@ -220,12 +229,23 @@ Re-run `pgrep -af cargo` and `df -h /mnt/kv-work` before each command.
 Benchmark gates: none triggered (spec §5; G1-G3, G5 untouched).
 
 Post-session sweep (AGENTS.md): run `du -sh` on the build dir.
-Check for stray `target/` dirs. Release `heavy-build.owner`.
+Check for stray `target/` dirs. Confirm no `.cargo-shared-target/`
+appeared in the worktree (build-location divergence, Step 0.1 ruling).
+Release `heavy-build.owner`:
+
+```bash
+printf 'RELEASED 2026-12-08 CT lane #459 access-pair-carry — gates done\n' \
+  > ~/.hermes/resource-coordination/heavy-build.owner
+```
 
 ## T11 — Closeout (spec §4, §10)
 
-1. `LEDGER.md` must hold: the T0 RED receipts (test name plus exact
-   failing assertion), the T10 counts, the audit survivors, and the remote CI result.
+1. `LEDGER.md` must hold:
+   - the T0 RED receipts (test name plus exact failing assertion);
+   - the T10 pass/fail counts;
+   - the audit survivor list;
+   - the remote CI result;
+   - the build-location divergence note (Step 0.1 ruling).
 2. `plan.md` and `LEDGER.md` stay in-tree. Do NOT delete them. This is
    the owner-directed single-PR waiver (spec §4, §10 Errata).
 3. Keep the spec status line `Reviewed` in this PR. The post-merge
@@ -233,8 +253,8 @@ Check for stray `target/` dirs. Release `heavy-build.owner`.
 4. The PR body must add:
    - the waiver note (AGENTS.md lifecycle line waived for this PR only; owner msg 1579886211403616338);
    - the spec costs: authoring `$1.36` (`spec-author-out.json`), review r1 `$1.81` (`spec-review-r1-out.json`), both under `.superpowers/sdd/access-pair-carry/`.
-5. The PR stays draft. Un-drafting is held for the owner's word.
-6. Merge is held for the owner's word.
+5. The PR stays draft. The owner decides when to un-draft.
+6. The owner decides when to merge.
 
 ## Files touched (spec §4; no other file changes)
 

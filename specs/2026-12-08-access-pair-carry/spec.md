@@ -1,5 +1,5 @@
 ---
-status: reviewed-rev-2
+status: reviewed-rev-3
 date: 2026-12-08
 lane: issue #459 (access-pair-carry), branch `lane/459-fabricated-clear`
 ---
@@ -260,9 +260,10 @@ preserve the warm cargo cache.
    hit outside the bundle fact import is a review-blocking defect. Any
    `from_task_row` hit outside the three task emitters is one too.
 4. Remote-only gate: the "Outbox Postgres integration tests" CI step
-   (`ci.yml:152`, `--lib outbox`, needs `DATABASE_URL`). It is the only
-   CI job that exercises the Postgres side of the changed payload
-   content. It runs remotely; it is not part of the local chain.
+   (`ci.yml:152`, `--lib outbox`, which sets `OUTBOX_TEST_DATABASE_URL`
+   and needs a Postgres service). It is the only CI job that exercises
+   the Postgres side of the changed payload content. It runs remotely;
+   it is not part of the local chain.
 
 All tests use `open_in_memory()` or temp dirs. The live
 `~/.brain/brain.db` stays closed (INTENT rule 13).
@@ -342,6 +343,16 @@ msg 1579886204705308942, verbatim:
 The ruling is folded into §3.1, §3.2, and §3.3.
 
 ## 10. Errata
+
+Rev 4 (2026-12-08, plan review r1 folds; review VERDICT: APPROVE, no
+MAJOR, 6 minors, findings at
+`.superpowers/sdd/access-pair-carry/plan-review-r1-findings.md`): the
+§5 guard wording corrected — `tasks.rs:439` (`set_task_status`) pins
+the `from_task_row` switch at `tasks.rs:205`, while its `:419` sibling
+(`create_task`) pins the task fresh-INSERT posture at
+`tasks.rs:111-149`, not `:205`; gate 4's env-var wording fixed
+(`OUTBOX_TEST_DATABASE_URL`, set by the CI step). Frontmatter status
+advanced to `reviewed-rev-3` to match the body rev.
 
 Rev 3 (2026-12-08, spec review r1 folds; review VERDICT: APPROVE, no
 MAJOR, findings at `.superpowers/sdd/access-pair-carry/spec-review-r1-findings.md`):
