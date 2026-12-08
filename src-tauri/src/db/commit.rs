@@ -1361,27 +1361,53 @@ pub(crate) fn integer_or_absent(
 }
 
 #[allow(clippy::too_many_arguments)]
-/// OKF v0.3 storage columns (engine migration v20, CT V34), carried
-/// verbatim. Deliberately NO `Default` impl and PRIVATE fields: a snapshot
-/// emitter must read the row (`from_row`) or be a fresh-id writer
-/// (`absent_at_writer`) — never mint a NULL pair any other way
-/// (spec rev 5 §3.2; review r1-M1/r2).
+/// Carry struct for the columns a fact snapshot must replay verbatim: the
+/// OKF v0.3 storage pair (`stale_after_raw`, `okf_extra`; engine migration
+/// v20, CT V34) and the stored usage pair (`last_accessed_at`,
+/// `access_count`; issue #459). Deliberately NO `Default` impl and PRIVATE
+/// fields — every value comes from one of four constructors, each legal at
+/// exactly one class of site (spec 2026-12-08-access-pair-carry §3.1):
+///
+/// - `absent_at_writer()` — v0.3 `None`, usage `{None, 0}`: fresh-id
+///   INSERTs only (`commit_fact_add`, `supersede_with_new_row`'s new row,
+///   `commit_task_add`, `create_task`, the bundle task import).
+/// - `from_row(r, first)` — reads all four columns, `first..first+3`, in
+///   the order `stale_after_raw, okf_extra, last_accessed_at,
+///   access_count`: fact snapshot emitters only.
+/// - `from_task_row(r, first)` — reads the two v0.3 columns, binds usage
+///   `{None, 0}`: the three task emitters only (the task payload carries
+///   no usage keys).
+/// - `from_bundle_profile(last_accessed_at, access_count)` — v0.3 `None`,
+///   the parsed usage pair: the bundle fact import only.
+///
+/// Never mint a NULL / zero value any other way at a snapshot emitter — it
+/// fabricates an explicit clear on the wire.
 pub(crate) struct OkfV03Cols {
     stale_after_raw: Option<String>,
     okf_extra: Option<String>,
+    last_accessed_at: Option<i64>,
+    access_count: i64,
 }
 
 impl OkfV03Cols {
     /// The writer is the authority for the row's full content and holds
-    /// none: a fresh-id INSERT, or a bundle import whose profile cannot
-    /// carry v0.3 fields. NEVER legal at a snapshot emitter (spec §2.3) —
-    /// there it fabricates an explicit clear on the wire.
+    /// no access data: a fresh-id INSERT (fact or task) or a bundle
+    /// task-import row. Task SNAPSHOT emitters are NOT legal sites —
+    /// they take `from_task_row` (the Q1 ruling). It binds the access
+    /// pair `{None, 0}`. NEVER legal at a fact snapshot emitter (spec
+    /// §2.3) — there it fabricates an explicit clear on the wire.
     pub(crate) const fn absent_at_writer() -> Self {
-        Self { stale_after_raw: None, okf_extra: None }
+        Self {
+            stale_after_raw: None,
+            okf_extra: None,
+            last_accessed_at: None,
+            access_count: 0,
+        }
     }
 
-    /// Read the pair from a row whose SELECT appends
-    /// `stale_after_raw, okf_extra` starting at column `first`.
+    /// Read all four carried columns from a fact row whose SELECT appends
+    /// `stale_after_raw, okf_extra, last_accessed_at, access_count`
+    /// starting at column `first`.
     pub(crate) fn from_row(
         r: &rusqlite::Row<'_>,
         first: usize,
@@ -1389,7 +1415,39 @@ impl OkfV03Cols {
         Ok(Self {
             stale_after_raw: r.get(first)?,
             okf_extra: r.get(first + 1)?,
+            last_accessed_at: r.get(first + 2)?,
+            access_count: r.get(first + 3)?,
         })
+    }
+
+    /// Read the v0.3 pair from a task row whose SELECT appends
+    /// `stale_after_raw, okf_extra` starting at column `first`. Tasks carry
+    /// no usage pair on the wire, so usage binds `{None, 0}` (never read).
+    pub(crate) fn from_task_row(
+        r: &rusqlite::Row<'_>,
+        first: usize,
+    ) -> rusqlite::Result<Self> {
+        Ok(Self {
+            stale_after_raw: r.get(first)?,
+            okf_extra: r.get(first + 1)?,
+            last_accessed_at: None,
+            access_count: 0,
+        })
+    }
+
+    /// A bundle fact import: the llm-wiki/1|2 profile cannot carry v0.3
+    /// fields (writer-authoritative `None`), but it does carry the usage
+    /// pair — bind the parsed values.
+    pub(crate) const fn from_bundle_profile(
+        last_accessed_at: Option<i64>,
+        access_count: i64,
+    ) -> Self {
+        Self {
+            stale_after_raw: None,
+            okf_extra: None,
+            last_accessed_at,
+            access_count,
+        }
     }
 
     pub(crate) fn stale_after_raw(&self) -> Option<&str> {
@@ -1398,6 +1456,14 @@ impl OkfV03Cols {
 
     pub(crate) fn okf_extra(&self) -> Option<&str> {
         self.okf_extra.as_deref()
+    }
+
+    pub(crate) const fn last_accessed_at(&self) -> Option<i64> {
+        self.last_accessed_at
+    }
+
+    pub(crate) const fn access_count(&self) -> i64 {
+        self.access_count
     }
 }
 
@@ -1453,8 +1519,8 @@ pub(crate) fn wiki_fact_outbox_payload(
         "area": area,
         "created_at": created_at,
         "updated_at": updated_at,
-        "last_accessed_at": null,
-        "access_count": 0,
+        "last_accessed_at": okf_v03.last_accessed_at(),
+        "access_count": okf_v03.access_count(),
         "stale_after_raw": okf_v03.stale_after_raw(),
         "okf_extra": okf_v03.okf_extra(),
         "deleted_at": deleted_at,
@@ -2102,7 +2168,8 @@ fn commit_fact_update(
                         body,
                         source_hash, okf_type, okf_sources, okf_verified, okf_usage_window,
                         lifecycle_status, stale_after, generated_by,
-                        last_verified_at, last_verified_by, area, stale_after_raw, okf_extra
+                        last_verified_at, last_verified_by, area, stale_after_raw, okf_extra,
+                        last_accessed_at, access_count
                  FROM llm_wiki_entries
                  WHERE id = ? AND entity_id IN ({cluster_placeholders}) AND deleted_at IS NULL"
             ),
@@ -4510,6 +4577,133 @@ mod tests {
             new_outbox.as_object().unwrap().contains_key("okf_extra")
                 && new_outbox["okf_extra"].is_null(),
             "new row Insert carries okf_extra as explicit null (Q1: no inherit): {new_outbox}"
+        );
+    }
+
+    /// ===== Issue #459 access-pair carry — RED/GUARD tests =====
+    /// Stored `last_accessed_at` / `access_count` must ride every fact
+    /// snapshot payload; fresh-id writers keep `null` / `0`.
+    fn seed_stored_usage(conn: &Connection, id: &str) {
+        conn.execute(
+            "UPDATE llm_wiki_entries SET last_accessed_at = 555, access_count = 7 WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+    }
+
+    /// Issue #459 RED 5 (S4): body-unchanged re-commit — the `Update`
+    /// snapshot must carry the STORED usage pair.
+    #[test]
+    fn fact_update_metadata_payload_carries_stored_usage_fields() {
+        let conn = open_in_memory().unwrap();
+        seed_entity(&conn, "ent-use5", "Existing", "Summary", 100);
+        seed_fact_row(&conn, "fact_use5", "ent-use5", "The original body.");
+        seed_stored_usage(&conn, "fact_use5");
+
+        let mut ctx = test_ctx("ent-use5");
+        let item = test_item("item-use5", "fact_update", Some("fact_use5"));
+        let payload = serde_json::json!({ "body": "The original body.", "tags": ["t"] });
+        commit_fact_update(&conn, &mut ctx, &item, &payload).unwrap();
+
+        let outbox = outbox_payload_for(&conn, "fact_use5");
+        assert_eq!(
+            outbox["last_accessed_at"],
+            serde_json::json!(555),
+            "snapshot payload must carry the stored last_accessed_at: {outbox}"
+        );
+        assert_eq!(
+            outbox["access_count"],
+            serde_json::json!(7),
+            "snapshot payload must carry the stored access_count: {outbox}"
+        );
+    }
+
+    /// Issue #459 RED 7 (S2 + S3): supersede — the NEW row's `Insert` is a
+    /// fresh-id writer (`null` / `0`); the OLD row's `Update` snapshot
+    /// carries its STORED usage pair.
+    #[test]
+    fn supersede_carries_old_row_usage_and_fresh_new_row_usage() {
+        let conn = open_in_memory().unwrap();
+        seed_entity(&conn, "ent-use7", "Existing", "Summary", 100);
+        seed_fact_row(&conn, "fact_use7", "ent-use7", "The original body.");
+        seed_stored_usage(&conn, "fact_use7");
+
+        let mut ctx = test_ctx("ent-use7");
+        let item = test_item("item-use7", "fact_update", Some("fact_use7"));
+        let payload = serde_json::json!({ "body": "A totally new body." });
+        commit_fact_update(&conn, &mut ctx, &item, &payload).unwrap();
+        let new_id = ctx.committed.last().unwrap().record_id.clone();
+        assert_ne!(new_id, "fact_use7");
+
+        let new_outbox = outbox_payload_for(&conn, &new_id);
+        assert!(
+            new_outbox.as_object().unwrap().contains_key("last_accessed_at")
+                && new_outbox["last_accessed_at"].is_null(),
+            "new row Insert carries last_accessed_at as explicit null: {new_outbox}"
+        );
+        assert_eq!(
+            new_outbox["access_count"],
+            serde_json::json!(0),
+            "new row Insert carries access_count 0: {new_outbox}"
+        );
+
+        let old_outbox = outbox_payload_for(&conn, "fact_use7");
+        assert_eq!(
+            old_outbox["last_accessed_at"],
+            serde_json::json!(555),
+            "old row's Update snapshot carries the stored last_accessed_at: {old_outbox}"
+        );
+        assert_eq!(
+            old_outbox["access_count"],
+            serde_json::json!(7),
+            "old row's Update snapshot carries the stored access_count: {old_outbox}"
+        );
+    }
+
+    /// Issue #459 GUARD B (S1): `commit_fact_add` mints a fresh id — its
+    /// payload carries both usage keys, `null` and `0`.
+    #[test]
+    fn commit_fact_add_payload_carries_fresh_usage_fields() {
+        let conn = open_in_memory().unwrap();
+        seed_entity(&conn, "ent-useb", "Test Entity", "summary", 100);
+        let doc_id = seed_document(&conn, "notes.md");
+        let chunk_id = seed_chunk(&conn, doc_id);
+        let content_hash: String = conn
+            .query_row(
+                "SELECT content_hash FROM chunks WHERE id = ?1",
+                [chunk_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let evidence = vec![StoredEvidenceChunk {
+            chunk_id: Some(chunk_id),
+            content_hash,
+            quote: "evidence".into(),
+            start_line: Some(1),
+            end_line: Some(2),
+            source_kind: None,
+        }];
+
+        let mut ctx = test_ctx("ent-useb");
+        let item = fact_add_item_with_payload("Fresh fact, fresh usage.", None, evidence);
+        let outcome = commit_fact_add(&conn, &mut ctx, &item, &item.payload).unwrap();
+        assert!(matches!(outcome, FactAddOutcome::Applied));
+        let entry_id = ctx.committed.last().unwrap().record_id.clone();
+
+        let outbox = outbox_payload_for(&conn, &entry_id);
+        let obj = outbox.as_object().unwrap();
+        assert!(
+            obj.contains_key("last_accessed_at") && outbox["last_accessed_at"].is_null(),
+            "fact_add payload carries last_accessed_at as explicit null: {outbox}"
+        );
+        assert!(
+            obj.contains_key("access_count"),
+            "fact_add payload carries the access_count key: {outbox}"
+        );
+        assert_eq!(
+            outbox["access_count"],
+            serde_json::json!(0),
+            "fact_add payload carries access_count 0: {outbox}"
         );
     }
 

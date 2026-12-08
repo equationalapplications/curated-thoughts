@@ -418,7 +418,8 @@ pub fn update_wisdom_in_tx(
                 "SELECT tags, confidence, source_type, COALESCE(source_ref, ''), created_at,
                         source_hash, okf_type, okf_sources, okf_verified, okf_usage_window,
                         lifecycle_status, stale_after, generated_by,
-                        last_verified_at, last_verified_by, area, stale_after_raw, okf_extra
+                        last_verified_at, last_verified_by, area, stale_after_raw, okf_extra,
+                        last_accessed_at, access_count
                  FROM llm_wiki_entries
                  WHERE id = ? AND entity_id IN ({placeholders}) AND deleted_at IS NULL"
             ),
@@ -635,6 +636,40 @@ mod tests {
             payload["okf_extra"],
             serde_json::json!(r#"{"w":2}"#),
             "wisdom snapshot must carry engine-written okf_extra: {payload}"
+        );
+    }
+
+    /// Issue #459 RED 6 (S5): the wisdom body-rewrite snapshot emitter must
+    /// carry the row's STORED usage pair, not a fabricated null/0 clear.
+    #[test]
+    fn update_wisdom_snapshot_carries_stored_usage_fields() {
+        let mut conn = open_in_memory().unwrap();
+        let ent = make_entity(&mut conn);
+        let fact = seed_fact(&conn, &ent, "Original wisdom body.");
+        conn.execute(
+            "UPDATE llm_wiki_entries SET last_accessed_at = 555, access_count = 7 WHERE id = ?1",
+            params![&fact.id],
+        )
+        .unwrap();
+        update_wisdom(&mut conn, &ent, &fact.id, "Rewritten body.").unwrap();
+        let raw: String = conn
+            .query_row(
+                "SELECT payload FROM llm_wiki_outbox
+                 WHERE table_name = 'entries' AND record_id = ?1 AND operation = 'UPDATE'",
+                [&fact.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            payload["last_accessed_at"],
+            serde_json::json!(555),
+            "wisdom snapshot must carry the stored last_accessed_at: {payload}"
+        );
+        assert_eq!(
+            payload["access_count"],
+            serde_json::json!(7),
+            "wisdom snapshot must carry the stored access_count: {payload}"
         );
     }
 

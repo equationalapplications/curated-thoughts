@@ -531,9 +531,12 @@ pub fn apply_import(
                     fact.deleted_at,
                     // Import mints a fresh id; the llm-wiki/1|2 profile
                     // cannot carry v0.3 fields — writer-authoritative NULL
-                    // (spec §2.2; the v0.3 importer lane parses them later).
-                    crate::db::commit::OkfV03Cols::absent_at_writer().stale_after_raw(),
-                    crate::db::commit::OkfV03Cols::absent_at_writer().okf_extra(),
+                    // (the v0.3 importer lane parses them later) — but it
+                    // does carry the parsed `fact.last_accessed_at` /
+                    // `fact.access_count` pair bound above; the payload
+                    // carries that same pair (issue #459).
+                    crate::db::commit::OkfV03Cols::from_bundle_profile(fact.last_accessed_at, fact.access_count).stale_after_raw(),
+                    crate::db::commit::OkfV03Cols::from_bundle_profile(fact.last_accessed_at, fact.access_count).okf_extra(),
                 ],
             )?;
             push_entries_outbox(
@@ -569,7 +572,7 @@ pub fn apply_import(
                     // Bundles carry no temporal columns: the INSERT left
                     // them NULL.
                     &Default::default(),
-                    &crate::db::commit::OkfV03Cols::absent_at_writer(),
+                    &crate::db::commit::OkfV03Cols::from_bundle_profile(fact.last_accessed_at, fact.access_count),
                 ),
                 now_ms,
             )?;
@@ -1431,6 +1434,39 @@ mod tests {
             payload.as_object().unwrap().contains_key("okf_extra")
                 && payload["okf_extra"].is_null(),
             "bundle import Insert must carry okf_extra as explicit null: {payload}"
+        );
+    }
+
+    /// Issue #459 RED 4 (S8): the bundle fact import parses the usage pair
+    /// from the bundle profile and binds it into the row — the Insert
+    /// payload must carry the SAME parsed pair, not a fabricated null/0.
+    #[test]
+    fn bundle_import_payload_carries_parsed_usage_fields() {
+        let mut conn = open_in_memory().unwrap();
+        let mut bundle = sample_bundle();
+        bundle.entities[0].facts[0].last_accessed_at = Some(555);
+        bundle.entities[0].facts[0].access_count = 7;
+        let result = apply_import(&mut conn, &bundle, ImportMode::Merge).unwrap();
+        assert_eq!(result.facts_added, 1);
+        let raw: String = conn
+            .query_row(
+                "SELECT payload FROM llm_wiki_outbox
+                 WHERE table_name = 'entries' AND record_id = 'fact_1'
+                   AND operation = 'INSERT'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            payload["last_accessed_at"],
+            serde_json::json!(555),
+            "bundle import Insert must carry the parsed last_accessed_at: {payload}"
+        );
+        assert_eq!(
+            payload["access_count"],
+            serde_json::json!(7),
+            "bundle import Insert must carry the parsed access_count: {payload}"
         );
     }
 

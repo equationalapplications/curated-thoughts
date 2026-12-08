@@ -202,7 +202,7 @@ pub fn set_task_status(conn: &mut Connection, task_id: &str, status: &str) -> Re
                     r.get::<_, Option<String>>(11)?,
                     r.get::<_, Option<i64>>(12)?,
                     r.get::<_, Option<String>>(13)?,
-                    crate::db::commit::OkfV03Cols::from_row(r, 14)?,
+                    crate::db::commit::OkfV03Cols::from_task_row(r, 14)?,
                 ))
             },
         )
@@ -303,7 +303,7 @@ pub fn archive_task(conn: &mut Connection, task_id: &str) -> Result<()> {
                     r.get::<_, Option<String>>(14)?,
                     r.get::<_, Option<i64>>(15)?,
                     r.get::<_, Option<String>>(16)?,
-                    crate::db::commit::OkfV03Cols::from_row(r, 17)?,
+                    crate::db::commit::OkfV03Cols::from_task_row(r, 17)?,
                 ))
             },
         )
@@ -431,6 +431,50 @@ mod tests {
                 && payload["okf_extra"].is_null(),
             "create_task Insert carries okf_extra as explicit null: {payload}"
         );
+    }
+
+    /// Issue #459 GUARD D (I3): the task wire format does not change — the
+    /// create_task Insert, set_task_status Update and archive_task Update
+    /// payloads carry NO usage keys.
+    #[test]
+    fn task_payloads_carry_no_usage_keys() {
+        let mut conn = open_in_memory().unwrap();
+        let ent = make_entity(&mut conn);
+        let task = create_task(&mut conn, &ent, "No usage keys").unwrap();
+        let insert = outbox_payload(&conn, &task.id, "INSERT");
+        set_task_status(&mut conn, &task.id, "done").unwrap();
+        let status_update = outbox_payload(&conn, &task.id, "UPDATE");
+        archive_task(&mut conn, &task.id).unwrap();
+        let raw_updates: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT payload FROM llm_wiki_outbox
+                     WHERE record_id = ?1 AND table_name = 'tasks' AND operation = 'UPDATE'
+                     ORDER BY created_at ASC, rowid ASC",
+                )
+                .unwrap();
+            stmt.query_map([&task.id], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(raw_updates.len(), 2, "status Update + archive Update");
+        let archive_update: serde_json::Value = serde_json::from_str(&raw_updates[1]).unwrap();
+        for (label, payload) in [
+            ("create_task Insert", &insert),
+            ("set_task_status Update", &status_update),
+            ("archive_task Update", &archive_update),
+        ] {
+            let obj = payload.as_object().unwrap();
+            assert!(
+                !obj.contains_key("last_accessed_at"),
+                "{label} must carry NO last_accessed_at key: {payload}"
+            );
+            assert!(
+                !obj.contains_key("access_count"),
+                "{label} must carry NO access_count key: {payload}"
+            );
+        }
     }
 
     /// Task 4 RED: set_task_status is a snapshot emitter — its Update
