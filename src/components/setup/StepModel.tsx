@@ -15,6 +15,10 @@ import {
 } from "../../lib/events";
 import { usePrivacyMode } from "../../hooks/usePrivacyMode";
 import {
+  externalProviderNeedsDisclosure,
+  useEphemeralDisclosureGate,
+} from "../../hooks/useEphemeralDisclosureGate";
+import {
   DOWNLOAD_PRIVACY_REFUSAL_MSG,
   DOWNLOAD_REFUSAL_INSTRUCTION,
   isDownloadPrivacyRefusal,
@@ -43,7 +47,8 @@ const RECOMMENDED_MODEL = {
 const AUTO_INSTALL_AVAILABLE = !RECOMMENDED_MODEL.sha256.startsWith("REPLACE_WITH_");
 
 export function StepModel({ onNext }: Props) {
-  const { mode: privacyMode } = usePrivacyMode();
+  const { mode: privacyMode, ephemeral_disclosure_acknowledged } = usePrivacyMode();
+  const { gate, modal } = useEphemeralDisclosureGate();
   const strictPrivacy = privacyMode === "strict";
   const [phase, setPhase] = useState<Phase>("choice");
   const [progress, setProgress] = useState(0);
@@ -120,7 +125,7 @@ export function StepModel({ onNext }: Props) {
     }
   };
 
-  const handleSkipSave = async () => {
+  const handleSkipSave = () => {
     setErrorMsg(null);
     const config: GenerationConfig = externalUrl.trim()
       ? {
@@ -137,12 +142,23 @@ export function StepModel({ onNext }: Props) {
           model_path: null,
           model_name: null,
         };
-    try {
-      await updateProvider(config);
-      onNext();
-    } catch (e) {
-      setErrorMsg(String(e));
-    }
+    // #455 (T1.5 rung-2 MAJOR): the onboarding model step saves external
+    // providers too, so it rides the same shared gate as GenerationPanel —
+    // an external-provider save while Strict is not active needs the
+    // disclosure. onNext runs only inside the held action, so Cancel/Esc
+    // leaves the wizard on this step with nothing saved.
+    gate(
+      async () => {
+        try {
+          await updateProvider(config);
+          onNext();
+        } catch (e) {
+          setErrorMsg(String(e));
+        }
+      },
+      config.provider === "external" &&
+        externalProviderNeedsDisclosure(privacyMode, ephemeral_disclosure_acknowledged),
+    );
   };
 
   return (
@@ -283,6 +299,7 @@ export function StepModel({ onNext }: Props) {
           {errorMsg && <p className="wizard-error">{errorMsg}</p>}
         </div>
       )}
+      {modal}
     </WizardStep>
   );
 }

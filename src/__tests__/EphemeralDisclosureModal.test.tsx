@@ -80,6 +80,31 @@ describe("EphemeralDisclosureModal dismissal (#455)", () => {
     expect(onCancel).not.toHaveBeenCalled();
   });
 
+  it("the Cancel button is disabled while the acknowledgement is in flight (#455)", () => {
+    // Same race as the Esc variant, via the Cancel button: canceling while
+    // the backend persists the ack would drop the held action anyway.
+    const onCancel = vi.fn();
+    render(
+      <EphemeralDisclosureModal
+        onAcknowledged={() => {}}
+        onCancel={onCancel}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    expect(cancelBtn).toBeDisabled();
+    fireEvent.click(cancelBtn);
+    expect(onCancel).not.toHaveBeenCalled();
+  });
+
+  it("moves focus into the dialog on open (#455 focus trap)", () => {
+    render(
+      <EphemeralDisclosureModal onAcknowledged={() => {}} onCancel={() => {}} />,
+    );
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toContainElement(document.activeElement);
+  });
+
   it("stays open and surfaces an error when acknowledgement fails (#455)", async () => {
     const { acknowledgeEphemeralDisclosure } = await import("../lib/tauri");
     vi.mocked(acknowledgeEphemeralDisclosure).mockRejectedValueOnce(
