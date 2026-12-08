@@ -46,8 +46,8 @@ const FTS_FIXTURE = resolve(
 );
 /** core-llm-wiki 8.0.2's last engine migration (8.0.2 dist `MIGRATIONS`). */
 const ENGINE_8_0_2_SCHEMA_VERSION = "15";
-/** core-llm-wiki 9.18.0's last engine migration (v19, forget-event exclusion). */
-const ENGINE_9_18_0_SCHEMA_VERSION = "19";
+/** core-llm-wiki 9.23.0's last engine migration (v20, OKF v0.3 columns). */
+const ENGINE_9_23_0_SCHEMA_VERSION = "20";
 
 type Params = Parameters<ReturnType<DatabaseSync["prepare"]>["run"]>;
 
@@ -153,14 +153,14 @@ describe.skipIf(!DatabaseSync && !process.env.CI)(
       ENGINE_8_0_2_SCHEMA_VERSION,
     );
     await expect(engine(db).setup()).resolves.toBeUndefined();
-    expect(engineVersion(db)).toBe(ENGINE_9_18_0_SCHEMA_VERSION);
+    expect(engineVersion(db)).toBe(ENGINE_9_23_0_SCHEMA_VERSION);
   });
 
   it("completes with no engine version stamped (CLI-only brain: replays every migration)", async () => {
     const db = rustChainDb();
     expect(engineVersion(db)).toBeUndefined();
     await expect(engine(db).setup()).resolves.toBeUndefined();
-    expect(engineVersion(db)).toBe(ENGINE_9_18_0_SCHEMA_VERSION);
+    expect(engineVersion(db)).toBe(ENGINE_9_23_0_SCHEMA_VERSION);
   });
 
   it("negative control: a stray source_documents column makes v17 throw", async () => {
@@ -313,7 +313,7 @@ describe.skipIf(!DatabaseSync && !process.env.CI)(
 
       await expect(engine(db).setup()).resolves.toBeUndefined();
 
-      expect(engineVersion(db)).toBe(ENGINE_9_18_0_SCHEMA_VERSION);
+      expect(engineVersion(db)).toBe(ENGINE_9_23_0_SCHEMA_VERSION);
       const ftsAfter = ftsSql();
       for (const [key, body] of ftsBefore) expect(ftsAfter.get(key), key).toBe(body);
       expect(count("SELECT COUNT(*) n FROM llm_wiki_entries")).toBe(entriesBefore);
