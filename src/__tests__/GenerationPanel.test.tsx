@@ -121,6 +121,21 @@ describe("GenerationPanel", () => {
     );
   });
 
+  it("Escape cancels the disclosure and leaves the saved provider untouched", async () => {
+    privacyMock.mode = "ephemeral";
+    privacyMock.ephemeral_disclosure_acknowledged = false;
+    render(<GenerationPanel />);
+    await waitFor(() => expect(getProviderConfig).toHaveBeenCalled());
+    fireEvent.change(screen.getByPlaceholderText(/http:\/\/localhost/i), {
+      target: { value: "http://localhost:8080/v1" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Save/i }));
+    await screen.findByRole("dialog", { name: /What leaves your machine/i });
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(updateProvider).not.toHaveBeenCalled();
+  });
+
   it("maps ProviderNotReady to spinner, not error toast", async () => {
     // Mock provider-not-ready error
     (updateProvider as ReturnType<typeof vi.fn>).mockRejectedValue(

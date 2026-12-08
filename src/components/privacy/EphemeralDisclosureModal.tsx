@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef, useState } from "react";
 import { acknowledgeEphemeralDisclosure } from "../../lib/tauri";
 import { SYNC_DISCLOSURE } from "./PrivacyModeCards";
 
@@ -13,17 +13,31 @@ const EPHEMERAL_OUTLINE =
 export function EphemeralDisclosureModal({ onAcknowledged, onCancel }: Props) {
   // #455 (owner ruling 2026-12-08) — Esc is wired to the exact same cancel
   // handler as the Cancel button: no mode change, no acknowledgement flip.
+  // Once acknowledgement is in flight the cancel path is disabled: the
+  // backend is persisting the ack, so canceling then would drop the held
+  // action while the flag still lands (T1.5 rung-1 finding 4).
+  const acknowledgingRef = useRef(false);
+  const [ackError, setAckError] = useState(false);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCancel();
+      if (e.key === "Escape" && !acknowledgingRef.current) onCancel();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onCancel]);
 
   const handleAcknowledge = async () => {
-    await acknowledgeEphemeralDisclosure();
-    onAcknowledged();
+    acknowledgingRef.current = true;
+    try {
+      await acknowledgeEphemeralDisclosure();
+      onAcknowledged();
+    } catch {
+      // Stay open and say so — a silently failing ack would leave the user
+      // reading a modal that never saves (T1.5 rung-1 finding 5).
+      acknowledgingRef.current = false;
+      setAckError(true);
+    }
   };
 
   return (
@@ -52,6 +66,12 @@ export function EphemeralDisclosureModal({ onAcknowledged, onCancel }: Props) {
             Vault storage remains local. If you also configure an outside
             embedding service, CT sends it text to index. {SYNC_DISCLOSURE}
           </p>
+          {ackError && (
+            <p role="alert" className="model-error">
+              Could not save the acknowledgement. Check that CT is running, then
+              try Continue again.
+            </p>
+          )}
         </div>
         {/* The confirming action is the only primary button in the dialog.
             Previously "Continue" and "Cancel" were two identical secondary

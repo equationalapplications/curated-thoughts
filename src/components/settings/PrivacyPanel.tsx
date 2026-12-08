@@ -16,6 +16,12 @@ export function PrivacyPanel() {
   // Connected → Ephemeral; already-Ephemeral is a no-op). The held action
   // only runs on acknowledge; Cancel/Esc leaves the current mode untouched.
   const applyModeChange = async (next: PrivacyMode) => {
+    // Ordering note (T1.5 rung-1 finding 1): the acknowledgement is a one-time
+    // "has read the disclosure" record, independent of the mode change — on
+    // Connected → Ephemeral the disconnect confirm runs AFTER it, so a
+    // declined confirm leaves the ack set and the mode untouched. That is
+    // intended: INTENT 11.3 gates reading the disclosure, not confirming the
+    // disconnect.
     if (mode === "connected" && next === "strict") {
       const ok = window.confirm(
         "Disconnect cloud bridge and clear remote config?",

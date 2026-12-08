@@ -42,14 +42,29 @@ export function externalProviderNeedsDisclosure(
  * only primary button) persists the acknowledgement via the backend first,
  * then applies the held action — so there is never an optimistic state flip
  * before confirmation, and Cancel/Esc leaves the previous mode untouched.
+ *
+ * A held action that rejects is logged, never dropped as an unhandled
+ * rejection (T1.5 rung-1 finding 2); call sites that own error UI
+ * (GenerationPanel's savePhase) surface it in their own panel.
  */
+function safeRun(run: () => void | Promise<void>) {
+  try {
+    const result = run();
+    if (result instanceof Promise) {
+      result.catch((err) => console.error("[#455] gated action failed:", err));
+    }
+  } catch (err) {
+    console.error("[#455] gated action failed:", err);
+  }
+}
+
 export function useEphemeralDisclosureGate() {
   const [hasPending, setHasPending] = useState(false);
   const pendingRef = useRef<(() => void | Promise<void>) | null>(null);
 
   const gate = useCallback((run: () => void | Promise<void>, needs: boolean) => {
     if (!needs) {
-      void run();
+      safeRun(run);
       return;
     }
     pendingRef.current = run;
@@ -68,7 +83,7 @@ export function useEphemeralDisclosureGate() {
     const run = pendingRef.current;
     pendingRef.current = null;
     setHasPending(false);
-    void run?.();
+    if (run) safeRun(run);
   }, []);
 
   const modal: ReactNode = hasPending ? (

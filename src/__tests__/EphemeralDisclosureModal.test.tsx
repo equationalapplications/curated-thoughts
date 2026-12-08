@@ -3,9 +3,13 @@
 // the remote service that CT cannot enforce (INTENT rule 11.3: what the
 // service retains is governed by its own terms; rule 11.5 for sync).
 // Render test + verbatim copy pins so neither layer can drift.
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
 import { EphemeralDisclosureModal } from "../components/privacy/EphemeralDisclosureModal";
+
+vi.mock("../lib/tauri", () => ({
+  acknowledgeEphemeralDisclosure: vi.fn(() => new Promise(() => {})),
+}));
 
 const OUTLINE =
   "The librarian sends your synthesis prompt plus retrieved document chunks to the configured external API. Chunks are quoted in context. CT keeps no copy on the outside service; what the service itself retains is governed by its own terms.";
@@ -61,11 +65,33 @@ describe("EphemeralDisclosureModal dismissal (#455)", () => {
     expect(onAcknowledged).not.toHaveBeenCalled();
   });
 
-  it("Escape does not acknowledge the disclosure", () => {
+  it("Escape is ignored once acknowledgement is in flight (#455: no cancel-after-ack race)", async () => {
+    // Acknowledge hangs in flight; Esc during that window must NOT cancel,
+    // otherwise the ack persists while the held action is silently dropped.
     const onCancel = vi.fn();
-    const acknowledge = vi.fn();
-    render(<EphemeralDisclosureModal onAcknowledged={acknowledge} onCancel={onCancel} />);
+    render(
+      <EphemeralDisclosureModal
+        onAcknowledged={() => {}}
+        onCancel={onCancel}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(acknowledge).not.toHaveBeenCalled();
+    expect(onCancel).not.toHaveBeenCalled();
+  });
+
+  it("stays open and surfaces an error when acknowledgement fails (#455)", async () => {
+    const { acknowledgeEphemeralDisclosure } = await import("../lib/tauri");
+    vi.mocked(acknowledgeEphemeralDisclosure).mockRejectedValueOnce(
+      new Error("ack write failed"),
+    );
+    const onAcknowledged = vi.fn();
+    render(<EphemeralDisclosureModal onAcknowledged={onAcknowledged} onCancel={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(
+      await screen.findByText(/could not save the acknowledgement/i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(onAcknowledged).not.toHaveBeenCalled();
   });
 });
