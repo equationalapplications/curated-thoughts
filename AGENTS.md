@@ -31,7 +31,7 @@
   and the PR body (other mentions are pointers, not authority).
 - **The roadmap is the plan's status carrier** (`docs/ROADMAP.md`): when
   a roadmap step completes, its dated done mark is written in the
-  completing PR's cleanup commit, per that file's "How status works"
+  completing PR's final pre-merge commit, per that file's "How status works"
   rules; when a PR absorbs a spec-folder cleanup, the corrected status
   line lands in the same PR.
 

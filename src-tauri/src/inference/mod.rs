@@ -439,10 +439,10 @@ fn initialize_provider_inner(
             // INTENT rule 11.1: Strict sends nothing to any other computer.
             // This arm refuses by mode alone — it never inspects the
             // address, so even a loopback External URL is refused under
-            // Strict. The Sidecar arm gates only a non-loopback base, so
-            // the two arms disagree on loopback; divergence tracked in
-            // #468 for an owner ruling. Fail
-            // closed: if the privacy state cannot be resolved (corrupt
+            // Strict. The Sidecar arm is always local and is not gated by
+            // mode at all, so the two arms disagree on loopback; the
+            // divergence is tracked in #468 for an owner ruling.
+            // Fail closed: if the privacy state cannot be resolved (corrupt
             // config, unresolvable brain path), treat it as Strict. Same
             // stable refusal message as the save-time gate — callers and
             // tests match on it.

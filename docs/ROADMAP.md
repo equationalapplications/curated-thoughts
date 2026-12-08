@@ -39,14 +39,16 @@
   starts. No step carries a forecast date.
 - **Done mark**: when a step completes, dated line(s) go under its
   heading — `Done — merged YYYY-MM-DD, PR #N, spec <link>` — written only
-  in a pull request that works on the step: the completing PR's cleanup
-  commit, or an absorbing PR's cleanup commit for its part.
-  Dates are Eastern. The date is the merge day; a cleanup commit written
+  in a pull request that works on the step: a pre-merge commit in the
+  completing PR, or the same in an absorbing PR for its part — never the
+  post-merge follow-through commit on main, which only flips the spec
+  status line (AGENTS.md lifecycle).
+  Dates are Eastern. The date is the merge day; a done mark written
   before the merge records the day it expects, and a line whose date
   turned out wrong is corrected in the next pull request that works on
   this file. A step that ships as several pull requests lists
-  several; when one pull request absorbs part of a step, its cleanup
-  commit may carry a dated per-issue line under that step. Never a
+  several; when one pull request absorbs part of a step, its pre-merge
+  commits may carry a dated per-issue line under that step. Never a
   status-only pull request.
 - **Past tense only.** This file records facts that are already true,
   never forecasts. A step's body freezes when the step is done; the
@@ -89,7 +91,7 @@ into an ordered plan for the open issues.
   state:* the three known violations were corrected under the prior
   transient-scaffolding rule in PR #426 (owner ruling D7 of 2026-12-01,
   extended by the owner in the same session to the engine9x folder; the
-  third folder rests on the AGENTS.md lifecycle rule and was found by
+  third folder rests on the then-current AGENTS.md lifecycle rule and was found by
   the Fable round): `specs/2026-11-13-working-memory-age/` — honest status line,
   plan and ledger deleted; `specs/engine9x-followups/` — ledger deleted,
   status line records PR #379 merged 2026-11-25 Eastern (`02f05b8e`);
@@ -347,6 +349,6 @@ log `records/decision-logs/2026-12-01-ct-roadmap-pr426-owner-rulings.md`
 ## Where progress goes
 
 When a step completes, its dated done mark is written under its heading
-here, only in a pull request that works on the step — the completing
-PR's cleanup commit, or an absorbing PR's cleanup commit for its part —
+here, only in a pull request that works on the step — a pre-merge commit
+in the completing PR, or the same in an absorbing PR for its part —
 never in a separate status pull request, and never in INTENT.md.
