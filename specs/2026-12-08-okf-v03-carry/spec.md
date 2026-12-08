@@ -12,7 +12,16 @@ controller-note: >
 
 # Spec: carry `stale_after_raw` / `okf_extra` through CT's Rust writers and outbox payloads
 
-Status: Draft
+Status: Draft — rev 3 (post review-r1 fold)
+Rev 3 (2026-12-08): fold review r1 (Opus doc-mode, REQUEST CHANGES,
+$1.235 / 28 turns, cap $2.00) — M1: `OkfV03Cols` fields made private,
+`absent_at_writer()` / `from_row` are the only constructors, audit
+invariant pinned to an exact 11-site list with test-hit filtering
+(§3.2, §7.1 step 5); m1: RED tests renamed/given capturable names
+(Tasks 2-3); m2: Task 5 pins `from_row(r, 25)`; m3: status/rev markers
+aligned, residual "Q1 default" wording -> ruling; m4: Delete-payload
+cites corrected to call-start lines.
+Rev 2 (2026-12-08): owner rulings Q0/Q1 folded (§8 RESOLVED).
 Rev 1 (2026-12-08): first authoring pass. Based on `investigation.md`
 rev 2 (the owner ruling plus the controller's wire-contract
 verification). Every file:line below was re-read in this worktree at
@@ -177,8 +186,9 @@ columns): 9 builder calls.
 - `queue.rs:1108` (undeny)
 
 `Delete` payloads are minimal tombstones. They are not snapshots and are
-out of scope: `commit.rs:641`, `:2449-2453`; `bundle_apply.rs:1222`,
-`:1236`; `wisdom.rs:588`.
+out of scope: `commit.rs:637` (call start; r1-m4 corrected from :641),
+`:2444`; `bundle_apply.rs:1217`, `:1231`; `wisdom.rs:583` (call start;
+r1-m4 corrected from :588).
 
 **Why the targeted UPDATEs are in scope for their payloads (deviation
 from the authoring brief's framing).** The brief scopes targeted UPDATEs
@@ -281,16 +291,27 @@ Introduce a carry struct in `commit.rs` next to `FactTemporal`:
 /// verbatim. Deliberately NO `Default` impl: a snapshot emitter must
 /// read the row (`from_row`), never default it.
 pub(crate) struct OkfV03Cols {
-    pub stale_after_raw: Option<String>,
-    pub okf_extra: Option<String>,
+    stale_after_raw: Option<String>,
+    okf_extra: Option<String>,
 }
 impl OkfV03Cols {
-    /// The row has no value BECAUSE this writer is the authority for the
-    /// row's full content and holds none: a fresh-id INSERT, or a bundle
-    /// import whose profile cannot carry v0.3 fields. NEVER legal at a
-    /// snapshot emitter (spec §2.3) — there it fabricates an explicit
-    /// clear on the wire.
-    pub const ABSENT_AT_WRITER: Self = Self { stale_after_raw: None, okf_extra: None };
+    /// The ONLY two constructors (review gate M1, spec-r1): a snapshot
+    /// emitter cannot build a NULL pair silently — private fields kill
+    /// the struct-literal bypass, and there is no `Default`.
+    pub(crate) const fn absent_at_writer() -> Self;
+    pub(crate) fn from_row(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Self>;
+    pub(crate) fn stale_after_raw(&self) -> Option<&str>;
+    pub(crate) fn okf_extra(&self) -> Option<&str>;
+}
+// (illustrative — implementation:)
+impl OkfV03Cols {
+    /// `absent_at_writer()` semantics (was `ABSENT_AT_WRITER`): the row
+    /// has no value BECAUSE this writer is the authority for the row's
+    /// full content and holds none: a fresh-id INSERT, or a bundle import
+    /// whose profile cannot carry v0.3 fields. NEVER legal at a snapshot
+    /// emitter (spec §2.3) — there it fabricates an explicit clear on
+    /// the wire.
+    // const fn absent_at_writer() -> Self { Self { stale_after_raw: None, okf_extra: None };
     pub fn from_row(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Self>;
 }
 ```
@@ -299,13 +320,20 @@ impl OkfV03Cols {
   `#[allow(clippy::too_many_arguments)]` already exists. The signature
   change is compile-atomic: the compiler enumerates every caller, so no
   emitter can be missed silently.
-- **Audit invariant (review gate):**
-  `rg 'OkfV03Cols::ABSENT_AT_WRITER' src-tauri/src` outside `#[cfg(test)]`
-  must return exactly the new-row sites from §2.3 (5 builder calls), the
-  INSERT binds of §2.2 (`:1902`, `:2544`, `tasks.rs:100`,
-  `bundle_apply.rs:499`, `:624`), and `:2345`'s bind (**Q1 RESOLVED:
-  do-not-inherit**, owner 2026-12-08). Any other hit is a
-  review-blocking defect.
+- **Audit invariant (review gate, r1-M1 precise form):**
+  `rg -n 'OkfV03Cols::absent_at_writer' src-tauri/src` must return
+  EXACTLY these 11 production hits, one per production site —
+  `commit.rs`: `:1902` (fact_add INSERT bind), `:1948` (fact_add
+  builder call), `:2345` (supersede INSERT bind; Q1 do-not-inherit,
+  owner 2026-12-08), `:2544` (task INSERT bind), `:2556` (task builder
+  call); `tasks.rs`: `:100` (INSERT bind), `:112` (builder call);
+  `bundle_apply.rs`: `:499` (entry INSERT bind), `:539` (builder
+  call), `:624` (task INSERT bind), `:657` (builder call).
+  Hits inside `#[cfg(test)] mod tests` do NOT count and are expected
+  (shape tests may name the constructor); the §7.1 step-5 command
+  filters them. Any non-test hit outside the 11-site list is a
+  review-blocking defect — and with private fields + only two
+  constructors, a NULL pair can no longer be minted any other way.
 - `from_row` reads with `r.get::<_, Option<String>>`. That is the same
   read posture as the existing `okf_sources` / `okf_verified` columns,
   so a non-UTF-8 value fails the transaction the same way those columns
@@ -345,17 +373,17 @@ Changes:
   (`:1421`).
 - `commit_fact_add` (INSERT `:1902-1907`, builder call `:1948`): the
   column list gains `stale_after_raw, okf_extra`. VALUES gains `?16, ?17`,
-  bound from `OkfV03Cols::ABSENT_AT_WRITER` (the same binding is passed
+  bound from `OkfV03Cols::absent_at_writer()` (the same binding is passed
   to the builder).
 - `commit_task_add` (INSERT `:2544-2547`, builder call `:2556`): same
-  shape. VALUES `(… , NULL, NULL, ?6, ?7)` bound from `ABSENT_AT_WRITER`.
+  shape. VALUES `(… , NULL, NULL, ?6, ?7)` bound from `OkfV03Cols::absent_at_writer()`.
 - `commit_fact_update`, body-unchanged arm (builder call `:2190`):
   append the two columns to the SELECT at `:2048-2052`, extend
   `WikiFactRow` (`:2015-2030`) and the destructure, and pass
   `&OkfV03Cols` read from the row. The targeted UPDATE at `:2175` is
   **unchanged**.
 - `supersede_with_new_row` (INSERT `:2345-2350`): the column list gains
-  the two columns. Bind `ABSENT_AT_WRITER` — **Q1 RESOLVED
+  the two columns. Bind `OkfV03Cols::absent_at_writer()` — **Q1 RESOLVED
   (do-not-inherit, owner 2026-12-08)**, matching the non-inheritance of
   `stale_after` (§2.2); the superseded old row preserves its values
   locally and its `Update` snapshot carries them.
@@ -365,7 +393,7 @@ Changes:
 - Update the test call sites `:4312`/`:4320` for the new param, and add
   `wiki_fact_outbox_payload_carries_okf_v03_keys` /
   `wiki_task_outbox_payload_carries_okf_v03_keys` (value → string;
-  `ABSENT_AT_WRITER` → key present + `null`). These are shape tests
+  `absent_at_writer()` → key present + `null`). These are shape tests
   written with the implementation, not RED receipts.
 
 RED tests, all in `commit.rs` `mod tests`:
@@ -378,7 +406,7 @@ RED tests, all in `commit.rs` `mod tests`:
   body-changing `fact_update` on an engine-written target. Assert:
   - the old row's `Update` payload carries both values (RED);
   - the new row's `Insert` payload has both keys present, `null` under
-    the Q1 default (RED: absent on main);
+    the Q1 ruling — do-not-inherit (RED: absent on main);
   - **GUARD**: the old row's local columns are intact.
 - `fact_add_and_task_add_payloads_emit_okf_v03_keys_as_null`: assert key
   presence with `null` on both `Insert` payloads. **RED on main.**
@@ -399,28 +427,31 @@ RED tests:
   `mod tests`, `:156-157`): seed a draft entry plus engine values, run
   `promote_draft`, and assert the `Update` payload carries both values.
   **RED on main.**
-- A one-line assertion on the queue confirm path
-  (`queue.rs` `mod tests`, `:1124-1125`), so the helper's most-used
-  caller is pinned end-to-end. **RED on main.**
+- A dedicated test `promote_draft_okf_v03_queue_confirm_carries_keys`
+  wrapping the one-line assertion on the queue confirm path (`queue.rs`
+  `mod tests`, `:1124-1125`), so the helper's most-used caller is
+  pinned end-to-end AND its RED receipt is capturable by the §7.1
+  step-1 `okf_v03` name filter. **RED on main.**
 
 ### Task 3: `bundle_apply.rs` import INSERTs
 
 Changes:
 - Entry INSERT (`:499-507`): the column list gains
   `stale_after_raw, okf_extra`. VALUES grows to `?24, ?25`, bound from
-  `OkfV03Cols::ABSENT_AT_WRITER`, which is also passed to the builder
+  `OkfV03Cols::absent_at_writer()`, which is also passed to the builder
   at `:539`.
 - Task INSERT (`:624-630`): same. VALUES `?19, ?20`; builder call at
   `:657`.
 - Add a comment at both binds: the `llm-wiki/1|2` profiles cannot carry
   v0.3 fields. Carrying them is the OKF v0.3 importer lane (#456 spec
-  §5), which will swap `ABSENT_AT_WRITER` for parsed values.
+  §5), which will swap `absent_at_writer()` for parsed values.
 
 Tests:
 - RED: `import_payloads_emit_okf_v03_keys_as_null` (merge or clone of a
   new id): both keys present with `null` in the `Insert` payloads.
   **RED on main.**
-- Characterization: `replace_import_over_engine_written_row_is_explicit_null`.
+- Characterization: `bundle_replace_import_okf_v03_explicit_null_is_intended`
+  (renamed so the §7.1 step-1 `okf_v03` receipt filter captures it).
   Seed an engine-written row, run a Replace import of the same id, and
   assert three things:
   - the local columns are NULL;
@@ -436,7 +467,8 @@ Tests:
 Changes:
 - `create_task` INSERT (`:100-103`): the column list gains the two
   columns. VALUES `(…, NULL, NULL, ?6, ?7)` bound from
-  `ABSENT_AT_WRITER`, which is also passed to the builder at `:112`.
+  `OkfV03Cols::absent_at_writer()`, which is also passed to the builder
+  at `:112`.
 - `set_task_status`: append the two columns to the SELECT at
   `:172-175`, grow the tuple (`:180-195`) and the destructure
   (`:199-214`), and pass them at `:231`. The UPDATE at `:222` is
@@ -454,8 +486,11 @@ RED tests (`tasks.rs` `mod tests`, `:357-358`):
 
 Changes:
 - `reassert_entries`: append the two columns to the SELECT at
-  `:652-656`, add them to `struct Row` (`:659-683`), and pass them at
-  `:717`.
+  `:652-656`, add them to `struct Row` (`:659-683`), read them at
+  `OkfV03Cols::from_row(r, 25)` (r1-m2: the SELECT ends
+  `valid_from, superseded_by, superseded_at` with
+  `FactTemporal::from_row(r, 22)` at `:687` reading 22-24, so the new
+  pair starts at 25), and pass them at `:717`.
 - `reassert_tasks`: SELECT `:756-760`, tuple `:763-805`, builder `:809`.
 
 Verification result (recorded here; no code change): the five
@@ -467,8 +502,10 @@ values in its fixture.
 
 RED test:
 - `reassert_payloads_carry_engine_written_okf_v03`: seed engine values
-  on one entry and one task, run the reassert path, and assert both
-  re-pushed `Insert` payloads carry the values. A second row with NULLs
+  on one entry and one task, run the reassert path (r1 review note:
+  open the fixture DB through the same migration path `run_pending`
+  uses — `reassert_*` already assumes a migrated DB for V30+ columns),
+  and assert both re-pushed `Insert` payloads carry the values. A second row with NULLs
   must carry key-present `null`. **RED on main.**
 
 ### Task 6: remaining snapshot emitters (`areas_rename.rs`, `kind_retag.rs`, `wisdom.rs`)
@@ -528,7 +565,7 @@ One PR (draft until implemented) carrying `spec.md`, `plan.md`,
   export does not write these fields, and the import cannot read them.
   Consequently an export→Replace-import round trip clears them (§2.2,
   pinned by Task 3's characterization test). That lane replaces
-  `ABSENT_AT_WRITER` at the bundle binds with parsed values.
+  `absent_at_writer()` at the bundle binds with parsed values.
 - **Postgres-side apply** of preserved-absent / explicit-null: a
   companion cloud-consumer adoption outside this repo. CT's sink is an
   event log (§2.4). This PR documents the contract and does not
@@ -569,8 +606,12 @@ Commands:
    `--manifest-path`.
 4. Outbox gate (`ci.yml:152`):
    `cargo test --manifest-path src-tauri/Cargo.toml --features test-utils,mcp-server --lib outbox -- --test-threads=1`.
-5. The audit grep (§3.2): `rg -n 'OkfV03Cols::ABSENT_AT_WRITER' src-tauri/src`.
-   Every non-test hit must be in the allowed list.
+5. The audit grep (§3.2):
+   `rg -n 'OkfV03Cols::absent_at_writer' src-tauri/src | grep -v ' mod tests'`
+   (if the mod-tests filter under-matches, eyeball the remainder
+   against the 11-site list — the list is the gate, not the grep).
+   Every non-test hit must be on the 11-site list; any other hit is a
+   review-blocking defect.
 6. Not required: `engine_source_ref_gate` (no engine bump), `tools/`
    (no shared code touched).
 
@@ -622,11 +663,11 @@ verbatim-in-substance and folded into the body (§2.2, §3.2, Task 1).
   6 production INSERTs + all 14 outbox payload emitters (5 new-row
   emitters + 9 snapshot emitters), leaving the `#[cfg(test)]` seed
   INSERTs untouched. The census verification + the `OkfV03Cols`
-  no-`Default` design with the `ABSENT_AT_WRITER` rg audit invariant
+  no-`Default` design with the `absent_at_writer()` rg audit invariant
   close the fabricated-clear hazard.
 - **Q1 — supersede inheritance: CONFIRMED do-NOT-inherit.**
   `supersede_with_new_row` (`commit.rs:2345`) binds
-  `OkfV03Cols::ABSENT_AT_WRITER` on the newly minted replacement row,
+  `OkfV03Cols::absent_at_writer()` on the newly minted replacement row,
   matching `stale_after` and the other OKF v0.2 columns; the superseded
   old row preserves its `stale_after_raw` / `okf_extra` values locally
   and in its `Update` outbox snapshot.
