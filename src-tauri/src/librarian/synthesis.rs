@@ -377,8 +377,8 @@ fn build_llm_completer_with_cause(model: &str) -> Result<CompleterOutcome> {
             })
         }
         GenerationProviderKind::External => {
-            // INTENT rule 11: strict privacy mode cuts all networking. The
-            // External branch is always networked, so gate it on the
+            // INTENT rule 11.1: Strict sends nothing to any other computer.
+            // The External branch is always networked, so gate it on the
             // effective privacy mode (the Sidecar arm above gates only a
             // non-loopback base); Strict behaves like an unconfigured
             // provider downstream.

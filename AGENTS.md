@@ -15,9 +15,11 @@
   `plan.md`, `LEDGER.md`. The folder is the unit of review and of cleanup.
 - **Lifecycle:** the spec's status line carries `Draft` → `Reviewed` →
   `Implemented`; one PR carries spec + plan + implementation and stays
-  draft until implemented; `plan.md` + `LEDGER.md` are transient
-  scaffolding deleted in the same-PR cleanup commit — never a separate
-  cleanup PR, never written after a merge.
+  draft until implemented; `plan.md` + `LEDGER.md` are archived in-tree
+  with the PR and are NOT deleted pre-merge; after merge, a follow-through
+  commit on main flips the spec status line to `Implemented` (citing the
+  merge commit). A cleanup PR that only deletes scaffolding is never
+  needed.
 - **INTENT.md is static** — not a status ledger (Kurt ruling 2026-11-04):
   no Built/Planned status lines, no delivery progress. Implementation
   status lives in the spec's status line and LEDGER while in flight, and
