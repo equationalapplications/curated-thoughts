@@ -1,4 +1,6 @@
+import { useEffect, useRef, useState } from "react";
 import { acknowledgeEphemeralDisclosure } from "../../lib/tauri";
+import { useFocusTrap } from "../../a11y/useFocusTrap";
 import { SYNC_DISCLOSURE } from "./PrivacyModeCards";
 
 interface Props {
@@ -10,14 +12,47 @@ const EPHEMERAL_OUTLINE =
   "The librarian sends your synthesis prompt plus retrieved document chunks to the configured external API. Chunks are quoted in context. CT keeps no copy on the outside service; what the service itself retains is governed by its own terms.";
 
 export function EphemeralDisclosureModal({ onAcknowledged, onCancel }: Props) {
+  // #455 (owner ruling 2026-12-08) — Esc is wired to the exact same cancel
+  // handler as the Cancel button: no mode change, no acknowledgement flip.
+  // Once acknowledgement is in flight the cancel path is disabled: the
+  // backend is persisting the ack, so canceling then would drop the held
+  // action while the flag still lands (T1.5 rung-1 finding 4).
+  const acknowledgingRef = useRef(false);
+  const [acknowledging, setAcknowledging] = useState(false);
+  const [ackError, setAckError] = useState(false);
+  // #455 (T1.5 rung-2 finding 3): trap focus inside the dialog — the radio
+  // group behind the modal would otherwise stay focusable and arrow keys
+  // could switch the privacy mode while the disclosure is unanswered.
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(dialogRef, { active: true });
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !acknowledgingRef.current) onCancel();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onCancel]);
+
   const handleAcknowledge = async () => {
-    await acknowledgeEphemeralDisclosure();
-    onAcknowledged();
+    acknowledgingRef.current = true;
+    setAcknowledging(true);
+    try {
+      await acknowledgeEphemeralDisclosure();
+      onAcknowledged();
+    } catch {
+      // Stay open and say so — a silently failing ack would leave the user
+      // reading a modal that never saves (T1.5 rung-1 finding 5).
+      acknowledgingRef.current = false;
+      setAcknowledging(false);
+      setAckError(true);
+    }
   };
 
   return (
     <div className="privacy-modal-backdrop" role="presentation">
       <div
+        ref={dialogRef}
         className="dialog-surface"
         role="dialog"
         aria-modal="true"
@@ -41,15 +76,31 @@ export function EphemeralDisclosureModal({ onAcknowledged, onCancel }: Props) {
             Vault storage remains local. If you also configure an outside
             embedding service, CT sends it text to index. {SYNC_DISCLOSURE}
           </p>
+          {ackError && (
+            <p role="alert" className="model-error">
+              Could not save the acknowledgement. Check that CT is running, then
+              try Continue again.
+            </p>
+          )}
         </div>
         {/* The confirming action is the only primary button in the dialog.
             Previously "Continue" and "Cancel" were two identical secondary
             buttons, so the acknowledgement read as dismissible. */}
         <footer className="dialog-footer">
-          <button type="button" className="btn" onClick={onCancel}>
+          <button
+            type="button"
+            className="btn"
+            onClick={onCancel}
+            disabled={acknowledging}
+          >
             Cancel
           </button>
-          <button type="button" className="btn btn--primary" onClick={handleAcknowledge}>
+          <button
+            type="button"
+            className="btn btn--primary"
+            onClick={handleAcknowledge}
+            disabled={acknowledging}
+          >
             Continue
           </button>
         </footer>

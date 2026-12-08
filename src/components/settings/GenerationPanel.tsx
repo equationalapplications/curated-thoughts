@@ -10,12 +10,16 @@ import {
 } from "../../lib/events";
 import type { GenerationConfig } from "../../lib/tauri";
 import { usePrivacyMode } from "../../hooks/usePrivacyMode";
-import { EphemeralDisclosureModal } from "../privacy/EphemeralDisclosureModal";
+import {
+  externalProviderNeedsDisclosure,
+  useEphemeralDisclosureGate,
+} from "../../hooks/useEphemeralDisclosureGate";
 
 type ProviderStatus = "loading" | "ready" | "unconfigured" | "error";
 
 export function GenerationPanel() {
   const { mode: privacyMode, ephemeral_disclosure_acknowledged } = usePrivacyMode();
+  const { gate, modal } = useEphemeralDisclosureGate();
   const strictPrivacy = privacyMode === "strict";
   const [config, setConfig] = useState<GenerationConfig | null>(null);
   const [status, setStatus] = useState<ProviderStatus>("loading");
@@ -24,7 +28,6 @@ export function GenerationPanel() {
   const [modelName, setModelName] = useState("");
   const [savePhase, setSavePhase] = useState<"idle" | "saving" | "error">("idle");
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [pendingConfig, setPendingConfig] = useState<GenerationConfig | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -69,7 +72,6 @@ export function GenerationPanel() {
       setSavePhase("idle");
       setStatus(newConfig.provider === "unconfigured" ? "unconfigured" : "ready");
       setConfig(newConfig);
-      setPendingConfig(null);
     } catch (e) {
       const message = String(e);
       if (message.includes("provider-not-ready")) {
@@ -91,17 +93,15 @@ export function GenerationPanel() {
       model_path: config?.model_path ?? null,
     };
 
-    const needsDisclosure =
+    // #455 — the shared gate keeps the pre-existing generation-config
+    // semantics: an external-provider save while Strict is not active needs
+    // the disclosure (the held action runs only on acknowledge; Cancel/Esc
+    // leaves the saved provider untouched).
+    gate(
+      () => persistConfig(newConfig),
       newConfig.provider === "external" &&
-      !strictPrivacy &&
-      !ephemeral_disclosure_acknowledged;
-
-    if (needsDisclosure) {
-      setPendingConfig(newConfig);
-      return;
-    }
-
-    await persistConfig(newConfig);
+        externalProviderNeedsDisclosure(privacyMode, ephemeral_disclosure_acknowledged),
+    );
   };
 
   return (
@@ -178,14 +178,7 @@ export function GenerationPanel() {
         <p className="model-error">Failed to save settings to disk: {saveError}</p>
       )}
 
-      {pendingConfig ? (
-        <EphemeralDisclosureModal
-          onCancel={() => setPendingConfig(null)}
-          onAcknowledged={() => {
-            void persistConfig(pendingConfig);
-          }}
-        />
-      ) : null}
+      {modal}
     </div>
   );
 }
