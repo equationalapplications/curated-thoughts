@@ -1,3 +1,17 @@
+## [3.34.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.33.2...v3.34.0) (2026-12-08)
+
+### Features
+
+* **db:** mirror engine migration v20 (OKF v0.3 columns) ([c0f03ef](https://github.com/equationalapplications/curated-thoughts/commit/c0f03efddb910e4dc2e6c34039121bca7437ea0c))
+
+### Bug Fixes
+
+* **db:** align V34 stamp with ladder convention (INSERT OR IGNORE) ([61faea4](https://github.com/equationalapplications/curated-thoughts/commit/61faea48e0cfe5726142c7876764947a1de305c3))
+
+### Dependencies
+
+* **deps:** adopt expo-llm-wiki 9.23.0 ([ee3aee2](https://github.com/equationalapplications/curated-thoughts/commit/ee3aee2543556ef3e3a1ae89544f4d059223cb79))
+
 ## [3.33.2](https://github.com/equationalapplications/curated-thoughts/compare/v3.33.1...v3.33.2) (2026-12-07)
 
 ### Bug Fixes
