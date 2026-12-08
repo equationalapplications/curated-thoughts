@@ -1,3 +1,11 @@
+## [3.35.1](https://github.com/equationalapplications/curated-thoughts/compare/v3.35.0...v3.35.1) (2026-12-08)
+
+### Bug Fixes
+
+* **privacy:** fold T1.5 rung-1 review findings ([#455](https://github.com/equationalapplications/curated-thoughts/issues/455)) ([16924a4](https://github.com/equationalapplications/curated-thoughts/commit/16924a4ecf3ae8f2b76415e918434f262e170419))
+* **privacy:** fold T1.5 rung-2 review findings ([#455](https://github.com/equationalapplications/curated-thoughts/issues/455)) ([c030a5a](https://github.com/equationalapplications/curated-thoughts/commit/c030a5a629dcd1c4bc401f9a2b7c823c5b9b2f5f))
+* **privacy:** gate every interactive path into Ephemeral behind the disclosure modal ([#455](https://github.com/equationalapplications/curated-thoughts/issues/455)) ([f36428b](https://github.com/equationalapplications/curated-thoughts/commit/f36428bf04a3fa3257953c9252dccbc1cbb03c02))
+
 ## [3.35.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.34.0...v3.35.0) (2026-12-08)
 
 ### Features
