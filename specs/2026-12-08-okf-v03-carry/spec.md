@@ -12,7 +12,7 @@ controller-note: >
 
 # Spec: carry `stale_after_raw` / `okf_extra` through CT's Rust writers and outbox payloads
 
-Status: Draft — rev 5 (post review-r3 fold)
+Status: Reviewed — rev 5 (owner approved 2026-12-08, verbatim record on PR #458; RED-first implementation authorized)
 Rev 5 (2026-12-08): fold review r3 delta (Opus, REQUEST CHANGES,
 $0.3731/1 turn, cap $0.60) — `commit_fact_update` REMOVED from the
 §3.2 audit list (it is a snapshot emitter: it reads `from_row`, never
