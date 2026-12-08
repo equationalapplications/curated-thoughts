@@ -382,7 +382,8 @@ fn build_llm_completer_with_cause(model: &str) -> Result<CompleterOutcome> {
             // address, so even a loopback External URL is refused under
             // Strict (the Sidecar arm above is mode-gated only for a
             // non-loopback base; a loopback base is never refused, so the
-            // two arms disagree on loopback — tracked in #468). Strict
+            // two arms disagree on loopback — tracked in #468, a rule
+            // 11.2 locality question, for an owner ruling). Strict
             // behaves like an unconfigured provider downstream.
             //
             // NOTE: this reads the RAW configured mode, deliberately
@@ -11804,10 +11805,12 @@ mod tests {
     }
 }
 
-/// INTENT rule 11 gate (Tier 1.5 review follow-up): the External (networked)
-/// completer arm must build nothing in Strict privacy mode and still build
-/// in Ephemeral/Connected. The Sidecar (loopback) arm is intentionally
-/// untouched.
+/// INTENT rule 11.1 gate (Tier 1.5 review follow-up): in Strict privacy mode
+/// the External completer arm builds nothing (refuses by mode alone, even for
+/// a loopback base), and the Sidecar arm is refused for a non-loopback base;
+/// a loopback Sidecar base still builds under Strict — the External-vs-Sidecar
+/// divergence is tracked in #468 for an owner ruling (a rule 11.2 locality
+/// question).
 #[cfg(test)]
 mod completer_privacy_tests {
     use super::build_llm_completer;

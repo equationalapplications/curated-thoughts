@@ -98,10 +98,10 @@ into an ordered plan for the open issues.
   status line records PR #379 merged 2026-11-25 Eastern (`02f05b8e`);
   and `specs/2026-11-28-expo-llm-wiki-9.20-bump-fmt-ci/` — status line
   corrected to PR #411's 2026-11-28 Eastern merge, found by the Fable
-  round with the same stale line the other two had. PRs #456 and #458
-  already archived their plan and ledger in-tree (post-merge flips
-  `e9247f43`, `63e69bb5`); the #462 amendment codifies that practice
-  from its adoption onward instead of deleting them.
+  round with the same stale line the other two had. Later spec folders
+  (from #456 on) archive their plan and ledger in-tree with post-merge
+  status flips; the #462 amendment codifies that practice rather than
+  the old deletion rule.
 
 ## The plan
 

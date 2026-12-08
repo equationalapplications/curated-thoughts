@@ -1,5 +1,5 @@
 ---
-status: reviewed-rev-6 (rev 5 owner-approved; impl review r1 folded)
+status: implemented (PR #458, merge 807d780b; rev 5 owner-approved, impl review r1 folded)
 date: 2026-12-08
 lane: t_5c3efdeb (okf-v03-carry)
 authored-by: opus (effort high, Gate-1 authoring run, $4.00 cap)
