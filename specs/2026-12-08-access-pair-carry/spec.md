@@ -1,5 +1,5 @@
 ---
-status: reviewed-rev-3
+status: reviewed-rev-4
 date: 2026-12-08
 lane: issue #459 (access-pair-carry), branch `lane/459-fabricated-clear`
 ---
@@ -170,10 +170,12 @@ Production code, plus the `mod tests` block in the same file:
 - `src-tauri/src/db/tasks.rs` — the two task `from_row` callers (§3.2,
   `from_task_row` per the Q1 ruling).
 
-No other file changes. One PR carries this spec, `plan.md`, `LEDGER.md`,
-and the implementation. `plan.md` and `LEDGER.md` stay archived in-tree
-with the PR. The post-merge follow-through commit flips the status line
-to `Implemented` on main, mirroring `63e69bb5` (PR #458). No pre-merge
+No other file changes. One PR carries this spec, `investigation.md`,
+`plan.md`, `LEDGER.md`, and the implementation. `plan.md` and
+`LEDGER.md` stay archived in-tree
+with the PR. The post-merge follow-through commit flips the spec and
+plan status lines to `Implemented` on main, mirroring `63e69bb5`
+(PR #458). No pre-merge
 cleanup commit deletes them. This is a single-PR waiver of the
 AGENTS.md lifecycle line ("plan.md and LEDGER.md are transient
 scaffolding deleted in the same-PR cleanup commit"), directed by the
@@ -352,7 +354,21 @@ the `from_task_row` switch at `tasks.rs:205`, while its `:419` sibling
 (`create_task`) pins the task fresh-INSERT posture at
 `tasks.rs:111-149`, not `:205`; gate 4's env-var wording fixed
 (`OUTBOX_TEST_DATABASE_URL`, set by the CI step). Frontmatter status
-advanced to `reviewed-rev-3` to match the body rev.
+advanced to `reviewed-rev-4` (it had trailed at rev 3 after the rev-4
+body folds; this entry corrects both).
+
+Rev 5 (2026-12-08, delta-review folds; review VERDICT: APPROVE WITH
+MINORS, 0 BLOCKER, 0 MAJOR, findings at
+`.superpowers/sdd/access-pair-carry/delta-review-out.json`, \$0.78/9
+turns): §4 adds `investigation.md` to the artifacts the PR carries (it
+was committed from the start; the omission was a list error). The
+build-location divergence is now recorded HERE as the authority
+surface: this lane builds at `/mnt/kv-work/build/cargo/curated-thoughts`
+instead of `<repo-root>/.cargo-shared-target/`, authorized as part of
+ruling 3's resource discipline (kv-work is the ruled build-and-monitor
+drive; the warm-cache seat survives across lanes). The post-merge
+follow-through commit flips BOTH the spec and the plan status lines to
+`Implemented`.
 
 Rev 3 (2026-12-08, spec review r1 folds; review VERDICT: APPROVE, no
 MAJOR, findings at `.superpowers/sdd/access-pair-carry/spec-review-r1-findings.md`):

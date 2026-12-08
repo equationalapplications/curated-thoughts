@@ -3,13 +3,14 @@
 Status: In progress
 
 - Lane: issue #459. Branch: `lane/459-fabricated-clear`. Base: `36c770f0` (release 3.35.0).
-- Authority: [`spec.md`](spec.md) rev 3, status **Reviewed** (owner design approval 2026-12-08).
+- Authority: [`spec.md`](spec.md) rev 4, status **reviewed-rev-4**
+  (owner design approval 2026-12-08).
 - Inventory: [`investigation.md`](investigation.md) S1-S9.
 - Receipts: `LEDGER.md` in this folder. The implementer creates it at T0.
 
 The plan adds no design. Each task cites its spec section. If a task and
 the spec disagree, the spec wins. The implementer must STOP and ask on any
-gap. Line cites resolve at `c41a457d` (spec rev 3 head).
+gap. Line cites resolve at `86abab45` (spec rev 4 head).
 
 Task order: T0 (RED battery) → T1 (carry struct) → T2-T8 (fact sites, spec
 §3.2/§3.3 order) → T9 (task emitters) → T10 (GREEN gates) → T11 (closeout).

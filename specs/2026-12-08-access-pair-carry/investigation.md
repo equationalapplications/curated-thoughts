@@ -93,7 +93,8 @@ by omission.
 
 ## Owner rulings (verbatim anchors)
 
-Kurt, 2026-12-08, Discord msgs 1579882476241690665 + 1579882476241690665 follow-up:
+Kurt, 2026-12-08, Discord msgs 1579882476241690665 (pinned rulings) +
+1579886204705308942 (Q1 ruling):
 
 1. "Whole-builder audit: Check both `wiki_fact_outbox_payload` AND
    `wiki_task_outbox_payload` for any remaining hard-coded column

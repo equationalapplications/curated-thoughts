@@ -112,7 +112,9 @@ the literal `OkfV03Cols::`.
    | `from_task_row` | 3 | `tasks.rs:205` (`set_task_status`), `tasks.rs:306` (`archive_task`), `restore_sync.rs:808` (`reassert_tasks`) | task emitters only |
 
 4. Remote-only gate, "Outbox Postgres integration tests" (`ci.yml`,
-   `--lib outbox`): **PENDING**. It runs in CI after the push.
+   `--lib outbox`): **PASS** — full CI run green at head `0aba78ff`
+   (all 8 checks, rust-ubuntu included, run 48111526792). The reviewer
+   verdict for this gate is remote; no local result exists.
 
 ## Post-session sweep
 

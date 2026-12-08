@@ -182,7 +182,7 @@ fn retag_leaves_every_other_column_and_derived_rows_untouched() {
 }
 
 /// §B step 6 (Q5): the payload copies the row's STORED `last_accessed_at`
-/// and `access_count` — never the builder's hard-coded null/0.
+/// and `access_count` — never a fabricated clear of either key.
 #[test]
 fn outbox_payload_carries_stored_usage_fields() {
     let conn = open_in_memory().unwrap();
