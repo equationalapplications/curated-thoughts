@@ -41,8 +41,8 @@
   heading — `Done — merged YYYY-MM-DD, PR #N, spec <link>` — written only
   in a pull request that works on the step: a pre-merge commit in the
   completing PR, or the same in an absorbing PR for its part — never the
-  post-merge follow-through commit on main, which updates status lines
-  in the spec folder only — never the roadmap (AGENTS.md lifecycle).
+  post-merge follow-through commit on main, which touches the spec
+  folder only (AGENTS.md lifecycle).
   Dates are Eastern. The date is the merge day; a done mark written
   before the merge records the day it expects, and a line whose date
   turned out wrong is corrected in the next pull request that works on
@@ -98,9 +98,10 @@ into an ordered plan for the open issues.
   status line records PR #379 merged 2026-11-25 Eastern (`02f05b8e`);
   and `specs/2026-11-28-expo-llm-wiki-9.20-bump-fmt-ci/` — status line
   corrected to PR #411's 2026-11-28 Eastern merge, found by the Fable
-  round with the same stale line the other two had. From the #462
-  amendment onward, spec folders archive their plan and ledger in-tree
-  with the merge instead of deleting them.
+  round with the same stale line the other two had. PRs #456 and #458
+  already archived their plan and ledger in-tree (post-merge flips
+  `e9247f43`, `63e69bb5`); the #462 amendment codifies that practice
+  from its adoption onward instead of deleting them.
 
 ## The plan
 

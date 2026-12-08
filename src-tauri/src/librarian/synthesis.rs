@@ -380,10 +380,10 @@ fn build_llm_completer_with_cause(model: &str) -> Result<CompleterOutcome> {
             // INTENT rule 11.1: Strict sends nothing to any other computer.
             // This arm refuses by mode alone — it never inspects the
             // address, so even a loopback External URL is refused under
-            // Strict (the Sidecar arm above gates only a non-loopback
-            // base and is not gated by mode at all; the two arms disagree
-            // on loopback — tracked in #468). Strict behaves like an
-            // unconfigured provider downstream.
+            // Strict (the Sidecar arm above is mode-gated only for a
+            // non-loopback base; a loopback base is never refused, so the
+            // two arms disagree on loopback — tracked in #468). Strict
+            // behaves like an unconfigured provider downstream.
             //
             // NOTE: this reads the RAW configured mode, deliberately
             // fail-closed. `resolve_privacy_state` can auto-upgrade an
