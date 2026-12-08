@@ -10,6 +10,8 @@ pub const LLM_WIKI_PREFIX: &str = "llm_wiki_";
 pub const LLM_WIKI_META_TABLE: &str = "llm_wiki_meta";
 
 /// Verbatim `setupDatabase` SQL from `@equationalapplications/core-llm-wiki` with prefix applied.
+/// v20 (core-llm-wiki 9.23.0, OKF v0.3): `stale_after_raw` + `okf_extra` on entries and tasks.
+/// (Noted here, not as SQL comments: `ddl_compat` compares statement text.)
 pub const LLM_WIKI_PACKAGE_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS llm_wiki_entries (
   id TEXT PRIMARY KEY,
@@ -48,7 +50,9 @@ CREATE TABLE IF NOT EXISTS llm_wiki_entries (
   superseded_at INTEGER,
   prior_valid_to INTEGER,
   source_pointer TEXT,
-  derived_events TEXT
+  derived_events TEXT,
+  stale_after_raw TEXT,
+  okf_extra TEXT
 );
 
 CREATE INDEX IF NOT EXISTS llm_wiki_entries_entity_idx ON llm_wiki_entries(entity_id);
@@ -115,7 +119,9 @@ CREATE TABLE IF NOT EXISTS llm_wiki_tasks (
   last_verified_by TEXT,
   okf_sources TEXT,
   okf_verified TEXT,
-  okf_usage_window TEXT
+  okf_usage_window TEXT,
+  stale_after_raw TEXT,
+  okf_extra TEXT
 );
 
 CREATE INDEX IF NOT EXISTS llm_wiki_tasks_entity_idx ON llm_wiki_tasks(entity_id, status);

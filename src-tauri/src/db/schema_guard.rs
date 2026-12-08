@@ -56,6 +56,9 @@ const LLM_WIKI_TABLES: &[TableExpectation<'static>] = &[
             "prior_valid_to",
             "source_pointer",
             "derived_events",
+            // v20 (9.23.0 OKF v0.3).
+            "stale_after_raw",
+            "okf_extra",
             "tier",
             // V27 (issue #265): per-row embed-scheme stamp, CT-local (not in
             // the upstream package schema).
@@ -85,6 +88,9 @@ const LLM_WIKI_TABLES: &[TableExpectation<'static>] = &[
             "okf_sources",
             "okf_verified",
             "okf_usage_window",
+            // v20 (9.23.0 OKF v0.3).
+            "stale_after_raw",
+            "okf_extra",
         ],
     },
     TableExpectation {
@@ -413,7 +419,7 @@ mod tests {
         let stamped: Vec<i64> = {
             let mut s = db
                 .0
-                .prepare("SELECT version FROM schema_version WHERE version IN (31, 32, 33)")
+                .prepare("SELECT version FROM schema_version WHERE version IN (31, 32, 33, 34)")
                 .unwrap();
             let rows = s
                 .query_map([], |r| r.get::<_, i64>(0))
@@ -423,9 +429,9 @@ mod tests {
             rows
         };
         // Membership, not MAX: `>= 32` would pass even if 31/32 never
-        // stamped. The literals 31/32/33 intentionally pin the historical
-        // ladder tail (sso9 pair + the engine-9x mirror slot) as fact.
-        for v in [31, 32, 33] {
+        // stamped. The literals 31/32/33/34 intentionally pin the historical
+        // ladder tail (sso9 pair, engine-9x mirror, OKF v0.3 slot) as fact.
+        for v in [31, 32, 33, 34] {
             assert!(stamped.contains(&v), "rooted fresh brain must stamp V{v}");
         }
         verify_llm_wiki_schema(&db.0).expect("fresh rooted brain matches the 9.18.0 guard");
