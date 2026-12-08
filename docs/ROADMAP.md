@@ -81,7 +81,10 @@ into an ordered plan for the open issues.
   with their PR and are NOT deleted pre-merge; after merge, a follow-through
   commit on main flips the spec's status line to `Implemented` (citing the
   merge commit), so every merged spec's status line tells the truth
-  (AGENTS.md lifecycle, amended by #462). *Why:* a stale "Draft" misleads
+  (AGENTS.md lifecycle, amended by #462 — owner-approved 2026-12-08 in
+  the PR A sequence approval, msg 1579908570978324594: "AGENTS.md updated
+  to codify keeping `plan.md`/`LEDGER.md` archived in-tree + post-merge
+  `Status → Implemented (<merge_sha>)`"). *Why:* a stale "Draft" misleads
   the next reader about what shipped. *Current
   state:* the three known violations were corrected under the prior
   transient-scaffolding rule in PR #426 (owner ruling D7 of 2026-12-01,
