@@ -33,3 +33,16 @@ its aggregate counts (grep "test result:" aggregation per curated-thoughts-test-
   commit.rs:4386/:4395 (below the file's cfg(test) cutoff). **PASS** — 2026-12-08.
 - [T7] entities.rs verified: zero constructor references; the three seed INSERTs
   (:904/:914/:1467 pre-edit) are cfg(test)-only and untouched (Q0 census holds).
+
+## Implementation review ladder (doc-mode vs landed tree `ffc7e321`)
+
+- [IMPL-R1] Opus doc-mode full rung, spec-as-checklist against `ffc7e321`
+  (`opus-review --doc spec.md --context src-tauri/src/db --context LEDGER.md
+  --effort low --max-budget-usd 0.60`) — **REQUEST CHANGES**, $0.4040 / 9 turns,
+  cap $0.60, session 2ccc994f-4f6d-4237-acac-2743c8171b6d, EXIT=0 —
+  2026-12-08. Findings: MAJOR (audit-gate total 11 hits vs actual 17 —
+  spec defect, LEDGER receipt was already 17), MINOR (frontmatter/body
+  status-line mismatch). Both premises verified in worktree before folding;
+  folded as spec rev 6 (controller-side wording fold, $0 code change).
+  Verdict + JSON: `impl-r1.verdict.md` / `impl-r1.json` (archived in-repo,
+  same commit as the fold).

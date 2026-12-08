@@ -1,5 +1,5 @@
 ---
-status: draft-rev-5 (review-r3 folded)
+status: reviewed-rev-6 (rev 5 owner-approved; impl review r1 folded)
 date: 2026-12-08
 lane: t_5c3efdeb (okf-v03-carry)
 authored-by: opus (effort high, Gate-1 authoring run, $4.00 cap)
@@ -12,7 +12,14 @@ controller-note: >
 
 # Spec: carry `stale_after_raw` / `okf_extra` through CT's Rust writers and outbox payloads
 
-Status: Reviewed — rev 5 (owner approved 2026-12-08, verbatim record on PR #458; RED-first implementation authorized)
+Status: Reviewed — rev 6 (rev 5 owner-approved 2026-12-08, verbatim record on PR #458; implementation landed GREEN `ffc7e321`; impl review r1 folded)
+Rev 6 (2026-12-08): fold implementation review r1 (Opus doc-mode vs
+landed tree, REQUEST CHANGES, $0.4040/9 turns, cap $0.60) — MAJOR:
+the §3.2 gate total said "11 production hits" but the inline-at-both
+form yields 17 hits at 11 sites (each bind = 2 constructor calls, one
+per column); gate restated as 17 total with per-function counts,
+verified against `ffc7e321`. MINOR: frontmatter status line
+disagreed with the body Status line — frontmatter now `reviewed-rev-6`.
 Rev 5 (2026-12-08): fold review r3 delta (Opus, REQUEST CHANGES,
 $0.3731/1 turn, cap $0.60) — `commit_fact_update` REMOVED from the
 §3.2 audit list (it is a snapshot emitter: it reads `from_row`, never
@@ -355,7 +362,16 @@ impl OkfV03Cols {
     (pre-edit `:499` / `:539`)
   - `bundle_apply.rs` task import — INSERT bind + builder call
     (pre-edit `:624` / `:657`)
-  Total: **11 production hits**. Test hits do not count against the
+  Total: **17 production hits** at 11 sites — each INSERT bind
+  carries TWO hits (the inline form writes the constructor once PER
+  COLUMN: `.stale_after_raw()` and `.okf_extra()` are two separate
+  `absent_at_writer()` calls on one bind) and each builder call ONE,
+  so 6 binds × 2 + 5 builders × 1 = 17. Per-function expected counts:
+  `commit.rs` `commit_fact_add` 3, `supersede_with_new_row` 2,
+  `commit_task_add` 3, `tasks.rs` `create_task` 3, `bundle_apply.rs`
+  entry import 3, task import 3 (verified against the landed
+  implementation `ffc7e321`; impl review r1, 2026-12-08). Test hits do
+  not count against the
   gate: the §7.1 step-5 procedure discards every hit at or below the
   file's `#[cfg(test)]` line **at audit time** (the pre-edit cutoffs —
   `commit.rs:3894`, `drafts.rs:156`, `queue.rs:1124`,
@@ -650,7 +666,9 @@ Commands:
    line-number cutoff (a `grep -v ' mod tests'` can never match — the
    matching line never contains that string; this was review r2's
    finding). Every surviving hit must map to the 11-site file+function
-   list in §3.2; any other hit is a review-blocking defect.
+   list in §3.2 at its per-function expected count (bind = 2 hits,
+   builder = 1; **17 production hits total**); any other hit or count
+   mismatch is a review-blocking defect.
 6. Not required: `engine_source_ref_gate` (no engine bump), `tools/`
    (no shared code touched).
 
