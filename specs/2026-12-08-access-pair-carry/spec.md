@@ -1,12 +1,13 @@
 ---
-status: draft-rev-1
+status: reviewed-rev-2
 date: 2026-12-08
 lane: issue #459 (access-pair-carry), branch `lane/459-fabricated-clear`
 ---
 
 # Spec: carry the stored `last_accessed_at` / `access_count` pair through fact outbox snapshots
 
-Status: Draft
+Status: Reviewed (owner approval on design 2026-12-08, Discord msgs
+1579886204705308942 + 1579886211403616338; rev-2 folds landed first)
 
 Owner: Kurt VanDusen. Lane: issue #459. Base: `36c770f0` (release 3.35.0).
 Source: `specs/2026-12-08-access-pair-carry/investigation.md` (the
@@ -48,7 +49,7 @@ Two corrections to the investigation:
   has three task callers: `tasks.rs:205`, `tasks.rs:306`, and
   `restore_sync.rs:807` (`reassert_tasks`). A four-column `from_row`
   cannot serve them, because the task table has no access columns.
-  §3.2 and §9 Q1 handle this.
+  §3.2 carries the owner's Q1 ruling (new `from_task_row`).
 - **C2 — no bundle struct default.** `bundle_apply.rs:1353-1354` is a
   test fixture (the file's `#[cfg(test)]` starts at `:1277`). The parsed
   pair lives on `WikiFact` at `src-tauri/src/okf/types.rs:113-114`. The
@@ -77,6 +78,7 @@ Constructors:
 |---|---|---|
 | `absent_at_writer()` (name kept) | v0.3 `None`, access `{None, 0}` | fresh-id INSERTs only |
 | `from_row(r, first)` | reads 4 columns, `first..first+3` | fact snapshot emitters |
+| `from_task_row(r, first)` (new, owner Q1 ruling) | reads 2 v0.3 columns, binds access `{None, 0}` | the three task emitters only (`tasks.rs:205`, `tasks.rs:306`, `restore_sync.rs:807`) |
 | `from_bundle_profile(last_accessed_at, access_count)` (new) | v0.3 `None`, the parsed pair | bundle fact import only |
 
 `from_row` reads the columns in this fixed order: `stale_after_raw`,
@@ -84,6 +86,8 @@ Constructors:
 `from_bundle_profile` names the one legal source of the pair. A bare
 `from_profile` could be misread as the OKF profile string itself.
 `from_bundle_profile` must never appear at a snapshot emitter.
+`from_task_row` must never appear at a fact emitter, and `from_row`
+must never appear at a task emitter (owner Q1 ruling 2026-12-08).
 
 ### 3.2 Snapshot emitters (`from_row`)
 
@@ -108,10 +112,13 @@ assignments).
 `let mut payload` becomes `let payload`. The comments at `:279-284` and
 the module doc at `:10-11` must describe the new carry.
 
-Task emitters: see §9 Q1. Until the owner answers, the recommended
-shape is a fourth constructor `from_task_row(r, first)`. It reads two
-columns and binds the access pair `{None, 0}`. The task builder never
-reads the pair, so no access key reaches the wire.
+Task emitters (owner Q1 ruling, 2026-12-08, msg 1579886204705308942 —
+approved): the three task emitters switch to a fourth constructor
+`from_task_row(r, first)`. It reads the two v0.3 columns and binds the
+access pair `{None, 0}`. The task builder never reads the pair, so no
+access key reaches the wire and `wiki_task_outbox_payload` stays
+untouched. The audit must find `from_task_row` only at `tasks.rs:205`,
+`tasks.rs:306`, and `restore_sync.rs:807`.
 
 ### 3.3 Writers
 
@@ -129,9 +136,20 @@ reads the pair, so no access key reaches the wire.
 - `wiki_fact_outbox_payload` keeps its parameter list. The
   `#[allow(clippy::too_many_arguments)]` at `commit.rs:1404` must stay.
 
-Audit count after the change (production code, above each file's
-`#[cfg(test)]` line): `absent_at_writer` drops from 17 to 14 hits.
-`from_bundle_profile` has 3 hits, all in the bundle fact import.
+Constructor count audit after the change (production code only, owner
+ruling 2, msg 1579886211403616338): the four counts are **14
+`absent_at_writer`, 3 `from_bundle_profile`, 6 `from_row`, 3
+`from_task_row` — 26 total, conserving #458's 17 + 9 = 26**. The
+mechanical check is `rg -n 'OkfV03Cols::' src-tauri/src` with every
+file's `mod tests` block excluded. Do NOT approximate the exclusion as
+"below the first `#[cfg(test)]` line": `bundle_apply.rs` gates a helper
+with `#[cfg(test)]` at `:21` while its test module starts at `:1277`,
+and `commit.rs`'s `mod tests` (`:3964`) runs to end of file. A naive
+rule silently drops genuine production refs and re-derives wrong
+counts; verify each surviving hit against the §3.2/§3.3 site tables.
+Any `from_bundle_profile` hit outside the bundle fact import, or any
+`from_task_row` hit outside the three task emitters, is a
+review-blocking defect.
 
 ## 4. Files touched
 
@@ -144,11 +162,14 @@ Production code, plus the `mod tests` block in the same file:
 - `src-tauri/src/db/areas_rename.rs` — S7 and the flipped test.
 - `src-tauri/src/db/restore_sync.rs` — S9 and `reassert_tasks`.
 - `src-tauri/src/db/bundle_apply.rs` — S8.
-- `src-tauri/src/db/tasks.rs` — the two task `from_row` callers (§9 Q1).
+- `src-tauri/src/db/tasks.rs` — the two task `from_row` callers (§3.2,
+  `from_task_row` per the Q1 ruling).
 
 No other file changes. One PR carries this spec, `plan.md`, `LEDGER.md`,
-and the implementation. The cleanup commit deletes `plan.md` and
-`LEDGER.md` and sets the status line to `Implemented`.
+and the implementation. `plan.md` and `LEDGER.md` stay archived in-tree
+with the PR (the #456/#458 incumbent); the post-merge follow-through
+commit flips the status line to `Implemented` on main, mirroring
+`63e69bb5` (PR #458). No pre-merge cleanup commit deletes them.
 
 ## 5. Test plan
 
@@ -165,13 +186,32 @@ RED tests (each must fail today on the hard-coded `null`/`0`):
 2. New test in the `drafts.rs` `mod tests` block. Seed a fact with
    `last_accessed_at = 555` and `access_count = 7`. Call
    `fact_row_outbox_payload`. Assert the payload carries both values.
-   This covers supersede, body-unchanged, and the other S3 callers.
+   This covers the supersede `Update` payload and the other S3 callers
+   (`commit.rs:2445`, `contradiction.rs:260`, `queue.rs:875`,
+   `queue.rs:1108`, `drafts.rs:144`). `commit_fact_update`'s
+   body-unchanged arm is NOT one of them — it has its own `SELECT`
+   (RED test 5 below).
 3. New test in the `restore_sync.rs` `mod tests` block. Seed the same
    pair. Run the restore re-push. Assert the `reassert_entries` payload
    carries both values.
 4. New test in the `bundle_apply.rs` `mod tests` block. Import a fact
    whose `WikiFact` carries `last_accessed_at = Some(555)` and
    `access_count = 7`. Assert the outbox payload carries both values.
+5. New test for S4 (`commit_fact_update`, body-unchanged arm). Seed a
+   fact with `last_accessed_at = 555` and `access_count = 7`. Re-commit
+   the fact with its body unchanged. Assert the `Update` payload
+   carries `555` and `7`.
+6. New test for S5 (`wisdom.rs`, synthesis emitter). Seed the wisdom
+   path's fact row with `last_accessed_at = 555` and
+   `access_count = 7`. Run the synthesis `Update`. Assert the payload
+   carries `555` and `7`.
+
+The distinct values `555` and `7` are mandatory in every RED test. Both
+columns are SQLite integers, so a reversed `SELECT` order would swap
+them silently whenever `last_accessed_at` is non-null; two distinct
+non-zero values catch the swap. Together, RED tests 1-6 plus the
+kind_retag guard pin all six `from_row` `SELECT` statements (S3, S4,
+S5, S6, S7, S9).
 
 GUARD tests (pass before and after):
 
@@ -189,10 +229,12 @@ export an absolute `CARGO_TARGET_DIR` and check free disk (AGENTS.md):
    CI runs clippy remotely. Run it locally before push. PR #458 lost its
    `#[allow(clippy::too_many_arguments)]` and failed this gate.
 2. `cargo test --manifest-path src-tauri/Cargo.toml --features test-utils,mcp-server -- --test-threads=1`.
-3. The audit: `rg -n 'OkfV03Cols::' src-tauri/src`. Discard hits at or
-   below each file's `#[cfg(test)]` line. The survivors must match §3.3
-   counts. Any `from_bundle_profile` hit outside the bundle fact import
-   is a review-blocking defect.
+3. The audit: `rg -n 'OkfV03Cols::' src-tauri/src` with every file's
+   `mod tests` block excluded (the exclusion recipe and its two traps
+   are pinned in §3.3). The survivors must match the §3.3 counts —
+   14 / 3 / 6 / 3 = 26 — and the site tables. Any `from_bundle_profile`
+   hit outside the bundle fact import, or any `from_task_row` hit
+   outside the three task emitters, is a review-blocking defect.
 
 All tests use `open_in_memory()` or temp dirs. The live
 `~/.brain/brain.db` stays closed (INTENT rule 13).
@@ -232,7 +274,7 @@ adds no networked path (G5). G4 applies only when a benchmark runs.
 
 ## 8. Owner rulings (binding, 2026-12-08)
 
-Kurt, 2026-12-08, Discord msgs 1579882476241690665 + 1579882476241690665 follow-up (verbatim):
+Kurt, 2026-12-08, Discord msg 1579882476241690665 (verbatim):
 
 1. "Whole-builder audit: Check both `wiki_fact_outbox_payload` AND
    `wiki_task_outbox_payload` for any remaining hard-coded column
@@ -257,16 +299,26 @@ as written in `investigation.md`; it carries no quote marks there.
 
 ## 9. Owner questions
 
-The spec must not move to `Reviewed` until the owner answers Q1.
+None open. Q1 (task snapshot emitters) was answered 2026-12-08, Discord
+msg 1579886204705308942, verbatim:
 
-- **Q1 — task snapshot emitters (correction C1).** Ruling 1 asks for
-  `from_row` on all snapshot emitters. Three task emitters call
-  `from_row` on a table with no access columns. Recommendation: add
-  `from_task_row(r, first)`, which reads the two v0.3 columns and binds
-  the access pair `{None, 0}`. The task builder never reads the pair, so
-  the wire is unchanged. The audit must find `from_task_row` only at
-  `tasks.rs:205`, `tasks.rs:306`, and `restore_sync.rs:807`.
+> **Q1 Ruling: Approved — add `from_task_row(r, first)`** (reads the 2
+> OKF v0.3 columns, binds `{ None, 0 }` internally while
+> `wiki_task_outbox_payload` stays untouched on the wire, pinned by
+> audit to `tasks.rs:205`, `tasks.rs:306`, and `restore_sync.rs:807`).
+> Keeping `absent_at_writer` un-renamed and flipping
+> `areas_rename.rs:514` as an explicit contract choice are both
+> approved too.
+
+The ruling is folded into §3.1, §3.2, and §3.3.
 
 ## 10. Errata
 
-None.
+Rev 2 (2026-12-08, owner-directed folds, msgs 1579886204705308942 +
+1579886211403616338): Q1 ruled and folded (§3.1/§3.2/§3.3); §4 closeout
+aligned with the #456/#458 incumbent (plan + LEDGER archived in-tree,
+post-merge `Implemented` flip); §5 corrected the S3 coverage claim and
+added RED tests 5 (S4) and 6 (S5) with mandatory distinct values so all
+six `from_row` SELECTs are pinned; the constructor-count audit states
+all four counts (14/3/6/3 = 26) and the two exclusion traps. Rev 2
+carries the owner's design approval; status line is `Reviewed`.
