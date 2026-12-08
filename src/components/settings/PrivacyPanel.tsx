@@ -1,14 +1,21 @@
 import { usePrivacyMode } from "../../hooks/usePrivacyMode";
+import {
+  ephemeralSwitchNeedsDisclosure,
+  useEphemeralDisclosureGate,
+} from "../../hooks/useEphemeralDisclosureGate";
 import { CloudBridgePanel } from "./CloudBridgePanel";
 import { PrivacyModeCards } from "../privacy/PrivacyModeCards";
 import type { PrivacyMode } from "../../hooks/usePrivacyMode";
 
 export function PrivacyPanel() {
-  const { mode, setMode, loading } = usePrivacyMode();
+  const { mode, setMode, loading, ephemeral_disclosure_acknowledged } = usePrivacyMode();
+  const { gate, modal } = useEphemeralDisclosureGate();
 
-  const handleModeChange = async (next: PrivacyMode) => {
-    if (next === mode) return;
-
+  // #455 — INTENT 11.3: the interactive switch into Ephemeral is gated by the
+  // shared disclosure (owner ruling 2026-12-08: both Strict → Ephemeral and
+  // Connected → Ephemeral; already-Ephemeral is a no-op). The held action
+  // only runs on acknowledge; Cancel/Esc leaves the current mode untouched.
+  const applyModeChange = async (next: PrivacyMode) => {
     if (mode === "connected" && next === "strict") {
       const ok = window.confirm(
         "Disconnect cloud bridge and clear remote config?",
@@ -24,6 +31,18 @@ export function PrivacyPanel() {
     await setMode(next);
   };
 
+  const handleModeChange = (next: PrivacyMode) => {
+    if (next === mode) return;
+    if (
+      next === "ephemeral" &&
+      ephemeralSwitchNeedsDisclosure(mode, ephemeral_disclosure_acknowledged)
+    ) {
+      gate(() => applyModeChange(next), true);
+      return;
+    }
+    void applyModeChange(next);
+  };
+
   return (
     <div className="settings-section">
       <h3>Privacy</h3>
@@ -37,6 +56,7 @@ export function PrivacyPanel() {
         <PrivacyModeCards mode={mode} onChange={handleModeChange} />
       )}
       <CloudBridgePanel disabled={mode !== "connected"} />
+      {modal}
     </div>
   );
 }

@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { acknowledgeEphemeralDisclosure } from "../../lib/tauri";
 import { SYNC_DISCLOSURE } from "./PrivacyModeCards";
 
@@ -10,6 +11,16 @@ const EPHEMERAL_OUTLINE =
   "The librarian sends your synthesis prompt plus retrieved document chunks to the configured external API. Chunks are quoted in context. CT keeps no copy on the outside service; what the service itself retains is governed by its own terms.";
 
 export function EphemeralDisclosureModal({ onAcknowledged, onCancel }: Props) {
+  // #455 (owner ruling 2026-12-08) — Esc is wired to the exact same cancel
+  // handler as the Cancel button: no mode change, no acknowledgement flip.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onCancel();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onCancel]);
+
   const handleAcknowledge = async () => {
     await acknowledgeEphemeralDisclosure();
     onAcknowledged();

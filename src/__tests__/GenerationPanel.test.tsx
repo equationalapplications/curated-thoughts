@@ -1,4 +1,4 @@
-import { render, screen, waitFor, fireEvent, act } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent, act, within } from "@testing-library/react";
 import { vi, describe, it, expect, beforeEach } from "vitest";
 
 const privacyMock = vi.hoisted(() => ({
@@ -20,6 +20,8 @@ vi.mock("../lib/tauri", () => ({
     },
   }),
   updateProvider: vi.fn().mockResolvedValue(undefined),
+  // #455 — the shared disclosure gate acknowledges via this command on Continue.
+  acknowledgeEphemeralDisclosure: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("../hooks/usePrivacyMode", () => ({
@@ -93,6 +95,29 @@ describe("GenerationPanel", () => {
           api_key: "test-key",
         })
       )
+    );
+  });
+
+  it("keeps gating an external-provider save behind the Ephemeral disclosure while unacknowledged (#455 shared gate)", async () => {
+    privacyMock.mode = "ephemeral";
+    privacyMock.ephemeral_disclosure_acknowledged = false;
+    render(<GenerationPanel />);
+    await waitFor(() => expect(getProviderConfig).toHaveBeenCalled());
+    fireEvent.change(screen.getByPlaceholderText(/http:\/\/localhost/i), {
+      target: { value: "http://localhost:8080/v1" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Save/i }));
+    expect(
+      await screen.findByRole("dialog", { name: /What leaves your machine/i }),
+    ).toBeInTheDocument();
+    expect(updateProvider).not.toHaveBeenCalled();
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: /Continue/i }),
+    );
+    await waitFor(() =>
+      expect(updateProvider).toHaveBeenCalledWith(
+        expect.objectContaining({ provider: "external" }),
+      ),
     );
   });
 

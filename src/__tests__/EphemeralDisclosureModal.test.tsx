@@ -4,7 +4,7 @@
 // service retains is governed by its own terms; rule 11.5 for sync).
 // Render test + verbatim copy pins so neither layer can drift.
 import { describe, it, expect } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, fireEvent } from "@testing-library/react";
 import { EphemeralDisclosureModal } from "../components/privacy/EphemeralDisclosureModal";
 
 const OUTLINE =
@@ -46,5 +46,26 @@ describe("EphemeralDisclosureModal honest disclosure (#447)", () => {
     expect(
       screen.getByText(/CT sends every brain change to it \(CT adds no encryption of its own\)/),
     ).toBeInTheDocument();
+  });
+});
+
+// #455 (owner ruling 2026-12-08) — Esc is wired to the exact same cancel
+// handler as the Cancel button: no mode change, no acknowledgement flip.
+describe("EphemeralDisclosureModal dismissal (#455)", () => {
+  it("Escape cancels without acknowledging", () => {
+    const onCancel = vi.fn();
+    const onAcknowledged = vi.fn();
+    render(<EphemeralDisclosureModal onAcknowledged={onAcknowledged} onCancel={onCancel} />);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(onAcknowledged).not.toHaveBeenCalled();
+  });
+
+  it("Escape does not acknowledge the disclosure", () => {
+    const onCancel = vi.fn();
+    const acknowledge = vi.fn();
+    render(<EphemeralDisclosureModal onAcknowledged={acknowledge} onCancel={onCancel} />);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(acknowledge).not.toHaveBeenCalled();
   });
 });
