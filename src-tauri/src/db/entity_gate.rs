@@ -1093,7 +1093,10 @@ pub(crate) fn manifest_declared_edges(
             if parent.is_empty() {
                 return None;
             }
-            Some((NodeVocabulary::key(&n.type_name), NodeVocabulary::key(parent)))
+            Some((
+                NodeVocabulary::key(&n.type_name),
+                NodeVocabulary::key(parent),
+            ))
         })
         .collect();
     let triples = manifest
@@ -1122,7 +1125,9 @@ pub(crate) fn plan_sso9_manifest_refresh(manifest_json: &str) -> Result<RefreshP
         Err(e) => return Ok(RefreshPlan::Malformed(format!("{e}"))),
     };
     if !root.is_object() {
-        return Ok(RefreshPlan::Untouched("manifest is not a JSON object".into()));
+        return Ok(RefreshPlan::Untouched(
+            "manifest is not a JSON object".into(),
+        ));
     }
     let vocab = NodeVocabulary::from_manifest(&crate::wiki_graph::parse_manifest_value(&root));
     if !EA_SEED_TYPES_SSO_8X.iter().all(|s| vocab.contains(s)) {
@@ -1154,7 +1159,10 @@ pub(crate) fn plan_sso9_manifest_refresh(manifest_json: &str) -> Result<RefreshP
     nodes.retain(|e| refresh_entry_key(e).is_none_or(|k| !removed.contains(&k)));
     for slug in SSO9_ADDED_NODE_TYPES {
         let key = NodeVocabulary::key(slug);
-        if nodes.iter().any(|e| refresh_entry_key(e).as_deref() == Some(key.as_str())) {
+        if nodes
+            .iter()
+            .any(|e| refresh_entry_key(e).as_deref() == Some(key.as_str()))
+        {
             continue;
         }
         if let Some(entry) = vendored_nodes

@@ -166,9 +166,7 @@ fn proposals(conn: &Connection) -> Vec<(String, String)> {
     let mut stmt = conn
         .prepare("SELECT status, COALESCE(reasoning, '') FROM curated_proposals")
         .unwrap();
-    let rows = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap();
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     rows.map(Result::unwrap).collect()
 }
 
@@ -205,7 +203,10 @@ fn agent_target_is_retired_and_linked() {
         let got = proposals(conn);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].0, "approved");
-        assert!(got[0].1.starts_with("retire/newer_replaces_older"), "{got:?}");
+        assert!(
+            got[0].1.starts_with("retire/newer_replaces_older"),
+            "{got:?}"
+        );
         // The recall predicate every read surface shares hides the old fact.
         assert_eq!(
             count(
@@ -286,7 +287,13 @@ fn reingest_is_idempotent() {
 #[test]
 fn missing_target_logs_target_gone() {
     let v = vault();
-    let path = deposit(&v, "s.md", &librarian_source_ref_token("fact_nobody"), LATER, NEW);
+    let path = deposit(
+        &v,
+        "s.md",
+        &librarian_source_ref_token("fact_nobody"),
+        LATER,
+        NEW,
+    );
     with_brain(&v, "librarian_inferred", |conn| {
         ingest(conn, &path);
         assert_eq!(

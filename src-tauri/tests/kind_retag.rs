@@ -297,7 +297,7 @@ fn audit_row_target_none_and_from_map() {
 /// exercises the `Value::Blob` arm instead of the ordinary Text arm.
 #[test]
 fn non_text_okf_type_cell_is_refused_foreign_type() {
-    use tauri_app_lib::wisdom_kind::{Outcome, RefusalReason, classify};
+    use tauri_app_lib::wisdom_kind::{classify, Outcome, RefusalReason};
     let conn = open_in_memory().unwrap();
     seed_fact(&conn, "blob-cell", None);
     conn.execute(
@@ -340,7 +340,7 @@ fn non_text_okf_type_cell_is_refused_foreign_type() {
 /// affinity — numbers keep their integer/real storage class).
 #[test]
 fn integer_and_real_okf_type_cells_refused_on_no_affinity_table() {
-    use tauri_app_lib::wisdom_kind::{Outcome, RefusalReason, classify};
+    use tauri_app_lib::wisdom_kind::{classify, Outcome, RefusalReason};
     let conn = open_in_memory().unwrap();
     conn.execute_batch(
         "DROP TABLE llm_wiki_entries;
@@ -732,9 +732,13 @@ fn outbox_created_at_stays_wall_clock_not_the_updated_at_bump() {
     )
     .unwrap();
 
-    let report =
-        kind_retag(&conn, &ids(&["future-token"]), &CoreTarget::Set("rule".into()), true)
-            .unwrap();
+    let report = kind_retag(
+        &conn,
+        &ids(&["future-token"]),
+        &CoreTarget::Set("rule".into()),
+        true,
+    )
+    .unwrap();
     assert!(report.executed);
 
     // ROW-version token carries the bump…

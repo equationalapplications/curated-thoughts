@@ -108,6 +108,15 @@ jobs:
       - name: Clippy (tools)
         run: cargo clippy --manifest-path tools/Cargo.toml --all-targets -- -D warnings
 
+      # Formatting gates for both manifests (spec §8, fast-follow from
+      # PR #411). Green from the whole-tree cargo fmt commit onward;
+      # fails on any hand edit that rustfmt would rewrite.
+      - name: Rustfmt (src-tauri)
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+
+      - name: Rustfmt (tools)
+        run: cargo fmt --manifest-path tools/Cargo.toml -- --check
+
       - name: Tests + MCP integration
         run: cargo test --manifest-path src-tauri/Cargo.toml --features test-utils,mcp-server -- --test-threads=1
         env:

@@ -474,7 +474,11 @@ mod tests {
             ("null-blob raw", Some(("raw", None, None)), false),
             ("soft-deleted raw", Some(("raw", Some(5), blob)), false),
             ("live raw", Some(("raw", None, blob)), true),
-            ("live future scheme", Some(("some_future_scheme", None, blob)), true),
+            (
+                "live future scheme",
+                Some(("some_future_scheme", None, blob)),
+                true,
+            ),
         ];
         for (name, seed, expected) in fixtures {
             let conn = open_in_memory().unwrap();

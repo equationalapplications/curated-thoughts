@@ -273,14 +273,26 @@ fn activity_fp0_on_user_confirmed_kernel_brain() {
         conn.execute(
             "INSERT INTO documents (path, hash, status, tier, embed_key)
              VALUES (?1, ?2, 'indexed', 'user_doc', ?3)",
-            params![format!("/vault/stated/kernel/{fact_id}.md"), fact_id, profile_key],
+            params![
+                format!("/vault/stated/kernel/{fact_id}.md"),
+                fact_id,
+                profile_key
+            ],
         )
         .unwrap();
         let doc_id: i64 = conn.last_insert_rowid();
         conn.execute(
             "INSERT INTO chunks (doc_id, chunk_text, position, content_hash)
              VALUES (?1, ?2, 0, ?3)",
-            params![doc_id, format!("{}\n\n{}", f["title"].as_str().unwrap(), f["body"].as_str().unwrap()), chunk_hash],
+            params![
+                doc_id,
+                format!(
+                    "{}\n\n{}",
+                    f["title"].as_str().unwrap(),
+                    f["body"].as_str().unwrap()
+                ),
+                chunk_hash
+            ],
         )
         .unwrap();
         let chunk_id: i64 = conn.last_insert_rowid();

@@ -4,8 +4,7 @@
 mod common;
 
 use common::{
-    brain_db, run_ct, seed_entity, seeded_fact_with_entity, with_scoped_brain,
-    with_seeded_brain,
+    brain_db, run_ct, seed_entity, seeded_fact_with_entity, with_scoped_brain, with_seeded_brain,
 };
 use std::collections::BTreeSet;
 
@@ -37,7 +36,13 @@ fn ids(v: &serde_json::Value) -> Vec<String> {
 }
 
 fn brief(checkout: &std::path::Path) -> std::process::Output {
-    run_ct(&["wisdom", "brief", "--json", "--repo-path", checkout.to_str().unwrap()])
+    run_ct(&[
+        "wisdom",
+        "brief",
+        "--json",
+        "--repo-path",
+        checkout.to_str().unwrap(),
+    ])
 }
 
 #[test]
@@ -52,7 +57,12 @@ fn max_chars_out_of_range_exits_1() {
     with_scoped_brain(None, |c| {
         for bad in ["0", "599", "8001"] {
             let out = run_ct(&[
-                "wisdom", "brief", "--json", "--max-chars", bad, "--repo-path",
+                "wisdom",
+                "brief",
+                "--json",
+                "--max-chars",
+                bad,
+                "--repo-path",
                 c.to_str().unwrap(),
             ]);
             assert_eq!(out.status.code(), Some(1), "max-chars {bad}");
@@ -64,11 +74,35 @@ fn max_chars_out_of_range_exits_1() {
 fn max_chars_600_accepted_599_rejected() {
     with_scoped_brain(None, |c| {
         let p = c.to_str().unwrap();
-        let ok = run_ct(&["wisdom", "brief", "--json", "--max-chars", "600", "--repo-path", p]);
+        let ok = run_ct(&[
+            "wisdom",
+            "brief",
+            "--json",
+            "--max-chars",
+            "600",
+            "--repo-path",
+            p,
+        ]);
         assert_eq!(ok.status.code(), Some(0));
-        let bad = run_ct(&["wisdom", "brief", "--json", "--max-chars", "599", "--repo-path", p]);
+        let bad = run_ct(&[
+            "wisdom",
+            "brief",
+            "--json",
+            "--max-chars",
+            "599",
+            "--repo-path",
+            p,
+        ]);
         assert_eq!(bad.status.code(), Some(1));
-        let top = run_ct(&["wisdom", "brief", "--json", "--max-chars", "8000", "--repo-path", p]);
+        let top = run_ct(&[
+            "wisdom",
+            "brief",
+            "--json",
+            "--max-chars",
+            "8000",
+            "--repo-path",
+            p,
+        ]);
         assert_eq!(top.status.code(), Some(0));
     });
 }
@@ -77,18 +111,42 @@ fn max_chars_600_accepted_599_rejected() {
 fn brief_json_shape_pinned() {
     with_scoped_brain(Some("org-1"), |c| {
         let v = json_of(&brief(c));
-        let top: BTreeSet<String> = ["schema", "scope", "scope_reason", "budget", "statements", "index", "omitted"]
-            .iter().map(|s| s.to_string()).collect();
+        let top: BTreeSet<String> = [
+            "schema",
+            "scope",
+            "scope_reason",
+            "budget",
+            "statements",
+            "index",
+            "omitted",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         assert_eq!(keys(&v), top);
         assert_eq!(v["schema"], 1);
         let st = &v["statements"][0];
         let got = keys(st);
-        let want: BTreeSet<String> = ["id", "entity_id", "title", "text", "source_ref", "confidence", "source_type", "band"]
-            .iter().map(|s| s.to_string()).collect();
+        let want: BTreeSet<String> = [
+            "id",
+            "entity_id",
+            "title",
+            "text",
+            "source_ref",
+            "confidence",
+            "source_type",
+            "band",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         assert_eq!(got, want);
         assert_eq!(keys(&v["budget"]), set(&["max_chars", "used_chars"]));
         assert_eq!(keys(&v["index"]), set(&["text", "areas", "counts"]));
-        assert_eq!(keys(&v["omitted"]), set(&["statements", "oversize", "by_tier"]));
+        assert_eq!(
+            keys(&v["omitted"]),
+            set(&["statements", "oversize", "by_tier"])
+        );
     });
 }
 
@@ -259,8 +317,11 @@ fn dup_drop_diagnostic_has_ids_but_no_directory() {
             "hub-1": c.join(".ct-areas.yaml").display().to_string(),
             "other-1": c.join("other.yaml").display().to_string(),
         }}});
-        std::fs::write(std::path::Path::new(&dir).join("config.json"), config.to_string())
-            .unwrap();
+        std::fs::write(
+            std::path::Path::new(&dir).join("config.json"),
+            config.to_string(),
+        )
+        .unwrap();
         let out = brief(c);
         assert_eq!(out.status.code(), Some(0));
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -340,14 +401,22 @@ fn brief_two_runs_identical_after_log_rows_exist() {
 fn brief_fail_open_when_log_table_dropped() {
     with_scoped_brain(Some("org-1"), |c| {
         let before = brief(c);
-        brain_db().execute_batch("DROP TABLE curated_agent_log").unwrap();
+        brain_db()
+            .execute_batch("DROP TABLE curated_agent_log")
+            .unwrap();
         let after = brief(c);
         assert_eq!(after.status.code(), Some(0));
         assert_eq!(before.stdout, after.stdout);
         let err = String::from_utf8_lossy(&after.stderr);
-        assert!(err.contains("wisdom_delivery_log_skipped\tno_table"), "{err}");
+        assert!(
+            err.contains("wisdom_delivery_log_skipped\tno_table"),
+            "{err}"
+        );
         let brain_dir = std::env::var("CURATED_BRAIN_DIR").unwrap();
-        assert!(!err.contains(&brain_dir), "stderr leaks the brain dir: {err}");
+        assert!(
+            !err.contains(&brain_dir),
+            "stderr leaks the brain dir: {err}"
+        );
         assert!(!err.contains("brain.db"), "stderr leaks the db name: {err}");
     });
 }
@@ -358,9 +427,17 @@ fn brief_fail_open_when_stderr_is_closed() {
     // SIGPIPE). `eprintln!` would panic (exit 101) after stdout was printed.
     with_scoped_brain(Some("org-1"), |c| {
         let expected = brief(c).stdout;
-        brain_db().execute_batch("DROP TABLE curated_agent_log").unwrap();
+        brain_db()
+            .execute_batch("DROP TABLE curated_agent_log")
+            .unwrap();
         let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ct"))
-            .args(["wisdom", "brief", "--json", "--repo-path", c.to_str().unwrap()])
+            .args([
+                "wisdom",
+                "brief",
+                "--json",
+                "--repo-path",
+                c.to_str().unwrap(),
+            ])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()

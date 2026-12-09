@@ -363,7 +363,10 @@ fn strict_gated_repair_skips_without_failing_or_leaking() {
             combined.contains("0 remaining candidate(s) not attempted"),
             "output: {combined}"
         );
-        assert!(!combined.contains("skip (embed error"), "output: {combined}");
+        assert!(
+            !combined.contains("skip (embed error"),
+            "output: {combined}"
+        );
         assert!(!combined.contains(secret), "output: {combined}");
         assert_eq!(embed_key(&brain_db()), None);
     });

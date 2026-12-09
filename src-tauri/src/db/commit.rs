@@ -1408,10 +1408,7 @@ impl OkfV03Cols {
     /// Read all four carried columns from a fact row whose SELECT appends
     /// `stale_after_raw, okf_extra, last_accessed_at, access_count`
     /// starting at column `first`.
-    pub(crate) fn from_row(
-        r: &rusqlite::Row<'_>,
-        first: usize,
-    ) -> rusqlite::Result<Self> {
+    pub(crate) fn from_row(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Self> {
         Ok(Self {
             stale_after_raw: r.get(first)?,
             okf_extra: r.get(first + 1)?,
@@ -1423,10 +1420,7 @@ impl OkfV03Cols {
     /// Read the v0.3 pair from a task row whose SELECT appends
     /// `stale_after_raw, okf_extra` starting at column `first`. Tasks carry
     /// no usage pair on the wire, so usage binds `{None, 0}` (never read).
-    pub(crate) fn from_task_row(
-        r: &rusqlite::Row<'_>,
-        first: usize,
-    ) -> rusqlite::Result<Self> {
+    pub(crate) fn from_task_row(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Self> {
         Ok(Self {
             stale_after_raw: r.get(first)?,
             okf_extra: r.get(first + 1)?,
@@ -1940,9 +1934,7 @@ fn commit_fact_add(
         if temporal.needs_now() {
             binds.push(ctx.write_now_ms.into());
         }
-        let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
-            r.get::<_, String>(0)
-        })?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| r.get::<_, String>(0))?;
         rows.collect::<std::result::Result<Vec<_>, _>>()?
     };
     if existing_bodies
@@ -4340,7 +4332,11 @@ mod tests {
     /// area rides the fact_add payload; NO re-validation against the areas
     /// file happens at commit time (the validate pass owns the vocabulary
     /// check).
-    fn fact_add_item_with_payload(body: &str, area: Option<&str>, evidence: Vec<StoredEvidenceChunk>) -> LoadedItem {
+    fn fact_add_item_with_payload(
+        body: &str,
+        area: Option<&str>,
+        evidence: Vec<StoredEvidenceChunk>,
+    ) -> LoadedItem {
         let mut payload = serde_json::json!({
             "body": body,
             "tags": [],
@@ -4447,18 +4443,56 @@ mod tests {
     fn wiki_fact_outbox_payload_carries_area() {
         let tags: Vec<String> = vec![];
         let payload = wiki_fact_outbox_payload(
-            "fact_a", "ent_a", "Title", "Body", &tags, "inferred",
-            "librarian_inferred", None, "src", None, None, None, None, 100, 100,
-            None, Some("stable"), None, None, None, None, Some("deploy"),
+            "fact_a",
+            "ent_a",
+            "Title",
+            "Body",
+            &tags,
+            "inferred",
+            "librarian_inferred",
+            None,
+            "src",
+            None,
+            None,
+            None,
+            None,
+            100,
+            100,
+            None,
+            Some("stable"),
+            None,
+            None,
+            None,
+            None,
+            Some("deploy"),
             &FactTemporal::default(),
             &OkfV03Cols::absent_at_writer(),
         );
         assert_eq!(payload["area"], serde_json::json!("deploy"));
 
         let payload = wiki_fact_outbox_payload(
-            "fact_a", "ent_a", "Title", "Body", &tags, "inferred",
-            "librarian_inferred", None, "src", None, None, None, None, 100, 100,
-            None, Some("stable"), None, None, None, None, None,
+            "fact_a",
+            "ent_a",
+            "Title",
+            "Body",
+            &tags,
+            "inferred",
+            "librarian_inferred",
+            None,
+            "src",
+            None,
+            None,
+            None,
+            None,
+            100,
+            100,
+            None,
+            Some("stable"),
+            None,
+            None,
+            None,
+            None,
+            None,
             &FactTemporal::default(),
             &OkfV03Cols::absent_at_writer(),
         );
@@ -4637,7 +4671,10 @@ mod tests {
 
         let new_outbox = outbox_payload_for(&conn, &new_id);
         assert!(
-            new_outbox.as_object().unwrap().contains_key("last_accessed_at")
+            new_outbox
+                .as_object()
+                .unwrap()
+                .contains_key("last_accessed_at")
                 && new_outbox["last_accessed_at"].is_null(),
             "new row Insert carries last_accessed_at as explicit null: {new_outbox}"
         );
@@ -5321,7 +5358,11 @@ mod tests {
             conn.execute("DELETE FROM llm_wiki_entries WHERE id = ?1", [id])
                 .unwrap();
         };
-        remove(add("b.md", Some("v1"), "v1").1.expect("another source lands"));
+        remove(
+            add("b.md", Some("v1"), "v1")
+                .1
+                .expect("another source lands"),
+        );
         remove(
             add("a.md", Some("v2"), "v2")
                 .1
@@ -5344,12 +5385,19 @@ mod tests {
         assert_ne!(new_id, "fact_old", "a body change inserts a new row");
 
         let old = link_row(&conn, "fact_old");
-        assert_eq!(old.0, "The original body.", "the old body is never overwritten");
+        assert_eq!(
+            old.0, "The original body.",
+            "the old body is never overwritten"
+        );
         assert_eq!(old.1.as_deref(), Some(new_id.as_str()));
         assert_eq!(old.2, Some(200_000), "superseded_at = ctx.now_ms");
         // Engine supersede mirror (core-llm-wiki 9.20.1 dist/index.js:9905-9914).
         assert_eq!(old.4, Some(200_000), "valid_to ends the old interval");
-        assert_eq!(old.5, Some(999999999), "prior_valid_to keeps the scheduled end");
+        assert_eq!(
+            old.5,
+            Some(999999999),
+            "prior_valid_to keeps the scheduled end"
+        );
         let deleted: Option<i64> = conn
             .query_row(
                 "SELECT deleted_at FROM llm_wiki_entries WHERE id = 'fact_old'",
@@ -5362,7 +5410,11 @@ mod tests {
         let new = link_row(&conn, &new_id);
         assert_eq!(new.0, "A totally new body.");
         assert_eq!((new.1, new.2, new.4, new.5), (None, None, None, None));
-        assert_eq!(new.3, Some(200_000), "engine fills a NULL replacement valid_from");
+        assert_eq!(
+            new.3,
+            Some(200_000),
+            "engine fills a NULL replacement valid_from"
+        );
         let carried: (String, String, String, String, String, String) = conn
             .query_row(
                 "SELECT entity_id, okf_type, area, tier, source_type, source_ref
@@ -5491,7 +5543,10 @@ mod tests {
         .unwrap();
     }
 
-    fn accept_pending_update(conn: &mut Connection, options: ResolveOptions) -> Result<CommitResult> {
+    fn accept_pending_update(
+        conn: &mut Connection,
+        options: ResolveOptions,
+    ) -> Result<CommitResult> {
         resolve_proposal(
             conn,
             "prop-kl",
@@ -5575,7 +5630,10 @@ mod tests {
                 },
             )
             .unwrap();
-            assert!(archived_at(&conn).is_some(), "the app surface still archives");
+            assert!(
+                archived_at(&conn).is_some(),
+                "the app surface still archives"
+            );
         }
     }
 
@@ -5611,7 +5669,10 @@ mod tests {
         )
         .unwrap();
         let new_id = &result.committed[0].record_id;
-        assert_eq!(link_row(&conn, "fact_old").1.as_deref(), Some(new_id.as_str()));
+        assert_eq!(
+            link_row(&conn, "fact_old").1.as_deref(),
+            Some(new_id.as_str())
+        );
         let source_type: String = conn
             .query_row(
                 "SELECT source_type FROM llm_wiki_entries WHERE id = ?1",
@@ -6263,7 +6324,10 @@ mod tests {
         // carries the survivor.
         assert_eq!(body, "The original body.");
         let new_id = ctx.committed.last().unwrap().record_id.clone();
-        assert_eq!(link_row(&conn, "fact_a").1.as_deref(), Some(new_id.as_str()));
+        assert_eq!(
+            link_row(&conn, "fact_a").1.as_deref(),
+            Some(new_id.as_str())
+        );
         let (new_entity, new_body): (String, String) = conn
             .query_row(
                 "SELECT entity_id, body FROM llm_wiki_entries WHERE id = ?1",
@@ -6271,7 +6335,10 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!((new_entity.as_str(), new_body.as_str()), ("ent-1", "The rekeyed body."));
+        assert_eq!(
+            (new_entity.as_str(), new_body.as_str()),
+            ("ent-1", "The rekeyed body.")
+        );
     }
 
     /// Same rule for archive (review finding): a loser-keyed fact_archive
@@ -6632,7 +6699,10 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(lt >= 1, "agent-tier resolution must stamp librarian_inferred");
+        assert!(
+            lt >= 1,
+            "agent-tier resolution must stamp librarian_inferred"
+        );
         let ut: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM llm_wiki_entries WHERE source_type = 'user_confirmed'",
@@ -7286,7 +7356,10 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(event_count2, 1, "agent-tier manual resolve writes the event");
+        assert_eq!(
+            event_count2, 1,
+            "agent-tier manual resolve writes the event"
+        );
     }
 
     /// Task 8 anti-arms: MIXED sources (one attested, one not) and ZERO
@@ -7365,7 +7438,10 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(sources, 0, "fixture: the zero-source proposal has no sources");
+        assert_eq!(
+            sources, 0,
+            "fixture: the zero-source proposal has no sources"
+        );
         let decisions = all_accept_decisions(&conn, "prop-zero");
         let result = resolve_proposal(
             &mut conn,

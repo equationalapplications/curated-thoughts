@@ -428,8 +428,8 @@ fn fallback_gate_label_has_no_activity_suffix() {
 /// `vault_path` in config.json, real AppDb schema, stub embeddings — the
 /// minimum for the drop file to land at `<vault>/.brain/unverified-match.jsonl`.
 fn with_vault_brain<F: FnOnce(&std::path::Path)>(enabled: Option<bool>, f: F) {
-    use tempfile::tempdir;
     use temp_env::with_vars;
+    use tempfile::tempdir;
 
     let vault = tempdir().unwrap();
     let brain = vault.path().join(".brain");
@@ -485,8 +485,8 @@ fn activity_delivery_emits_unverified_match_when_enabled() {
             1,
             "the fixture fact must deliver: {v}"
         );
-        let text = std::fs::read_to_string(drop_file(vault))
-            .expect("the drop file must be created");
+        let text =
+            std::fs::read_to_string(drop_file(vault)).expect("the drop file must be created");
         assert!(
             text.contains("fact_a"),
             "delivered agent-tier fact must be offered for confirmation: {text}"
@@ -583,7 +583,15 @@ fn scoped_query_returns_only_matching_area_and_whole_repo_facts() {
 fn no_path_stays_byte_identical_unscoped_with_configured_block() {
     with_scoped_brain(Some("org-1"), |checkout| {
         let _ = checkout;
-        let v = json_of(&run_ct(&["wisdom", "match", "--json", "--max", "10", "--", "how do I deploy"]));
+        let v = json_of(&run_ct(&[
+            "wisdom",
+            "match",
+            "--json",
+            "--max",
+            "10",
+            "--",
+            "how do I deploy",
+        ]));
         let mut ids = entry_ids(&v);
         ids.sort();
         assert_eq!(
@@ -695,11 +703,7 @@ fn collision_unresolved_reason_is_printed_loudly_and_query_stays_unscoped() {
             }
         })
         .to_string();
-        std::fs::write(
-            std::path::Path::new(&brain_dir).join("config.json"),
-            config,
-        )
-        .unwrap();
+        std::fs::write(std::path::Path::new(&brain_dir).join("config.json"), config).unwrap();
         let p = checkout.join("src/auth/login.rs");
         let out = run_ct(&[
             "wisdom",
@@ -718,7 +722,9 @@ fn collision_unresolved_reason_is_printed_loudly_and_query_stays_unscoped() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(
-            lines[0].contains("same-survivor collision") && lines[0].contains("hub-1") && lines[0].contains("hub-2"),
+            lines[0].contains("same-survivor collision")
+                && lines[0].contains("hub-1")
+                && lines[0].contains("hub-2"),
             "reason must name the collision: {lines:?}"
         );
         // Query bytes unchanged: the call proceeds UNSCOPED.
@@ -760,11 +766,7 @@ fn load_time_duplicate_directory_drop_is_printed_loudly_and_query_stays_unscoped
             }
         })
         .to_string();
-        std::fs::write(
-            std::path::Path::new(&brain_dir).join("config.json"),
-            config,
-        )
-        .unwrap();
+        std::fs::write(std::path::Path::new(&brain_dir).join("config.json"), config).unwrap();
         let p = checkout.join("src/auth/login.rs");
         let out = run_ct(&[
             "wisdom",
@@ -971,7 +973,9 @@ fn match_fail_open_when_log_table_dropped() {
         seed_fact("fact_a");
         let args = ["wisdom", "match", "--json", "--", "how do I deploy"];
         let before = run_ct(&args);
-        brain_db().execute_batch("DROP TABLE curated_agent_log").unwrap();
+        brain_db()
+            .execute_batch("DROP TABLE curated_agent_log")
+            .unwrap();
         let after = run_ct(&args);
         assert_eq!(after.status.code(), Some(0));
         assert_eq!(before.stdout, after.stdout);

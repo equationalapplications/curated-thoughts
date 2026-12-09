@@ -4455,7 +4455,10 @@ mod tests {
         let (code, _) = run_mode(&db, Mode::Out(dir.clone()), Filter::default());
         assert_eq!(code, 0);
         assert!(!stale.exists(), "the same-pid temp must be renamed away");
-        assert!(other_pid.exists(), "another pid's temp must be left untouched");
+        assert!(
+            other_pid.exists(),
+            "another pid's temp must be left untouched"
+        );
         let pack_path = dir.join("p_tmp.json");
         let pack: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&pack_path).unwrap()).unwrap();

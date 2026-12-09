@@ -79,7 +79,11 @@ fn classify_message(m: &str) -> &'static str {
 }
 
 fn skipped(class: &str) {
-    let class = if ERROR_CLASSES.contains(&class) { class } else { "other" };
+    let class = if ERROR_CLASSES.contains(&class) {
+        class
+    } else {
+        "other"
+    };
     // Fail-open even when stderr is unwritable: `eprintln!` would panic
     // after stdout was already printed.
     use std::io::Write as _;
@@ -173,10 +177,12 @@ mod tests {
         let mut s = c
             .prepare("SELECT client, tool, operation, entity_id, summary FROM curated_agent_log ORDER BY id")
             .unwrap();
-        s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
-            .unwrap()
-            .map(|r| r.unwrap())
-            .collect()
+        s.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
     }
 
     fn ids(n: usize) -> Vec<String> {
@@ -187,10 +193,18 @@ mod tests {
     fn writes_one_row_with_ids_only() {
         temp_env::with_var("CURATED_DELIVERY_LOG", None::<&str>, || {
             let (_d, p) = scratch();
-            record_delivery(&p, "wisdom_brief", Some("hub"), summary("brief", &ids(2), vec![]));
+            record_delivery(
+                &p,
+                "wisdom_brief",
+                Some("hub"),
+                summary("brief", &ids(2), vec![]),
+            );
             let r = rows(&p);
             assert_eq!(r.len(), 1);
-            assert_eq!((r[0].0.as_str(), r[0].1.as_str(), r[0].2.as_str()), ("ct-cli", "wisdom_brief", "read"));
+            assert_eq!(
+                (r[0].0.as_str(), r[0].1.as_str(), r[0].2.as_str()),
+                ("ct-cli", "wisdom_brief", "read")
+            );
             assert_eq!(r[0].3.as_deref(), Some("hub"));
             let v: Value = serde_json::from_str(&r[0].4).unwrap();
             assert_eq!(v, json!({"v":1,"surface":"brief","n":2,"ids":["f0","f1"]}));
@@ -226,7 +240,10 @@ mod tests {
         temp_env::with_var("CURATED_DELIVERY_LOG", None::<&str>, || {
             let d = TempDir::new().unwrap();
             let p = d.path().join("brain.db");
-            Connection::open(&p).unwrap().execute_batch("CREATE TABLE x (a)").unwrap();
+            Connection::open(&p)
+                .unwrap()
+                .execute_batch("CREATE TABLE x (a)")
+                .unwrap();
             let r = try_record(&p, "wisdom_brief", None, &summary("brief", &ids(1), vec![]));
             assert_eq!(r, Err("no_table"));
             // The log never creates its table or any other file.
@@ -275,7 +292,10 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let (_d, p) = scratch();
             // Fold the WAL in so a read-only open needs no -shm write.
-            Connection::open(&p).unwrap().pragma_update(None, "journal_mode", "DELETE").unwrap();
+            Connection::open(&p)
+                .unwrap()
+                .pragma_update(None, "journal_mode", "DELETE")
+                .unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444)).unwrap();
             // Root ignores file modes: skip when we can still open it for write.
             if std::fs::OpenOptions::new().write(true).open(&p).is_ok() {
@@ -291,7 +311,12 @@ mod tests {
 
     #[test]
     fn error_class_vocabulary_closed() {
-        for m in ["no such table: t", "database is locked", "attempt to write a readonly database", "boom /some/path/brain.db"] {
+        for m in [
+            "no such table: t",
+            "database is locked",
+            "attempt to write a readonly database",
+            "boom /some/path/brain.db",
+        ] {
             assert!(ERROR_CLASSES.contains(&classify_message(m)), "{m}");
         }
         assert_eq!(classify_message("boom /some/path/brain.db"), "other");
@@ -322,7 +347,12 @@ mod tests {
         );
         let keys: std::collections::BTreeSet<&str> =
             v.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["corrections", "ids", "n", "surface", "target", "v"].into_iter().collect());
+        assert_eq!(
+            keys,
+            ["corrections", "ids", "n", "surface", "target", "v"]
+                .into_iter()
+                .collect()
+        );
     }
 
     #[test]

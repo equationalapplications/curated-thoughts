@@ -71,7 +71,8 @@ fn helper_v1_arm_equals_the_direct_call_on_identical_inputs() {
         assert!(outcome.is_none(), "v1 arm carries no two-stage outcome");
 
         let direct =
-            wm::wisdom_match_in_scheme(&conn, &schemed, &key, read_scheme, 2, &[], now, None).unwrap();
+            wm::wisdom_match_in_scheme(&conn, &schemed, &key, read_scheme, 2, &[], now, None)
+                .unwrap();
         assert_eq!(
             helper, direct,
             "the helper's returned match must equal the direct call on the same inputs"

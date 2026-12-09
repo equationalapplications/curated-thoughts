@@ -2077,12 +2077,7 @@ mod watchdog_integration_tests {
                 let pending = Arc::new(AtomicUsize::new(0));
                 let (status_tx, _status_rx) = mpsc::channel();
                 let worker = PipelineWorker::new_with_vault(
-                    db_path,
-                    rx,
-                    pending,
-                    None,
-                    status_tx,
-                    heartbeat,
+                    db_path, rx, pending, None, status_tx, heartbeat,
                 );
 
                 let mut worker_slot = Some(worker);
@@ -2331,7 +2326,9 @@ mod watchdog_integration_tests {
             assert_eq!(source_type_of(&conn, "f1"), "librarian_inferred");
             handle
                 .tx
-                .send(PipelineJob::ingest_counted(doc.to_string_lossy().to_string()))
+                .send(PipelineJob::ingest_counted(
+                    doc.to_string_lossy().to_string(),
+                ))
                 .unwrap();
 
             // The 1->0 drain crossing after the job fires the hook.
@@ -2345,7 +2342,10 @@ mod watchdog_integration_tests {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             shut_down(handle);
-            assert!(stamped, "worker never fired the installed hook after the drain");
+            assert!(
+                stamped,
+                "worker never fired the installed hook after the drain"
+            );
         });
     }
 
@@ -2501,12 +2501,7 @@ mod watchdog_integration_tests {
                 let pending = Arc::new(AtomicUsize::new(0));
                 let (status_tx, _status_rx) = mpsc::channel();
                 let worker = PipelineWorker::new_with_vault(
-                    db_path,
-                    rx,
-                    pending,
-                    None,
-                    status_tx,
-                    heartbeat,
+                    db_path, rx, pending, None, status_tx, heartbeat,
                 )
                 .with_confirmations_slot(slot);
                 let join = std::thread::spawn(move || worker.run());
@@ -2534,8 +2529,7 @@ mod watchdog_integration_tests {
                 ))
                 .unwrap();
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                while hook_calls.load(Ordering::SeqCst) < 2
-                    && std::time::Instant::now() < deadline
+                while hook_calls.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline
                 {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
@@ -3873,16 +3867,15 @@ mod confirmations_gate_tests {
         let gate = ConfirmationsGate::new();
         let n = Cell::new(0);
         let during = p.clone();
-        gate
-            .fire(&p, (0, 0), || {
-                n.set(n.get() + 1);
-                // A confirmation appends to the ledger while the apply's read
-                // is in flight: not covered by this apply, and the memo must
-                // NOT record its (post-append) stat as already seen.
-                std::fs::write(&during, "a\nb\n").unwrap();
-                Ok(0)
-            })
-            .unwrap();
+        gate.fire(&p, (0, 0), || {
+            n.set(n.get() + 1);
+            // A confirmation appends to the ledger while the apply's read
+            // is in flight: not covered by this apply, and the memo must
+            // NOT record its (post-append) stat as already seen.
+            std::fs::write(&during, "a\nb\n").unwrap();
+            Ok(0)
+        })
+        .unwrap();
         gate.fire(&p, (0, 0), || bump(&n)).unwrap();
         assert_eq!(
             n.get(),

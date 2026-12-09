@@ -5,11 +5,11 @@
 //! globset area matching, and the mtime-gated areas-file cache.
 
 use rusqlite::Connection;
-use tauri_app_lib::config::WisdomConfig;
 use tauri_app_lib::config::hub_resolver::{
-    AreasFile, DepositHub, ScopedMatch, ScopedResolution, load_areas_file, parse_areas_file,
-    resolve_deposit_hub, resolve_hub_id, resolve_scoped,
+    load_areas_file, parse_areas_file, resolve_deposit_hub, resolve_hub_id, resolve_scoped,
+    AreasFile, DepositHub, ScopedMatch, ScopedResolution,
 };
+use tauri_app_lib::config::WisdomConfig;
 use tauri_app_lib::db::connection::open_in_memory;
 use tempfile::TempDir;
 
@@ -691,7 +691,11 @@ fn brief_scope_bound_repo_and_org() {
     add_entity(&conn, "hub-a");
     add_entity(&conn, "org-1");
     let cfg = cfg_one(&root, "hub-a");
-    let s = resolve_brief_scope(&conn, Some(&cfg), &root.join("src").join("x.rs").to_string_lossy());
+    let s = resolve_brief_scope(
+        &conn,
+        Some(&cfg),
+        &root.join("src").join("x.rs").to_string_lossy(),
+    );
     assert_eq!(sorted(&s.repo_group), vec!["hub-a".to_string()]);
     assert_eq!(sorted(&s.org_group), vec!["org-1".to_string()]);
     assert_eq!(s.reason, None);
@@ -704,7 +708,11 @@ fn brief_scope_no_prefix_gives_org_only() {
     add_entity(&conn, "hub-a");
     add_entity(&conn, "org-1");
     let cfg = cfg_one(&root, "hub-a");
-    let s = resolve_brief_scope(&conn, Some(&cfg), &t.path().join("elsewhere").to_string_lossy());
+    let s = resolve_brief_scope(
+        &conn,
+        Some(&cfg),
+        &t.path().join("elsewhere").to_string_lossy(),
+    );
     assert_eq!(s.repo_group, None);
     assert_eq!(sorted(&s.org_group), vec!["org-1".to_string()]);
     assert_eq!(s.reason, Some("no_prefix"));
@@ -718,7 +726,11 @@ fn brief_scope_no_prefix_no_org_is_none() {
         org_entity_id: None,
         ..cfg_one(&root, "hub-a")
     };
-    let s = resolve_brief_scope(&conn, Some(&cfg), &t.path().join("elsewhere").to_string_lossy());
+    let s = resolve_brief_scope(
+        &conn,
+        Some(&cfg),
+        &t.path().join("elsewhere").to_string_lossy(),
+    );
     assert_eq!((s.repo_group, s.org_group), (None, None));
     assert_eq!(s.reason, Some("no_prefix"));
 }
@@ -765,10 +777,18 @@ fn brief_scope_unresolved_collision_gives_org_only() {
     assert_eq!(s.repo_group, None);
     assert_eq!(sorted(&s.org_group), vec!["org-1".to_string()]);
     assert_eq!(s.reason, Some("unresolved"));
-    assert!(s.diagnostics.iter().any(|d| d.contains("collision")), "{:?}", s.diagnostics);
+    assert!(
+        s.diagnostics.iter().any(|d| d.contains("collision")),
+        "{:?}",
+        s.diagnostics
+    );
     // Diagnostics hold ids, never the checkout path.
     let root_str = tmp.path().to_string_lossy().into_owned();
-    assert!(s.diagnostics.iter().all(|d| !d.contains(&root_str)), "{:?}", s.diagnostics);
+    assert!(
+        s.diagnostics.iter().all(|d| !d.contains(&root_str)),
+        "{:?}",
+        s.diagnostics
+    );
 }
 
 #[test]
@@ -869,7 +889,11 @@ fn brief_scope_reason_precedence() {
         ],
         org_entity_id: Some("org-1".to_string()),
     };
-    let s = resolve_brief_scope(&conn2, Some(&cfg3), &tmp.path().join("elsewhere").to_string_lossy());
+    let s = resolve_brief_scope(
+        &conn2,
+        Some(&cfg3),
+        &tmp.path().join("elsewhere").to_string_lossy(),
+    );
     assert_eq!(s.reason, Some("no_prefix"));
     assert_eq!(sorted(&s.org_group), vec!["org-1".to_string()]);
     // ...and under a checkout the same config is still `unresolved`.

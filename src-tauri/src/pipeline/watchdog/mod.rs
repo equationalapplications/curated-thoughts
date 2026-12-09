@@ -531,11 +531,9 @@ fn probe_endpoint_for(stage: Stage, cfg: &SupervisorConfig) -> bool {
     let loopback = crate::privacy::is_loopback_url(&url);
     let mut builder = reqwest::blocking::Client::builder().no_proxy();
     if loopback {
-        builder = builder
-            .redirect(reqwest::redirect::Policy::none());
+        builder = builder.redirect(reqwest::redirect::Policy::none());
     }
-    let client = match builder.timeout(Duration::from_secs(5)).build()
-    {
+    let client = match builder.timeout(Duration::from_secs(5)).build() {
         Ok(c) => c,
         Err(_) => return false,
     };

@@ -718,7 +718,7 @@ pub fn librarian_set_run(
     }: LibrarianSetArgs<'_>,
 ) -> Result<i32> {
     use tauri_app_lib::config::{
-        normalize_key, BrainConfig, GUIDANCE_TOO_LONG_CODE, IngestTier,
+        normalize_key, BrainConfig, IngestTier, GUIDANCE_TOO_LONG_CODE,
         LIBRARIAN_GUIDANCE_MAX_UTF16_UNITS,
     };
     // UTF-16 code units — the unit the §C cap counts (Q4).
@@ -733,9 +733,9 @@ pub fn librarian_set_run(
     }
     let schema = match schema {
         None => None,
-        Some(
-            s @ ("schema-org" | "schema-software-org" | "emergent" | "off"),
-        ) => Some(s.to_string()),
+        Some(s @ ("schema-org" | "schema-software-org" | "emergent" | "off")) => {
+            Some(s.to_string())
+        }
         Some(other) => bail!(
             "--schema must be `schema-org`, `schema-software-org`, `emergent` or \
              `off`, got {other:?}"
@@ -751,9 +751,7 @@ pub fn librarian_set_run(
             "full" => IngestTier::Full,
             "chunks-only" => IngestTier::ChunksOnly,
             "none" => IngestTier::None,
-            other => bail!(
-                "--tier value must be `full`, `chunks-only` or `none`, got {other:?}"
-            ),
+            other => bail!("--tier value must be `full`, `chunks-only` or `none`, got {other:?}"),
         };
         let key = validated_folder_key(prefix, "--tier")?;
         if tier_pairs
@@ -847,8 +845,9 @@ pub fn librarian_set_run(
     // writers falls back to the lenient parse, so the same malformed value
     // surfaces here, not as a strict-load error).
     if paths.config_path.exists() {
-        let lenient = tauri_app_lib::config::BrainConfig::load_lenient(&paths)
-            .map_err(|e| anyhow::anyhow!("load brain config {}: {e}", paths.config_path.display()))?;
+        let lenient = tauri_app_lib::config::BrainConfig::load_lenient(&paths).map_err(|e| {
+            anyhow::anyhow!("load brain config {}: {e}", paths.config_path.display())
+        })?;
         if lenient.config.raw_ingest.is_some() {
             eprintln!(
                 "refusing: the ingest block loaded DEGRADED (malformed keys were \
@@ -864,8 +863,9 @@ pub fn librarian_set_run(
     // reason `write_config_mode` does; the degraded check above has already
     // refused a config that cannot load strictly.
     let mut cfg = if paths.config_path.exists() {
-        BrainConfig::load(&paths)
-            .map_err(|e| anyhow::anyhow!("load brain config {}: {e}", paths.config_path.display()))?
+        BrainConfig::load(&paths).map_err(|e| {
+            anyhow::anyhow!("load brain config {}: {e}", paths.config_path.display())
+        })?
     } else {
         BrainConfig::default()
     };
@@ -998,10 +998,7 @@ pub fn librarian_set_run(
             // plan must not run it (M1). The handle is dropped immediately —
             // the apply path's only DB work is this migration.
             let conn = crate::write::open_rw(&brain)?;
-            tauri_app_lib::db::connection::migrate_open_db(
-                &conn,
-                brain.paths.db_path.parent(),
-            )?;
+            tauri_app_lib::db::connection::migrate_open_db(&conn, brain.paths.db_path.parent())?;
         }
         schema_parsed = Some(parsed);
     }
@@ -1088,7 +1085,10 @@ pub fn librarian_set_run(
     // Apply guidance/tier edits and write ONCE via BrainConfig::write.
     match (&guidance_out, clear) {
         (Some((text, _)), false) => {
-            let g = cfg.ingest.librarian_guidance.get_or_insert_with(Default::default);
+            let g = cfg
+                .ingest
+                .librarian_guidance
+                .get_or_insert_with(Default::default);
             match &dir_key {
                 Some(key) => {
                     g.folders
@@ -1098,19 +1098,18 @@ pub fn librarian_set_run(
                 None => g.default = Some(text.clone()),
             }
         }
-        (None, true) => {
-            match &dir_key {
-                Some(key) => {
-                    if let Some(g) = cfg.ingest.librarian_guidance.as_mut() {
-                        g.folders.retain(|existing, _| normalize_key(existing) != *key);
-                        if g.default.is_none() && g.folders.is_empty() {
-                            cfg.ingest.librarian_guidance = None;
-                        }
+        (None, true) => match &dir_key {
+            Some(key) => {
+                if let Some(g) = cfg.ingest.librarian_guidance.as_mut() {
+                    g.folders
+                        .retain(|existing, _| normalize_key(existing) != *key);
+                    if g.default.is_none() && g.folders.is_empty() {
+                        cfg.ingest.librarian_guidance = None;
                     }
                 }
-                None => cfg.ingest.librarian_guidance = None,
             }
-        }
+            None => cfg.ingest.librarian_guidance = None,
+        },
         _ => {}
     }
     for (key, tier) in &tier_pairs {
@@ -2295,9 +2294,7 @@ pub fn evidence_reanchor_cmd(yes: bool) -> Result<i32> {
             report.hold_clears_planned
         );
         if !report.items_flagged_detail.is_empty() {
-            eprintln!(
-                "[ct::reanchor] dry-run adjudication queue (entry_id kind #item):"
-            );
+            eprintln!("[ct::reanchor] dry-run adjudication queue (entry_id kind #item):");
             for (entry_id, kind, item_idx) in &report.items_flagged_detail {
                 eprintln!("  {} {} #{}", entry_id, kind, item_idx);
             }
@@ -2411,7 +2408,9 @@ pub fn run_review_decision(
                 ..Default::default()
             },
         ),
-        other => anyhow::bail!("unknown review decision {other:?} — review loop contract violation"),
+        other => {
+            anyhow::bail!("unknown review decision {other:?} — review loop contract violation")
+        }
     }
 }
 
@@ -2474,9 +2473,7 @@ pub fn proposals_review_cmd() -> Result<()> {
                 )
             })();
             if let Err(audit_error) = audit_result {
-                eprintln!(
-                    "warning: refused-attempt audit row not written ({audit_error:#})"
-                );
+                eprintln!("warning: refused-attempt audit row not written ({audit_error:#})");
             }
         }
         anyhow::bail!(PROPOSALS_REVIEW_REFUSAL);
@@ -2741,9 +2738,8 @@ pub fn wisdom_areas_rename_cmd(hub: &str, old: &str, new: &str, yes: bool) -> Re
         .map_err(|e| anyhow::anyhow!("open {}: {e}", paths.db_path.display()))?;
     let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
 
-    let cfg = BrainConfig::load(&paths).map_err(|e| {
-        anyhow::anyhow!("load brain config {}: {e}", paths.config_path.display())
-    })?;
+    let cfg = BrainConfig::load(&paths)
+        .map_err(|e| anyhow::anyhow!("load brain config {}: {e}", paths.config_path.display()))?;
     let Some(wisdom) = cfg.wisdom.as_ref() else {
         anyhow::bail!(
             "rename refused: wisdom.areas_paths is not configured in {} — there is no hub \
@@ -2985,7 +2981,11 @@ pub fn wisdom_kind_set_cmd(
     } else {
         // F6 (ladder c2): a committed run labels the count "written", not
         // "would-write ... (written)".
-        let count_label = if report.executed { "written" } else { "would-write" };
+        let count_label = if report.executed {
+            "written"
+        } else {
+            "would-write"
+        };
         println!(
             "summary: {} {count_label}, {} unchanged, {} refused",
             report.written.len(),
@@ -3148,9 +3148,8 @@ pub fn wisdom_areas_set_cmd(cli: AreasSetCli<'_>) -> Result<i32> {
     .map_err(|e| anyhow::anyhow!("open {}: {e}", paths.db_path.display()))?;
     let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
 
-    let mut cfg = BrainConfig::load(&paths).map_err(|e| {
-        anyhow::anyhow!("load brain config {}: {e}", paths.config_path.display())
-    })?;
+    let mut cfg = BrainConfig::load(&paths)
+        .map_err(|e| anyhow::anyhow!("load brain config {}: {e}", paths.config_path.display()))?;
 
     // Contract-test guard (spec §9 set-11): refuse a target whose parent
     // directory is missing, NAMING the directory — the engine's atomic-write
@@ -3375,9 +3374,9 @@ pub fn wisdom_areas_check_cmd(hub: &str, json: bool) -> Result<i32> {
     // T7 delta review m1); only local `let` bindings are invisible to it.
     fn refused(json: bool, message: &str) -> Result<i32> {
         if json {
-            crate::paths::print_json(
-                &tauri_app_lib::db::areas_check::areas_check_error_object(message),
-            );
+            crate::paths::print_json(&tauri_app_lib::db::areas_check::areas_check_error_object(
+                message,
+            ));
         } else {
             eprintln!("{message}");
         }
@@ -3429,7 +3428,11 @@ pub fn wisdom_areas_check_cmd(hub: &str, json: bool) -> Result<i32> {
     // same UNCONFIGURED row as an absent block — never the check-7
     // unknown-hub refusal. (No drop diagnostic: nothing was dropped.) Mirrors
     // the engine's set flow (`areas_set.rs`).
-    if cfg.wisdom.as_ref().is_some_and(|w| w.areas_paths.is_empty()) {
+    if cfg
+        .wisdom
+        .as_ref()
+        .is_some_and(|w| w.areas_paths.is_empty())
+    {
         return refused(
             json,
             &format!(
@@ -3453,9 +3456,7 @@ pub fn wisdom_areas_check_cmd(hub: &str, json: bool) -> Result<i32> {
                     Err(e) => format!("{e:#}"),
                     Ok(_) => "wisdom block unusable".to_string(),
                 };
-                format!(
-                    " (the on-disk `wisdom` block was dropped fail-closed at load: {reason})"
-                )
+                format!(" (the on-disk `wisdom` block was dropped fail-closed at load: {reason})")
             }
             None => String::new(),
         };
@@ -3558,9 +3559,7 @@ mod tests {
     /// private), so the contract is pinned here on the factored renderer.
     #[test]
     fn check_text_truncated_walk_is_marked_never_clean() {
-        use tauri_app_lib::db::areas_check::{
-            AreasCheckReport, DeadPattern, UnknownStoredArea,
-        };
+        use tauri_app_lib::db::areas_check::{AreasCheckReport, DeadPattern, UnknownStoredArea};
         let report = AreasCheckReport {
             hub: "ent-hub".into(),
             file: "/tmp/checkout/.ct-areas.yaml".into(),
@@ -3609,7 +3608,10 @@ mod tests {
             ..report.clone()
         };
         let text = render_check_text(&untruncated);
-        assert!(!text.contains("truncated"), "no marker when untruncated: {text}");
+        assert!(
+            !text.contains("truncated"),
+            "no marker when untruncated: {text}"
+        );
         assert!(text.contains("check: 2 finding(s)"), "text={text}");
     }
 
@@ -3669,10 +3671,7 @@ mod tests {
         temp_env::with_var("CURATED_BRAIN_DB", Some(&db_str), || {
             temp_env::with_var("CURATED_BRAIN_CONFIG", Some(&cfg_str), || {
                 let r = wisdom_areas_rename_cmd("ent-hub", "deploy", "new-area", false);
-                let msg = format!(
-                    "{}",
-                    r.expect_err("dry-run on pre-V30 db must error")
-                );
+                let msg = format!("{}", r.expect_err("dry-run on pre-V30 db must error"));
                 assert!(
                     msg.contains("too old"),
                     "error must be actionable about the stale schema: {msg}"
@@ -3689,8 +3688,6 @@ mod tests {
             "dry-run on a pre-V30 db must not modify a single byte (no migration, no write)"
         );
     }
-
-
 
     fn trusted_link(
         link: &str,

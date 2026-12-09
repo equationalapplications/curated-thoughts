@@ -300,4 +300,3 @@ mod tests {
         assert!(queue_list_rows(&conn).is_empty());
     }
 }
-

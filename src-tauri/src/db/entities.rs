@@ -513,12 +513,10 @@ fn batched_cluster_counts(
     // (shape-conditional; `?` fails closed on a probe error).
     let forgotten_arm = crate::wisdom_match::entry_not_forgotten_arm(conn)?;
     {
-        let mut stmt = conn.prepare(
-            &format!(
-                "SELECT e.entity_id, COUNT(*) FROM llm_wiki_entries e
+        let mut stmt = conn.prepare(&format!(
+            "SELECT e.entity_id, COUNT(*) FROM llm_wiki_entries e
                  WHERE e.deleted_at IS NULL{forgotten_arm} GROUP BY e.entity_id"
-            ),
-        )?;
+        ))?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
         for row in rows {
             let (id, n) = row?;
@@ -669,11 +667,12 @@ fn load_events(conn: &Connection, ids: &[String]) -> Result<Vec<EntityEvent>> {
     // RECENT_EVENTS_LIMIT is a compile-time constant, formatted not bound.
     // Issue #378 D1.1: forgotten events are dropped, shape-conditional on the
     // shared Temporal probe (pre-v19 has no column).
-    let forgotten_clause = if crate::wisdom_match::temporal_columns_shape_only(conn)?.has_forgotten_at {
-        "AND forgotten_at IS NULL"
-    } else {
-        ""
-    };
+    let forgotten_clause =
+        if crate::wisdom_match::temporal_columns_shape_only(conn)?.has_forgotten_at {
+            "AND forgotten_at IS NULL"
+        } else {
+            ""
+        };
     let mut stmt = conn.prepare(&format!(
         "SELECT id, event_type, summary, related_entry_id, created_at
          FROM llm_wiki_events
@@ -1340,7 +1339,11 @@ mod tests {
         let loaded = get_entity(&conn, &detail.id).unwrap().unwrap();
         let mut ids: Vec<&str> = loaded.facts.iter().map(|f| f.id.as_str()).collect();
         ids.sort();
-        assert_eq!(ids, vec!["f-kept", "f-plain"], "detail drops fully-forgotten fact");
+        assert_eq!(
+            ids,
+            vec!["f-kept", "f-plain"],
+            "detail drops fully-forgotten fact"
+        );
         let listed =
             list_entities(&conn, EntitySort::default(), &EntityListFilter::default()).unwrap();
         assert_eq!(listed[0].fact_count, 2, "count excludes forgotten fact");

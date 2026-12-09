@@ -891,13 +891,7 @@ pub fn wiki_traverse_graph(
     let gate = TraversalGate::resolve(conn, crate::wisdom_deposit::now_ms())?;
     match entity_id {
         Some(entity_id) => scoped_traverse(
-            conn,
-            &gate,
-            entity_id,
-            source_id,
-            max_depth,
-            direction,
-            edge_types,
+            conn, &gate, entity_id, source_id, max_depth, direction, edge_types,
         ),
         None => cross_partition_traverse(conn, &gate, source_id, direction, edge_types),
     }
@@ -1335,7 +1329,10 @@ mod unit_tests {
         .unwrap();
         let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
         assert!(!ids.contains(&"gone"), "forgotten entry in search: {ids:?}");
-        assert!(ids.contains(&"kept"), "survival-guard entry missing: {ids:?}");
+        assert!(
+            ids.contains(&"kept"),
+            "survival-guard entry missing: {ids:?}"
+        );
 
         let gate = TraversalGate::resolve(&conn, crate::wisdom_deposit::now_ms()).unwrap();
         // With the resolved arms, these now prove a RESOLVED gate excludes
@@ -1343,11 +1340,9 @@ mod unit_tests {
         assert!(load_live_entry(&conn, "ent", "gone", &gate.entry_arm)
             .unwrap()
             .is_none());
-        assert!(
-            load_live_entry(&conn, "ent", "kept", &gate.entry_arm)
-                .unwrap()
-                .is_some()
-        );
+        assert!(load_live_entry(&conn, "ent", "kept", &gate.entry_arm)
+            .unwrap()
+            .is_some());
         assert!(!live_entry_exists(&conn, "gone", &gate.entry_arm).unwrap());
         assert!(live_entry_exists(&conn, "kept", &gate.entry_arm).unwrap());
     }
@@ -1550,8 +1545,7 @@ mod unit_tests {
             TraverseDirection::Inbound,
             TraverseDirection::Both,
         ] {
-            let result =
-                wiki_traverse_graph(&conn, Some("ent"), "a", 2, direction, &[]).unwrap();
+            let result = wiki_traverse_graph(&conn, Some("ent"), "a", 2, direction, &[]).unwrap();
             assert!(
                 !result
                     .edges
@@ -1561,8 +1555,8 @@ mod unit_tests {
                 result.edges
             );
         }
-        let both = wiki_traverse_graph(&conn, Some("ent"), "a", 2, TraverseDirection::Both, &[])
-            .unwrap();
+        let both =
+            wiki_traverse_graph(&conn, Some("ent"), "a", 2, TraverseDirection::Both, &[]).unwrap();
         assert!(
             both.edges
                 .iter()

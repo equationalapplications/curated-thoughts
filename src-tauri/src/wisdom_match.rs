@@ -2433,9 +2433,8 @@ mod tests {
                 ("CURATED_BRAIN_DB", None::<&str>),
             ],
             || {
-                let conn =
-                    crate::db::connection::open_app_db(&brain.path().join("brain.db"), None)
-                        .unwrap();
+                let conn = crate::db::connection::open_app_db(&brain.path().join("brain.db"), None)
+                    .unwrap();
                 for (id, kind, source_type) in [
                     ("agent_decision", "decision", "librarian_inferred"),
                     ("human_decision", "decision", "user_confirmed"),
@@ -3273,17 +3272,8 @@ mod tests {
             assert_eq!(class, "real", "fixture must store REAL on {id}");
         }
         let exclude = strings(&["o1", "o2"]);
-        let m = wisdom_match_with_floor(
-            &conn,
-            &Q,
-            KEY,
-            Scheme::Raw,
-            Some(0.5),
-            10,
-            &exclude,
-            NOW,
-        )
-        .expect("a REAL valid_to must not fail the call");
+        let m = wisdom_match_with_floor(&conn, &Q, KEY, Scheme::Raw, Some(0.5), 10, &exclude, NOW)
+            .expect("a REAL valid_to must not fail the call");
         assert_eq!(ids(&m.entries), vec!["future"]);
         assert_eq!(ids(&m.corrections), vec!["h1"]);
     }
@@ -3377,8 +3367,14 @@ mod tests {
         for (id, assignments) in [
             ("plain", "superseded_by = NULL"),
             ("sup_past", "superseded_by = 'plain', superseded_at = 50"),
-            ("sup_now", "superseded_by = 'plain', superseded_at = 1000000"),
-            ("sup_future", "superseded_by = 'plain', superseded_at = 1000001"),
+            (
+                "sup_now",
+                "superseded_by = 'plain', superseded_at = 1000000",
+            ),
+            (
+                "sup_future",
+                "superseded_by = 'plain', superseded_at = 1000001",
+            ),
             ("sup_null", "superseded_by = 'plain'"),
             ("orphan_at", "superseded_at = 50"),
             ("exp_past", "valid_to = 50"),

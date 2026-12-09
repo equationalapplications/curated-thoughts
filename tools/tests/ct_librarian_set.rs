@@ -338,7 +338,14 @@ fn json_never_leaks_guidance_text() {
         );
         let out = run_ct(
             dir,
-            &["librarian", "set", "--guidance", &emoji_text, "--yes", "--json"],
+            &[
+                "librarian",
+                "set",
+                "--guidance",
+                &emoji_text,
+                "--yes",
+                "--json",
+            ],
         );
         assert_eq!(
             out.status.code(),
@@ -541,7 +548,14 @@ fn schema_with_json_prints_only_the_object() {
     with_brain(|dir| {
         let out = run_ct(
             dir,
-            &["librarian", "set", "--schema", "emergent", "--json", "--yes"],
+            &[
+                "librarian",
+                "set",
+                "--schema",
+                "emergent",
+                "--json",
+                "--yes",
+            ],
         );
         assert_eq!(
             out.status.code(),
@@ -579,8 +593,9 @@ fn schema_messages_name_the_watermark_condition() {
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            stdout
-                .contains("enters the ontology drift watermark unless `ingest.ontology_default` is set"),
+            stdout.contains(
+                "enters the ontology drift watermark unless `ingest.ontology_default` is set"
+            ),
             "plan surface must state the watermark condition: {stdout}"
         );
         assert!(
@@ -599,8 +614,9 @@ fn schema_messages_name_the_watermark_condition() {
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            stdout
-                .contains("enters the ontology drift watermark unless `ingest.ontology_default` is set"),
+            stdout.contains(
+                "enters the ontology drift watermark unless `ingest.ontology_default` is set"
+            ),
             "applied surface must state the watermark condition: {stdout}"
         );
         assert!(
@@ -709,17 +725,33 @@ fn clear_scopes_all_vs_one_folder_with_explicit_output() {
         assert_eq!(out.status.code(), Some(0));
         let out = run_ct(
             dir,
-            &["librarian", "set", "--guidance", "folder text", "--dir", "notes", "--yes"],
+            &[
+                "librarian",
+                "set",
+                "--guidance",
+                "folder text",
+                "--dir",
+                "notes",
+                "--yes",
+            ],
         );
         assert_eq!(out.status.code(), Some(0));
 
         // Scoped clear: only the folder entry goes.
-        let out = run_ct(dir, &["librarian", "set", "--clear", "--dir", "notes", "--yes"]);
+        let out = run_ct(
+            dir,
+            &["librarian", "set", "--clear", "--dir", "notes", "--yes"],
+        );
         assert_eq!(out.status.code(), Some(0));
         let cfg = cfg_json(dir);
-        assert_eq!(cfg["ingest"]["librarian_guidance"]["default"], "base", "{cfg}");
+        assert_eq!(
+            cfg["ingest"]["librarian_guidance"]["default"], "base",
+            "{cfg}"
+        );
         assert!(
-            cfg["ingest"]["librarian_guidance"]["folders"].get("notes").is_none(),
+            cfg["ingest"]["librarian_guidance"]["folders"]
+                .get("notes")
+                .is_none(),
             "{cfg}"
         );
 
@@ -766,7 +798,15 @@ fn new_default_assembled_cap_refuses_against_existing_folders() {
         let long = "x".repeat(1900);
         let out = run_ct(
             dir,
-            &["librarian", "set", "--guidance", &long, "--dir", "notes", "--yes"],
+            &[
+                "librarian",
+                "set",
+                "--guidance",
+                &long,
+                "--dir",
+                "notes",
+                "--yes",
+            ],
         );
         assert_eq!(
             out.status.code(),
@@ -837,10 +877,7 @@ fn degraded_ingest_block_refuses_loudly() {
 /// refuse-all-three behavior broke `ct ontology set --dir '[Archive]'`).
 #[test]
 fn star_prefix_refused_question_bracket_warn_and_accept() {
-    for (flag, prefix) in [
-        ("--tier", "src/*"),
-        ("--dir", "notes/*"),
-    ] {
+    for (flag, prefix) in [("--tier", "src/*"), ("--dir", "notes/*")] {
         with_brain(|dir| {
             let before = config_bytes(dir);
             let out = match flag {
@@ -850,7 +887,15 @@ fn star_prefix_refused_question_bracket_warn_and_accept() {
                 }
                 _ => run_ct(
                     dir,
-                    &["librarian", "set", "--guidance", "text", "--dir", prefix, "--yes"],
+                    &[
+                        "librarian",
+                        "set",
+                        "--guidance",
+                        "text",
+                        "--dir",
+                        prefix,
+                        "--yes",
+                    ],
                 ),
             };
             assert_ne!(
@@ -883,7 +928,15 @@ fn star_prefix_refused_question_bracket_warn_and_accept() {
                 }
                 _ => run_ct(
                     dir,
-                    &["librarian", "set", "--guidance", "text", "--dir", prefix, "--yes"],
+                    &[
+                        "librarian",
+                        "set",
+                        "--guidance",
+                        "text",
+                        "--dir",
+                        prefix,
+                        "--yes",
+                    ],
                 ),
             };
             assert_eq!(
@@ -916,7 +969,10 @@ fn star_prefix_refused_question_bracket_warn_and_accept() {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(cfg_json(dir)["ingest"]["folder_tiers"]["src"], "chunks-only");
+        assert_eq!(
+            cfg_json(dir)["ingest"]["folder_tiers"]["src"],
+            "chunks-only"
+        );
     });
 }
 
@@ -926,7 +982,10 @@ fn star_prefix_refused_question_bracket_warn_and_accept() {
 #[test]
 fn prefix_refusal_names_the_flag_used() {
     with_brain(|dir| {
-        let out = run_ct(dir, &["librarian", "set", "--tier", "/abs/ops=full", "--yes"]);
+        let out = run_ct(
+            dir,
+            &["librarian", "set", "--tier", "/abs/ops=full", "--yes"],
+        );
         assert_ne!(out.status.code(), Some(0));
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains("--tier"), "must name --tier: {err}");
@@ -937,7 +996,15 @@ fn prefix_refusal_names_the_flag_used() {
 
         let out = run_ct(
             dir,
-            &["librarian", "set", "--guidance", "text", "--dir", "/abs/ops", "--yes"],
+            &[
+                "librarian",
+                "set",
+                "--guidance",
+                "text",
+                "--dir",
+                "/abs/ops",
+                "--yes",
+            ],
         );
         assert_ne!(out.status.code(), Some(0));
         let err = String::from_utf8_lossy(&out.stderr);

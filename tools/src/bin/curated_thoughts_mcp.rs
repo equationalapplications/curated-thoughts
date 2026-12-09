@@ -707,8 +707,8 @@ mod tests {
     fn recall_wiki_tolerates_mixed_updated_at_types() {
         let conn = open_fixture_db();
         insert_entry(&conn, "newest", "Farmhouse Notes", "1756000000", "inferred"); // INTEGER epoch
-        // TEXT-form value from an older writer: unparseable -> coerces to 0,
-        // but its higher confidence keeps the expected order deterministic.
+                                                                                    // TEXT-form value from an older writer: unparseable -> coerces to 0,
+                                                                                    // but its higher confidence keeps the expected order deterministic.
         insert_entry(&conn, "middle", "Farmhouse Ledger", "'[PHONE]'", "verified");
         insert_entry(&conn, "unknown", "Farmhouse Chores", "NULL", "inferred"); // NULL
 

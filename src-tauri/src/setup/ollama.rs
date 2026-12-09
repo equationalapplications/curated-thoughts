@@ -90,7 +90,6 @@ fn find_ollama() -> Option<std::path::PathBuf> {
         .map(|p| p.to_path_buf())
 }
 
-
 /// T4 c3 m3: every loopback Ollama IPC client is clamped — no proxies, no
 /// redirects (localhost literal; a redirect must never take the call
 /// off-machine).
@@ -120,10 +119,7 @@ pub fn check_ollama() -> OllamaStatus {
             models: vec![],
         };
     };
-    match client
-        .get("http://localhost:11434/api/tags")
-        .send()
-    {
+    match client.get("http://localhost:11434/api/tags").send() {
         Ok(resp) if resp.status().is_success() => {
             let text = resp.text().unwrap_or_default();
             let models = parse_models_response(&text).unwrap_or_default();

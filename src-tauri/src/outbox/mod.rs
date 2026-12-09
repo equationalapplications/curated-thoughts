@@ -458,8 +458,7 @@ mod sync_batch_tests {
     impl ConnectedBrainEnv {
         fn new() -> Self {
             let tmp = tempfile::TempDir::new().unwrap();
-            let cfg =
-                serde_json::json!({ "privacy": { "mode": "connected", "chosen": true } });
+            let cfg = serde_json::json!({ "privacy": { "mode": "connected", "chosen": true } });
             std::fs::write(tmp.path().join("config.json"), cfg.to_string()).unwrap();
             let prev = std::env::var_os("CURATED_BRAIN_DIR");
             std::env::set_var("CURATED_BRAIN_DIR", tmp.path());
@@ -520,7 +519,6 @@ mod sync_batch_tests {
             .unwrap();
         assert_eq!(counter.load(Ordering::SeqCst), 2);
         assert_eq!(count_remaining(&worker.conn), 0);
-
     }
 
     /// Sink that records every payload it receives.
@@ -623,7 +621,6 @@ mod sync_batch_tests {
         );
         // "a" was acked, "b" and "c" remain
         assert_eq!(count_remaining(&worker.conn), 2);
-
     }
 
     #[tokio::test]
@@ -657,7 +654,6 @@ mod sync_batch_tests {
             0,
             "all events are acknowledged including skipped ones"
         );
-
     }
 
     #[tokio::test]
@@ -691,7 +687,6 @@ mod sync_batch_tests {
             0,
             "skipped events are acknowledged"
         );
-
     }
 
     #[tokio::test]
@@ -713,7 +708,6 @@ mod sync_batch_tests {
             .await
             .unwrap();
         assert!(drained, "should signal backlog drain when batch was full");
-
     }
 }
 

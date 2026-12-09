@@ -223,11 +223,19 @@ fn e2e_deposit_hub_area_binds_the_v30_column() {
 
     // Ingest-through-file: the deposit produced its documents row and chunk.
     let docs: i64 = conn
-        .query_row("SELECT COUNT(*) FROM documents WHERE path = ?1", [&source_str], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM documents WHERE path = ?1",
+            [&source_str],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(docs, 1, "deposit document row must exist");
     let chunks: i64 = conn
-        .query_row("SELECT COUNT(*) FROM chunks WHERE doc_id = ?1", [doc_id], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM chunks WHERE doc_id = ?1",
+            [doc_id],
+            |r| r.get(0),
+        )
         .unwrap();
     assert!(chunks >= 1, "deposit must have at least one chunk");
 
@@ -382,9 +390,9 @@ fn measurement_attach_rate_four_buckets() {
 
     let mut conn = open_in_memory().unwrap();
     for (id, name) in [
-        ("hub-m", "MainHub"),     // configured hub (owns deposits 1-3)
-        ("hub-gate", "GateHub"),  // configured hub, NOT in any candidate set
-        ("ent-over", "OverHub"),  // the more-specific entity the fixture expects
+        ("hub-m", "MainHub"),      // configured hub (owns deposits 1-3)
+        ("hub-gate", "GateHub"),   // configured hub, NOT in any candidate set
+        ("ent-over", "OverHub"),   // the more-specific entity the fixture expects
         ("ent-stray", "StrayHub"), // live but NOT configured
     ] {
         conn.execute(
@@ -435,48 +443,44 @@ fn measurement_attach_rate_four_buckets() {
     };
 
     // Run one deposit through the pipeline with the given model JSON.
-    let mut run_deposit = |file: &str,
-                           frontmatter: &str,
-                           body: &str,
-                           target: &str,
-                           area: Option<&str>| {
-        let (_doc_id, source_str) =
-            seed_deposit(&conn, &vault, file, frontmatter, body);
-        let mut fact = serde_json::json!({
-            "op": "add", "body": format!("Fact for {file}."), "tags": [],
-            "confidence": "inferred", "evidence": ["C1"]
-        });
-        if let Some(a) = area {
-            fact["area"] = serde_json::Value::String(a.to_string());
-        }
-        let llm_json = serde_json::json!({
-            "proposals": [{
-                "target": { "existing_id": target },
-                "reasoning": "Measurement fixture.",
-                "summary_update": null,
-                "facts": [fact],
-                "edges": [],
-                "tasks": []
-            }]
-        });
-        let mut server = mockito::Server::new();
-        let _mock = server
-            .mock("POST", "/v1/chat/completions")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(format!(
-                "{{\"choices\":[{{\"message\":{{\"content\":{}}}}}]}}",
-                serde_json::to_string(&llm_json.to_string()).unwrap()
-            ))
-            .create();
-        set_url(&server.url());
-        let result = generate_summary(&mut conn, &source_str, "test-model", false);
-        assert!(
-            result.is_ok(),
-            "deposit {file} must never refuse ingest: {result:?}"
-        );
-        server
-    };
+    let mut run_deposit =
+        |file: &str, frontmatter: &str, body: &str, target: &str, area: Option<&str>| {
+            let (_doc_id, source_str) = seed_deposit(&conn, &vault, file, frontmatter, body);
+            let mut fact = serde_json::json!({
+                "op": "add", "body": format!("Fact for {file}."), "tags": [],
+                "confidence": "inferred", "evidence": ["C1"]
+            });
+            if let Some(a) = area {
+                fact["area"] = serde_json::Value::String(a.to_string());
+            }
+            let llm_json = serde_json::json!({
+                "proposals": [{
+                    "target": { "existing_id": target },
+                    "reasoning": "Measurement fixture.",
+                    "summary_update": null,
+                    "facts": [fact],
+                    "edges": [],
+                    "tasks": []
+                }]
+            });
+            let mut server = mockito::Server::new();
+            let _mock = server
+                .mock("POST", "/v1/chat/completions")
+                .with_status(200)
+                .with_header("content-type", "application/json")
+                .with_body(format!(
+                    "{{\"choices\":[{{\"message\":{{\"content\":{}}}}}]}}",
+                    serde_json::to_string(&llm_json.to_string()).unwrap()
+                ))
+                .create();
+            set_url(&server.url());
+            let result = generate_summary(&mut conn, &source_str, "test-model", false);
+            assert!(
+                result.is_ok(),
+                "deposit {file} must never refuse ingest: {result:?}"
+            );
+            server
+        };
 
     // §11.2 counter deltas start here (process-global; the whole fixture
     // runs under ENV_LOCK, sibling tests' ticks only ever ADD ticks).
@@ -545,21 +549,20 @@ fn measurement_attach_rate_four_buckets() {
     );
 
     // ---- Bucket counts, read from REAL DB state + counter deltas ----
-    let committed =
-        |entity: &str| -> Vec<Option<String>> {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT area FROM llm_wiki_entries
+    let committed = |entity: &str| -> Vec<Option<String>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT area FROM llm_wiki_entries
                      WHERE entity_id = ?1 AND deleted_at IS NULL AND body LIKE 'Fact for %'",
-                )
-                .unwrap();
-            let rows = stmt
-                .query_map([entity], |r| r.get::<_, Option<String>>(0))
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap();
-            rows
-        };
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([entity], |r| r.get::<_, Option<String>>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    };
 
     // Per-deposit classification on hub-m's committed facts (bodies are
     // unique per deposit: "Fact for <file>."):
@@ -605,7 +608,7 @@ fn measurement_attach_rate_four_buckets() {
         "a candidate-gate-dropped proposal must commit nothing"
     );
     let gate_drops = 1; // the bait proposal (reported drop; stderr names hub-gate)
-    // Bucket: no-owner-signal — both §6.8.5 sub-counters' deltas.
+                        // Bucket: no-owner-signal — both §6.8.5 sub-counters' deltas.
     let unresolved_delta = deposit_hub_unresolved_count() - unresolved_before;
     let unconf_delta = wisdom_hub_unconfigured_count() - unconf_before;
     let no_owner = unresolved_delta + unconf_delta;
@@ -621,13 +624,25 @@ fn measurement_attach_rate_four_buckets() {
 
     // Fixture-integrity pins (the measurement means nothing without these):
     assert_eq!(attached, 1, "exactly one deposit should attach correctly");
-    assert_eq!(model_misses, 1, "exactly one deposit should be a model miss");
-    assert_eq!(hub_over_attach, 1, "exactly one deposit should over-attach to the hub");
-    assert_eq!(unresolved_delta, 1, "the stray-hub deposit must tick unresolved");
+    assert_eq!(
+        model_misses, 1,
+        "exactly one deposit should be a model miss"
+    );
+    assert_eq!(
+        hub_over_attach, 1,
+        "exactly one deposit should over-attach to the hub"
+    );
+    assert_eq!(
+        unresolved_delta, 1,
+        "the stray-hub deposit must tick unresolved"
+    );
     assert_eq!(
         unconf_delta, 1,
         "the no-wisdom deposit must tick wisdom-unconfigured (§6.8.5 distinct bucket)"
     );
     let stray_rows = committed("ent-stray").len();
-    assert_eq!(stray_rows, 1, "the unresolved-hub deposit still commits UNSCOPED");
+    assert_eq!(
+        stray_rows, 1,
+        "the unresolved-hub deposit still commits UNSCOPED"
+    );
 }

@@ -84,14 +84,11 @@ pub fn os_account() -> Option<String> {
     // review item 7): a `USER=desktop-ui` with a valid `USERNAME` must
     // yield the next candidate, not give up to the fallback — and the
     // reserved label itself never becomes the account.
-    ["USER", "USERNAME"]
-        .iter()
-        .find_map(|key| {
-            std::env::var(key).ok().filter(|value| {
-                !value.trim().is_empty()
-                    && value != crate::proposals_api::DESKTOP_REVIEWER
-            })
+    ["USER", "USERNAME"].iter().find_map(|key| {
+        std::env::var(key).ok().filter(|value| {
+            !value.trim().is_empty() && value != crate::proposals_api::DESKTOP_REVIEWER
         })
+    })
 }
 
 /// How a review surface wants its decision resolved.
@@ -151,10 +148,7 @@ pub(crate) const ROUTED_REFUSAL: &str = "this routed correction is a person's de
 /// starts with `route/`. Single definition — `is_routed_correction`
 /// applies it to a queried row, `pending_review_queue` applies it to the
 /// fields it already selected.
-pub(crate) fn is_routed_verdict(
-    model: Option<&str>,
-    reasoning: Option<&str>,
-) -> bool {
+pub(crate) fn is_routed_verdict(model: Option<&str>, reasoning: Option<&str>) -> bool {
     model == Some(crate::librarian::supersession::PRECEDENCE_MODEL)
         && reasoning.is_some_and(|r| r.starts_with("route/"))
 }
@@ -167,10 +161,7 @@ pub(crate) fn is_routed_verdict(
 /// LIKE is ASCII case-insensitive while `starts_with` is exact, but
 /// routed verdict strings are lowercase (`librarian/precedence.rs:67`
 /// `Self::Route => "route"` routing), so the two cannot diverge.
-pub(crate) fn is_routed_correction(
-    conn: &Connection,
-    proposal_id: &str,
-) -> rusqlite::Result<bool> {
+pub(crate) fn is_routed_correction(conn: &Connection, proposal_id: &str) -> rusqlite::Result<bool> {
     let (model, reasoning): (Option<String>, Option<String>) = conn.query_row(
         "SELECT model, reasoning FROM curated_proposals WHERE id = ?1",
         [proposal_id],
@@ -491,7 +482,16 @@ pub fn pending_review_queue(
 
     let mut out = Vec::new();
     for row in rows {
-        let (proposal_id, proposed_name, kind, created_at, model, reasoning, item_count, evidence_chunks) = row?;
+        let (
+            proposal_id,
+            proposed_name,
+            kind,
+            created_at,
+            model,
+            reasoning,
+            item_count,
+            evidence_chunks,
+        ) = row?;
         // PR #441 T4 review item 3: surface routed corrections on the CLI
         // queue so the operator knows up front that y/n will refuse — the
         // row is a person's decision, app-only. Same predicate as the
@@ -729,7 +729,10 @@ mod tests {
             },
         );
         temp_env::with_vars(
-            [("USER", Some("ordinary-operator")), ("USERNAME", None::<&str>)],
+            [
+                ("USER", Some("ordinary-operator")),
+                ("USERNAME", None::<&str>),
+            ],
             || {
                 assert_eq!(os_account().as_deref(), Some("ordinary-operator"));
             },
@@ -873,8 +876,8 @@ mod tests {
                 let mut conn = open_in_memory().unwrap();
                 let pid = "prop-n1-cli";
                 seed_pending(&conn, pid);
-                let out = review_approve(&mut conn, pid, crate::proposals_api::DESKTOP_REVIEWER)
-                    .unwrap();
+                let out =
+                    review_approve(&mut conn, pid, crate::proposals_api::DESKTOP_REVIEWER).unwrap();
                 assert_eq!(out.status, "approved");
                 assert_eq!(
                     out.reviewed_by, "desktop-ui",

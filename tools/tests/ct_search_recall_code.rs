@@ -117,7 +117,10 @@ fn recall_runs_wiki_leg_with_zero_chunk_hits() {
         let out = run_ct(&["recall", "Body"]);
         assert_eq!(out.status.code(), Some(0));
         let text = String::from_utf8_lossy(&out.stdout);
-        assert!(text.contains("--- wiki ---") && text.contains("wiki: Title x"), "{text}");
+        assert!(
+            text.contains("--- wiki ---") && text.contains("wiki: Title x"),
+            "{text}"
+        );
     });
 }
 
@@ -141,7 +144,10 @@ fn recall_json_shape_is_pinned() {
     with_seeded_brain(|| {
         seed_fact("w1");
         brain_db()
-            .execute("UPDATE llm_wiki_entries SET body = 'my_fn wiki body' WHERE id = 'w1'", [])
+            .execute(
+                "UPDATE llm_wiki_entries SET body = 'my_fn wiki body' WHERE id = 'w1'",
+                [],
+            )
             .unwrap();
         let out = run_ct(&["recall", "--json", "my_fn"]);
         assert!(out.status.success());
@@ -150,14 +156,27 @@ fn recall_json_shape_is_pinned() {
         let result = &v["results"][0];
         assert_eq!(
             sorted_keys(result),
-            ["chunk_text", "doc_path", "entity_id", "score", "symbol_name"].map(String::from)
+            [
+                "chunk_text",
+                "doc_path",
+                "entity_id",
+                "score",
+                "symbol_name"
+            ]
+            .map(String::from)
         );
         // Inferred, untyped fact: provenance present; verified and kind absent.
         let wiki = &v["wiki"][0];
         assert_eq!(
             sorted_keys(wiki),
             [
-                "confidence", "entity_id", "id", "source_ref", "source_type", "text", "title"
+                "confidence",
+                "entity_id",
+                "id",
+                "source_ref",
+                "source_type",
+                "text",
+                "title"
             ]
             .map(String::from)
         );
