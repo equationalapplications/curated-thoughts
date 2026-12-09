@@ -27,7 +27,10 @@ impl InFlightClaims {
         }
     }
 
-    /// True when nothing is currently claimed.
+    /// True when nothing is currently claimed. (test-utils-gated, T16:
+    /// only the sweep tests assert it; keeps the tools-manifest dead-code
+    /// lint green now that the lib-root re-export carries the same gate.)
+    #[cfg(feature = "test-utils")]
     pub fn is_empty(&self) -> bool {
         self.paths.is_empty()
     }

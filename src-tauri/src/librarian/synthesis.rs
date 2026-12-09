@@ -1421,9 +1421,13 @@ fn has_mode_eligible_item(mode: SynthesisMode, prop: &LlmProposal) -> bool {
 /// D7 normative value cleaning: remove every control character (newlines,
 /// carriage returns and tabs included), then truncate the result to at most
 /// 80 Unicode scalar values — so no UTF-8 sequence is split — and append
-/// `...` when it truncated. Every model-supplied value entering a D7 reason
-/// goes through this so the reason stays one line with a bounded value
-/// (§7.2 case i).
+/// `...` when it truncated. Every D7-reason value goes through this so the
+/// reason stays one line with a bounded value (§7.2 case i). Scope note
+/// (T4 ladder MINOR 5): `char::is_control` is category Cc only —
+/// U+2028/U+2029 and bidi format characters survive — and the PRE-EXISTING
+/// §6.5/§6.6 reasons interpolate raw model values outside this helper
+/// (byte-identical pins, §7.2 case i). The `dropped` list itself is not
+/// length-capped.
 fn clean_reason_value(value: &str) -> String {
     let without_controls: String = value.chars().filter(|c| !c.is_control()).collect();
     let mut cleaned: String = without_controls.chars().take(80).collect();
@@ -2045,9 +2049,11 @@ pub(crate) fn run_synthesis_areas_with_completer(
         if !dropped.is_empty() || eligible > 0 {
             // House style for "no proposals because it failed" (#298):
             // typed SynthesisFailure → kick "failed" with the drop reasons.
-            // After D7 every known drop class reports a reason (pinned by
-            // synth331_every_known_drop_class_produces_a_reason); the
-            // fallback text is defensive only.
+            // Every drop class the D7 table enumerates reports a reason
+            // (pinned by synth331_every_known_drop_class_produces_a_reason);
+            // the known residual classes that still reach this fallback —
+            // the archive-op paths (Errata (19a)) — are the reason this
+            // text exists at all, so it is NOT purely defensive.
             let reasons = if dropped.is_empty() {
                 "no drop reason recorded".to_string()
             } else {

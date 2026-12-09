@@ -1,7 +1,7 @@
 **Date:** 2026-12-08
 **Status:** Reviewed (r7; owner rulings on OQ-2 and OQ-4 folded, 2026-12-09)
-**Branch:** (none yet — spec authored in scratch; the folder is archived
-in-tree with the eventual implementation PR)
+**Branch:** `pr-e-synthesis-ledger-honesty` (PR #477; authored in
+scratch, archived in-tree with the implementation PR)
 **Priority:** normal
 
 # Spec: Honest synthesis outcomes and deposit-ledger states (#331, #396, #442)
@@ -1779,3 +1779,36 @@ Errata/ROADMAP drift) fixed (see the LEDGER reconciliation). m4 (the
 `test-utils` like the Heartbeat export it mirrors — CI builds all
 integration targets with the feature. m5 (schema-comment indent)
 fixed.
+
+(21) **T4 (Fable effort high, 2026-12-09, APPROVE WITH NITS — no
+blockers, no majors) — dispositions.** MINOR 1 (the supersession
+"not applied yet" arm at wisdom_deposit.rs:569 is unreachable after
+D3/D4 — a supersession deposit always lands `skipped`, census
+librarian/mod.rs:344-349): RECORDED, no code change — the spec never
+mentions the arm and extending it to `skipped` is a behavior change
+needing a ruling. MINOR 2 (the outer failure persist is unguarded and
+the return is not a read-back): APPENDED to follow-up #482 (its
+scope; the narrow overwrite window is recorded there). MINOR 3 (the
+description's "queued_watcher is transient" overstates — the
+out-of-worker case and the `worker_vault_root` None skip): APPENDED
+to follow-up #484. MINOR 4 (the "defensive only" comment contradicts
+Errata (19a)): FIXED. MINOR 5 (clean_reason_value's partial
+guarantee): doc comment corrected to state the actual scope; the
+pre-existing §6.5/§6.6 raw interpolation is byte-pinned (§7.2 case
+i) and left unchanged. MINOR 6 (a model emitting `""` instead of
+null for "no change" now fails no-op Summarize documents —
+spec-conformant per §1): RECORDED as a post-merge watch item; the
+prompt does not instruct null/omit and a prompt change is product
+behavior outside this spec. MINOR 7 (the flip scan is O(rows) over
+long-lived `no_ingest_host` rows per job): RECORDED as a cheap
+pre-filter optimization (agents-prefix pre-filter); deposit counts
+do not warrant it in this PR. MINOR 8 (the §7.4.3 test retry gate is
+process-global): RECORDED — `KICK_SERIAL` bounds it (only one kick
+is inside the retry loop at a time; a cross-test arrival pollutes
+the counter but the owning test's assertions remain valid and the
+gate degrades gracefully when unarmed). NITs fixed: the
+"after the rename" comment (the rebuild does not rename), the V25
+fixture comment (clarified the six-state shape is pre-V35), the
+ROADMAP glued sentence, the stale spec Branch line. LEDGER T6/T8
+historical `#475` citations left as-written (correct at the time);
+the reconciliation note explains the retarget.

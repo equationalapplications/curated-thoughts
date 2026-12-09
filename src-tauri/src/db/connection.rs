@@ -1812,8 +1812,9 @@ fn apply_deposit_ledger_skipped(conn: &Connection) -> Result<()> {
                 return Ok(false);
             }
             // Inventory before the drop: every named index/trigger on the
-            // table re-creates after the rename (auto-indexes have
-            // NULL sql and are excluded).
+            // table must be re-created by the fresh CREATE below (the
+            // rebuild does not rename — Errata §6.1 step 4; auto-indexes
+            // have NULL sql and are excluded).
             let mut inv = conn.prepare(
                 "SELECT sql FROM sqlite_master
                   WHERE tbl_name = 'deposit_kick_state'
