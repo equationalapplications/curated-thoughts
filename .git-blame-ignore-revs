@@ -1,0 +1,10 @@
+# .git-blame-ignore-revs
+#
+# Commits to skip in git blame output (large mechanical reformat passes).
+# GitHub honors this file for web blame; locally opt in with:
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+#
+# style(rust): apply cargo fmt to src-tauri and tools — formatting only,
+# no hand edits (spec specs/2026-11-28-expo-llm-wiki-9.20-bump-fmt-ci/ §8,
+# fast-follow from PR #411).
+253d810d1d2b8eb66e3778e2c55e77af049b305c
