@@ -69,6 +69,9 @@ use outbox::{
 };
 #[cfg(feature = "test-utils")]
 pub use pipeline::watchdog::heartbeat::Heartbeat;
+// The pending-queue drain surface (spec §5 sweep) — integration tests drive
+// the production drain directly (T7 cadence pins, spec §7.5.2–4).
+pub use pipeline::watchdog::sweep::{sweep, InFlightClaims};
 #[cfg(not(feature = "test-utils"))]
 use pipeline::PipelineJob;
 use pipeline::{start_pipeline, PipelineStatusEvent};

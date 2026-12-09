@@ -863,3 +863,519 @@ fn ledger442_worker_ledger_fault_prints_one_stderr_line_and_continues() {
         "exactly one stderr line surfaces the fault: {hits:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// T7 — retry-cadence pins (owner pin 2, spec §7.5.2–4). Prefix `cadence442_`
+// for the §7.5.2/§7.5.3 pair; §7.5.4's two-lane test keeps the spec's name
+// `two_lane_all_dropped_is_bounded_at_two`. D8: the two-attempt bound for
+// each content version follows from existing triggers — these tests PIN the
+// bound; no new code enforces it.
+// ---------------------------------------------------------------------------
+
+const CADENCE_REL: &str = "immutable-source-files/agents/cadence.md";
+const CADENCE_BODY: &str =
+    "---\nkind: decision\n---\n# Cadence\n\nThe exporter ships with retry budgets disabled.\n";
+
+/// The all-dropped LLM output (the `ledger442_worker_case_a` stimulus): one
+/// proposal whose only fact targets a non-candidate entity, so every item
+/// drops and D6 fails the synthesis with the D7 reason.
+fn all_dropped_body() -> String {
+    serde_json::json!({
+        "proposals": [{
+            "target": { "existing_id": "ent-nowhere" },
+            "reasoning": "Because",
+            "facts": [{
+                "op": "add",
+                "body": "Never lands.",
+                "tags": [],
+                "evidence": ["C1"]
+            }],
+            "edges": [],
+            "tasks": []
+        }]
+    })
+    .to_string()
+}
+
+/// The §7.5 cadence fixture: a deposit indexed with a real responding
+/// provider whose "completer" is the COUNTING STUB — the mock's
+/// `with_body_from_request` closure increments `count` on every synthesis
+/// POST and returns the all-dropped body. `with_generation: false` builds
+/// the first-pass shape (no provider configured: the ingest indexes the
+/// document and stamps no watermark); the generation section is added
+/// afterwards via [`CadenceFixture::add_generation`]. The TempDir is owned
+/// by the CALLER (it must outlive the env scope that points
+/// `CURATED_BRAIN_DIR` at it).
+struct CadenceFixture {
+    brain_dir: std::path::PathBuf,
+    vault: std::path::PathBuf,
+    db_path: std::path::PathBuf,
+    doc_path: String,
+    server: mockito::ServerGuard,
+    count: Arc<AtomicUsize>,
+}
+
+impl CadenceFixture {
+    fn start(tmp: &TempDir, with_generation: bool) -> Self {
+        let vault = tmp.path().join("vault");
+        let doc = vault.join(CADENCE_REL);
+        std::fs::create_dir_all(doc.parent().unwrap()).unwrap();
+        std::fs::write(&doc, CADENCE_BODY).unwrap();
+        let doc_path = doc.to_string_lossy().into_owned();
+        let brain_dir = tmp.path().to_path_buf();
+        let mut config = serde_json::json!({ "vault_path": vault.to_string_lossy() });
+        let mut server = mockito::Server::new();
+        let count = Arc::new(AtomicUsize::new(0));
+        if with_generation {
+            let body = all_dropped_body();
+            let hits = Arc::clone(&count);
+            server
+                .mock("POST", "/v1/chat/completions")
+                .with_status(200)
+                .with_header("content-type", "application/json")
+                .with_body_from_request(move |_req| {
+                    // The counting stub: every synthesis POST is one
+                    // completer call.
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    format!(
+                        "{{\"choices\":[{{\"message\":{{\"content\":{}}}}}]}}",
+                        serde_json::to_string(&body).unwrap()
+                    )
+                    .into_bytes()
+                })
+                .create();
+            config["generation"] = serde_json::json!({
+                "provider": "external",
+                "external_url": format!("{}/v1", server.url()),
+                "model_name": WIRING_MODEL,
+                "timeout_secs": 5,
+            });
+            config["privacy"] = serde_json::json!({ "mode": "connected", "chosen": true });
+        }
+        std::fs::write(tmp.path().join("config.json"), config.to_string()).unwrap();
+        drop(tauri_app_lib::make_test_app(&brain_dir));
+        Self {
+            brain_dir,
+            vault,
+            db_path: tmp.path().join("brain.db"),
+            doc_path,
+            server,
+            count,
+        }
+    }
+
+    /// Add the generation section (the counting stub provider) after a
+    /// provider-less first pass.
+    fn add_generation(&mut self) {
+        let mut config: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(self.brain_dir.join("config.json")).unwrap(),
+        )
+        .unwrap();
+        let body = all_dropped_body();
+        let hits = Arc::clone(&self.count);
+        self.server
+            .mock("POST", "/v1/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |_req| {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                format!(
+                    "{{\"choices\":[{{\"message\":{{\"content\":{}}}}}]}}",
+                    serde_json::to_string(&body).unwrap()
+                )
+                .into_bytes()
+            })
+            .create();
+        config["generation"] = serde_json::json!({
+            "provider": "external",
+            "external_url": format!("{}/v1", self.server.url()),
+            "model_name": WIRING_MODEL,
+            "timeout_secs": 5,
+        });
+        config["privacy"] = serde_json::json!({ "mode": "connected", "chosen": true });
+        std::fs::write(self.brain_dir.join("config.json"), config.to_string()).unwrap();
+    }
+
+    /// Send a Modify event through the real enqueue path (`notify` shape,
+    /// the same event the watcher delivers).
+    fn send_modify(&self, conn: &mut rusqlite::Connection) {
+        use tauri_app_lib::db::queue::enqueue_vault_event;
+        enqueue_vault_event(
+            conn,
+            notify::EventKind::Modify(notify::event::ModifyKind::Any),
+            std::path::Path::new(&self.doc_path),
+            Some(&self.vault),
+        )
+        .unwrap();
+    }
+
+    /// Drain the pending queue the production way: the watchdog pending
+    /// sweep enqueues Ingest jobs, and the worker runs them.
+    fn drain(&self, conn: &rusqlite::Connection) -> usize {
+        use tauri_app_lib::{sweep, InFlightClaims};
+        let (tx, rx) = mpsc::sync_channel::<PipelineJob>(64);
+        let mut claims = InFlightClaims::new();
+        let n = sweep(conn, &tx, &mut claims, 100).unwrap();
+        drop(tx);
+        let jobs: Vec<PipelineJob> = rx.into_iter().collect();
+        if !jobs.is_empty() {
+            let (job_tx, job_rx) = mpsc::sync_channel::<PipelineJob>(64);
+            let (status_tx, _status_rx) = mpsc::channel();
+            let worker = PipelineWorker::new_with_vault(
+                self.db_path.clone(),
+                job_rx,
+                Arc::new(AtomicUsize::new(0)),
+                Some(self.vault.clone()),
+                status_tx,
+                Arc::new(Heartbeat::new()),
+            );
+            let handle = std::thread::spawn(move || worker.run());
+            for job in jobs {
+                job_tx.send(job).unwrap();
+            }
+            drop(job_tx);
+            handle.join().expect("pipeline worker panicked");
+        }
+        n
+    }
+}
+
+/// §7.5.2 (same bytes): one watcher-lane attempt on an all-dropped output
+/// ends the ledger `failed` with no watermark and counts ONE completer call;
+/// a same-hash `Modify` event (the real enqueue path — the §7.5.1 no-op pin)
+/// leaves nothing for the pending sweep to drain, and the count stays 1.
+#[test]
+fn cadence442_same_bytes_modify_event_adds_no_synthesis_attempt() {
+    let _stub_lock = PIPELINE_STUB_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let brain = tmp.path().to_string_lossy().into_owned();
+    temp_env::with_vars(
+        [
+            ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+            ("CURATED_BRAIN_CONFIG", None::<&str>),
+            ("CURATED_BRAIN_DB", None::<&str>),
+            ("CURATED_EMBED_STUB", Some("constant8")),
+        ],
+        || {
+            let mut fx = CadenceFixture::start(&tmp, false);
+            // First pass: index the deposit; no provider configured yet, so
+            // no watermark is stamped.
+            run_vault_ingest(&fx.db_path, &fx.vault, &fx.doc_path);
+            fx.add_generation();
+            // Watcher-lane ledger row, then attempt 1.
+            let mut conn = rusqlite::Connection::open(&fx.db_path).unwrap();
+            conn.execute(
+                "INSERT INTO deposit_kick_state (path, state, error, updated_ms)
+                 VALUES (?1, 'queued_watcher', NULL, 0)",
+                [CADENCE_REL],
+            )
+            .unwrap();
+            run_vault_ingest(&fx.db_path, &fx.vault, &fx.doc_path);
+            assert_eq!(
+                fx.count.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "exactly one synthesis attempt for the first content version"
+            );
+            let (state, error): (String, Option<String>) = conn
+                .query_row(
+                    "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                    [CADENCE_REL],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(state, "failed", "D6: all-dropped ends failed");
+            let error = error.unwrap_or_default();
+            assert!(
+                error.contains("unknown existing_id ent-nowhere"),
+                "the D7 reason rides the ledger error, got: {error}"
+            );
+            let synth_hash: Option<String> = conn
+                .query_row(
+                    "SELECT synth_hash FROM documents WHERE path = ?1",
+                    [&fx.doc_path],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                synth_hash.is_none(),
+                "a failed synthesis must not stamp a watermark"
+            );
+
+            // Same-hash Modify: the bytes are unchanged, so the enqueue is a
+            // no-op (§7.5.1) — the document row must NOT flip to pending.
+            fx.send_modify(&mut conn);
+            let status: String = conn
+                .query_row(
+                    "SELECT status FROM documents WHERE path = ?1",
+                    [&fx.doc_path],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                status, "indexed",
+                "the same-hash Modify must leave the document indexed"
+            );
+
+            // Drain the queue: nothing pending, nothing attempted.
+            let n = fx.drain(&conn);
+            assert_eq!(n, 0, "the same-hash Modify leaves nothing to drain");
+            assert_eq!(
+                fx.count.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "D8: the same-hash Modify adds no synthesis attempt"
+            );
+        },
+    );
+}
+
+/// §7.5.3 (new bytes): after the same first attempt, changed bytes plus the
+/// real `Modify` event flip the document to `pending`, the sweep drains it,
+/// and the count becomes 2 — one attempt for each content version.
+#[test]
+fn cadence442_new_bytes_modify_event_re_attempts_once() {
+    let _stub_lock = PIPELINE_STUB_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let brain = tmp.path().to_string_lossy().into_owned();
+    temp_env::with_vars(
+        [
+            ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+            ("CURATED_BRAIN_CONFIG", None::<&str>),
+            ("CURATED_BRAIN_DB", None::<&str>),
+            ("CURATED_EMBED_STUB", Some("constant8")),
+        ],
+        || {
+            let mut fx = CadenceFixture::start(&tmp, false);
+            // First pass (no provider): indexes the deposit, no watermark.
+            run_vault_ingest(&fx.db_path, &fx.vault, &fx.doc_path);
+            fx.add_generation();
+            let mut conn = rusqlite::Connection::open(&fx.db_path).unwrap();
+            conn.execute(
+                "INSERT INTO deposit_kick_state (path, state, error, updated_ms)
+                 VALUES (?1, 'queued_watcher', NULL, 0)",
+                [CADENCE_REL],
+            )
+            .unwrap();
+            run_vault_ingest(&fx.db_path, &fx.vault, &fx.doc_path);
+            assert_eq!(
+                fx.count.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "exactly one synthesis attempt for the first content version"
+            );
+
+            // New bytes + the real Modify event: the enqueue flips the
+            // document to `pending` (the §7.5.1 diff-hash pin).
+            std::fs::write(
+                fx.vault.join(CADENCE_REL),
+                CADENCE_BODY.replace("retry budgets", "RETRY BUDGETS"),
+            )
+            .unwrap();
+            fx.send_modify(&mut conn);
+            let status: String = conn
+                .query_row(
+                    "SELECT status FROM documents WHERE path = ?1",
+                    [&fx.doc_path],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "pending", "the diff-hash Modify flips to pending");
+
+            // Drain: the sweep enqueues exactly one Ingest job and the
+            // worker runs it — the second content version's single attempt.
+            let n = fx.drain(&conn);
+            assert_eq!(n, 1, "the drain re-queues the changed document");
+            assert_eq!(
+                fx.count.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "D8: one attempt for each content version"
+            );
+        },
+    );
+}
+
+/// §7.5.4 (two lanes, D8 bound): the watcher session holds the vault lock;
+/// the deposit is seeded through the real dispatch path, so the kick enters
+/// its lock window. The watcher-lane attempt runs under the session lock and
+/// ends `failed` with no watermark, and the row reads `failed` (D5.1 on
+/// `pending`). The watcher stop is the lock release (the guard drop — the
+/// real release, not a harness artifact); the stub returns at once, so the
+/// release lands inside the kick's ~2.5 s retry window and the kick wins the
+/// lock late. Assert that the completer count is 2 and the row reads
+/// `failed`; a same-hash `Modify` and a drain keep the count at 2 (the D8
+/// bound). The D5.3 guard itself is pinned by §7.4.7 and §7.4.8.
+#[test]
+fn two_lane_all_dropped_is_bounded_at_two() {
+    use tauri_app_lib::db::connection::AppDb;
+    use tauri_app_lib::tool_dispatch::ToolDispatchContext;
+    use tauri_app_lib::watcher::VaultLock;
+    use tauri_app_lib::wisdom_deposit::{
+        dispatch_wisdom_deposit_awaiting_kick, WisdomDepositParams,
+    };
+
+    let _stub_lock = PIPELINE_STUB_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let brain = tmp.path().to_string_lossy().into_owned();
+    temp_env::with_vars(
+        [
+            ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+            ("CURATED_BRAIN_CONFIG", None::<&str>),
+            ("CURATED_BRAIN_DB", None::<&str>),
+            ("CURATED_EMBED_STUB", Some("constant8")),
+        ],
+        || {
+            // The provider is configured from the start: the dispatch's seed
+            // is `pending` (a usable host) and the late kick runs the
+            // librarian leg itself.
+            let fx = CadenceFixture::start(&tmp, true);
+            let db_path = fx.db_path.clone();
+            let vault = fx.vault.clone();
+
+            // The watcher session: the session-long vault lock (fs_watcher
+            // holds it for the watcher's lifetime; only the stop releases).
+            // The kick retries on the brain dir — the same path.
+            let session_lock = VaultLock::acquire(tmp.path()).expect("session vault lock");
+
+            // Seed the deposit through the real dispatch path on its own
+            // thread; the spawn+await kick contends on the session lock and
+            // enters its retry window. The ctx points at the FIXTURE's brain
+            // (tmp root) — the same db_path the spawned kick uses. The
+            // fixture's pre-written deposit file is removed first: the
+            // dispatch must CREATE the deposit (append-only door).
+            std::fs::remove_file(vault.join(CADENCE_REL)).unwrap();
+            let ctx = {
+                std::fs::create_dir_all(vault.join("immutable-source-files/agents")).unwrap();
+                let db =
+                    AppDb::open_with_config(&fx.db_path, fx.brain_dir.join("config.json")).unwrap();
+                ToolDispatchContext {
+                    conn: Arc::new(Mutex::new(db.0)),
+                    profile: tauri_app_lib::embedder::EmbedProfile::default(),
+                    vault_dir: Some(vault.clone()),
+                    client: "cadence-test".into(),
+                    db_path: fx.db_path.clone(),
+                    rw_conn: Arc::new(Mutex::new(None)),
+                }
+            };
+            let kick_thread = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("kick runtime")
+                    .block_on(async move {
+                        dispatch_wisdom_deposit_awaiting_kick(
+                            &ctx,
+                            WisdomDepositParams {
+                                repo_path: None,
+                                path: CADENCE_REL.into(),
+                                title: "Cadence two-lane".into(),
+                                body: "The exporter ships with retry budgets disabled.".into(),
+                                tags: None,
+                                attribution: None,
+                                kind: None,
+                            },
+                        )
+                        .await
+                        .unwrap()
+                    })
+            });
+
+            // The dispatch seeds `pending` before spawning the kick; poll
+            // for it (the file is written before the row, so the row's
+            // appearance guarantees the watcher attempt has a document).
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.busy_timeout(std::time::Duration::from_secs(5)).ok();
+            let mut pending = false;
+            for _ in 0..100 {
+                let state: Option<String> = conn
+                    .query_row(
+                        "SELECT state FROM deposit_kick_state WHERE path = ?1",
+                        [CADENCE_REL],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if state.as_deref() == Some("pending") {
+                    pending = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert!(
+                pending,
+                "the dispatch must seed the pending row in the window"
+            );
+
+            // The watcher-lane attempt runs UNDER the session lock: attempt
+            // 1, and the failure helper flips the `pending` row (D5.1).
+            run_vault_ingest(&db_path, &vault, &fx.doc_path);
+            assert_eq!(
+                fx.count.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "the watcher lane's single attempt for this content version"
+            );
+            let (state, error): (String, Option<String>) = conn
+                .query_row(
+                    "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                    [CADENCE_REL],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                state, "failed",
+                "D5.1 on pending: the watcher outcome lands on the row"
+            );
+            let error = error.unwrap_or_default();
+            assert!(
+                error.contains("unknown existing_id ent-nowhere"),
+                "the D7 reason rides the ledger error, got: {error}"
+            );
+            let synth_hash: Option<String> = conn
+                .query_row(
+                    "SELECT synth_hash FROM documents WHERE path = ?1",
+                    [&fx.doc_path],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(synth_hash.is_none(), "no watermark after the failed lane");
+
+            // The watcher stop IS the lock release: dropping the guard
+            // releases the OS lock, and the kick — whose stub answers at
+            // once — wins the lock late inside its retry window.
+            drop(session_lock);
+            kick_thread
+                .join()
+                .expect("the dispatch (and its awaited kick) must not panic");
+            assert_eq!(
+                fx.count.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "D8: watcher lane + late kick win = two attempts for this content version"
+            );
+            let (state, _error): (String, Option<String>) = conn
+                .query_row(
+                    "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                    [CADENCE_REL],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                state, "failed",
+                "the row still reads failed after the late win"
+            );
+
+            // Same-hash Modify + drain: the D8 bound holds — no third
+            // attempt for the same content version.
+            let mut conn2 = rusqlite::Connection::open(&db_path).unwrap();
+            fx.send_modify(&mut conn2);
+            let n = fx.drain(&conn2);
+            assert_eq!(n, 0, "the same-hash Modify leaves nothing to drain");
+            assert_eq!(
+                fx.count.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "D8: the bound is two attempts per content version"
+            );
+        },
+    );
+}
