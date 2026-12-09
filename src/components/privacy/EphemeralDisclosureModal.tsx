@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { acknowledgeEphemeralDisclosure } from "../../lib/tauri";
 import { useFocusTrap } from "../../a11y/useFocusTrap";
 import { SYNC_DISCLOSURE } from "./PrivacyModeCards";
@@ -31,7 +31,9 @@ export function EphemeralDisclosureModal({ onAcknowledged, onCancel }: Props) {
   // (tabIndex={-1}) for the pending window; hand focus back to Continue
   // when a retry is possible.
   const continueRef = useRef<HTMLButtonElement | null>(null);
-  useEffect(() => {
+  // useLayoutEffect (T3 cycle-2 minor 4): close the focus-to-<body> window
+  // before paint — see MigrationDisclosureModal's note.
+  useLayoutEffect(() => {
     if (acknowledging) dialogRef.current?.focus();
   }, [acknowledging]);
   useEffect(() => {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { acknowledgeMigrationDisclosure } from "../../lib/tauri";
 import { useFocusTrap } from "../../a11y/useFocusTrap";
 import { PRIVACY_MODES } from "./PrivacyModeCards";
@@ -27,7 +27,11 @@ export function MigrationDisclosureModal({ onAcknowledged }: Props) {
   // (tabIndex={-1}): park focus there for the pending window and hand it
   // back to the re-enabled button when a retry is possible.
   const buttonRef = useRef<HTMLButtonElement | null>(null);
-  useEffect(() => {
+  // useLayoutEffect (T3 cycle-2 minor 4): a real browser drops focus to
+  // <body> the moment the disabled attribute commits; a paint-time effect
+  // would leave a pre-effect window where focus sits outside the trap's
+  // container, where its capture listener can't see a Tab.
+  useLayoutEffect(() => {
     if (acknowledging) dialogRef.current?.focus();
   }, [acknowledging]);
   useEffect(() => {

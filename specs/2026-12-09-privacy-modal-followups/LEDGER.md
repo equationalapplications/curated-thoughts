@@ -5,11 +5,11 @@
 | 1 | T1 premise verification (issues + tree reads) | ✅ done 2026-12-09 |
 | 2 | T2 #463 seam + emit (best-effort resolve per r1 minor 3) | ✅ done 2026-12-09 |
 | 3 | T3 #464 modal hardening + mandatory-Esc decision (implementer; flagged for owner confirmation) | ✅ done 2026-12-09 |
-| 4 | Frontend test pins (focus, in-flight, failure, Esc) | ✅ 16/16 vitest green |
-| 5 | Rust seam test (persist + single emit, FakeTokenStore) | ✅ green — serial lib rerun 2364/0/2 at 639c7fab (canonical receipt); compiled+passed in CI 8/8 on 639c7fab |
-| 6 | Wrapped gate chain (fmt/clippy/suites) | ✅ attempt 4 complete on 639c7fab (fmt clean, clippy 0D, serial lib 2364/0/2, integration 4/4 targets); fold-head re-run per fold |
-| 7 | Review ladder (T1.5 × 3 + T3 Opus cycle 1 + CodeRabbit) | ⏳ T1.5 r1–r3 all REQUEST CHANGES, conditions folded; T3 cycle 1 REQUEST CHANGES folded (spec status reverted to Draft, §1c scope amendment); confirming T3 delta pending |
-| 8 | CI green on final head | ✅ 8/8 on 639c7fab and 88e226f1; fold-head re-run verified before merge |
+| 4 | Frontend test pins (focus, in-flight, failure, Esc) | ✅ 22/22 across the two disclosure-modal suites + 17/17 trap suite at the fold head (7 zero-candidate a11y pins added per the CodeRabbit round; was 16/16 pre-fold) |
+| 5 | Rust seam test (persist + single emit, FakeTokenStore) | ✅ integration-target receipt: `provider_privacy_gates` 20/20 at 92af4b6e incl. the resolve-failure pin (targeted run exit 0; the lib count in row 6 does not cover this file — T3 cycle-2 correction) |
+| 6 | Wrapped gate chain (fmt/clippy/suites) | ✅ attempt 4 receipts at 639c7fab (fmt clean, clippy 0D, serial lib 2364/0/2, integration 4/4); ⏳ fold-head full re-run verified before merge |
+| 7 | Review ladder (T1.5 × 3 + T3 Opus + CodeRabbit) | ⏳ T3 cycle 2 REQUEST CHANGES (2 MAJOR / 5 MINOR, all governance-record fixes) folded; confirming delta pending |
+| 8 | CI green on final head | ✅ 8/8 on 639c7fab and 88e226f1; ⏳ the FINAL fold head re-verified green before merge (88e226f1 receipts do not cover the folds) |
 | 9 | Owner word: draft→ready flip + `--merge` | ⏳ HELD (both) |
 | 10 | Post-merge: status flip follow-through, cleanup, card closeout | ⏳ pending |
 
@@ -61,3 +61,24 @@
   swallowed-resolve arm unpinned → Rust test added (premise verified:
   chosen=false routes resolve through token_store.get()); MINOR 7 ladder-ID
   cite in a comment → rationale-only rephrase.
+- T3 Opus cycle 2 (delta over the cycle-1 fold, opus effort high, cap
+  $1.00 — cost $0.5966, turns=9): REQUEST CHANGES — 0 BLOCKER / 2 MAJOR /
+  5 MINOR; code confirmed sound. MAJOR 1 (ladder waiver + scope amendment
+  lack an Errata home per AGENTS.md "Where decisions live") → REAL: spec
+  `## Errata` added (E1 = ladder waiver authority text; E2 = scope
+  amendment authority text), §1b/§1c converted to pointers, §1 heading
+  cross-referenced. MAJOR 2 (LEDGER rows 5/6/8 claimed ✅ receipts that
+  don't cover the fold heads; row 5 used a lib count for an
+  integration-target test) → REAL: rows re-stated with the correct
+  receipt types (integration-target 20/20 at 92af4b6e cited for row 5;
+  rows 6/8 ⏳ until the final fold head verifies). MINOR 1 (stale vitest
+  counts in LEDGER row 4 + plan §T4) → updated (22/22 + 17/17). MINOR 2
+  ("fold commit e4084d17-era" cite) → corrected to 92af4b6e. MINOR 3
+  (missing §1 → Errata pointer) → added. MINOR 4 (focus-parking
+  useEffect leaves a pre-paint escape window) → both modals switched to
+  useLayoutEffect. MINOR 5 (Migration lacks Ephemeral's acknowledgingRef
+  guard; reviewer notes nothing broken today — the ref exists for
+  Ephemeral's Esc gate, not double-fire) → NOT-A-BUG / noted-only: no
+  code change; React 18 discrete-click flushing + the disabled attribute
+  block double-fire, and the spec's "same in-flight discipline" claim
+  refers to the disabled-while-pending behaviour both modals share.

@@ -36,7 +36,8 @@ Lane: PR D, branch `lane/privacy-modal-followups` off `13cd614e`
 
 ## T4 — Gates
 
-- vitest both disclosure suites (16/16 after folds).
+- vitest both disclosure suites (22/22 at the fold head after the
+  CodeRabbit-round a11y pins; was 16/16 when this plan was written).
 - Wrapped heavy-build chain: fmt --check → clippy (both manifests) →
   tools suite → src-tauri suite (test-utils,mcp-server, -j 2). Placeholder
   sidecar binary pre-created (tauri-build externalBin validation — ci.yml
