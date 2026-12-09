@@ -540,43 +540,35 @@ fn e2e_repo_path_outside_every_checkout_is_no_prefix_with_null_area() {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert!(
-            matches!(kstate.as_str(), "chunked" | "ingested" | "failed"),
-            "kick must reach a settled state: {kstate} {kerr:?}"
+        // D6 (#331, §7.2 case d): a candidate-gate-only drop FAILS the
+        // leg — the settled Task-6 "completes with zero facts" behavior
+        // was superseded. The reason rides the ledger error; the
+        // no-commit pin below is unchanged. (CodeRabbit ready-state fold:
+        // this fixture is a candidate-gate drop, so the settled state is
+        // pinned UNCONDITIONALLY — a regression to `chunked`/`ingested`
+        // with a NULL-area degraded commit no longer passes.)
+        assert_eq!(
+            kstate, "failed",
+            "kick must land `failed` on a candidate-gate-only drop: {kstate} {kerr:?}"
         );
-        if kstate == "failed" {
-            // D6 (#331, §7.2 case d): a candidate-gate-only drop FAILS the
-            // leg — the settled Task-6 "completes with zero facts" behavior
-            // was superseded. The reason rides the ledger error; the
-            // no-commit pin below is unchanged.
-            assert!(
-                kerr.as_deref()
-                    .unwrap_or_default()
-                    .contains("candidate gate"),
-                "the failed leg carries the candidate-gate reason: {kerr:?}"
-            );
-        }
-        // M4 ruling (non-vacuous): pin ONE concrete branch, distinguishing
-        // "no row" (§6.6 drop) from "row committed degraded with area NULL".
-        let (n_rows, n_null_area): (i64, i64) = conn
+        assert!(
+            kerr.as_deref()
+                .unwrap_or_default()
+                .contains("candidate gate"),
+            "the failed leg carries the candidate-gate reason: {kerr:?}"
+        );
+        // M4 ruling (non-vacuous): with the leg pinned `failed` above, the
+        // §6.6 drop is the ONLY possible outcome — no hub-a fact may exist
+        // (the degraded-commit branch is unreachable by construction).
+        let n_rows: i64 = conn
             .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(area IS NULL), 0) FROM llm_wiki_entries \
+                "SELECT COUNT(*) FROM llm_wiki_entries \
                  WHERE entity_id = 'hub-a' AND deleted_at IS NULL",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
             .unwrap();
-        if n_rows > 0 {
-            assert_eq!(
-                n_null_area, n_rows,
-                "committed-degraded rows must carry area IS NULL ({n_rows} rows)"
-            );
-        } else {
-            // Drop branch: the kick reached a settled state (asserted above)
-            // yet no hub-a fact committed at all — the drop is the pinned
-            // outcome.
-            assert_eq!(n_rows, 0, "drop branch: no hub-a entry may exist");
-        }
+        assert_eq!(n_rows, 0, "drop branch: no hub-a entry may exist");
         // And NEVER a stamped area anywhere: a committed fact must not carry
         // an area without a resolved deposit hub.
         let stamped: i64 = conn

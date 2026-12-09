@@ -80,6 +80,15 @@ fn write_generation_config(app: &TestApp) {
     .expect("write privacy mode");
 }
 
+/// Per-fixture expected deposit outcome for the measurement helper's
+/// `run_deposit` closure (CodeRabbit ready-state fold).
+#[derive(Clone, Copy, Debug)]
+enum DepositExpect {
+    Ok,
+    CandidateGate,
+    UnknownExistingId,
+}
+
 fn seed_deposit(
     conn: &rusqlite::Connection,
     vault: &std::path::Path,
@@ -443,60 +452,70 @@ fn measurement_attach_rate_four_buckets() {
     };
 
     // Run one deposit through the pipeline with the given model JSON.
-    let mut run_deposit =
-        |file: &str, frontmatter: &str, body: &str, target: &str, area: Option<&str>| {
-            let (_doc_id, source_str) = seed_deposit(&conn, &vault, file, frontmatter, body);
-            let mut fact = serde_json::json!({
-                "op": "add", "body": format!("Fact for {file}."), "tags": [],
-                "confidence": "inferred", "evidence": ["C1"]
-            });
-            if let Some(a) = area {
-                fact["area"] = serde_json::Value::String(a.to_string());
+    // (CodeRabbit ready-state fold: each fixture names its expected
+    // deposit outcome — `Ok`, a candidate-gate refusal, or an
+    // unknown-existing_id refusal — and the assertion is per-fixture, so
+    // a fixture can no longer satisfy the refusal check with the OTHER
+    // drop class's reason, and an unexpected `Ok` cannot pass silently.)
+    let mut run_deposit = |file: &str,
+                           frontmatter: &str,
+                           body: &str,
+                           target: &str,
+                           area: Option<&str>,
+                           expect: DepositExpect| {
+        let (_doc_id, source_str) = seed_deposit(&conn, &vault, file, frontmatter, body);
+        let mut fact = serde_json::json!({
+            "op": "add", "body": format!("Fact for {file}."), "tags": [],
+            "confidence": "inferred", "evidence": ["C1"]
+        });
+        if let Some(a) = area {
+            fact["area"] = serde_json::Value::String(a.to_string());
+        }
+        let llm_json = serde_json::json!({
+            "proposals": [{
+                "target": { "existing_id": target },
+                "reasoning": "Measurement fixture.",
+                "summary_update": null,
+                "facts": [fact],
+                "edges": [],
+                "tasks": []
+            }]
+        });
+        let mut server = mockito::Server::new();
+        let _mock = server
+            .mock("POST", "/v1/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(format!(
+                "{{\"choices\":[{{\"message\":{{\"content\":{}}}}}]}}",
+                serde_json::to_string(&llm_json.to_string()).unwrap()
+            ))
+            .create();
+        set_url(&server.url());
+        let result = generate_summary(&mut conn, &source_str, "test-model", false);
+        match (&result, expect) {
+            (Ok(()), DepositExpect::Ok) => {}
+            (Ok(()), expect) => {
+                panic!("deposit {file} must refuse ingest ({expect:?}), completed Ok instead")
             }
-            let llm_json = serde_json::json!({
-                "proposals": [{
-                    "target": { "existing_id": target },
-                    "reasoning": "Measurement fixture.",
-                    "summary_update": null,
-                    "facts": [fact],
-                    "edges": [],
-                    "tasks": []
-                }]
-            });
-            let mut server = mockito::Server::new();
-            let _mock = server
-                .mock("POST", "/v1/chat/completions")
-                .with_status(200)
-                .with_header("content-type", "application/json")
-                .with_body(format!(
-                    "{{\"choices\":[{{\"message\":{{\"content\":{}}}}}]}}",
-                    serde_json::to_string(&llm_json.to_string()).unwrap()
-                ))
-                .create();
-            set_url(&server.url());
-            let result = generate_summary(&mut conn, &source_str, "test-model", false);
-            match &result {
-                Ok(()) => {}
-                Err(e) => {
-                    // D6 (#331, §7.2 case d) + D7: two fixtures in this
-                    // measurement carry model outputs whose ONLY proposal
-                    // drops — gate-bait.md by the candidate gate,
-                    // unconf-note.md as an unknown non-hub `existing_id`
-                    // (the D7 silent-drop class). Both legs now FAIL
-                    // instead of completing with zero facts; the buckets
-                    // themselves are dispatch-time counters and are
-                    // unchanged (each fixture still commits nothing it
-                    // didn't before). No other deposit may refuse, and the
-                    // failure must be one of those two drop classes.
-                    let msg = format!("{e:#}");
-                    assert!(
-                        msg.contains("candidate gate") || msg.contains("unknown existing_id"),
-                        "deposit {file} must never refuse ingest for any other reason: {result:?}"
-                    );
-                }
+            (Err(e), DepositExpect::Ok) => {
+                panic!("deposit {file} must complete for this fixture, refused: {e:#}")
             }
-            server
-        };
+            (Err(e), expect) => {
+                let msg = format!("{e:#}");
+                let needle = match expect {
+                    DepositExpect::CandidateGate => "candidate gate",
+                    DepositExpect::UnknownExistingId => "unknown existing_id",
+                    DepositExpect::Ok => unreachable!("matched Ok above"),
+                };
+                assert!(
+                    msg.contains(needle),
+                    "deposit {file} must refuse ingest for {expect:?}: got {msg} ({result:?})"
+                );
+            }
+        }
+        server
+    };
 
     // §11.2 counter deltas start here (process-global; the whole fixture
     // runs under ENV_LOCK, sibling tests' ticks only ever ADD ticks).
@@ -510,6 +529,7 @@ fn measurement_attach_rate_four_buckets() {
         "Runbook updates for the release pipeline.",
         "hub-m",
         Some("deploy"),
+        DepositExpect::Ok,
     );
     // Deposit 2 — MODEL MISS: owning hub, model proposes NO area.
     let _s2 = run_deposit(
@@ -518,6 +538,7 @@ fn measurement_attach_rate_four_buckets() {
         "Follow-up notes on the release pipeline.",
         "hub-m",
         None,
+        DepositExpect::Ok,
     );
     // Deposit 3 — HUB-OVER-ATTACH: the fixture expects the more-specific
     // OverHub entity (named in the body, so it ranks as a candidate), but
@@ -528,6 +549,7 @@ fn measurement_attach_rate_four_buckets() {
         "OverHub specific tuning that a hub-level attach would smear.",
         "hub-m",
         Some("deploy"),
+        DepositExpect::Ok,
     );
     // Deposit 4 — CANDIDATE-GATE DROP: model targets the CONFIGURED
     // GateHub, which carries no embedding and no name hit, so it is not in
@@ -538,6 +560,7 @@ fn measurement_attach_rate_four_buckets() {
         "Notes that never mention the second repository by name.",
         "hub-gate",
         Some("deploy"),
+        DepositExpect::CandidateGate,
     );
     // Deposit 5 — NO-OWNER (unresolved): live but unconfigured StrayHub.
     let _s5 = run_deposit(
@@ -546,6 +569,7 @@ fn measurement_attach_rate_four_buckets() {
         "StrayHub notes without a configured hub.",
         "ent-stray",
         None,
+        DepositExpect::Ok,
     );
 
     // Deposit 6 — NO-OWNER (wisdom unconfigured): the wisdom block is
@@ -562,6 +586,7 @@ fn measurement_attach_rate_four_buckets() {
         "Notes deposited with no wisdom block at all.",
         "hub-m",
         None,
+        DepositExpect::UnknownExistingId,
     );
 
     // ---- Bucket counts, read from REAL DB state + counter deltas ----

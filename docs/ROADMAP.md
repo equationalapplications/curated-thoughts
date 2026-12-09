@@ -155,9 +155,11 @@ body).
 
 #442/#331/#396 follow-up (synthesis ledger honesty) — Done — PR #477
 (spec specs/2026-12-08-synthesis-ledger-honesty/spec.md), pre-merge done
-mark 2026-12-09 in the completing PR; merge and the two-machine
-benchmark waiver/benchmark wait for owner word (HOLD per owner directive
-2026-12-09). #327's item 2
+mark 2026-12-09 in the completing PR; owner granted the §11 two-machine
+benchmark waiver and the Draft→Ready flip 2026-12-09 (Discord msg
+1580332408295657663; waiver recorded in the spec Errata and the PR body
+appendix) — the merge date completes this done mark in the post-merge
+follow-through commit on `main`. #327's item 2
 is ruled (D12): the goal is blocking PTY-driven automation of
 `ct proposals review`, and the must-not-break set is legitimate human
 sessions over `tmux`, `ssh`, and standard terminal emulators — they are

@@ -1676,3 +1676,42 @@ from the mandated description. Under CI scheduler load the kick could
 give up as `queued_watcher` before the release (count stays 1, row
 reads `queued_watcher` — a diagnosable failure signature, not a
 silent false pass). Accepted with that signature documented here.
+
+(16) **CodeRabbit ready-state review (19 findings) — controller
+dispositions (2026-12-09, verified read-only by two verification
+children).** VALID, fixed this fold: the candidate-gate drop reason
+interpolates the raw `existing_id` (`synthesis.rs:1147`) — now
+`clean_reason_value`-cleaned like the D7 branch (r7 MINOR-5); five
+test-strengthening folds (`areas_carrier` no-prefix e2e asserts
+`failed` + reason + zero rows unconditionally; `areas_write_path`
+`run_deposit` takes a per-fixture expected outcome; the T4 fault
+injection is an explicit child-arm argument, no longer an env read in
+the shared wiring fixture; the T4 parent rejects any `panic
+processing` line; the §7.5.3 fixture replays the §7.5.2 same-hash step
+before the byte edit; the §7.4.3 test's fixed sleep is replaced by a
+cfg(test) retry gate parked at the kick's first rejected lock
+acquisition — production retry policy unchanged). REFUTED (premise
+false / spec-conformant): the `wisdom_deposit_status` D9 text is
+mandated verbatim by D9 and pinned by a source-level test; the
+"configured completer" §7.3.8 pin is satisfied by the untyped
+completer-build failure; the stamp/probe model re-resolution is
+deterministic under a stable config (divergence needs a mid-job config
+mutation, out of scope). DEFERRED to follow-up issues / owner menu:
+the pre-seed watcher-outcome window (#479), the heal-tick rechunk
+census correction below (#480), the facts-only designed-empty
+discriminator ruling (#481), the kick persistence-error signaling
+contract (#482), and the #475 closes-line question (owner, per
+handoff — #474/#475 verified DUPLICATES 2026-12-09; OWNER RULING
+2026-12-09, Discord msg 1580344389643931759: option 1 — the
+owner-approved `closes #475` line stands; at merge #475 closes and
+#474 REMAINS OPEN as the single tracked follow-up for the gap).
+(17) **Census correction (§7.5 item 6 area, heal tick).** The claim
+"the heal tick queues `indexed` documents for embedding only. It never
+reaches `generate_summary`" is WRONG in one path:
+`requeue_unembedded_docs` sends `PipelineJob::rechunk`
+(`pipeline/mod.rs:1384`), whose `Ok` arm reaches
+`generate_summary` (`pipeline/mod.rs:337-339`) — an indexed document
+with NULL `embed_key` can re-enter synthesis autonomously (and
+re-pay an LLM call). Whether that path needs a D8-style guard is
+OPEN (follow-up issue #480); the census table above is otherwise
+unchanged.

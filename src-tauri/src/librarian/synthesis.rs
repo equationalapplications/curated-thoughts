@@ -1144,7 +1144,8 @@ fn validate_llm_output(
                         || llm_prop.facts.iter().any(|f| f.area.is_some())
                     {
                         dropped.push(format!(
-                            "proposal target {existing_id} dropped: not in the batch's candidate set (candidate gate); its facts were not committed"
+                            "proposal target {} dropped: not in the batch's candidate set (candidate gate); its facts were not committed",
+                            clean_reason_value(existing_id)
                         ));
                     } else {
                         // D7: an unknown non-hub target was previously a

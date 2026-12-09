@@ -491,7 +491,7 @@ struct WiringOutcome {
 /// that must never be contacted. Its `model_name` is also the model string
 /// the worker resolves, which pins the watermark's `synth_model`.
 fn run_wiring_case(synth_model: Option<&str>, with_provider: bool) -> WiringOutcome {
-    run_wiring_case_with(synth_model, with_provider, None, None)
+    run_wiring_case_with(synth_model, with_provider, None, None, false)
 }
 
 /// The LLM stimulus for [`run_wiring_case_with`]: a 200 JSON body, or a
@@ -507,11 +507,16 @@ enum MockLlm {
 /// listener; when `doc_content` is `Some`, the deposit file carries that
 /// content (e.g. a `wisdom: false` note, §7.3.4). The vehicle for the §7.2
 /// ledger end-to-end pair's watcher lane (D6, #331) and the T4 worker tests.
+/// `drop_kick_table` is the §7.3.8 companion fault injection — an EXPLICIT
+/// child-arm argument (CodeRabbit ready-state fold): the shared fixture
+/// never reads the fault env var, so an inherited variable in any other
+/// process cannot silently drop the ledger table mid-fixture.
 fn run_wiring_case_with(
     synth_model: Option<&str>,
     with_provider: bool,
     llm: Option<MockLlm>,
     doc_content: Option<&str>,
+    drop_kick_table: bool,
 ) -> WiringOutcome {
     // The ledger keys deposits by the vault-relative handle.
     const REL: &str = "immutable-source-files/agents/wiring.md";
@@ -600,11 +605,11 @@ fn run_wiring_case_with(
     )
     .unwrap();
 
-    // §7.3.8 companion fault injection (env-gated, test-only): the ledger
-    // table is dropped BETWEEN the ingest pass and the worker pass, so the
-    // outcome write itself faults and the best-effort stderr rule is the
-    // only observable.
-    if std::env::var(T4_LEDGER_FAULT_CHILD).as_deref() == Ok("1") {
+    // §7.3.8 companion fault injection (EXPLICIT test-only argument): the
+    // ledger table is dropped BETWEEN the ingest pass and the worker pass,
+    // so the outcome write itself faults and the best-effort stderr rule is
+    // the only observable. Only the fault test's child arm passes `true`.
+    if drop_kick_table {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute("DROP TABLE deposit_kick_state", []).unwrap();
     }
@@ -663,7 +668,7 @@ fn run_wiring_case_with(
 
     // With the fault injected the ledger table is gone: the outcome cannot
     // be read and none is asserted (the stderr line IS the evidence).
-    let fault = std::env::var(T4_LEDGER_FAULT_CHILD).as_deref() == Ok("1");
+    let fault = drop_kick_table;
     let (state, error): (String, Option<String>) = if fault {
         ("fault-injected".to_string(), None)
     } else {
@@ -757,7 +762,13 @@ fn ledger442_worker_case_a_all_dropped_watcher_lane_ledger_failed() {
     })
     .to_string();
     // Stale watermark: the librarian leg runs and contacts the provider.
-    let out = run_wiring_case_with(Some("stale-model"), false, Some(MockLlm::Json(llm)), None);
+    let out = run_wiring_case_with(
+        Some("stale-model"),
+        false,
+        Some(MockLlm::Json(llm)),
+        None,
+        false,
+    );
     assert_eq!(
         out.state, "failed",
         "RED (#331): an all-dropped output must not land `ingested`, got: {:?}",
@@ -782,6 +793,7 @@ fn ledger442_worker_wisdom_false_deposit_ends_skipped() {
         false,
         None,
         Some("---\nwisdom: false\n---\n# Wiring\n\nThe exporter ships with retry budgets disabled.\n"),
+        false,
     );
     assert_eq!(
         out.state, "skipped",
@@ -803,7 +815,7 @@ fn ledger442_worker_wisdom_false_deposit_ends_skipped() {
 /// — the flip is recorded in the LEDGER for the Errata.
 #[test]
 fn ledger442_worker_untyped_error_lands_failed_with_text() {
-    let out = run_wiring_case_with(Some("stale-model"), false, None, None);
+    let out = run_wiring_case_with(Some("stale-model"), false, None, None, false);
     assert_eq!(
         out.state, "failed",
         "RED (OQ-2 A): an untyped librarian error must land `failed`, got: {:?}",
@@ -833,8 +845,13 @@ fn ledger442_worker_ledger_fault_prints_one_stderr_line_and_continues() {
         // harness drops `deposit_kick_state` between the passes under the
         // env flag). The row cannot land; the stderr line is the evidence
         // and the clean exit is the no-crash-loop proof.
-        let out =
-            run_wiring_case_with(Some("stale-model"), false, Some(MockLlm::Status(500)), None);
+        let out = run_wiring_case_with(
+            Some("stale-model"),
+            false,
+            Some(MockLlm::Status(500)),
+            None,
+            true,
+        );
         let _ = out;
         return;
     }
@@ -861,6 +878,17 @@ fn ledger442_worker_ledger_fault_prints_one_stderr_line_and_continues() {
         hits.len(),
         1,
         "exactly one stderr line surfaces the fault: {hits:?}"
+    );
+    // CodeRabbit ready-state fold: the best-effort rule also forbids a
+    // per-job panic — a worker that panics after logging the stderr line
+    // used to pass this test (only exit code + line count were checked).
+    let panics: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains("panic processing"))
+        .collect();
+    assert!(
+        panics.is_empty(),
+        "the worker must survive the ledger fault without a per-job panic: {panics:?}"
     );
 }
 
@@ -1167,7 +1195,30 @@ fn cadence442_new_bytes_modify_event_re_attempts_once() {
             );
 
             // New bytes + the real Modify event: the enqueue flips the
-            // document to `pending` (the §7.5.1 diff-hash pin).
+            // document to `pending` (the §7.5.1 diff-hash pin). (CodeRabbit
+            // ready-state fold: §7.5.3 is "Continue test 2", so this fixture
+            // replays the §7.5.2 same-hash no-op BEFORE the byte edit —
+            // the full §7.5.2 → §7.5.3 sequence runs in one fixture.)
+            fx.send_modify(&mut conn);
+            let status: String = conn
+                .query_row(
+                    "SELECT status FROM documents WHERE path = ?1",
+                    [&fx.doc_path],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                status, "indexed",
+                "the same-hash Modify must leave the document indexed"
+            );
+            let n_same = fx.drain(&conn);
+            assert_eq!(n_same, 0, "the same-hash Modify leaves nothing to drain");
+            assert_eq!(
+                fx.count.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "D8: the same-hash Modify adds no synthesis attempt"
+            );
+
             std::fs::write(
                 fx.vault.join(CADENCE_REL),
                 CADENCE_BODY.replace("retry budgets", "RETRY BUDGETS"),
@@ -1260,7 +1311,20 @@ fn two_lane_all_dropped_is_bounded_at_two() {
                     rw_conn: Arc::new(Mutex::new(None)),
                 }
             };
-            let kick_thread = std::thread::spawn(move || {
+            // CodeRabbit ready-state fold: the join rides a drop guard —
+            // any assertion panic between the spawn and the happy-path join
+            // unwinds THROUGH this guard, so the kick is joined before the
+            // TempDir/mock/scratch-brain teardown instead of resuming
+            // against torn-down state as a detached thread.
+            struct JoinOnDrop(Option<std::thread::JoinHandle<()>>);
+            impl Drop for JoinOnDrop {
+                fn drop(&mut self) {
+                    if let Some(handle) = self.0.take() {
+                        let _ = handle.join();
+                    }
+                }
+            }
+            let mut kick_thread = JoinOnDrop(Some(std::thread::spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -1279,10 +1343,9 @@ fn two_lane_all_dropped_is_bounded_at_two() {
                             },
                         )
                         .await
-                        .unwrap()
+                        .unwrap();
                     })
-            });
-
+            })));
             // The dispatch seeds `pending` before spawning the kick; poll
             // for it (the file is written before the row, so the row's
             // appearance guarantees the watcher attempt has a document).
@@ -1346,6 +1409,9 @@ fn two_lane_all_dropped_is_bounded_at_two() {
             // once — wins the lock late inside its retry window.
             drop(session_lock);
             kick_thread
+                .0
+                .take()
+                .expect("kick handle present at the happy-path join")
                 .join()
                 .expect("the dispatch (and its awaited kick) must not panic");
             assert_eq!(

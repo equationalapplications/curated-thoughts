@@ -674,6 +674,70 @@ fn brain_dir_of(db_path: &std::path::Path) -> PathBuf {
 const KICK_LOCK_RETRIES: usize = 5;
 const KICK_LOCK_RETRY_MS: u64 = 500;
 
+/// §7.4.3 test synchronization gate (cfg(test) only — zero code in
+/// production builds): a kick whose contended vault-lock acquisition was
+/// REJECTED parks here while the gate is armed, so the owning test can
+/// observe/flip the ledger row strictly inside the kick's retry window.
+/// Replaces the old fixed mid-window sleep, which could overshoot the
+/// ~2.5 s window under CI load (CodeRabbit ready-state fold). The
+/// production retry policy (KICK_LOCK_RETRIES × KICK_LOCK_RETRY_MS) is
+/// unchanged.
+#[cfg(test)]
+static KICK_RETRY_GATE: (std::sync::Mutex<(bool, u32)>, std::sync::Condvar) =
+    (std::sync::Mutex::new((false, 0)), std::sync::Condvar::new());
+
+/// Kick side: report one rejected contended acquisition, then park while
+/// the gate is armed. Kicks hold `KICK_SERIAL` while parked, so concurrent
+/// kicks queue behind the parked one instead of racing the test window.
+#[cfg(test)]
+fn kick_retry_gate_arrive() {
+    let (lock, cv) = &KICK_RETRY_GATE;
+    let mut gate = lock.lock().unwrap_or_else(|e| e.into_inner());
+    gate.1 += 1;
+    cv.notify_all();
+    while gate.0 {
+        gate = cv.wait(gate).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Test side: arm the gate and reset the arrival counter.
+#[cfg(test)]
+fn kick_retry_gate_arm() {
+    let (lock, _) = &KICK_RETRY_GATE;
+    let mut gate = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *gate = (true, 0);
+}
+
+/// Test side (bounded): wait for `n` kick arrivals.
+#[cfg(test)]
+fn kick_retry_gate_wait_arrivals(n: u32) {
+    let (lock, cv) = &KICK_RETRY_GATE;
+    let mut gate = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while gate.1 < n {
+        let now = std::time::Instant::now();
+        assert!(
+            now < deadline,
+            "kick_retry_gate: expected {n} arrivals, saw {} within 30s",
+            gate.1
+        );
+        let (g, _) = cv
+            .wait_timeout(gate, deadline - now)
+            .unwrap_or_else(|e| e.into_inner());
+        gate = g;
+    }
+}
+
+/// Test side: release all parked kicks. Idempotent and unwind-safe (call
+/// it from a drop guard so an assertion panic cannot leave kicks parked).
+#[cfg(test)]
+fn kick_retry_gate_release() {
+    let (lock, cv) = &KICK_RETRY_GATE;
+    let mut gate = lock.lock().unwrap_or_else(|e| e.into_inner());
+    gate.0 = false;
+    cv.notify_all();
+}
+
 /// Serializes kicks within this process. Without it, two back-to-back
 /// deposits from one sidecar contend on the (per-open-file) vault lock with
 /// each other, and the loser would misreport itself as `queued_watcher` when
@@ -999,6 +1063,11 @@ pub(crate) fn run_kick_with(
                     if !contended {
                         return Err(anyhow!("vault lock: {e:#}"));
                     }
+                    // §7.4.3 test sync: park after the rejected contended
+                    // acquisition while the test gate is armed (cfg(test)
+                    // only — production builds never compile this call).
+                    #[cfg(test)]
+                    kick_retry_gate_arrive();
                     if attempt == KICK_LOCK_RETRIES {
                         // Still held by another process (`ct watch` / the app
                         // worker): its file event owns this deposit (spec D3).
@@ -6461,8 +6530,21 @@ mod tests {
             let handle = tokio::task::spawn_blocking(move || {
                 let _ = run_kick_with(db_path, vault_dir, kick_rel, profile, None);
             });
-            // Mid-window (two retries deep): observe the row state.
-            tokio::time::sleep(std::time::Duration::from_millis(KICK_LOCK_RETRY_MS * 2)).await;
+            // §7.4.3 sync (CodeRabbit ready-state fold): arm the retry gate
+            // — the kick parks at its FIRST rejected contended acquisition,
+            // so the mid-window observation below is deterministic instead
+            // of a fixed sleep that could overshoot the ~2.5 s window under
+            // CI load. Release rides a drop guard so an assertion panic
+            // cannot leave the kick (and the serialized queue) parked.
+            struct GateReleaseOnDrop;
+            impl Drop for GateReleaseOnDrop {
+                fn drop(&mut self) {
+                    kick_retry_gate_release();
+                }
+            }
+            kick_retry_gate_arm();
+            let _gate_guard = GateReleaseOnDrop;
+            kick_retry_gate_wait_arrivals(1);
             {
                 let conn = ctx.conn.lock().unwrap();
                 assert_eq!(
@@ -6481,6 +6563,7 @@ mod tests {
                 assert_eq!(ledger_row(&conn, rel).0, "failed");
             }
             // Let the kick give up: the lock-lost write finds the terminal row.
+            kick_retry_gate_release();
             handle.await.unwrap();
             assert_eq!(
                 ledger_row(&ctx.conn.lock().unwrap(), rel),
