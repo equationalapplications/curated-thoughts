@@ -11,7 +11,7 @@ export function MigrationDisclosureModal({ onAcknowledged }: Props) {
   const connected = PRIVACY_MODES.find((m) => m.id === "connected");
   // #464 — same in-flight discipline as EphemeralDisclosureModal (#461):
   // the footer button disables while the acknowledgement persists, so the
-  // dialog cannot double-fire or be dismissed mid-save.
+  // single confirm action cannot double-fire.
   const [acknowledging, setAcknowledging] = useState(false);
   const [ackError, setAckError] = useState(false);
   // #464 — trap focus inside the dialog (same hazard fixed for
@@ -23,18 +23,15 @@ export function MigrationDisclosureModal({ onAcknowledged }: Props) {
 
   const handleAcknowledge = async () => {
     setAcknowledging(true);
-    // A retry clears the previous attempt's error — a stale alert next to
-    // a fresh in-flight spinner would claim the new attempt already failed.
+    // A retry clears the previous attempt's error — a stale alert above a
+    // fresh attempt would claim the new attempt already failed.
     setAckError(false);
     try {
       await acknowledgeMigrationDisclosure();
       onAcknowledged();
     } catch {
       // Stay open and say so — a silently failing ack would leave the user
-      // reading a modal that never saves. (Known parity debt: a throwing
-      // onAcknowledged would also land here after a successful save, in
-      // EphemeralDisclosureModal identically — pre-existing shape, recorded
-      // in the LEDGER rather than fixed mid-lane.)
+      // reading a modal that never saves.
       setAcknowledging(false);
       setAckError(true);
     }

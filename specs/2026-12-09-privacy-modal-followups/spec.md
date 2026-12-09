@@ -6,10 +6,12 @@ lane: PR D — issues #463 + #464 (privacy/modal follow-ups), branch `lane/priva
 
 # Spec: privacy disclosure follow-ups — ack event emit + migration modal hardening
 
-Status is carried by the frontmatter above (`Draft` until the T1.5 ladder
-converges; the post-merge follow-through commit on main flips it to
-`Implemented`, citing #478's merge commit — no duplicate status line here,
-so frontmatter and body cannot drift). Owner directive (Kurt, Discord
+Status is carried by the frontmatter above. Lifecycle path (per
+AGENTS.md `Draft → Reviewed → Implemented`, matching
+`specs/2026-12-08-access-pair-carry/` precedent): the frontmatter flips
+to `Reviewed` in this PR when the T1.5 ladder converges, and the
+post-merge follow-through commit on main flips it to `Implemented`,
+citing #478's merge commit. Owner directive (Kurt, Discord
 msg 1580189312476250224,
 2026-12-09): transition straight into PR D (#463 + #464 privacy/modal
 follow-ups) from the fmt-clean main after PR #476 merges; merge held for
@@ -35,7 +37,8 @@ from the #455 frontend lane, PR #461 merged c81020f3).
   best-effort (T1.5 r1 minor 3): the ack is on disk once the write lands,
   so a resolve failure (e.g. keyring read on the `!chosen` upgrade path)
   logs and returns Ok instead of reporting a failed save.
-- Payload/name ruling (the issue's open question): the existing
+- Payload/name decision (the issue's open question, answered by
+  inspection): the existing
   `privacy-mode-changed` payload already carries every privacy flag
   (`mode`, `chosen`, `needs_migration_disclosure`,
   `ephemeral_disclosure_acknowledged`), so the event stays correct as
@@ -44,6 +47,23 @@ from the #455 frontend lane, PR #461 merged c81020f3).
   issue scopes the staleness hazard to the ephemeral ack, and the migration
   modal mounts once at startup (fresh fetch); symmetry is noted in the PR
   body as an observation for review, not folded unrequested.
+
+### 1a. Emit consumer audit (T1.5 r3 minor 3)
+
+`privacy-mode-changed` listeners on main, all re-audited at `921ab96e`:
+
+- `src/hooks/usePrivacyMode.ts:84` — replaces state wholesale from the
+  payload; the intended #463 consumer.
+- `src/lib/wiki.ts:593` → classifier-inputs changed handler →
+  `rebuildWiki()` (new wiki instance + `scheduleSearchIndexCatchup` +
+  `wiki-updated` dispatch). An ack therefore triggers one wiki rebuild.
+  Accepted explicitly: the ack happens once per mode adoption, the rebuild
+  is the same work a settings-mode change already triggers, and skipping
+  it would leave the classifier inputs stale after an ack.
+- `src/components/settings/EmbeddingPanel.tsx:30` — one extra `read()`;
+  idempotent fetch, harmless.
+
+No other listeners. Payload is the standard `PrivacyStatePayload`.
 
 ### #464 (frontend): `MigrationDisclosureModal` focus trap + in-flight discipline
 
@@ -56,18 +76,32 @@ from the #455 frontend lane, PR #461 merged c81020f3).
   button disables while the acknowledgement command is in flight; ack
   failure stays open and surfaces a `role="alert"` error; no cancel path
   exists for this modal (posture was set during upgrade), so no Esc
-  handler is added.
+  handler is added. The no-Esc behaviour is an implementer decision kept
+  consistent with the pre-existing mandatory modal (INTENT 11.4 requires
+  the acknowledgement; it does not mandate non-dismissability) — flagged
+  for owner confirmation in the PR body.
 - Test pins mirror `src/__tests__/EphemeralDisclosureModal.test.tsx`:
   focus-into-dialog-on-open, disabled-while-in-flight, stays-open-on-failure.
 
+## 1b. Review ladder composition (T1.5 r3 major 2)
+
+CONTRIBUTING's default review pair is GLM + Opus; the only ruled
+substitute (owner ruling 2026-11-27) is a Fable design/code review plus
+`/code-review`. This lane instead runs a **T1.5 ladder** (haiku-high →
+sonnet-high → haiku-max) per the owner's explicit directive (msg
+1580189312476250224: "run a proportional review ladder (e.g., T1.5 like
+#461)"). Composition and per-rung verdicts/costs are recorded in
+`LEDGER.md` (Review trail) and the PR body. Ladder findings are docs +
+test-hygiene only; the code verdicts across all three rungs were sound.
+
 ## 2. Gates
 
-Local gate chain per [[heavy-build-resource-coordination]] (wrapped):
-fmt --check both manifests → clippy both manifests (`-D warnings`,
-src-tauri with `test-utils,mcp-server`) → tools suite → src-tauri suite
-(`test-utils,mcp-server`, `-j 2`, `--test-threads=1`, debuginfo strip).
-Frontend: vitest on both disclosure-modal test files. CI runs the same
-chain plus frontend + CodeQL.
+- Local gate chain per AGENTS.md "Disk storage & build locations" (the
+  heavy-build wrapper procedure): fmt --check both manifests → clippy both
+  manifests (`-D warnings`, src-tauri with `test-utils,mcp-server`) →
+  tools suite → src-tauri suite (`test-utils,mcp-server`, `-j 2`,
+  `--test-threads=1`, debuginfo strip). CI runs the same chain plus
+  frontend + CodeQL.
 
 ## 3. Non-goals
 

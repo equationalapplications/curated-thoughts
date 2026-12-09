@@ -21,7 +21,7 @@ Lane: PR D, branch `lane/privacy-modal-followups` off `13cd614e`
    `privacy-mode-changed` with `privacy_state_payload`. Best-effort per
    T1.5 r1 minor 3 — a resolve failure (keyring on the `!chosen` upgrade
    path) logs and returns Ok; the ack is already on disk.
-3. Payload/name ruling: existing payload carries every privacy flag; no
+3. Payload/name decision: existing payload carries every privacy flag; no
    new event name.
 4. Migration ack stays emit-silent (scope; noted for review).
 

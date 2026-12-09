@@ -37,6 +37,9 @@ export function EphemeralDisclosureModal({ onAcknowledged, onCancel }: Props) {
   const handleAcknowledge = async () => {
     acknowledgingRef.current = true;
     setAcknowledging(true);
+    // A retry clears the previous attempt's error (parity with
+    // MigrationDisclosureModal, #464 r3 minor 8).
+    setAckError(false);
     try {
       await acknowledgeEphemeralDisclosure();
       onAcknowledged();
