@@ -3043,11 +3043,34 @@ mod curated_memory_tests {
         );
     }
 
+    /// Run an async test body with `CURATED_EMBED_STUB=constant8` scoped by
+    /// `temp_env::with_vars` (globally serialized) around a manual
+    /// current-thread runtime - the same discipline as `with_brain`. The
+    /// tokio `#[tokio::test]` runtime owns the thread, so these tests are
+    /// plain `#[test]` fns.
+    fn stub_env_test<F, Fut>(f: F)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        temp_env::with_vars([("CURATED_EMBED_STUB", Some("constant8"))], || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime")
+                .block_on(f());
+        });
+    }
+
     /// ToolDispatchContext over the shared file fixture. The embed stub env
     /// (CURATED_EMBED_STUB=constant8) keeps `embed_batch` deterministic and
     /// network-free; `Local` profile is the repo default.
     fn test_ctx(conn: Connection, dir: &std::path::Path) -> ToolDispatchContext {
-        std::env::set_var("CURATED_EMBED_STUB", "constant8"); // mandated stub
+        // The stub env is scoped by the caller via `stub_env_test` - a raw
+        // `std::env::set_var` here races every concurrent `temp_env` scope
+        // (leaked into the strict_embed refusal test's closure, which then
+        // built a stubbed Local embedder instead of its External profile and
+        // lost its privacy refusal - T6 full-lib finding, 2026-12-09).
         ToolDispatchContext {
             conn: Arc::new(Mutex::new(conn)),
             profile: EmbedProfile::default(),
@@ -3058,129 +3081,137 @@ mod curated_memory_tests {
         }
     }
 
-    #[tokio::test]
-    async fn recall_context_returns_wiki_first() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let conn = seed_file_db(dir.path());
-        let ctx = test_ctx(conn, dir.path());
-        let v = dispatch_curated_recall_context(
-            &ctx,
-            CuratedRecallContextParams {
-                query: "vault documents".into(),
-                limit_wiki: Some(3),
-                limit_code: Some(3),
-            },
-        )
-        .await
-        .unwrap();
-        assert!(v["wiki_entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["id"] == serde_json::json!("w1")));
-        assert_eq!(v["query"], "vault documents");
+    #[test]
+    fn recall_context_returns_wiki_first() {
+        stub_env_test(|| async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let conn = seed_file_db(dir.path());
+            let ctx = test_ctx(conn, dir.path());
+            let v = dispatch_curated_recall_context(
+                &ctx,
+                CuratedRecallContextParams {
+                    query: "vault documents".into(),
+                    limit_wiki: Some(3),
+                    limit_code: Some(3),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(v["wiki_entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["id"] == serde_json::json!("w1")));
+            assert_eq!(v["query"], "vault documents");
+        });
     }
 
-    #[tokio::test]
-    async fn get_entry_requires_topic_or_entity() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let conn = seed_file_db(dir.path());
-        let ctx = test_ctx(conn, dir.path());
-        assert!(dispatch_curated_get_wiki_entry(
-            &ctx,
-            CuratedGetWikiEntryParams {
-                topic: None,
-                entity_id: None
-            }
-        )
-        .await
-        .is_err());
-        let v = dispatch_curated_get_wiki_entry(
-            &ctx,
-            CuratedGetWikiEntryParams {
-                topic: Some("Repo Layout".into()),
-                entity_id: None,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(v["full_text"]
-            .as_str()
-            .unwrap()
-            .contains("immutable documents"));
+    #[test]
+    fn get_entry_requires_topic_or_entity() {
+        stub_env_test(|| async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let conn = seed_file_db(dir.path());
+            let ctx = test_ctx(conn, dir.path());
+            assert!(dispatch_curated_get_wiki_entry(
+                &ctx,
+                CuratedGetWikiEntryParams {
+                    topic: None,
+                    entity_id: None
+                }
+            )
+            .await
+            .is_err());
+            let v = dispatch_curated_get_wiki_entry(
+                &ctx,
+                CuratedGetWikiEntryParams {
+                    topic: Some("Repo Layout".into()),
+                    entity_id: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(v["full_text"]
+                .as_str()
+                .unwrap()
+                .contains("immutable documents"));
+        });
     }
 
     /// Issue #378 Task 3: rank + get-entry honor the forgotten gate; the
     /// survival-guard entry (live + forgotten event) stays reachable.
-    #[tokio::test]
-    async fn forgotten_gate_closes_rank_and_get_entry_bypass() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let conn = crate::db::connection::open_in_memory().unwrap();
-        for (id, ev, forgotten) in [
-            ("gone", "e1", Some(5)),
-            ("kept", "e2", Some(5)),
-            ("kept", "e3", None),
-        ] {
-            conn.execute(
-                "INSERT OR IGNORE INTO llm_wiki_entries
+    #[test]
+    fn forgotten_gate_closes_rank_and_get_entry_bypass() {
+        stub_env_test(|| async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let conn = crate::db::connection::open_in_memory().unwrap();
+            for (id, ev, forgotten) in [
+                ("gone", "e1", Some(5)),
+                ("kept", "e2", Some(5)),
+                ("kept", "e3", None),
+            ] {
+                conn.execute(
+                    "INSERT OR IGNORE INTO llm_wiki_entries
                    (id, entity_id, title, body, tags, confidence, source_type,
                     created_at, updated_at)
                  VALUES (?1, 'ent', 'zebra marker', 'zebra body', '[]', 'inferred',
                          'librarian_inferred', 100, 100)",
-                rusqlite::params![id],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO llm_wiki_events
+                    rusqlite::params![id],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO llm_wiki_events
                    (id, entity_id, event_type, summary, related_entry_id, created_at, forgotten_at)
                  VALUES (?1, 'ent', 'synthesized', 's', ?2, 100, ?3)",
-                rusqlite::params![ev, id, forgotten],
-            )
-            .unwrap();
-        }
-        let hits = rank_wiki_entries(&conn, "zebra", 10).unwrap();
-        let ids: Vec<&str> = hits.iter().map(|h| h["id"].as_str().unwrap()).collect();
-        assert_eq!(ids, vec!["kept"], "rank: {ids:?}");
+                    rusqlite::params![ev, id, forgotten],
+                )
+                .unwrap();
+            }
+            let hits = rank_wiki_entries(&conn, "zebra", 10).unwrap();
+            let ids: Vec<&str> = hits.iter().map(|h| h["id"].as_str().unwrap()).collect();
+            assert_eq!(ids, vec!["kept"], "rank: {ids:?}");
 
-        let ctx = test_ctx(conn, dir.path());
-        let get = |eid: &str| {
-            dispatch_curated_get_wiki_entry(
-                &ctx,
-                CuratedGetWikiEntryParams {
-                    topic: None,
-                    entity_id: Some(eid.into()),
-                },
-            )
-        };
-        assert!(get("kept").await.unwrap()["full_text"]
-            .as_str()
-            .unwrap()
-            .contains("zebra"));
-        assert!(!get("gone").await.unwrap()["full_text"]
-            .as_str()
-            .unwrap()
-            .contains("zebra"));
+            let ctx = test_ctx(conn, dir.path());
+            let get = |eid: &str| {
+                dispatch_curated_get_wiki_entry(
+                    &ctx,
+                    CuratedGetWikiEntryParams {
+                        topic: None,
+                        entity_id: Some(eid.into()),
+                    },
+                )
+            };
+            assert!(get("kept").await.unwrap()["full_text"]
+                .as_str()
+                .unwrap()
+                .contains("zebra"));
+            assert!(!get("gone").await.unwrap()["full_text"]
+                .as_str()
+                .unwrap()
+                .contains("zebra"));
+        });
     }
 
-    #[tokio::test]
-    async fn get_entry_entity_id_wins_over_topic() {
-        // spec §6: both supplied -> entity_id takes precedence
-        let dir = tempfile::TempDir::new().unwrap();
-        let conn = seed_file_db(dir.path());
-        let ctx = test_ctx(conn, dir.path());
-        let v = dispatch_curated_get_wiki_entry(
-            &ctx,
-            CuratedGetWikiEntryParams {
-                topic: Some("nonexistent-topic-xyz".into()),
-                entity_id: Some("w1".into()),
-            },
-        )
-        .await
-        .unwrap();
-        assert!(v["full_text"]
-            .as_str()
-            .unwrap()
-            .contains("immutable documents"));
+    #[test]
+    fn get_entry_entity_id_wins_over_topic() {
+        stub_env_test(|| async {
+            // spec §6: both supplied -> entity_id takes precedence
+            let dir = tempfile::TempDir::new().unwrap();
+            let conn = seed_file_db(dir.path());
+            let ctx = test_ctx(conn, dir.path());
+            let v = dispatch_curated_get_wiki_entry(
+                &ctx,
+                CuratedGetWikiEntryParams {
+                    topic: Some("nonexistent-topic-xyz".into()),
+                    entity_id: Some("w1".into()),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(v["full_text"]
+                .as_str()
+                .unwrap()
+                .contains("immutable documents"));
+        });
     }
 
     /// Task 5 get-entry fixture: full-shape brain, rows sharing body marker
@@ -3226,76 +3257,79 @@ mod curated_memory_tests {
 
     /// Task 5 (spec §5.2): the app copy of `curated_get_wiki_entry` hides
     /// superseded, expired and forgotten facts and keeps the live row.
-    #[tokio::test]
-    async fn get_entry_hides_superseded_expired_forgotten() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let conn = crate::db::connection::open_in_memory().unwrap();
-        for id in ["sup", "exp", "gone", "live"] {
-            get_entry_seed(&conn, id, "inferred", 100);
-        }
-        conn.execute(
-            "UPDATE llm_wiki_entries SET superseded_by='x', superseded_at=500 WHERE id='sup'",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE llm_wiki_entries SET valid_to=500 WHERE id='exp'",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO llm_wiki_events
+    #[test]
+    fn get_entry_hides_superseded_expired_forgotten() {
+        stub_env_test(|| async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let conn = crate::db::connection::open_in_memory().unwrap();
+            for id in ["sup", "exp", "gone", "live"] {
+                get_entry_seed(&conn, id, "inferred", 100);
+            }
+            conn.execute(
+                "UPDATE llm_wiki_entries SET superseded_by='x', superseded_at=500 WHERE id='sup'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE llm_wiki_entries SET valid_to=500 WHERE id='exp'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO llm_wiki_events
                (id, entity_id, event_type, summary, related_entry_id, created_at, forgotten_at)
              VALUES ('ev', 'ent', 'synthesized', 's', 'gone', 100, 900)",
-            [],
-        )
-        .unwrap();
-        let ctx = test_ctx(conn, dir.path());
-        let v = get_entry_topic(&ctx, 1_000).await;
-        let texts = get_entry_chunk_texts(&v);
-        assert!(!texts.iter().any(|t| t.contains("zebra sup")), "{texts:?}");
-        assert!(!texts.iter().any(|t| t.contains("zebra exp")), "{texts:?}");
-        assert!(!texts.iter().any(|t| t.contains("zebra gone")), "{texts:?}");
-        assert!(texts.iter().any(|t| t.contains("zebra live")), "{texts:?}");
+                [],
+            )
+            .unwrap();
+            let ctx = test_ctx(conn, dir.path());
+            let v = get_entry_topic(&ctx, 1_000).await;
+            let texts = get_entry_chunk_texts(&v);
+            assert!(!texts.iter().any(|t| t.contains("zebra sup")), "{texts:?}");
+            assert!(!texts.iter().any(|t| t.contains("zebra exp")), "{texts:?}");
+            assert!(!texts.iter().any(|t| t.contains("zebra gone")), "{texts:?}");
+            assert!(texts.iter().any(|t| t.contains("zebra live")), "{texts:?}");
 
-        // The entity lookup (S1b: entity_id OR id) honors the same arms.
-        let ctx2 = test_ctx(crate::db::connection::open_in_memory().unwrap(), dir.path());
-        {
-            let guard = ctx2.conn.clone();
-            let conn2 = guard.lock().unwrap();
-            for id in ["sup2", "live2"] {
-                get_entry_seed(&conn2, id, "inferred", 100);
-            }
-            conn2.execute(
+            // The entity lookup (S1b: entity_id OR id) honors the same arms.
+            let ctx2 = test_ctx(crate::db::connection::open_in_memory().unwrap(), dir.path());
+            {
+                let guard = ctx2.conn.clone();
+                let conn2 = guard.lock().unwrap();
+                for id in ["sup2", "live2"] {
+                    get_entry_seed(&conn2, id, "inferred", 100);
+                }
+                conn2.execute(
                 "UPDATE llm_wiki_entries SET superseded_by='x', superseded_at=500 WHERE id='sup2'",
                 [],
             )
             .unwrap();
-        }
-        let v = dispatch_curated_get_wiki_entry_at(
-            &ctx2,
-            CuratedGetWikiEntryParams {
-                topic: None,
-                entity_id: Some("ent".into()),
-            },
-            1_000,
-        )
-        .await
-        .unwrap();
-        let texts = get_entry_chunk_texts(&v);
-        assert!(!texts.iter().any(|t| t.contains("zebra sup2")), "{texts:?}");
-        assert!(texts.iter().any(|t| t.contains("zebra live2")), "{texts:?}");
+            }
+            let v = dispatch_curated_get_wiki_entry_at(
+                &ctx2,
+                CuratedGetWikiEntryParams {
+                    topic: None,
+                    entity_id: Some("ent".into()),
+                },
+                1_000,
+            )
+            .await
+            .unwrap();
+            let texts = get_entry_chunk_texts(&v);
+            assert!(!texts.iter().any(|t| t.contains("zebra sup2")), "{texts:?}");
+            assert!(texts.iter().any(|t| t.contains("zebra live2")), "{texts:?}");
+        });
     }
 
     /// Task 5 degraded shape: no `superseded_by`, no `valid_to`, no events
     /// `forgotten_at` — `:now` is not referenced, so only the topic is bound,
     /// and rows still return.
-    #[tokio::test]
-    async fn get_entry_degraded_shape_still_returns_rows() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE llm_wiki_entries (
+    #[test]
+    fn get_entry_degraded_shape_still_returns_rows() {
+        stub_env_test(|| async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE llm_wiki_entries (
                id TEXT PRIMARY KEY, entity_id TEXT, title TEXT, body TEXT,
                tags TEXT, confidence TEXT, source_ref TEXT, updated_at INTEGER,
                deleted_at INTEGER);
@@ -3303,11 +3337,12 @@ mod curated_memory_tests {
              INSERT INTO llm_wiki_entries
                (id, entity_id, title, body, tags, confidence, source_ref, updated_at, deleted_at)
              VALUES ('d1', 'ent', 'Title d1', 'zebra d1', '[]', 'inferred', '', 100, NULL);",
-        )
-        .unwrap();
-        let ctx = test_ctx(conn, dir.path());
-        let v = get_entry_topic(&ctx, 1_000).await;
-        assert_eq!(get_entry_chunk_texts(&v), vec!["zebra d1".to_string()]);
+            )
+            .unwrap();
+            let ctx = test_ctx(conn, dir.path());
+            let v = get_entry_topic(&ctx, 1_000).await;
+            assert_eq!(get_entry_chunk_texts(&v), vec!["zebra d1".to_string()]);
+        });
     }
 
     /// Task 5 (spec §5.7, Q-G2): the topic query orders by
@@ -3315,97 +3350,107 @@ mod curated_memory_tests {
     /// Distinct `updated_at` values run opposite to the ordinal so only the
     /// ordinal can produce the expected sequence; the tie case is decided by
     /// `id` ascending.
-    #[tokio::test]
-    async fn get_entry_topic_orders_by_confidence_ordinal_then_updated_at_then_id() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let conn = crate::db::connection::open_in_memory().unwrap();
-        get_entry_seed(&conn, "con", "confirmed", 100);
-        get_entry_seed(&conn, "cer", "certain", 200);
-        get_entry_seed(&conn, "ver", "verified", 300);
-        get_entry_seed(&conn, "inf", "inferred", 400);
-        let ctx = test_ctx(conn, dir.path());
-        let texts = get_entry_chunk_texts(&get_entry_topic(&ctx, 1_000).await);
-        let ids: Vec<&str> = texts
-            .iter()
-            .map(|t| t.trim_start_matches("zebra "))
-            .collect();
-        assert_eq!(ids, vec!["con", "cer", "ver", "inf"]);
+    #[test]
+    fn get_entry_topic_orders_by_confidence_ordinal_then_updated_at_then_id() {
+        stub_env_test(|| async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let conn = crate::db::connection::open_in_memory().unwrap();
+            get_entry_seed(&conn, "con", "confirmed", 100);
+            get_entry_seed(&conn, "cer", "certain", 200);
+            get_entry_seed(&conn, "ver", "verified", 300);
+            get_entry_seed(&conn, "inf", "inferred", 400);
+            let ctx = test_ctx(conn, dir.path());
+            let texts = get_entry_chunk_texts(&get_entry_topic(&ctx, 1_000).await);
+            let ids: Vec<&str> = texts
+                .iter()
+                .map(|t| t.trim_start_matches("zebra "))
+                .collect();
+            assert_eq!(ids, vec!["con", "cer", "ver", "inf"]);
+        });
     }
 
-    #[tokio::test]
-    async fn get_entry_topic_tie_breaks_by_id_ascending() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let conn = crate::db::connection::open_in_memory().unwrap();
-        for id in ["k", "a", "m"] {
-            get_entry_seed(&conn, id, "confirmed", 100);
-        }
-        let ctx = test_ctx(conn, dir.path());
-        let texts = get_entry_chunk_texts(&get_entry_topic(&ctx, 1_000).await);
-        let ids: Vec<&str> = texts
-            .iter()
-            .map(|t| t.trim_start_matches("zebra "))
-            .collect();
-        assert_eq!(ids, vec!["a", "k", "m"]);
+    #[test]
+    fn get_entry_topic_tie_breaks_by_id_ascending() {
+        stub_env_test(|| async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let conn = crate::db::connection::open_in_memory().unwrap();
+            for id in ["k", "a", "m"] {
+                get_entry_seed(&conn, id, "confirmed", 100);
+            }
+            let ctx = test_ctx(conn, dir.path());
+            let texts = get_entry_chunk_texts(&get_entry_topic(&ctx, 1_000).await);
+            let ids: Vec<&str> = texts
+                .iter()
+                .map(|t| t.trim_start_matches("zebra "))
+                .collect();
+            assert_eq!(ids, vec!["a", "k", "m"]);
+        });
     }
 
-    #[tokio::test]
-    async fn search_code_filters_ast_only() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let conn = seed_file_db(dir.path());
-        let ctx = test_ctx(conn, dir.path());
-        let v = dispatch_curated_search_code(
-            &ctx,
-            CuratedSearchCodeParams {
-                query: "main".into(),
-                limit: Some(5),
-                symbol: Some("main".into()),
-            },
-        )
-        .await
-        .unwrap();
-        let code = v["code_chunks"].as_array().expect("code_chunks array");
-        assert!(
-            !code.is_empty(),
-            "fixture must produce at least one ranked hit"
-        );
-        for c in code {
-            assert!(c["strategy"].as_str().unwrap().starts_with("ast_"));
-        }
-    }
-
-    #[tokio::test]
-    async fn with_rw_errors_when_db_missing() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let conn = seed_file_db(dir.path());
-        let mut ctx = test_ctx(conn, dir.path());
-        ctx.db_path = std::path::PathBuf::from("/nonexistent/brain.db");
-        // with_rw is async — awaited directly (no run_sync helper).
-        let err = ctx.with_rw(|_c| Ok(())).await;
-        assert!(err.is_err()); // never creates the brain file
-        assert!(
-            !std::path::Path::new("/nonexistent/brain.db").exists(),
-            "with_rw must never create the DB file"
-        );
-    }
-
-    #[tokio::test]
-    async fn with_rw_opens_existing_db_readwrite() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let db = dir.path().join("brain.db");
-        Connection::open(&db)
-            .unwrap()
-            .execute_batch("CREATE TABLE t(x);")
+    #[test]
+    fn search_code_filters_ast_only() {
+        stub_env_test(|| async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let conn = seed_file_db(dir.path());
+            let ctx = test_ctx(conn, dir.path());
+            let v = dispatch_curated_search_code(
+                &ctx,
+                CuratedSearchCodeParams {
+                    query: "main".into(),
+                    limit: Some(5),
+                    symbol: Some("main".into()),
+                },
+            )
+            .await
             .unwrap();
-        let conn = seed_file_db(dir.path());
-        let mut ctx = test_ctx(conn, dir.path());
-        ctx.db_path = db;
-        ctx.with_rw(|c| {
-            c.execute("INSERT INTO t VALUES (1)", [])
-                .map_err(|e| anyhow::anyhow!(e))?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+            let code = v["code_chunks"].as_array().expect("code_chunks array");
+            assert!(
+                !code.is_empty(),
+                "fixture must produce at least one ranked hit"
+            );
+            for c in code {
+                assert!(c["strategy"].as_str().unwrap().starts_with("ast_"));
+            }
+        });
+    }
+
+    #[test]
+    fn with_rw_errors_when_db_missing() {
+        stub_env_test(|| async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let conn = seed_file_db(dir.path());
+            let mut ctx = test_ctx(conn, dir.path());
+            ctx.db_path = std::path::PathBuf::from("/nonexistent/brain.db");
+            // with_rw is async — awaited directly (no run_sync helper).
+            let err = ctx.with_rw(|_c| Ok(())).await;
+            assert!(err.is_err()); // never creates the brain file
+            assert!(
+                !std::path::Path::new("/nonexistent/brain.db").exists(),
+                "with_rw must never create the DB file"
+            );
+        });
+    }
+
+    #[test]
+    fn with_rw_opens_existing_db_readwrite() {
+        stub_env_test(|| async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let db = dir.path().join("brain.db");
+            Connection::open(&db)
+                .unwrap()
+                .execute_batch("CREATE TABLE t(x);")
+                .unwrap();
+            let conn = seed_file_db(dir.path());
+            let mut ctx = test_ctx(conn, dir.path());
+            ctx.db_path = db;
+            ctx.with_rw(|c| {
+                c.execute("INSERT INTO t VALUES (1)", [])
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        });
     }
 }
 
