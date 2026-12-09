@@ -1529,3 +1529,133 @@ reading before editing:
     receipt gives no line pin. The implementation lane must read the
     `validate_llm_output` body and list each item kind with the modes
     that read it before it writes the helper.
+
+---
+
+## Errata
+
+Every measurement record this test plan promises (implementation-plan §5),
+recorded by the implementation lane (CT kanban 1, PR #477, 2026-12-09).
+The T9 independent reviewer confirmed each entry (review report 12m8s,
+2026-12-09; all gates re-run green, zero open findings, every deviation
+ACCEPTED).
+
+**Base commit and clippy baseline (§1 condition 4).** Branch base:
+`origin/main` = `13cd614e` (post-#476). Clippy pre-flight at the base:
+zero findings (`CLIPPY_RC=0`). Lib baseline: 2360 passed / 4 failed /
+2 ignored — the 4 exactly the wiki-known issue-#178 parallel-run flake
+set; canonical serial receipt 8 passed / 0 failed. Integration baseline
+31/0. Final state at review: lib 2406 passed / 0 failed / 2 ignored
+(the flake set was fixed in T6), clippy `-D warnings` clean, integration
+38/0 across `pipeline`, `pipeline_config`, `librarian_evidence_e2e`,
+`mcp_write_integration`, `vitest run` green.
+
+**§7.5.5 caller table (D8).** Production `generate_summary` callers:
+pipeline worker (`pipeline/mod.rs:342`, trigger: vault ingest jobs incl.
+sweep/rescue and reconcile), kick-owned lane (`wisdom_deposit.rs`
+outcome writes, trigger: deposit-time kick), `ct librarian run`
+(`tools/src/cmds.rs:1304`; README.md:242, trigger: human-started pass),
+test seams `db/wisdom.rs` (capture-path kicks). The startup reconcile
+scan reaches synthesis only through the pipeline worker and applies the
+same-hash no-op. No new production caller; no re-queue loop.
+
+**§7.5.6 `Ok`-return census.** `generate_summary_inner` (mod.rs:314): 5
+exits — index-mode folder, tier skips fact extraction, supersession
+deposit, recall-style folder, and the vanished-source class (the five
+deliberate-skip rows, spec table +9). `run_synthesis_with_completer`
+(synthesis.rs:1633): 5 exits — clean-watermark gate (`:1788`), trigger
+vanished (`:2001`), failure-with-vanished-source (`:2011`),
+evidence-vanished continue (`:2088`), success (`:2135`). Every exit
+matches a table row; no unclassified exit.
+
+**§12 evidence-limit results (item by item, controller reads at
+`origin/main` `eee4cbbb` + T0).** (1) empty-`validated` guard at
+`synthesis.rs:1965` with watermark stamp `:2000`; (2) candidate-gate
+drop + `continue` ~`:1147`; (3) unsupported-op silent drop `_ => {}`
+`:1298` — now a reported drop (D7); (4) hub-target/area-carrier drops
+carry reasons `:1202/:1228`; (5) `validate_llm_output(raw:
+&LlmSynthesisOutput)` `:1103`; (12) watermark gate `if !force` `:1771`
++ `is_doc_clean` `:1782`; (15) refusal downcast → chunked NULL-error
+write → `Ok`, the `:921` gate performs no ledger write, the outer
+failed write, and the only kick `chunked` write site is the one guarded
+write (D5.3); (16) the fact/edge/task loop is gated by
+`mode == SynthesisMode::Synthesize` `:1180`. All verified; no stop
+rule triggered.
+
+**Final §6.3 sweep table.** Dispositions (hits recorded in the LEDGER
+T0 and T8 entries; searches re-run post-T8): `deposit_kick_state` 110
+hits (Rust schema `db/connection.rs` — T1; Rust writers
+`wisdom_deposit.rs`/`db/wisdom.rs` — T4/T5/T6; readers
+`db/queries.rs`, `librarian/synthesis.rs`, integration tests — no
+change); `queued_watcher|no_ingest_host` 145 hits (status mapping and
+descriptions — T8 D9; CHECK DDL — T1; writers — T4/T5/T6; no change
+elsewhere); `set_kick_state|wisdom_deposit_status` 77 hits (writers —
+T4/T5/T6; description — T8; `search/mod.rs`, `tool_dispatch.rs`,
+`librarian/{supersession,synthesis}.rs` readers — no change); quoted
+state literals 12 files — no ledger `match` arm or serde enum exists in
+production (the SQL CHECK is the only enforcement, T1-covered);
+`ts-rs|specta|typeshare` 1 hit (`db/wisdom.rs` `QueueStatementOutcome`
+— different domain, no ledger states); TS state consumers 0 (the
+`ingested` hits in `src/` are timeline event-kind labels — a different
+domain) → no TS regeneration; **outbox**: confirmed — no outbox module
+carries the ledger (the T0 §6.1 index check found the only
+`deposit_kick_state` hits in `outbox/postgres.rs` are SQL-text
+mentions, not consumers). `wisdom_pending`
+(`tool_dispatch.rs:1749` → `wisdom_deposit.rs:1444`): no change — it
+does not read `deposit_kick_state`; its "pending" means a deposit that
+awaits librarian evidence, never the ledger state.
+
+**Downgrade record (§10).** An older binary that knows only V34 opens a
+V35 brain: its V25/V35 stamps are `INSERT OR IGNORE` gated on
+`stamped >= 22`, so it never stamps the brain down and never writes
+`skipped` (backward-compatible CHECK). An older `wisdom_deposit_status`
+reads a `skipped` row it does not know as an unknown state: the status
+row passes the stored state string through verbatim (no match arm, no
+catch-all remap — verified in T8's §7.6.1 disposition), so the UI shows
+the literal `skipped` token rather than silently misreporting it as
+`pending` or `ingested`; the description's state list (D9) documents
+the token for newer consumers.
+
+**Two-machine benchmark (§11).** PENDING OWNER WAIVER — the same
+waiver pattern as #396 (its §8 Errata, waived by owner ruling
+2026-12-05): D6 changes only the synthesis completion path (an
+all-dropped output produces zero facts before and after; only the
+watermark and the ledger differ). The lane cannot produce the
+two-machine benchmark alone; the ready flip waits for the owner's
+waiver or benchmark (plan §7 open item 6).
+
+**V35 slot renumber (§6.1 step 6).** None — slot 35 was free and held;
+the tail predicate reads the live preceding stamp (`OKF_V03_MIRROR_VERSION`).
+
+**Deviations accepted by the T9 reviewer (2026-12-09).**
+(1) §7.4.10's typed-refusal pin goes through the extracted
+`host_unavailable_exit` helper instead of the real kick path — the sole
+`IngestRefused` raise site is force-gated (`pipeline/mod.rs:1041`,
+inside `if force_rechunk`) and the kick passes `force=false`, so the
+real kick path cannot trigger a typed refusal today; the ruling-B
+branch is pinned at the helper (reviewer verified the premise).
+(2) T6 converted the pre-existing raw `std::env` test-env mutation
+(outbox `ConnectedBrainEnv`, tool_dispatch `test_ctx`) to
+`temp_env`-scoped helpers (`connected_brain_test`, `stub_env_test`, 11
+`#[tokio::test]` conversions) — behavior-preserving, and it FIXES the
+wiki-known issue-#178 parallel flake set (full lib 0 failed since T6).
+(3) T7 re-exported `pipeline::watchdog::sweep::{InFlightClaims, sweep}`
+from lib.rs (Heartbeat pattern) so the integration tests drive the
+production drain; `InFlightClaims` gained `is_empty()` (clippy
+`missing_is_empty`) and one sweep test asserts `!is_empty()`.
+(4) OQ-4 part 2 ruling A flipped two pre-existing pins
+(`capture_statement_dedupes_duplicate_slugs`,
+`kick_ingests_from_vault_not_cwd`) from `chunked` to `no_ingest_host`.
+(5) `run_kick_with`/`run_kick` return the D5.2 state string (Err
+outcome persists `failed` and returns `failed`; the dispatch handle
+stays `JoinHandle<()>`).
+(6)-(13) The eight queued acceptance-pin flips recorded in the LEDGER
+(T2/T3/T4/T6 entries): `areas_write_path_candidate_gate_drop_is_reported`
+asserts the D7 reason; the areas_carrier no-prefix e2e admits `failed`
+with the candidate-gate reason; the areas_write_path measurement helper
+admits the two deliberate drop-class failures;
+`watcher_lane_success_resolves_ingested_or_skipped_by_watermark` rename;
+the failure-helper pending case; the non-synthesis-error rename to
+`_lands_failed_under_oq2_a`; the clobber-test pending case; the T6
+`chunked`→`no_ingest_host` flips (same as (4)). Each verified in code
+and green by the reviewer.
