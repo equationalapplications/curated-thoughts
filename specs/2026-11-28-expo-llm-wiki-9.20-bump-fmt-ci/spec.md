@@ -2,7 +2,9 @@
 
 Status: Implemented — merged 2026-11-28 Eastern, PR #411. (This status
 line was corrected 2026-12-01 in PR #426, owner D7 class — the same-PR
-cleanup was missed.) Review trail: Tier-3 Opus plan review CONVERGED (2 cycles);
+cleanup was missed.) The §8 fast-follow half — whole-tree `cargo fmt`
+(77 files) + `.git-blame-ignore-revs` + `ci.yml` fmt `--check` gates —
+merged 2026-12-09 Eastern, PR #476 (format commit `253d810d`). Review trail: Tier-3 Opus plan review CONVERGED (2 cycles);
 owner spec review folded (Kurt, Discord msg 1576425446537699482; note
 review dates in this spec are UTC); CodeRabbit diff review Minor fixed
 (2003921); final Opus full-diff review APPROVE WITH NITS (0 MAJOR,
