@@ -11,7 +11,7 @@ Tick a box only after that task's verification passes. Evidence is the
 recorded test output (a log path or a PR comment link), never the
 carrying commit's hash — a commit cannot cite itself.
 
-- [ ] **T0** — Prerequisites, then spec-folder staging commit + draft PR, then pre-flight reads and sweeps (pin re-anchor map, baselines, §7.5.5, §7.5.6, §12 reads, §6.1 index check, §6.3 searches, TS runner + regeneration command, §7.1.6 fixture, schema-guard name). Evidence: _(link)_
+- [x] **T0** — Prerequisites, then spec-folder staging commit + draft PR, then pre-flight reads and sweeps (pin re-anchor map, baselines, §7.5.5, §7.5.6, §12 reads, §6.1 index check, §6.3 searches, TS runner + regeneration command, §7.1.6 fixture, schema-guard name). Evidence: plan §8 (T0 results); logs `equationalapplications/prE-t0-logs/` mirrored to card workspace `t_925495e1/t0-logs/`; PR #477 draft.
 - [ ] **T1** — V35 migration; §7.1 tests 1–7. Evidence: _(RED link)_ / _(GREEN link)_
 - [ ] **T2** — D7 reported drops, value cleaning, `has_mode_eligible_item`; §7.2 cases e, g (case h runs here, T3 owns it). Evidence: _(RED link)_ / _(GREEN link)_
 - [ ] **T3** — D6 all-dropped failure; §7.2 cases a, b, c, d, f, h, i and the ledger end-to-end pair. Evidence: _(RED link)_ / _(GREEN link)_

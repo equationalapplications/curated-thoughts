@@ -709,3 +709,134 @@ copies the final table to the Errata.
    two-machine benchmark alone. The owner must supply a second machine
    or record a waiver before T10. T10 needs one of the two for the PR
    body.
+---
+
+## 8. T0 results (recorded 2026-12-09, CT kanban 1)
+
+**Base commit.** `origin/main` = `13cd614e` (post-#476 fmt-clean, includes
+the #476 spec follow-through). Worktree
+`curated-thoughts-prE`, branch `pr-e-synthesis-ledger-honesty`.
+First commit `24d6266f` (this folder). Draft PR: **#477**.
+
+**Prerequisites (§1).** All seven confirmed. #476 MERGED (11:59:55Z);
+branch cut from post-#476 `origin/main`; not a workspace; clippy
+pre-flight below; scratch brains only; gate build discipline per owner
+directive 2026-12-09; fmt gates live in `ci.yml:114-117` (both
+manifests).
+
+**Pin re-anchor map (`fe772f21` → `13cd614e`, by symbol).**
+
+| Pin (old) | New | Note |
+|---|---|---|
+| `wisdom_deposit.rs:298` | `:298` | unchanged |
+| `wisdom_deposit.rs:615` pending seed | `:612` | −3 (fmt) |
+| `wisdom_deposit.rs:634-644` failure helper | `:631-` | −3 |
+| `wisdom_deposit.rs:645-668` success twin | `:648-` | −3 |
+| `wisdom_deposit.rs:696-742` `flip_queued_watcher_row` | `:693-` | −3 |
+| `wisdom_deposit.rs:784` probe write | `:781` | −3 |
+| `wisdom_deposit.rs:794` fallback write | `:791` | −3 |
+| `wisdom_deposit.rs:817-866` lock retry + kick body | `:812-` | `run_kick_with` def |
+| `wisdom_deposit.rs:887-901` refusal region | `:884-898` | downcast `:891`, chunked write `:898` |
+| `wisdom_deposit.rs:901` | `:898` | −3 |
+| `wisdom_deposit.rs:921` no-host gate | `:918` | −3 |
+| `wisdom_deposit.rs:925-940` outcome match | `:920-937` | ingested `:933`, failed `:937` |
+| `wisdom_deposit.rs:955` outer failed | `:952` | −3 |
+| `wisdom_deposit.rs:1077-1083` seed | `fn initial_kick_state` `:1071` | |
+| `wisdom_deposit.rs:1457` `dispatch_wisdom_pending` | `:1444` | |
+| `wisdom_deposit.rs:3925` status-suppression test | `:3919` | |
+| `librarian/synthesis.rs:1976-1996` all-dropped region | `:1965-2000` | `validated.is_empty()` `:1965`, stamp `:2000` |
+| `librarian/synthesis.rs:2115-2132` typed failure return | `finish_failed_synthesis` `:2125`; struct `:151` | |
+| `librarian/synthesis.rs` D7 silent drops | reasons `:1143/:1202/:1228`; unsupported-op `_ => {}` catch-all `:1298` | item 3 site |
+| `db/connection.rs:790-800` CHECK DDL region | `:774-` | −16 |
+| `db/connection.rs:1439-1458` version literals | `:1436-` | `OKF_V03_MIRROR_VERSION` `:1454` |
+| `db/connection.rs:3832-3875` V15 shape | comment `:3863`; test `v15_rebuild_…` `:3910` | |
+| `pipeline/mod.rs:342` worker arms | `:342` | unchanged |
+| `pipeline/mod.rs:340-408` Err arm | `:340-` | unchanged |
+| `fs_watcher.rs:58-74` session-long lock | **moved**: `watcher/fs_watcher.rs:208` struct, `:222` acquire | directory module now |
+| `mcp_server.rs:332` status description | `:332` | unchanged; old text confirmed verbatim |
+| `tool_dispatch.rs:1749` dispatch | `:1749` | unchanged |
+| `db/queue.rs:1253-1300` same-hash tests | `:1248-` | −5 |
+| `README.md:242` | `:242` | unchanged |
+
+**Baselines (§1 condition 4 + step 4).** Clippy pre-flight:
+**zero findings** (gate = "zero findings"; `CLIPPY_RC=0`). Lib:
+2360 passed / 4 failed / 2 ignored — the 4 are exactly the wiki-known
+parallel-run flake set (`outbox::sync_batch_tests` ×3,
+`strict_embed_command_tests::search_vault_returns_exactly_the_refusal_constant`,
+issue #178 family). Canonical serial receipt: **8 passed / 0 failed**
+(`--test-threads=1`). Effective lib baseline GREEN. Integration:
+**31 passed / 0 failed**. Logs: `prE-t0-logs/` (mirrored to the
+`t_925495e1` card workspace).
+
+**§7.5.5 caller sweep.** Production callers confirmed: pipeline worker
+(`pipeline/mod.rs:342`), kick-owned lane (`wisdom_deposit.rs:933/:937`),
+`ct librarian run` (`tools/src/cmds.rs:1304`; `README.md:242`), test
+seams `db/wisdom.rs:1232/:1528/:1634` (was `:1224/:1522/:1628`). The
+startup reconcile scan reaches synthesis only through the pipeline
+worker; the same-hash no-op is pinned by
+`enqueue_modify_indexed_with_diff_hash_flips_to_pending`
+(`db/queue.rs:1248`) and `enqueue_modify_indexed_with_same_hash_is_noop`.
+No new production caller; no re-queue loop.
+
+**§7.5.6 `Ok` census.** `generate_summary_inner` (`mod.rs:314`): 5
+exits (`:324`, `:334`, `:345`, `:354`, `:441`) — the five
+deliberate-skip rows, +9. `run_synthesis_with_completer`
+(`synthesis.rs:1633`): 5 exits — `:1788` clean-watermark gate,
+`:2001` trigger vanished, `:2011` failure-with-vanished-source,
+`:2088` evidence-vanished continue, `:2135` success. Every exit
+matches a table row. No unclassified exit; no stop.
+
+**§12 evidence-limit reads.** Items 1, 2, 3, 4, 5, 12, 15, 16 all
+verified by reading: empty-`validated` guard `:1965` with stamp `:2000`
+(item 1); candidate-gate drop + `continue` ~`:1147` (item 2);
+unsupported-op silent drop `_ => {}` `:1298` (item 3); hub-target /
+area-carrier drops carry reasons `:1202/:1228` (item 4);
+`validate_llm_output(raw: &LlmSynthesisOutput)` `:1103` (item 5);
+watermark gate `if !force` `:1771` + `is_doc_clean` `:1782` (item 12);
+refusal downcast `:891` → chunked NULL-error write `:898` → `Ok`,
+`:918` gate no ledger write, outer failed `:952`, and the only kick
+`chunked` write site is `:898` (item 15); the fact/edge/task loop is
+gated by `if mode == SynthesisMode::Synthesize` `:1180` — only
+Synthesize (item 16).
+
+**§6.1 index check.** No index or trigger DDL on `deposit_kick_state`
+(source hits only in `outbox/postgres.rs:34/:40` and
+`librarian/synthesis.rs` test triggers on `contradiction_log`). The
+scratch-brain confirm lands with the T1 tests.
+
+**§6.3 searches (hits recorded).** `deposit_kick_state`:
+`wisdom_deposit.rs` (27), `db/queries.rs` (8), `db/wisdom.rs` (7),
+`db/connection.rs` (3), `librarian/synthesis.rs` (1),
+`tests/areas_carrier.rs` (5), `tests/pipeline.rs` (2).
+`queued_watcher|no_ingest_host`: `pipeline/mod.rs`, `mcp_server.rs`,
+`db/connection.rs`, `wisdom_deposit.rs`, `db/queries.rs`, `db/wisdom.rs`.
+`set_kick_state|wisdom_deposit_status`: `search/mod.rs`,
+`tool_dispatch.rs`, `mcp_server.rs`, `librarian/supersession.rs`,
+`librarian/synthesis.rs`, `wisdom_deposit.rs`. Quoted literals: 12 files
+(`proposals_api.rs`, `db/proposals.rs`, `tool_dispatch.rs`,
+`db/commit.rs`, `okf/task_file.rs`, `db/queries.rs`,
+`db/proposals_review.rs`, `db/queue.rs`, `wisdom_deposit.rs`,
+`pipeline/watchdog/sweep.rs`, `db/entities.rs`, `pipeline/mod.rs`).
+The T8 disposition table fills from these.
+
+**TS runner (step 10).** `vitest run` (root `package.json` "test").
+
+**§7.1.6 fixture (step 11).** EXISTS: rootless-open V22 deferral
+mechanism confirmed (`connection.rs:763`, `:846`, `:1258`, `:1418`);
+fixture test `v25_never_stamps_past_deferred_v22` (`:6186`). Stop rule
+not triggered.
+
+**Path confirmations (step 12).** `tool_dispatch.rs` ✓, `db/queue.rs` ✓,
+`db/wisdom.rs` ✓, `mcp_server.rs` ✓, `tests/pipeline.rs` ✓;
+`fs_watcher.rs` confirmed at its new home `src-tauri/src/watcher/fs_watcher.rs`.
+
+**Schema-guard test names (step 13).** Fresh-brain guard:
+`verify_passes_on_fresh_rooted_file_brain` (`db/schema_guard.rs:408`)
+and `verify_passes_on_fresh_v7_database` (`:445`). V34 stamp-tail
+literal assertion: `connection.rs:3972`. The T1 `v35_` tests are new
+names; the slot-35 literal pins to the fresh-brain guard.
+
+**Integration feature flag (step 14).** The four integration targets
+build and pass with `--features test-utils` (31/0). Flag confirmed.
+
+**Stop rules.** None triggered.
