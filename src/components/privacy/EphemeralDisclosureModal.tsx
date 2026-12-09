@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { acknowledgeEphemeralDisclosure } from "../../lib/tauri";
 import { useFocusTrap } from "../../a11y/useFocusTrap";
 import { SYNC_DISCLOSURE } from "./PrivacyModeCards";
@@ -25,6 +25,20 @@ export function EphemeralDisclosureModal({ onAcknowledged, onCancel }: Props) {
   // could switch the privacy mode while the disclosure is unanswered.
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useFocusTrap(dialogRef, { active: true });
+  // PR #478 (CodeRabbit, class sweep from the Migration finding): BOTH
+  // footer buttons disable mid-ack, so the dialog hits the same
+  // zero-candidate + focus-to-body gap. Park focus on the dialog fallback
+  // (tabIndex={-1}) for the pending window; hand focus back to Continue
+  // when a retry is possible.
+  const continueRef = useRef<HTMLButtonElement | null>(null);
+  // Park focus in a layout effect to close the focus-to-<body> window
+  // before paint — see MigrationDisclosureModal's note.
+  useLayoutEffect(() => {
+    if (acknowledging) dialogRef.current?.focus();
+  }, [acknowledging]);
+  useEffect(() => {
+    if (ackError && !acknowledging) continueRef.current?.focus();
+  }, [ackError, acknowledging]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -37,6 +51,10 @@ export function EphemeralDisclosureModal({ onAcknowledged, onCancel }: Props) {
   const handleAcknowledge = async () => {
     acknowledgingRef.current = true;
     setAcknowledging(true);
+    // A retry clears the previous attempt's error — a stale alert above a
+    // fresh attempt would claim the new attempt already failed (parity
+    // with MigrationDisclosureModal).
+    setAckError(false);
     try {
       await acknowledgeEphemeralDisclosure();
       onAcknowledged();
@@ -57,6 +75,7 @@ export function EphemeralDisclosureModal({ onAcknowledged, onCancel }: Props) {
         role="dialog"
         aria-modal="true"
         aria-labelledby="ephemeral-disclosure-title"
+        tabIndex={-1}
       >
         <header className="dialog-header">
           <span className="dialog-header__icon" aria-hidden="true">
@@ -98,6 +117,7 @@ export function EphemeralDisclosureModal({ onAcknowledged, onCancel }: Props) {
           <button
             type="button"
             className="btn btn--primary"
+            ref={continueRef}
             onClick={handleAcknowledge}
             disabled={acknowledging}
           >

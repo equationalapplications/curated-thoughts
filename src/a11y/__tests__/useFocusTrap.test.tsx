@@ -1,5 +1,5 @@
-import { useRef } from "react";
-import { render } from "@testing-library/react";
+import { useEffect, useRef, useState } from "react";
+import { fireEvent, render } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { useFocusTrap } from "../useFocusTrap";
 
@@ -256,5 +256,58 @@ describe("useFocusTrap", () => {
       new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true, shiftKey: true }),
     );
     expect(nested).toBe(document.activeElement);
+  });
+
+  // PR #478 (CodeRabbit): an active trap whose last tab stop disables itself
+  // mid-flight (ack-in-flight footer buttons) must NOT release Tab to the
+  // page behind the backdrop — the zero-candidate branch used to return
+  // without preventing the default, so focus escaped the still-open modal.
+  describe("zero-candidate containment (PR #478)", () => {
+    function PendingAckFixture() {
+      const ref = useRef<HTMLDivElement>(null);
+      useFocusTrap(ref, { active: true });
+      const [pending, setPending] = useState(false);
+      // Consumer-side contract (MigrationDisclosureModal / Ephemeral): park
+      // focus on the dialog fallback while the ack is in flight.
+      useEffect(() => {
+        if (pending) ref.current?.focus();
+      }, [pending]);
+      return (
+        <div ref={ref} data-testid="trap" tabIndex={-1}>
+          <button disabled={pending} onClick={() => setPending(true)}>
+            Ack
+          </button>
+        </div>
+      );
+    }
+
+    it("contains Tab when the only tab stop disables itself, parking focus on the dialog", () => {
+      render(<PendingAckFixture />);
+      const trap = document.querySelector('[data-testid="trap"]') as HTMLElement;
+      const ack = trap.querySelector("button") as HTMLButtonElement;
+      expect(document.activeElement).toBe(ack); // trap's initial focus
+      fireEvent.click(ack); // disables the button mid-ack
+      expect(ack).toBeDisabled();
+      // The consumer effect parks focus on the dialog fallback; the trap's
+      // zero-candidate branch must contain Tab there.
+      expect(document.activeElement).toBe(trap);
+      const preventDefault = tabEvent(trap);
+      expect(preventDefault).toHaveBeenCalled();
+      expect(document.activeElement).toBe(trap);
+    });
+
+    it("contains Tab in a statically zero-candidate trap (container holds focus)", () => {
+      function EmptyTrapFixture() {
+        const ref = useRef<HTMLDivElement>(null);
+        useFocusTrap(ref, { active: true });
+        return <div ref={ref} data-testid="trap" tabIndex={-1} />;
+      }
+      render(<EmptyTrapFixture />);
+      const trap = document.querySelector('[data-testid="trap"]') as HTMLElement;
+      trap.focus();
+      const preventDefault = tabEvent(trap);
+      expect(preventDefault).toHaveBeenCalled();
+      expect(document.activeElement).toBe(trap);
+    });
   });
 });

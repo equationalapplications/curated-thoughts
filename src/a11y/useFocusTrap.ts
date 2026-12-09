@@ -68,6 +68,15 @@ export interface FocusTrapOptions {
  * restores focus (e.g. the inert guard) can be declared first — React runs
  * unmount cleanups in declaration order. With a hook-created ref, the trap
  * is always registered first and the release/restore order is unfixable.
+ *
+ * Zero-candidate containment (PR #478): when an active trap's tab stops all
+ * disable or vanish (e.g. footer buttons disabled while an ack persists),
+ * Tab is held INSIDE the container via preventDefault. Consumers that can
+ * reach that state MUST give the container `tabIndex={-1}` so it can hold
+ * focus (both disclosure modals do, and park focus on it while the ack is
+ * in flight); containers that always keep a live candidate (ConfirmDenyModal
+ * keeps its enabled Cancel while busy) don't need it, and the containment
+ * alone still protects them.
  */
 export function useFocusTrap<T extends HTMLElement>(
   containerRef: RefObject<T | null>,
@@ -104,7 +113,17 @@ export function useFocusTrap<T extends HTMLElement>(
       if (event.target instanceof Element && yieldToRef.current?.(event.target)) return;
 
       const focusables = tabCandidates(container);
-      if (focusables.length === 0) return;
+      if (focusables.length === 0) {
+        // Zero-candidate containment (PR #478, CodeRabbit): an active trap
+        // whose last tab stop disabled itself mid-flight (ack-in-flight
+        // footer buttons) must not release Tab to the page behind the
+        // backdrop. The consumer parks focus on the dialog itself
+        // (tabIndex={-1} fallback), so hold it there until a candidate
+        // re-enables.
+        event.preventDefault();
+        if (document.activeElement !== container) container.focus();
+        return;
+      }
       const firstEl = focusables[0];
       const lastEl = focusables[focusables.length - 1];
       const current = document.activeElement;
