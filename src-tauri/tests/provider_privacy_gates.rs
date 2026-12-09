@@ -686,7 +686,6 @@ fn set_privacy_mode_does_not_live_start_the_outbox_worker_when_leaving_strict() 
 #[cfg(feature = "test-utils")]
 #[test]
 fn acknowledge_ephemeral_seam_persists_and_emits_privacy_mode_changed() {
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     use tauri::Listener;
     use tauri_app_lib::cloud_bridge::pairing::PairingTokenStore;
     use tauri_app_lib::make_test_app;
@@ -717,7 +716,9 @@ fn acknowledge_ephemeral_seam_persists_and_emits_privacy_mode_changed() {
     {
         let events = events.clone();
         app.listen_any("privacy-mode-changed", move |e| {
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(e.payload()) {
+            // Event::payload() is &str on this tauri version (E0308 on
+            // macOS CI when this was from_slice).
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(e.payload()) {
                 events.lock().unwrap().push(v);
             }
         });
