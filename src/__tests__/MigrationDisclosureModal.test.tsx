@@ -89,4 +89,39 @@ describe("MigrationDisclosureModal a11y + in-flight (#464)", () => {
       screen.queryByRole("button", { name: "I understand" }),
     ).toBeEnabled();
   });
+
+  // PR #478 (CodeRabbit): disabling the only button while the ack persists
+  // leaves the dialog with zero tab candidates and drops focus to <body> —
+  // outside the trap's container, so its capture listener never sees the
+  // next Tab and focus escapes the still-open mandatory modal. The dialog
+  // itself is the focusable fallback (tabIndex={-1}) and focus parks there
+  // for the pending window.
+  it("parks focus on the dialog while the ack is in flight (PR #478)", () => {
+    render(<MigrationDisclosureModal onAcknowledged={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "I understand" }));
+    expect(screen.getByRole("dialog")).toBe(document.activeElement);
+    expect(screen.getByRole("dialog")).toHaveFocus();
+  });
+
+  it("contains Tab against the dialog while the ack is in flight (PR #478)", () => {
+    render(<MigrationDisclosureModal onAcknowledged={() => {}} />);
+    const dialog = screen.getByRole("dialog");
+    fireEvent.click(screen.getByRole("button", { name: "I understand" }));
+    const event = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    dialog.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+  });
+
+  it("returns focus to the re-enabled button when the ack fails (PR #478)", async () => {
+    const { acknowledgeMigrationDisclosure } = await import("../lib/tauri");
+    vi.mocked(acknowledgeMigrationDisclosure).mockRejectedValueOnce(
+      new Error("ack write failed"),
+    );
+    render(<MigrationDisclosureModal onAcknowledged={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "I understand" }));
+    await screen.findByText(/could not save the acknowledgement/i);
+    const button = screen.getByRole("button", { name: "I understand" });
+    expect(button).toBeEnabled();
+    expect(button).toHaveFocus();
+  });
 });

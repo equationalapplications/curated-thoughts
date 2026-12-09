@@ -104,7 +104,17 @@ export function useFocusTrap<T extends HTMLElement>(
       if (event.target instanceof Element && yieldToRef.current?.(event.target)) return;
 
       const focusables = tabCandidates(container);
-      if (focusables.length === 0) return;
+      if (focusables.length === 0) {
+        // Zero-candidate containment (PR #478, CodeRabbit): an active trap
+        // whose last tab stop disabled itself mid-flight (ack-in-flight
+        // footer buttons) must not release Tab to the page behind the
+        // backdrop. The consumer parks focus on the dialog itself
+        // (tabIndex={-1} fallback), so hold it there until a candidate
+        // re-enables.
+        event.preventDefault();
+        if (document.activeElement !== container) container.focus();
+        return;
+      }
       const firstEl = focusables[0];
       const lastEl = focusables[focusables.length - 1];
       const current = document.activeElement;

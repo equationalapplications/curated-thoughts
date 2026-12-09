@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { acknowledgeMigrationDisclosure } from "../../lib/tauri";
 import { useFocusTrap } from "../../a11y/useFocusTrap";
 import { PRIVACY_MODES } from "./PrivacyModeCards";
@@ -20,6 +20,19 @@ export function MigrationDisclosureModal({ onAcknowledged }: Props) {
   // the disclosure is unanswered.
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useFocusTrap(dialogRef, { active: true });
+  // PR #478 (CodeRabbit): disabling the only button mid-ack leaves the
+  // dialog with zero tab candidates and (in a real browser) drops focus to
+  // <body> — outside the trap's container, so its capture listener never
+  // sees the next Tab. The dialog itself is the focusable fallback
+  // (tabIndex={-1}): park focus there for the pending window and hand it
+  // back to the re-enabled button when a retry is possible.
+  const buttonRef = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    if (acknowledging) dialogRef.current?.focus();
+  }, [acknowledging]);
+  useEffect(() => {
+    if (ackError && !acknowledging) buttonRef.current?.focus();
+  }, [ackError, acknowledging]);
 
   const handleAcknowledge = async () => {
     setAcknowledging(true);
@@ -45,6 +58,7 @@ export function MigrationDisclosureModal({ onAcknowledged }: Props) {
         role="dialog"
         aria-modal="true"
         aria-labelledby="migration-disclosure-title"
+        tabIndex={-1}
       >
         <header className="dialog-header">
           <span className="dialog-header__icon" aria-hidden="true">
@@ -78,6 +92,7 @@ export function MigrationDisclosureModal({ onAcknowledged }: Props) {
         <footer className="dialog-footer">
           <button
             type="button"
+            ref={buttonRef}
             className="btn btn--primary"
             onClick={handleAcknowledge}
             disabled={acknowledging}

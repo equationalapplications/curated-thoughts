@@ -119,4 +119,37 @@ describe("EphemeralDisclosureModal dismissal (#455)", () => {
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     expect(onAcknowledged).not.toHaveBeenCalled();
   });
+
+  // PR #478 (CodeRabbit, class sweep from the Migration finding): BOTH
+  // footer buttons disable while the ack persists, so the dialog hits the
+  // same zero-candidate + focus-to-body gap. Same fix shape: dialog
+  // fallback holds focus for the pending window, Tab is contained, and the
+  // re-enabled Continue button gets focus back on failure.
+  it("parks focus on the dialog while the ack is in flight (PR #478)", () => {
+    render(<EphemeralDisclosureModal onAcknowledged={() => {}} onCancel={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(screen.getByRole("dialog")).toHaveFocus();
+  });
+
+  it("contains Tab against the dialog while the ack is in flight (PR #478)", () => {
+    render(<EphemeralDisclosureModal onAcknowledged={() => {}} onCancel={() => {}} />);
+    const dialog = screen.getByRole("dialog");
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    const event = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    dialog.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+  });
+
+  it("returns focus to the re-enabled Continue button when the ack fails (PR #478)", async () => {
+    const { acknowledgeEphemeralDisclosure } = await import("../lib/tauri");
+    vi.mocked(acknowledgeEphemeralDisclosure).mockRejectedValueOnce(
+      new Error("ack write failed"),
+    );
+    render(<EphemeralDisclosureModal onAcknowledged={() => {}} onCancel={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await screen.findByText(/could not save the acknowledgement/i);
+    const button = screen.getByRole("button", { name: "Continue" });
+    expect(button).toBeEnabled();
+    expect(button).toHaveFocus();
+  });
 });
