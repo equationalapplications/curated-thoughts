@@ -151,7 +151,18 @@ it runs INTENT's two-machine benchmark too.
 #396 — Done — merged 2026-12-05, PR #439, spec
 specs/2026-12-04-396-kick-ledger-advance/spec.md (two-machine benchmark
 waived by owner ruling 2026-12-05, recorded in the spec Errata and PR
-body). #327's item 2
+body).
+
+#442/#331/#396 follow-up (synthesis ledger honesty) — Done — PR #477
+(spec specs/2026-12-08-synthesis-ledger-honesty/spec.md), pre-merge done
+mark 2026-12-09 in the completing PR; owner granted the §11 two-machine
+benchmark waiver and the Draft→Ready flip 2026-12-09 (Discord msg
+1580332408295657663; waiver recorded in the spec Errata and the PR body
+appendix). This done mark records the expected merge day (2026-12-09);
+the post-merge follow-through commit on `main` touches the spec folder
+only (status flip; AGENTS.md lifecycle).
+
+#327's item 2
 is ruled (D12): the goal is blocking PTY-driven automation of
 `ct proposals review`, and the must-not-break set is legitimate human
 sessions over `tmux`, `ssh`, and standard terminal emulators — they are

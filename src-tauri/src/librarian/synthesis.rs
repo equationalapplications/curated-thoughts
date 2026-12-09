@@ -1131,6 +1131,9 @@ fn validate_llm_output(
     let area_names_lower: Vec<String> =
         areas.values().flatten().map(|n| n.to_lowercase()).collect();
     for llm_prop in &raw.proposals {
+        // D7: the per-proposal reason count — the empty-item reason fires
+        // only when this proposal added none of its own (no duplicates).
+        let dropped_len_at_start = dropped.len();
         let (kind, entity_id, proposed_name, proposed_type) = match &llm_prop.target {
             LlmTarget::Existing { existing_id } => {
                 if !candidate_ids.contains(existing_id.as_str()) {
@@ -1141,7 +1144,15 @@ fn validate_llm_output(
                         || llm_prop.facts.iter().any(|f| f.area.is_some())
                     {
                         dropped.push(format!(
-                            "proposal target {existing_id} dropped: not in the batch's candidate set (candidate gate); its facts were not committed"
+                            "proposal target {} dropped: not in the batch's candidate set (candidate gate); its facts were not committed",
+                            clean_reason_value(existing_id)
+                        ));
+                    } else {
+                        // D7: an unknown non-hub target was previously a
+                        // silent drop — report it with the D7 reason text.
+                        dropped.push(format!(
+                            "unknown existing_id {}: not a candidate entity",
+                            clean_reason_value(existing_id)
                         ));
                     }
                     continue;
@@ -1295,7 +1306,12 @@ fn validate_llm_output(
                             evidence,
                         });
                     }
-                    _ => {}
+                    op => {
+                        // D7: an unknown or unsupported fact op was
+                        // previously a silent drop — report it with the
+                        // D7 reason text.
+                        dropped.push(format!("unsupported fact op {}", clean_reason_value(op)));
+                    }
                 }
             }
 
@@ -1352,6 +1368,17 @@ fn validate_llm_output(
         }
 
         if items.is_empty() {
+            // D7: a proposal that ends with no items gets one reason — but
+            // only when it added none of its own (no duplicates, §7.2 case
+            // e) and it carries a mode-eligible item (a designed empty gets
+            // none, §7.2 case h).
+            if dropped.len() == dropped_len_at_start && has_mode_eligible_item(mode, llm_prop) {
+                let target = match &llm_prop.target {
+                    LlmTarget::Existing { existing_id } => clean_reason_value(existing_id),
+                    LlmTarget::New { new } => clean_reason_value(&new.name),
+                };
+                dropped.push(format!("proposal for {target} has no non-empty item"));
+            }
             continue;
         }
 
@@ -1372,6 +1399,42 @@ fn validate_llm_output(
         });
     }
     Ok((validated, dropped))
+}
+
+/// D7 mode test, shared with the item loop in [`validate_llm_output`]:
+/// `summary_update` has no mode gate; the fact, edge and task loops run
+/// only in [`SynthesisMode::Synthesize`] (§12 item 16, RR-3 receipt). Kind
+/// eligibility only — a mode-eligible fact with an empty body still counts,
+/// so the empty-item reason fires for it (§7.2 case c), while a
+/// Summarize-mode proposal carrying only facts is a designed empty and gets
+/// no reason (§7.2 case h). A PRESENT `summary_update` counts as carried
+/// even when BLANK — §1 normative: "a blank field counts as carried; only
+/// a missing field does not" — so a blank-summary proposal is all-dropped,
+/// not a designed empty (T3 ladder M1, 2026-12-09; the empty-item reason
+/// fires for it).
+fn has_mode_eligible_item(mode: SynthesisMode, prop: &LlmProposal) -> bool {
+    prop.summary_update.is_some()
+        || (mode == SynthesisMode::Synthesize
+            && (!prop.facts.is_empty() || !prop.edges.is_empty() || !prop.tasks.is_empty()))
+}
+
+/// D7 normative value cleaning: remove every control character (newlines,
+/// carriage returns and tabs included), then truncate the result to at most
+/// 80 Unicode scalar values — so no UTF-8 sequence is split — and append
+/// `...` when it truncated. Every D7-reason value goes through this so the
+/// reason stays one line with a bounded value (§7.2 case i). Scope note
+/// (T4 ladder MINOR 5): `char::is_control` is category Cc only —
+/// U+2028/U+2029 and bidi format characters survive — and the PRE-EXISTING
+/// §6.5/§6.6 reasons interpolate raw model values outside this helper
+/// (byte-identical pins, §7.2 case i). The `dropped` list itself is not
+/// length-capped.
+fn clean_reason_value(value: &str) -> String {
+    let without_controls: String = value.chars().filter(|c| !c.is_control()).collect();
+    let mut cleaned: String = without_controls.chars().take(80).collect();
+    if without_controls.chars().count() > 80 {
+        cleaned.push_str("...");
+    }
+    cleaned
 }
 
 /// The string value of a `{ "new_name": ... }` edge endpoint, if any.
@@ -1426,11 +1489,19 @@ fn parse_and_validate(
     trigger_doc_id: i64,
     areas: &AreasVocab,
     areas_configured: bool,
-) -> Result<(Vec<ValidatedProposal>, Vec<String>)> {
+) -> Result<(Vec<ValidatedProposal>, Vec<String>, usize)> {
     let stripped = strip_json_fences(raw_json);
     let parsed: LlmSynthesisOutput =
         serde_json::from_str(&stripped).context("invalid synthesis JSON")?;
-    validate_llm_output(
+    // D6 discriminator input: how many raw proposals carry a mode-eligible
+    // item. Computed with the SAME helper the item loop uses, so the mode
+    // test cannot drift apart (§4 D6).
+    let eligible = parsed
+        .proposals
+        .iter()
+        .filter(|p| has_mode_eligible_item(mode, p))
+        .count();
+    let (validated, dropped) = validate_llm_output(
         &parsed,
         mode,
         candidates,
@@ -1439,7 +1510,8 @@ fn parse_and_validate(
         trigger_doc_id,
         areas,
         areas_configured,
-    )
+    )?;
+    Ok((validated, dropped, eligible))
 }
 
 fn call_llm_with_retry(completer: &dyn LlmCompleter, system: &str, user: &str) -> Result<String> {
@@ -1907,7 +1979,7 @@ pub(crate) fn run_synthesis_areas_with_completer(
         }
     };
 
-    let (mut validated, dropped) = match parse_and_validate(
+    let (mut validated, dropped, eligible) = match parse_and_validate(
         &raw,
         mode,
         &candidates,
@@ -1963,40 +2035,39 @@ pub(crate) fn run_synthesis_areas_with_completer(
     }
 
     if validated.is_empty() {
-        // Tier-3 (CT #367 follow-up pass): when EVERY item was dropped by the
-        // §6.6 area-vocabulary validation, writing the watermark would seal
-        // the drop as permanent — the run reports "ingested", the status
-        // reply shows no facts, and the document is never re-synthesized.
-        // That is exactly the silent loss §6.3(c) forbids. Fail the leg
-        // instead: no watermark, and the kick ledger records "failed" with
-        // the drop reasons, so the status reply carries the cause. Candidate-
-        // gate and §6.5 drops keep the settled Task-6 completion behavior
-        // (pinned by tests/areas_carrier.rs): the run completes with zero
-        // facts and the drops are reported on stderr.
-        // CodeRabbit #368 (mixed drops): ANY §6.6 area-vocabulary drop must
-        // fail the leg — a watermark would seal that fact as a permanent
-        // silent loss even when other drops are §6.5/candidate-gate. §6.5-
-        // only and candidate-gate-only results keep the settled Task-6
-        // completion behavior (pinned by tests/areas_carrier.rs): the run
-        // completes with zero facts and the drops are reported on stderr.
-        if !dropped.is_empty()
-            && dropped
-                .iter()
-                .any(|r| r.contains("is not in the target's areas vocabulary"))
-        {
+        // #331 (ruling 2A) / D6: all-dropped output is a failure. The
+        // discriminator is "any reported drop OR the raw output carries at
+        // least one mode-eligible item, with `validated` empty" — never
+        // `dropped.len()` alone, which missed every silent drop before D7.
+        // In Summarize mode a proposal carrying only facts is a designed
+        // empty (`has_mode_eligible_item` = false): with no reported drop
+        // it stays Ok and stamps the watermark, exactly like
+        // `{"proposals": []}` — otherwise D6 would turn a designed empty
+        // into a failed leg and re-pay the LLM call (§7.2 case h guards
+        // this; a pure area-vocabulary output keeps today's message
+        // byte-identical because the join shape below is unchanged).
+        if !dropped.is_empty() || eligible > 0 {
             // House style for "no proposals because it failed" (#298):
             // typed SynthesisFailure → kick "failed" with the drop reasons.
+            // Every drop class the D7 table enumerates reports a reason
+            // (pinned by synth331_every_known_drop_class_produces_a_reason);
+            // the known residual classes that still reach this fallback —
+            // the archive-op paths (Errata (19a)) — are the reason this
+            // text exists at all, so it is NOT purely defensive.
+            let reasons = if dropped.is_empty() {
+                "no drop reason recorded".to_string()
+            } else {
+                dropped.join("; ")
+            };
             return finish_failed_synthesis(
                 conn,
                 trigger_doc_id,
                 source_path,
                 vault_root,
-                format!(
-                    "synthesis dropped every item for {source_path}: {}",
-                    dropped.join("; ")
-                ),
+                format!("synthesis dropped every item for {source_path}: {reasons}"),
             );
         }
+        // {"proposals": []} or designed empties only: unchanged — watermark + Ok.
         write_synth_watermark(conn, trigger_doc_id, watermark_model)?;
         return Ok(());
     }
@@ -4776,6 +4847,1065 @@ mod tests {
         );
     }
 
+    // ── #331 §7.2 silent-drop reporting tests (D7) ───────────────────────
+    //
+    // Reason-content assertions run at the `validate_llm_output` unit level
+    // (the house pattern the Task-6 §6.3(c)/§6.5/§6.6 tests use); the
+    // end-to-end tests drive the run path and pin completion behavior.
+
+    fn mk_add_fact(body: Option<&str>, area: Option<&str>) -> LlmFact {
+        LlmFact {
+            op: "add".into(),
+            target_id: None,
+            body: body.map(|b| b.into()),
+            tags: vec![],
+            confidence: None,
+            evidence: vec![],
+            area: area.map(|a| a.into()),
+        }
+    }
+
+    /// §7.2 case g (reason half) + D7 table row 1: an unknown non-hub
+    /// `existing_id` must push `unknown existing_id {id}: not a candidate
+    /// entity` instead of vanishing silently.
+    #[test]
+    fn synth331_unknown_existing_id_reports_not_a_candidate() {
+        let candidates = vec![CandidateEntity {
+            id: "ent-alpha".into(),
+            name: "Alpha".into(),
+            entity_type: "concept".into(),
+            summary_snippet: "alpha".into(),
+            facts: vec![],
+        }];
+        let areas = areas_vocab(&[("ent-hub", &["deploy"])]);
+        let raw = LlmSynthesisOutput {
+            proposals: vec![LlmProposal {
+                target: LlmTarget::Existing {
+                    existing_id: "ent-ghost".into(),
+                },
+                reasoning: "Because".into(),
+                summary_update: None,
+                facts: vec![mk_add_fact(Some("A fact."), None)],
+                edges: vec![],
+                tasks: vec![],
+            }],
+        };
+        let (validated, dropped) = validate_llm_output(
+            &raw,
+            SynthesisMode::Synthesize,
+            &candidates,
+            &[],
+            "test",
+            10,
+            &areas,
+            true,
+        )
+        .unwrap();
+        assert!(
+            validated.is_empty(),
+            "the unknown target must still drop the proposal"
+        );
+        assert!(
+            dropped
+                .iter()
+                .any(|d| d.contains("unknown existing_id ent-ghost: not a candidate entity")),
+            "the silent drop must be reported with the D7 reason text: {dropped:?}"
+        );
+    }
+
+    /// §7.2 case b mechanism (reason half) + D7 table row 2: an unknown or
+    /// unsupported fact `op` must push `unsupported fact op {op}`. (Case b's
+    /// end-to-end failure lands with T3; this pins the reason D7 adds.)
+    #[test]
+    fn synth331_unsupported_fact_op_reports() {
+        let candidates = vec![CandidateEntity {
+            id: "ent-alpha".into(),
+            name: "Alpha".into(),
+            entity_type: "concept".into(),
+            summary_snippet: "alpha".into(),
+            facts: vec![],
+        }];
+        let areas = areas_vocab(&[]);
+        let raw = LlmSynthesisOutput {
+            proposals: vec![LlmProposal {
+                target: LlmTarget::Existing {
+                    existing_id: "ent-alpha".into(),
+                },
+                reasoning: "Because".into(),
+                summary_update: None,
+                facts: vec![LlmFact {
+                    op: "upsert".into(),
+                    target_id: None,
+                    body: Some("A fact.".into()),
+                    tags: vec![],
+                    confidence: None,
+                    evidence: vec![],
+                    area: None,
+                }],
+                edges: vec![],
+                tasks: vec![],
+            }],
+        };
+        let (validated, dropped) = validate_llm_output(
+            &raw,
+            SynthesisMode::Synthesize,
+            &candidates,
+            &[],
+            "test",
+            10,
+            &areas,
+            true,
+        )
+        .unwrap();
+        assert!(
+            validated.is_empty(),
+            "the unsupported op must still drop every item"
+        );
+        assert!(
+            dropped
+                .iter()
+                .any(|d| d.contains("unsupported fact op upsert")),
+            "the silent drop must be reported with the D7 reason text: {dropped:?}"
+        );
+    }
+
+    /// D7 table row 3 + the no-duplicate and designed-empty rules:
+    /// (a) a Synthesize proposal whose only item is an empty-body fact gets
+    ///     `proposal for {target} has no non-empty item` (target = the
+    ///     existing_id);
+    /// (b) when an area-vocabulary drop already pushed a reason for the
+    ///     proposal, NO empty-item reason is added (§7.2 case e — the
+    ///     message stays byte-identical);
+    /// (c) a Summarize-mode proposal carrying only facts is a designed
+    ///     empty: no reason at all (§7.2 case h);
+    /// (d) for a New target the reason names the proposed name.
+    #[test]
+    fn synth331_empty_item_reason_no_duplicate_and_designed_empty() {
+        let candidates = vec![CandidateEntity {
+            id: "ent-alpha".into(),
+            name: "Alpha".into(),
+            entity_type: "concept".into(),
+            summary_snippet: "alpha".into(),
+            facts: vec![],
+        }];
+        let areas = areas_vocab(&[("ent-alpha", &["deploy"])]);
+
+        // (a) empty-body fact only, existing target
+        let raw = LlmSynthesisOutput {
+            proposals: vec![LlmProposal {
+                target: LlmTarget::Existing {
+                    existing_id: "ent-alpha".into(),
+                },
+                reasoning: "Because".into(),
+                summary_update: None,
+                facts: vec![mk_add_fact(Some("   "), None)],
+                edges: vec![],
+                tasks: vec![],
+            }],
+        };
+        let (validated, dropped) = validate_llm_output(
+            &raw,
+            SynthesisMode::Synthesize,
+            &candidates,
+            &[],
+            "test",
+            10,
+            &areas,
+            true,
+        )
+        .unwrap();
+        assert!(validated.is_empty());
+        assert!(
+            dropped
+                .iter()
+                .any(|d| d == "proposal for ent-alpha has no non-empty item"),
+            "the empty proposal must be reported with the D7 reason text: {dropped:?}"
+        );
+
+        // (b) area drop already reported → NO duplicate empty-item reason
+        let raw = LlmSynthesisOutput {
+            proposals: vec![LlmProposal {
+                target: LlmTarget::Existing {
+                    existing_id: "ent-alpha".into(),
+                },
+                reasoning: "Because".into(),
+                summary_update: None,
+                facts: vec![mk_add_fact(Some("Deploys land."), Some("deployment"))],
+                edges: vec![],
+                tasks: vec![],
+            }],
+        };
+        let (_, dropped) = validate_llm_output(
+            &raw,
+            SynthesisMode::Synthesize,
+            &candidates,
+            &[],
+            "test",
+            10,
+            &areas,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            dropped.len(),
+            1,
+            "exactly the area reason, no empty-item duplicate: {dropped:?}"
+        );
+        assert!(
+            dropped[0].contains("is not in the target's areas vocabulary"),
+            "the surviving reason is the §6.6 one: {dropped:?}"
+        );
+
+        // (c) Summarize mode + only facts = designed empty, no reason
+        let raw = LlmSynthesisOutput {
+            proposals: vec![LlmProposal {
+                target: LlmTarget::Existing {
+                    existing_id: "ent-alpha".into(),
+                },
+                reasoning: "Because".into(),
+                summary_update: None,
+                facts: vec![mk_add_fact(Some("A fact."), None)],
+                edges: vec![],
+                tasks: vec![],
+            }],
+        };
+        let (_, dropped) = validate_llm_output(
+            &raw,
+            SynthesisMode::Summarize,
+            &candidates,
+            &[],
+            "test",
+            10,
+            &areas,
+            true,
+        )
+        .unwrap();
+        assert!(
+            dropped.is_empty(),
+            "a designed empty gets no reason (§7.2 case h): {dropped:?}"
+        );
+
+        // (d) New target: the reason names the proposed name
+        let raw = LlmSynthesisOutput {
+            proposals: vec![LlmProposal {
+                target: LlmTarget::New {
+                    new: LlmNewEntity {
+                        name: "Brand New".into(),
+                        entity_type: "concept".into(),
+                    },
+                },
+                reasoning: "Because".into(),
+                summary_update: None,
+                facts: vec![mk_add_fact(Some(""), None)],
+                edges: vec![],
+                tasks: vec![],
+            }],
+        };
+        let (_, dropped) = validate_llm_output(
+            &raw,
+            SynthesisMode::Synthesize,
+            &candidates,
+            &[],
+            "test",
+            10,
+            &areas,
+            true,
+        )
+        .unwrap();
+        assert!(
+            dropped
+                .iter()
+                .any(|d| d == "proposal for Brand New has no non-empty item"),
+            "the empty-item reason names the proposed name: {dropped:?}"
+        );
+    }
+
+    /// D7 normative cleaning, unit-pinned (§7.2 case i's mechanism): control
+    /// characters removed first (newlines and tabs included), then truncate
+    /// to at most 80 Unicode scalar values with `...` appended — never
+    /// splitting a UTF-8 sequence, and never counting removed controls
+    /// against the budget.
+    #[test]
+    fn synth331_clean_reason_value_strips_controls_and_bounds_length() {
+        assert_eq!(clean_reason_value("a\nb\tc\rd"), "abcd");
+        // Exactly 80 scalar values: no ellipsis.
+        let eighty = "x".repeat(80);
+        assert_eq!(clean_reason_value(&eighty), eighty);
+        // 81 scalar values: truncated to 80 + "...".
+        assert_eq!(clean_reason_value(&"x".repeat(81)), format!("{eighty}..."));
+        // Multi-byte values truncate on a scalar boundary, never mid-sequence.
+        let cleaned = clean_reason_value(&"é".repeat(100));
+        assert_eq!(cleaned.chars().count(), 83);
+        assert!(cleaned.ends_with("..."));
+        // Controls are removed BEFORE truncation: they never consume budget.
+        let with_controls = format!("{}{}", "\n".repeat(50), "y".repeat(81));
+        assert_eq!(
+            clean_reason_value(&with_controls),
+            format!("{}...", "y".repeat(80))
+        );
+    }
+
+    // ── #331 §7.2 all-dropped failure tests (D6) ─────────────────────────
+    //
+    // The run-path discriminator is "validated empty AND (any reported drop
+    // OR at least one mode-eligible item)". Cases a–d and i are RED on the
+    // D7 tree (each completes Ok and stamps the watermark without D6);
+    // case f stays GREEN ({"proposals": []} is unchanged).
+
+    fn run_case(
+        conn: &mut Connection,
+        doc_id: i64,
+        chunk_id: i64,
+        path: &str,
+        proposals: serde_json::Value,
+    ) -> Result<()> {
+        let areas = areas_vocab(&[
+            ("ent-hub", &["deploy"]),
+            ("ent-alpha", &["deploy", "infra"]),
+        ]);
+        let mock = MockCompleter::new(vec![proposals.to_string()]);
+        let chunks = vec![ChunkRow {
+            id: chunk_id,
+            entity_id: "tier_working::abc".into(),
+            text: "Runbook text for the case.".into(),
+            symbol_name: None,
+            start_line: 1,
+            end_line: 3,
+            tier: "user_doc".into(),
+            path: path.to_string(),
+        }];
+        run_synthesis_areas_with_completer(
+            conn,
+            path,
+            &chunks,
+            doc_id,
+            SynthesisMode::Synthesize,
+            false,
+            None,
+            &mock,
+            "test-model",
+            false,
+            Some("ent-alpha"),
+            None,
+            &areas,
+            true,
+        )
+    }
+
+    fn case_proposal(target: serde_json::Value, facts: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "target": target,
+            "reasoning": "Because",
+            "facts": facts,
+            "edges": [],
+            "tasks": []
+        })
+    }
+
+    /// §7.2 case a: one proposal with an unknown non-hub `existing_id` —
+    /// the run FAILS (typed SynthesisFailure naming the reason), the
+    /// watermark stays unset so a later sweep retries.
+    #[test]
+    fn synth331_case_a_all_dropped_fails_with_unknown_existing_id() {
+        let mut conn = open_in_memory().unwrap();
+        let (doc_id, chunk_id) = seed_doc_and_chunk(
+            &conn,
+            "/vault/immutable-source-files/s331-a.md",
+            "Case a notes for the runbook",
+        );
+        seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
+        let result = run_case(
+            &mut conn,
+            doc_id,
+            chunk_id,
+            "/vault/immutable-source-files/s331-a.md",
+            serde_json::json!({ "proposals": [case_proposal(
+                serde_json::json!({ "existing_id": "ent-ghost" }),
+                serde_json::json!([{ "op": "add", "body": "Never lands.", "tags": [], "evidence": ["C1"] }])
+            )]}),
+        );
+        let err = result.expect_err("case a: all-dropped output must fail (#331)");
+        let failure = err
+            .downcast_ref::<SynthesisFailure>()
+            .expect("must be the typed SynthesisFailure");
+        assert!(
+            failure
+                .0
+                .contains("unknown existing_id ent-ghost: not a candidate entity")
+                && failure.0.contains("synthesis dropped every item"),
+            "message carries the D7 reason: {}",
+            failure.0
+        );
+        let (hash, _) = watermark_of(&conn, doc_id);
+        assert!(hash.is_none(), "the watermark stays unset");
+    }
+
+    /// §7.2 case b: one proposal carrying only unsupported fact `op` items
+    /// fails the same way, naming the op.
+    #[test]
+    fn synth331_case_b_unsupported_op_all_dropped_fails() {
+        let mut conn = open_in_memory().unwrap();
+        let (doc_id, chunk_id) = seed_doc_and_chunk(
+            &conn,
+            "/vault/immutable-source-files/s331-b.md",
+            "Case b notes for the runbook",
+        );
+        seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
+        let result = run_case(
+            &mut conn,
+            doc_id,
+            chunk_id,
+            "/vault/immutable-source-files/s331-b.md",
+            serde_json::json!({ "proposals": [case_proposal(
+                serde_json::json!({ "existing_id": "ent-alpha" }),
+                serde_json::json!([{ "op": "upsert", "body": "Upsert is not supported.", "tags": [], "evidence": ["C1"] }])
+            )]}),
+        );
+        let err = result.expect_err("case b: all-dropped output must fail (#331)");
+        let failure = err.downcast_ref::<SynthesisFailure>().unwrap();
+        assert!(
+            failure.0.contains("unsupported fact op upsert"),
+            "message names the op: {}",
+            failure.0
+        );
+        let (hash, _) = watermark_of(&conn, doc_id);
+        assert!(hash.is_none(), "the watermark stays unset");
+    }
+
+    /// §7.2 case c: one proposal whose items are all empty fails, carrying
+    /// the empty-item reason.
+    #[test]
+    fn synth331_case_c_all_items_empty_fails() {
+        let mut conn = open_in_memory().unwrap();
+        let (doc_id, chunk_id) = seed_doc_and_chunk(
+            &conn,
+            "/vault/immutable-source-files/s331-c.md",
+            "Case c notes for the runbook",
+        );
+        seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
+        let result = run_case(
+            &mut conn,
+            doc_id,
+            chunk_id,
+            "/vault/immutable-source-files/s331-c.md",
+            serde_json::json!({ "proposals": [case_proposal(
+                serde_json::json!({ "existing_id": "ent-alpha" }),
+                serde_json::json!([{ "op": "add", "body": "   ", "tags": [], "evidence": ["C1"] }])
+            )]}),
+        );
+        let err = result.expect_err("case c: all-dropped output must fail (#331)");
+        let failure = err.downcast_ref::<SynthesisFailure>().unwrap();
+        assert!(
+            failure
+                .0
+                .contains("proposal for ent-alpha has no non-empty item"),
+            "message carries the empty-item reason: {}",
+            failure.0
+        );
+        let (hash, _) = watermark_of(&conn, doc_id);
+        assert!(hash.is_none(), "the watermark stays unset");
+    }
+
+    /// §7.2 case d: proposals removed ONLY by candidate-gate drops (a hub
+    /// target ranked out; an area-carrying unknown target) fail too — the
+    /// D6 discriminator is any reported drop, not just §6.6 area ones.
+    #[test]
+    fn synth331_case_d_candidate_gate_only_drops_fail() {
+        for (label, target, area) in [
+            (
+                "hub-target",
+                serde_json::json!({ "existing_id": "ent-hub" }),
+                None,
+            ),
+            (
+                "area-carrier",
+                serde_json::json!({ "existing_id": "ent-nowhere" }),
+                Some("deploy"),
+            ),
+        ] {
+            let mut conn = open_in_memory().unwrap();
+            let (doc_id, chunk_id) = seed_doc_and_chunk(
+                &conn,
+                "/vault/immutable-source-files/s331-d.md",
+                "Case d notes for the runbook",
+            );
+            seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
+            let mut fact = serde_json::json!({
+                "op": "add", "body": "Baits the gate.", "tags": [], "evidence": ["C1"]
+            });
+            if let Some(a) = area {
+                fact["area"] = serde_json::Value::String(a.to_string());
+            }
+            let result = run_case(
+                &mut conn,
+                doc_id,
+                chunk_id,
+                "/vault/immutable-source-files/s331-d.md",
+                serde_json::json!({ "proposals": [case_proposal(target, serde_json::json!([fact]))]}),
+            );
+            let err = result.expect_err("case d: candidate-gate-only drops must fail (#331)");
+            let failure = err.downcast_ref::<SynthesisFailure>().unwrap();
+            assert!(
+                failure.0.contains("candidate gate"),
+                "{label}: message carries the candidate-gate reason: {}",
+                failure.0
+            );
+            let (hash, _) = watermark_of(&conn, doc_id);
+            assert!(hash.is_none(), "{label}: the watermark stays unset");
+        }
+    }
+
+    /// §7.2 case f: `{"proposals": []}` keeps today's behavior — Ok with
+    /// the watermark stamped (unchanged by D6).
+    #[test]
+    fn synth331_case_f_empty_proposals_array_stamps_watermark() {
+        let mut conn = open_in_memory().unwrap();
+        let (doc_id, chunk_id) = seed_doc_and_chunk(
+            &conn,
+            "/vault/immutable-source-files/s331-f.md",
+            "Case f notes for the runbook",
+        );
+        seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
+        run_case(
+            &mut conn,
+            doc_id,
+            chunk_id,
+            "/vault/immutable-source-files/s331-f.md",
+            serde_json::json!({ "proposals": [] }),
+        )
+        .expect("case f: an empty proposals array completes Ok");
+        let (hash, _) = watermark_of(&conn, doc_id);
+        assert!(hash.is_some(), "case f: the watermark stamps (unchanged)");
+    }
+
+    /// §7.2 case i: a 5,000-character `existing_id` containing newlines and
+    /// tabs reaches the failure message CLEANED — at most 80 characters
+    /// plus `...`, no control character anywhere in the value.
+    #[test]
+    fn synth331_case_i_cleaned_existing_id_in_failure() {
+        let mut conn = open_in_memory().unwrap();
+        let (doc_id, chunk_id) = seed_doc_and_chunk(
+            &conn,
+            "/vault/immutable-source-files/s331-i.md",
+            "Case i notes for the runbook",
+        );
+        seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
+        // 5,000 scalars: "x" body with newlines and tabs interleaved.
+        let raw_id: String = (0..5000)
+            .map(|i| match i % 10 {
+                3 => '\n',
+                7 => '\t',
+                _ => 'x',
+            })
+            .collect();
+        let result = run_case(
+            &mut conn,
+            doc_id,
+            chunk_id,
+            "/vault/immutable-source-files/s331-i.md",
+            serde_json::json!({ "proposals": [case_proposal(
+                serde_json::json!({ "existing_id": raw_id }),
+                serde_json::json!([{ "op": "add", "body": "Never lands.", "tags": [], "evidence": ["C1"] }])
+            )]}),
+        );
+        let err = result.expect_err("case i: all-dropped output must fail (#331)");
+        let failure = err.downcast_ref::<SynthesisFailure>().unwrap();
+        // Extract the cleaned value between the reason's fixed text.
+        let start = failure
+            .0
+            .find("unknown existing_id ")
+            .expect("message carries the unknown-existing_id reason")
+            + "unknown existing_id ".len();
+        let end = failure.0[start..]
+            .find(": not a candidate entity")
+            .expect("reason suffix intact")
+            + start;
+        let cleaned = &failure.0[start..end];
+        assert_eq!(cleaned.chars().count(), 83, "80 scalars plus `...`");
+        assert!(cleaned.ends_with("..."), "truncation is marked: {cleaned}");
+        assert!(
+            !cleaned.chars().any(|c| c.is_control()),
+            "no control character survives: {cleaned:?}"
+        );
+    }
+
+    /// D6 normative pin: every known drop class produces a non-empty
+    /// reason, so the branch's `"no drop reason recorded"` fallback text is
+    /// unreachable for every stimulus the model can produce.
+    #[test]
+    fn synth331_every_known_drop_class_produces_a_reason() {
+        let candidates = vec![CandidateEntity {
+            id: "ent-alpha".into(),
+            name: "Alpha".into(),
+            entity_type: "concept".into(),
+            summary_snippet: "alpha".into(),
+            facts: vec![],
+        }];
+        let areas = areas_vocab(&[("ent-hub", &["deploy"]), ("ent-alpha", &["deploy"])]);
+
+        let classes: Vec<(&str, LlmSynthesisOutput)> = vec![
+            (
+                "unknown non-hub existing_id",
+                LlmSynthesisOutput {
+                    proposals: vec![LlmProposal {
+                        target: LlmTarget::Existing {
+                            existing_id: "ent-ghost".into(),
+                        },
+                        reasoning: "Because".into(),
+                        summary_update: None,
+                        facts: vec![mk_add_fact(Some("A fact."), None)],
+                        edges: vec![],
+                        tasks: vec![],
+                    }],
+                },
+            ),
+            (
+                "unsupported fact op",
+                LlmSynthesisOutput {
+                    proposals: vec![LlmProposal {
+                        target: LlmTarget::Existing {
+                            existing_id: "ent-alpha".into(),
+                        },
+                        reasoning: "Because".into(),
+                        summary_update: None,
+                        facts: vec![LlmFact {
+                            op: "upsert".into(),
+                            target_id: None,
+                            body: Some("A fact.".into()),
+                            tags: vec![],
+                            confidence: None,
+                            evidence: vec![],
+                            area: None,
+                        }],
+                        edges: vec![],
+                        tasks: vec![],
+                    }],
+                },
+            ),
+            (
+                "no non-empty item",
+                LlmSynthesisOutput {
+                    proposals: vec![LlmProposal {
+                        target: LlmTarget::Existing {
+                            existing_id: "ent-alpha".into(),
+                        },
+                        reasoning: "Because".into(),
+                        summary_update: None,
+                        facts: vec![mk_add_fact(Some("   "), None)],
+                        edges: vec![],
+                        tasks: vec![],
+                    }],
+                },
+            ),
+            (
+                "area vocabulary (§6.6)",
+                LlmSynthesisOutput {
+                    proposals: vec![LlmProposal {
+                        target: LlmTarget::Existing {
+                            existing_id: "ent-alpha".into(),
+                        },
+                        reasoning: "Because".into(),
+                        summary_update: None,
+                        facts: vec![mk_add_fact(Some("Deploys land."), Some("deployment"))],
+                        edges: vec![],
+                        tasks: vec![],
+                    }],
+                },
+            ),
+            (
+                "candidate gate (hub target)",
+                LlmSynthesisOutput {
+                    proposals: vec![LlmProposal {
+                        target: LlmTarget::Existing {
+                            existing_id: "ent-hub".into(),
+                        },
+                        reasoning: "Because".into(),
+                        summary_update: None,
+                        facts: vec![mk_add_fact(Some("A fact."), None)],
+                        edges: vec![],
+                        tasks: vec![],
+                    }],
+                },
+            ),
+            (
+                "candidate gate (area carrier)",
+                LlmSynthesisOutput {
+                    proposals: vec![LlmProposal {
+                        target: LlmTarget::Existing {
+                            existing_id: "ent-ghost".into(),
+                        },
+                        reasoning: "Because".into(),
+                        summary_update: None,
+                        facts: vec![mk_add_fact(Some("A fact."), Some("deploy"))],
+                        edges: vec![],
+                        tasks: vec![],
+                    }],
+                },
+            ),
+            (
+                "edge new_name collision (§6.5)",
+                LlmSynthesisOutput {
+                    proposals: vec![LlmProposal {
+                        target: LlmTarget::Existing {
+                            existing_id: "ent-alpha".into(),
+                        },
+                        reasoning: "Because".into(),
+                        summary_update: None,
+                        facts: vec![],
+                        edges: vec![LlmEdge {
+                            source: serde_json::json!({ "existing_id": "ent-alpha" }),
+                            target: serde_json::json!({ "new_name": "Deploy" }),
+                            edge_type: "relates_to".into(),
+                        }],
+                        tasks: vec![],
+                    }],
+                },
+            ),
+        ];
+        for (label, raw) in classes {
+            let (_, dropped) = validate_llm_output(
+                &raw,
+                SynthesisMode::Synthesize,
+                &candidates,
+                &[],
+                "test",
+                10,
+                &areas,
+                true,
+            )
+            .unwrap();
+            assert!(
+                !dropped.is_empty() && dropped.iter().all(|d| !d.trim().is_empty()),
+                "drop class {label:?} must produce a non-empty reason: {dropped:?}"
+            );
+        }
+    }
+
+    /// §7.2 case e: a proposal removed only by §6.6 area-vocabulary drops
+    /// behaves exactly as today — the empty-item reason must NOT duplicate
+    /// the area reason, so the failure message stays byte-identical.
+    #[test]
+    fn synth331_area_only_drops_message_byte_identical() {
+        let mut conn = open_in_memory().unwrap();
+        let (doc_id, chunk_id) = seed_doc_and_chunk(
+            &conn,
+            "/vault/immutable-source-files/s331-case-e.md",
+            "Case e deploy notes for the runbook",
+        );
+        seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
+        let areas = areas_vocab(&[("ent-alpha", &["deploy", "infra"])]);
+        let json = serde_json::json!({
+            "proposals": [{
+                "target": { "existing_id": "ent-alpha" },
+                "reasoning": "Because",
+                "facts": [{
+                    "op": "add",
+                    "body": "Deploys land somewhere.",
+                    "tags": [],
+                    "evidence": [],
+                    "area": "deployment"
+                }],
+                "edges": [],
+                "tasks": []
+            }]
+        })
+        .to_string();
+        let mock = MockCompleter::new(vec![json]);
+        let chunks = vec![ChunkRow {
+            id: chunk_id,
+            entity_id: "tier_working::abc".into(),
+            text: "Case e deploy notes for the runbook".into(),
+            symbol_name: None,
+            start_line: 1,
+            end_line: 3,
+            tier: "user_doc".into(),
+            path: "/vault/immutable-source-files/s331-case-e.md".into(),
+        }];
+
+        let result = run_synthesis_areas_with_completer(
+            &mut conn,
+            "/vault/immutable-source-files/s331-case-e.md",
+            &chunks,
+            doc_id,
+            SynthesisMode::Synthesize,
+            false,
+            None,
+            &mock,
+            "test-model",
+            false,
+            Some("ent-alpha"),
+            None,
+            &areas,
+            true,
+        );
+        let err = result.expect_err("area-only all-dropped must still fail the leg");
+        let failure = err
+            .downcast_ref::<SynthesisFailure>()
+            .expect("must be the typed SynthesisFailure");
+        // Byte-identical to today's message: the area reason only, no
+        // empty-item duplicate.
+        assert_eq!(
+            failure.0,
+            "synthesis dropped every item for /vault/immutable-source-files/s331-case-e.md: \
+             fact_add dropped: area \"deployment\" is not in the target's areas vocabulary (§6.6)",
+            "the message must stay byte-identical (no duplicated empty-item reason)"
+        );
+    }
+
+    /// §7.2 case g (completion half): a partial drop — one valid proposal
+    /// and one silent drop — completes Ok, stamps the watermark, writes the
+    /// valid proposal, and (via the D7 reasons, pinned at unit level above)
+    /// no longer loses the drop silently.
+    #[test]
+    fn synth331_partial_drop_reports_and_completes() {
+        let brain_tmp = tempfile::TempDir::new().unwrap();
+        let brain = brain_tmp.path().to_string_lossy().into_owned();
+        // Issue #178 guard: the run must not resolve the live ~/.brain or
+        // an inherited config.
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+            ],
+            || {
+                let vault_tmp = tempfile::TempDir::new().unwrap();
+                let agents_dir = vault_tmp
+                    .path()
+                    .join("immutable-source-files")
+                    .join("agents");
+                std::fs::create_dir_all(&agents_dir).unwrap();
+                let deposit_path = agents_dir.join("gamma-partial.md");
+                std::fs::write(
+                    &deposit_path,
+                    "---\ntitle: Gamma\n---\nGamma deploy notes for the runbook\n",
+                )
+                .unwrap();
+                let deposit_path_str = deposit_path.to_string_lossy().into_owned();
+
+                let mut conn = open_in_memory().unwrap();
+                conn.execute(
+                    "INSERT INTO folder_rules (folder_path, librarian_mode, auto_approve) \
+                     VALUES (?1, 'synthesize', 1)",
+                    params![agents_dir.to_string_lossy()],
+                )
+                .unwrap();
+                let (doc_id, _chunk_id) = seed_doc_and_chunk(
+                    &conn,
+                    &deposit_path_str,
+                    "Gamma deploy notes for the runbook",
+                );
+                seed_entity_with_fact(&conn, "ent-gamma", "Gamma", "fact-g1");
+                // Proposal 1 is valid; proposal 2 targets an unknown non-hub
+                // id (the D7 silent-drop class).
+                let json = serde_json::json!({
+                    "proposals": [
+                        {
+                            "target": { "existing_id": "ent-gamma" },
+                            "reasoning": "Because",
+                            "facts": [{
+                                "op": "add",
+                                "body": "Valid partial-drop fact.",
+                                "tags": [],
+                                "evidence": ["C1"]
+                            }],
+                            "edges": [],
+                            "tasks": []
+                        },
+                        {
+                            "target": { "existing_id": "ent-ghost" },
+                            "reasoning": "Ghost target",
+                            "facts": [{
+                                "op": "add",
+                                "body": "Never lands.",
+                                "tags": [],
+                                "evidence": ["C1"]
+                            }],
+                            "edges": [],
+                            "tasks": []
+                        }
+                    ]
+                })
+                .to_string();
+                let mock = MockCompleter::new(vec![json]);
+
+                crate::librarian::generate_summary_with(
+                    &mut conn,
+                    &deposit_path_str,
+                    "test-model",
+                    false,
+                    &mock,
+                )
+                .expect("a partial drop must complete Ok");
+
+                let (hash, _) = watermark_of(&conn, doc_id);
+                assert!(
+                    hash.is_some(),
+                    "the watermark stamps on a partial-drop completion"
+                );
+                let landed: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM llm_wiki_entries WHERE body = 'Valid partial-drop fact.'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    landed, 1,
+                    "the valid proposal is written (unchanged completion)"
+                );
+                let ghost: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM llm_wiki_entries WHERE body = 'Never lands.'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(ghost, 0, "the dropped proposal commits nothing");
+            },
+        );
+    }
+
+    /// §7.2 case h: Summarize-mode proposals that carry only fact items are
+    /// designed empties — the run completes Ok, stamps the watermark, and
+    /// no drop reason exists (kept GREEN by D7's designed-empty rule; T3
+    /// owns the D6 mode-gate pin around it).
+    #[test]
+    fn synth331_summarize_designed_empty_completes_without_reasons() {
+        let mut conn = open_in_memory().unwrap();
+        let (doc_id, chunk_id) = seed_doc_and_chunk(
+            &conn,
+            "/vault/immutable-source-files/s331-case-h.md",
+            "Case h notes for the runbook",
+        );
+        seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
+        let areas = areas_vocab(&[("ent-alpha", &["deploy"])]);
+        let json = serde_json::json!({
+            "proposals": [{
+                "target": { "existing_id": "ent-alpha" },
+                "reasoning": "Because",
+                "facts": [{
+                    "op": "add",
+                    "body": "A fact the Summarize mode never processes.",
+                    "tags": [],
+                    "evidence": []
+                }],
+                "edges": [],
+                "tasks": []
+            }]
+        })
+        .to_string();
+        let mock = MockCompleter::new(vec![json]);
+        let chunks = vec![ChunkRow {
+            id: chunk_id,
+            entity_id: "tier_working::abc".into(),
+            text: "Case h notes for the runbook".into(),
+            symbol_name: None,
+            start_line: 1,
+            end_line: 3,
+            tier: "user_doc".into(),
+            path: "/vault/immutable-source-files/s331-case-h.md".into(),
+        }];
+
+        let result = run_synthesis_areas_with_completer(
+            &mut conn,
+            "/vault/immutable-source-files/s331-case-h.md",
+            &chunks,
+            doc_id,
+            SynthesisMode::Summarize,
+            false,
+            None,
+            &mock,
+            "test-model",
+            false,
+            Some("ent-alpha"),
+            None,
+            &areas,
+            true,
+        );
+        result.expect("a designed empty completes Ok (§7.2 case h)");
+        let (hash, _) = watermark_of(&conn, doc_id);
+        assert!(
+            hash.is_some(),
+            "the watermark stamps on a designed-empty completion"
+        );
+        let queue = list_proposals(&conn, &ProposalFilter::default()).unwrap();
+        assert!(
+            queue.is_empty(),
+            "a designed empty writes no proposal: {queue:?}"
+        );
+    }
+
+    /// §7.2 case-c twin for Summarize mode (T3 ladder M1, 2026-12-09): a
+    /// PRESENT but blank `summary_update` CARRIES a mode-eligible item per
+    /// the §1 normative definition ("a blank field counts as carried; only
+    /// a missing field does not"). The proposal is therefore an ALL-DROPPED
+    /// output, not a designed empty: the leg FAILS with the empty-item
+    /// reason. RED (pre-fix): the blank summary was silently filtered, the
+    /// proposal read as a designed empty, and the leg stamped the watermark
+    /// and landed `ingested` — the §2.1 silent-success defect on the
+    /// Summarize lane.
+    #[test]
+    fn synth331_summarize_blank_summary_update_is_all_dropped_not_designed_empty() {
+        let mut conn = open_in_memory().unwrap();
+        let (doc_id, chunk_id) = seed_doc_and_chunk(
+            &conn,
+            "/vault/immutable-source-files/s331-blank-summary.md",
+            "Blank summary notes for the runbook",
+        );
+        seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
+        let areas = areas_vocab(&[("ent-alpha", &["deploy"])]);
+        let json = serde_json::json!({
+            "proposals": [{
+                "target": { "existing_id": "ent-alpha" },
+                "reasoning": "Because",
+                "summary_update": "   ",
+                "facts": [],
+                "edges": [],
+                "tasks": []
+            }]
+        })
+        .to_string();
+        let mock = MockCompleter::new(vec![json]);
+        let chunks = vec![ChunkRow {
+            id: chunk_id,
+            entity_id: "tier_working::abc".into(),
+            text: "Blank summary notes for the runbook".into(),
+            symbol_name: None,
+            start_line: 1,
+            end_line: 3,
+            tier: "user_doc".into(),
+            path: "/vault/immutable-source-files/s331-blank-summary.md".into(),
+        }];
+
+        let result = run_synthesis_areas_with_completer(
+            &mut conn,
+            "/vault/immutable-source-files/s331-blank-summary.md",
+            &chunks,
+            doc_id,
+            SynthesisMode::Summarize,
+            false,
+            None,
+            &mock,
+            "test-model",
+            false,
+            Some("ent-alpha"),
+            None,
+            &areas,
+            true,
+        );
+        let err = result.expect_err(
+            "a blank-but-present summary_update is carried (§1): the leg is all-dropped and must fail",
+        );
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("has no non-empty item"),
+            "the empty-item reason must fire for the carried blank item: {msg}"
+        );
+        let (hash, _) = watermark_of(&conn, doc_id);
+        assert!(hash.is_none(), "a failed leg must not stamp the watermark");
+    }
+
     /// §6.6/§6.5 MIXED DROP (CodeRabbit #368 follow-up): when every item was
     /// dropped and the drops MIX a §6.6 area-vocabulary rejection with a
     /// §6.5 name-collision, the run must still FAIL — any §6.6 drop seals a
@@ -7198,7 +8328,10 @@ mod tests {
 
     /// §6.3(c): a proposal whose target names a CONFIGURED hub id (or carries
     /// area) yet is not in the candidate set is REPORTED (still uncommitted);
-    /// a plain unknown target stays on the legacy silent drop.
+    /// a plain unknown target is reported too — the #396-era legacy silent
+    /// drop was superseded by D7 (spec 2026-12-08-synthesis-ledger-honesty,
+    /// §3 ruling 2A: silent drops become reported drops first), which pushes
+    /// the `unknown existing_id … not a candidate entity` reason.
     #[test]
     fn areas_write_path_candidate_gate_drop_is_reported() {
         let areas = areas_vocab(&[("ent-hub", &["deploy"])]);
@@ -7243,7 +8376,8 @@ mod tests {
             dropped[0].contains("ent-hub"),
             "report names the target: {dropped:?}"
         );
-        // Plain unknown target, no area, not configured: legacy silent drop.
+        // Plain unknown target, no area, not configured: D7 reports the
+        // drop (supersedes the #396-era legacy silent behavior).
         let (validated, dropped) = validate_llm_output(
             &mk_prop("ent-nowhere", None),
             SynthesisMode::Synthesize,
@@ -7257,8 +8391,10 @@ mod tests {
         .unwrap();
         assert!(validated.is_empty());
         assert!(
-            dropped.is_empty(),
-            "legacy silent drop is preserved: {dropped:?}"
+            dropped
+                .iter()
+                .any(|d| d.contains("unknown existing_id ent-nowhere: not a candidate entity")),
+            "the D7 reason replaces the legacy silent drop: {dropped:?}"
         );
     }
 

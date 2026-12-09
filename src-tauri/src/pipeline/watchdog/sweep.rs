@@ -27,6 +27,14 @@ impl InFlightClaims {
         }
     }
 
+    /// True when nothing is currently claimed. (test-utils-gated, T16:
+    /// only the sweep tests assert it; keeps the tools-manifest dead-code
+    /// lint green now that the lib-root re-export carries the same gate.)
+    #[cfg(feature = "test-utils")]
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
     /// Returns true when `path` is currently claimed.
     pub fn contains(&self, path: &str) -> bool {
         self.paths.contains(path)
@@ -386,7 +394,7 @@ mod tests {
         let (tx, _rx) = sync_channel(16);
         let mut claims = InFlightClaims::new();
         sweep(&conn, &tx, &mut claims, 100).unwrap();
-        assert!(claims.len() > 0);
+        assert!(!claims.is_empty());
 
         claims.clear();
         assert_eq!(claims.len(), 0);

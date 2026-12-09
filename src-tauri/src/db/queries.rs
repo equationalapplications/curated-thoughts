@@ -1239,7 +1239,8 @@ mod clear_vault_tables_tests {
         let mut conn = open_in_memory().unwrap();
         seed_full_vault(&conn);
         // V25 is vault-root-gated, so rootless in-memory brains lack
-        // `deposit_kick_state`; create V25's exact shape before seeding.
+        // `deposit_kick_state`; create V25's exact shape (six states —
+        // V35 later widens this CHECK with 'skipped') before seeding.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS deposit_kick_state (
                  path       TEXT PRIMARY KEY,

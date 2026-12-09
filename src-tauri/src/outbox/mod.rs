@@ -445,35 +445,32 @@ mod sync_batch_tests {
     /// The W8.4 per-event gated bail (CodeRabbit round) reads the resolved
     /// brain, which without isolation is the machine's real (Strict) brain
     /// — every push would `break`. Point `CURATED_BRAIN_DIR` at a connected
-    /// temp brain for the duration of each sync test. Drop-based (NOT
-    /// `temp_env::with_vars` + `block_on`): the tokio test runtime already
-    /// owns this thread, so nesting a runtime is a panic; manual env
-    /// mutation is safe because the gate suite runs serially.
-    struct ConnectedBrainEnv {
-        #[allow(dead_code)]
-        tmp: tempfile::TempDir,
-        prev: Option<std::ffi::OsString>,
-    }
-
-    impl ConnectedBrainEnv {
-        fn new() -> Self {
-            let tmp = tempfile::TempDir::new().unwrap();
-            let cfg = serde_json::json!({ "privacy": { "mode": "connected", "chosen": true } });
-            std::fs::write(tmp.path().join("config.json"), cfg.to_string()).unwrap();
-            let prev = std::env::var_os("CURATED_BRAIN_DIR");
-            std::env::set_var("CURATED_BRAIN_DIR", tmp.path());
-            ConnectedBrainEnv { tmp, prev }
-        }
-    }
-
-    impl Drop for ConnectedBrainEnv {
-        fn drop(&mut self) {
-            // Restore any prior value (test-hygiene: T4 c2 m8).
-            match self.prev.take() {
-                Some(v) => std::env::set_var("CURATED_BRAIN_DIR", v),
-                None => std::env::remove_var("CURATED_BRAIN_DIR"),
-            }
-        }
+    /// temp brain for the duration of each sync test.
+    ///
+    /// The env scope MUST go through `temp_env::with_vars` (globally
+    /// serialized) with a manual current-thread runtime. The original
+    /// drop-based raw `std::env` mutation was safe only while every env
+    /// consumer ran serially; under the parallel lib run it races every
+    /// `temp_env` user (T6 full-lib finding, 2026-12-09: three sync_batch
+    /// tests landed 0 events and the strict_embed refusal test lost its
+    /// Strict brain mid-run). The tokio `#[tokio::test]` runtime already
+    /// owns the thread, so the runtime is built manually inside the scope.
+    fn connected_brain_test<F, Fut>(f: F)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg = serde_json::json!({ "privacy": { "mode": "connected", "chosen": true } });
+        std::fs::write(tmp.path().join("config.json"), cfg.to_string()).unwrap();
+        let brain = tmp.path().to_string_lossy().into_owned();
+        temp_env::with_vars([("CURATED_BRAIN_DIR", Some(brain.as_str()))], || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime")
+                .block_on(f());
+        });
     }
 
     /// Sink that succeeds for all events and records call count.
@@ -500,25 +497,26 @@ mod sync_batch_tests {
         }
     }
 
-    #[tokio::test]
-    async fn sync_batch_processes_all_events_and_acks() {
-        let _brain_env = ConnectedBrainEnv::new();
-        let (_f, conn) = setup_outbox_db();
-        insert_raw(&conn, "a", 1000);
-        insert_raw(&conn, "b", 2000);
-        let counter = Arc::new(AtomicUsize::new(0));
-        let config = OutboxConfig {
-            outbox_table: "outbox".into(),
-            batch_size: 10,
-            ..Default::default()
-        };
-        let worker = OutboxWorker::new(conn);
-        worker
-            .sync_batch(&CountingSink(counter.clone()), &config)
-            .await
-            .unwrap();
-        assert_eq!(counter.load(Ordering::SeqCst), 2);
-        assert_eq!(count_remaining(&worker.conn), 0);
+    #[test]
+    fn sync_batch_processes_all_events_and_acks() {
+        connected_brain_test(|| async {
+            let (_f, conn) = setup_outbox_db();
+            insert_raw(&conn, "a", 1000);
+            insert_raw(&conn, "b", 2000);
+            let counter = Arc::new(AtomicUsize::new(0));
+            let config = OutboxConfig {
+                outbox_table: "outbox".into(),
+                batch_size: 10,
+                ..Default::default()
+            };
+            let worker = OutboxWorker::new(conn);
+            worker
+                .sync_batch(&CountingSink(counter.clone()), &config)
+                .await
+                .unwrap();
+            assert_eq!(counter.load(Ordering::SeqCst), 2);
+            assert_eq!(count_remaining(&worker.conn), 0);
+        });
     }
 
     /// Sink that records every payload it receives.
@@ -532,37 +530,38 @@ mod sync_batch_tests {
 
     /// #346 W2: the transport passes a fact payload's supersession fields
     /// through unchanged (the receive path stores the JSON as it arrives).
-    #[tokio::test]
-    async fn sync_batch_passes_supersession_fields_through_unchanged() {
-        let _brain_env = ConnectedBrainEnv::new();
-        let (_f, conn) = setup_outbox_db();
-        let payload = serde_json::json!({
-            "id": "fact_old",
-            "valid_from": 100,
-            "superseded_by": "fact_new",
-            "superseded_at": 200,
+    #[test]
+    fn sync_batch_passes_supersession_fields_through_unchanged() {
+        connected_brain_test(|| async {
+            let (_f, conn) = setup_outbox_db();
+            let payload = serde_json::json!({
+                "id": "fact_old",
+                "valid_from": 100,
+                "superseded_by": "fact_new",
+                "superseded_at": 200,
+            });
+            conn.lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO outbox VALUES ('a', 'ent', 'entries', 'fact_old', 'UPDATE', ?1, 1)",
+                    [payload.to_string()],
+                )
+                .unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let config = OutboxConfig {
+                outbox_table: "outbox".into(),
+                batch_size: 10,
+                ..Default::default()
+            };
+            let worker = OutboxWorker::new(conn);
+            worker
+                .sync_batch(&CapturingSink(seen.clone()), &config)
+                .await
+                .unwrap();
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0], payload);
         });
-        conn.lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO outbox VALUES ('a', 'ent', 'entries', 'fact_old', 'UPDATE', ?1, 1)",
-                [payload.to_string()],
-            )
-            .unwrap();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let config = OutboxConfig {
-            outbox_table: "outbox".into(),
-            batch_size: 10,
-            ..Default::default()
-        };
-        let worker = OutboxWorker::new(conn);
-        worker
-            .sync_batch(&CapturingSink(seen.clone()), &config)
-            .await
-            .unwrap();
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0], payload);
     }
 
     #[tokio::test]
@@ -590,124 +589,128 @@ mod sync_batch_tests {
         worker.running.store(false, Ordering::SeqCst);
     }
 
-    #[tokio::test]
-    async fn halt_policy_stops_on_first_failure_and_acks_prior() {
-        let _brain_env = ConnectedBrainEnv::new();
-        let (_f, conn) = setup_outbox_db();
-        insert_raw(&conn, "a", 1000);
-        insert_raw(&conn, "b", 2000);
-        insert_raw(&conn, "c", 3000);
-        let count = Arc::new(AtomicUsize::new(0));
-        let config = OutboxConfig {
-            outbox_table: "outbox".into(),
-            batch_size: 10,
-            on_error: ErrorPolicy::Halt,
-            ..Default::default()
-        };
-        let worker = OutboxWorker::new(conn);
-        // Fails after first successful insert — Halt returns Err, prior events are acked
-        let result = worker
-            .sync_batch(
-                &FailAfterSink {
-                    after: 1,
-                    count: count.clone(),
-                },
-                &config,
-            )
-            .await;
-        assert!(
-            result.is_err(),
-            "Halt policy must propagate the insert error"
-        );
-        // "a" was acked, "b" and "c" remain
-        assert_eq!(count_remaining(&worker.conn), 2);
+    #[test]
+    fn halt_policy_stops_on_first_failure_and_acks_prior() {
+        connected_brain_test(|| async {
+            let (_f, conn) = setup_outbox_db();
+            insert_raw(&conn, "a", 1000);
+            insert_raw(&conn, "b", 2000);
+            insert_raw(&conn, "c", 3000);
+            let count = Arc::new(AtomicUsize::new(0));
+            let config = OutboxConfig {
+                outbox_table: "outbox".into(),
+                batch_size: 10,
+                on_error: ErrorPolicy::Halt,
+                ..Default::default()
+            };
+            let worker = OutboxWorker::new(conn);
+            // Fails after first successful insert — Halt returns Err, prior events are acked
+            let result = worker
+                .sync_batch(
+                    &FailAfterSink {
+                        after: 1,
+                        count: count.clone(),
+                    },
+                    &config,
+                )
+                .await;
+            assert!(
+                result.is_err(),
+                "Halt policy must propagate the insert error"
+            );
+            // "a" was acked, "b" and "c" remain
+            assert_eq!(count_remaining(&worker.conn), 2);
+        });
     }
 
-    #[tokio::test]
-    async fn skip_policy_continues_after_failure() {
-        let _brain_env = ConnectedBrainEnv::new();
-        let (_f, conn) = setup_outbox_db();
-        insert_raw(&conn, "a", 1000);
-        insert_raw(&conn, "b", 2000);
-        insert_raw(&conn, "c", 3000);
-        let count = Arc::new(AtomicUsize::new(0));
-        let config = OutboxConfig {
-            outbox_table: "outbox".into(),
-            batch_size: 10,
-            on_error: ErrorPolicy::Skip,
-            ..Default::default()
-        };
-        let worker = OutboxWorker::new(conn);
-        // Fails on second event, skip means the batch still completes and the error is reported.
-        let result = worker
-            .sync_batch(
-                &FailAfterSink {
-                    after: 1,
-                    count: count.clone(),
-                },
-                &config,
-            )
-            .await;
-        assert!(result.is_err(), "skip policy should still report errors");
-        assert_eq!(
-            count_remaining(&worker.conn),
-            0,
-            "all events are acknowledged including skipped ones"
-        );
+    #[test]
+    fn skip_policy_continues_after_failure() {
+        connected_brain_test(|| async {
+            let (_f, conn) = setup_outbox_db();
+            insert_raw(&conn, "a", 1000);
+            insert_raw(&conn, "b", 2000);
+            insert_raw(&conn, "c", 3000);
+            let count = Arc::new(AtomicUsize::new(0));
+            let config = OutboxConfig {
+                outbox_table: "outbox".into(),
+                batch_size: 10,
+                on_error: ErrorPolicy::Skip,
+                ..Default::default()
+            };
+            let worker = OutboxWorker::new(conn);
+            // Fails on second event, skip means the batch still completes and the error is reported.
+            let result = worker
+                .sync_batch(
+                    &FailAfterSink {
+                        after: 1,
+                        count: count.clone(),
+                    },
+                    &config,
+                )
+                .await;
+            assert!(result.is_err(), "skip policy should still report errors");
+            assert_eq!(
+                count_remaining(&worker.conn),
+                0,
+                "all events are acknowledged including skipped ones"
+            );
+        });
     }
 
-    #[tokio::test]
-    async fn skip_policy_reports_error_for_failed_insert() {
-        let _brain_env = ConnectedBrainEnv::new();
-        let (_f, conn) = setup_outbox_db();
-        insert_raw(&conn, "a", 1000);
-        insert_raw(&conn, "b", 2000);
-        let count = Arc::new(AtomicUsize::new(0));
-        let config = OutboxConfig {
-            outbox_table: "outbox".into(),
-            batch_size: 10,
-            on_error: ErrorPolicy::Skip,
-            ..Default::default()
-        };
-        let worker = OutboxWorker::new(conn);
+    #[test]
+    fn skip_policy_reports_error_for_failed_insert() {
+        connected_brain_test(|| async {
+            let (_f, conn) = setup_outbox_db();
+            insert_raw(&conn, "a", 1000);
+            insert_raw(&conn, "b", 2000);
+            let count = Arc::new(AtomicUsize::new(0));
+            let config = OutboxConfig {
+                outbox_table: "outbox".into(),
+                batch_size: 10,
+                on_error: ErrorPolicy::Skip,
+                ..Default::default()
+            };
+            let worker = OutboxWorker::new(conn);
 
-        let result = worker
-            .sync_batch(
-                &FailAfterSink {
-                    after: 1,
-                    count: count.clone(),
-                },
-                &config,
-            )
-            .await;
+            let result = worker
+                .sync_batch(
+                    &FailAfterSink {
+                        after: 1,
+                        count: count.clone(),
+                    },
+                    &config,
+                )
+                .await;
 
-        assert!(result.is_err(), "skip policy should still report errors");
-        assert_eq!(
-            count_remaining(&worker.conn),
-            0,
-            "skipped events are acknowledged"
-        );
+            assert!(result.is_err(), "skip policy should still report errors");
+            assert_eq!(
+                count_remaining(&worker.conn),
+                0,
+                "skipped events are acknowledged"
+            );
+        });
     }
 
-    #[tokio::test]
-    async fn backlog_drain_triggered_when_full_batch_consumed() {
-        let _brain_env = ConnectedBrainEnv::new();
-        let (_f, conn) = setup_outbox_db();
-        for i in 0..3 {
-            insert_raw(&conn, &format!("id{i}"), i as i64 * 1000);
-        }
-        let counter = Arc::new(AtomicUsize::new(0));
-        let config = OutboxConfig {
-            outbox_table: "outbox".into(),
-            batch_size: 3, // exactly fills the batch
-            ..Default::default()
-        };
-        let worker = OutboxWorker::new(conn);
-        let drained = worker
-            .sync_batch(&CountingSink(counter.clone()), &config)
-            .await
-            .unwrap();
-        assert!(drained, "should signal backlog drain when batch was full");
+    #[test]
+    fn backlog_drain_triggered_when_full_batch_consumed() {
+        connected_brain_test(|| async {
+            let (_f, conn) = setup_outbox_db();
+            for i in 0..3 {
+                insert_raw(&conn, &format!("id{i}"), i as i64 * 1000);
+            }
+            let counter = Arc::new(AtomicUsize::new(0));
+            let config = OutboxConfig {
+                outbox_table: "outbox".into(),
+                batch_size: 3, // exactly fills the batch
+                ..Default::default()
+            };
+            let worker = OutboxWorker::new(conn);
+            let drained = worker
+                .sync_batch(&CountingSink(counter.clone()), &config)
+                .await
+                .unwrap();
+            assert!(drained, "should signal backlog drain when batch was full");
+        });
     }
 }
 

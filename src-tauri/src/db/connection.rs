@@ -790,11 +790,42 @@ fn migrate(conn: &Connection, vault_root: Option<VaultRoots>, db_dir: Option<&Pa
              INSERT OR IGNORE INTO folder_rules
                  (folder_path, librarian_mode, auto_approve)
                  VALUES ('stated', 'synthesize', 1);
-             CREATE TABLE IF NOT EXISTS deposit_kick_state (
+            -- The deposit ledger (spec 2026-12-08-synthesis-ledger-honesty
+            -- §1/D9). One row per deposit path. State meanings:
+            --   pending        seeded at deposit/dispatch time; a kick will run.
+            --   chunked        the kick's ingest leg finished; the librarian leg
+            --                  is still to run. A typed ingest refusal parks the
+            --                  row here with a NULL error and it does not advance
+            --                  (known gap, follow-up issue #474); any other parked
+            --                  chunked row is rewritten to no_ingest_host at the
+            --                  host-unavailable exit (OQ-4 part 2 ruling A).
+            --   no_ingest_host the seed state when no usable generation host is
+            --                  configured at deposit time. Nothing drives the row
+            --                  automatically; the outcome writes advance it once
+            --                  synthesis runs (OQ-4 part 1 ruling A).
+            --   queued_watcher the kick lost the vault lock; the watcher's
+            --                  pipeline worker owns the outcome, and it advances
+            --                  to ingested, skipped or failed — with OQ-2 ruling
+            --                  A there is NO untyped-error exception: every
+            --                  synthesis error ends failed.
+            --   ingested       TERMINAL: a synthesis attempt completed and the
+            --                  watermark certifies the bytes on disk. Only a
+            --                  kick-owned outcome write may replace a terminal
+            --                  state (D3); other kick writes never do (D5.2/D5.3).
+            --   skipped        TERMINAL: a skip class or a vanished source — the
+            --                  librarian processed the document without synthesis
+            --                  and stamped no watermark. A supersession deposit
+            --                  ends here: skipped means handled by the fixed
+            --                  rules, NOT ignored — an agent that reads skipped
+            --                  must not re-deposit the supersession.
+            --   failed         TERMINAL: the synthesis attempt errored; error
+            --                  carries the reason. Every synthesis error — typed
+            --                  or untyped — lands here (OQ-2 ruling A).
+            CREATE TABLE IF NOT EXISTS deposit_kick_state (
                  path       TEXT PRIMARY KEY,
                  state      TEXT NOT NULL
                             CHECK(state IN ('pending','chunked','ingested','failed',
-                                            'no_ingest_host','queued_watcher')),
+                                            'no_ingest_host','queued_watcher','skipped')),
                  error      TEXT,
                  updated_ms INTEGER NOT NULL
              );",
@@ -877,6 +908,11 @@ fn migrate(conn: &Connection, vault_root: Option<VaultRoots>, db_dir: Option<&Pa
     // does neither — it UPDATEs other columns of surviving rows only.
     apply_engine9_mirror(conn)?;
     apply_okf_v03_mirror(conn)?;
+    // V35 deposit-ledger `skipped` step (spec 2026-12-08-synthesis-ledger-
+    // honesty D1/§6.1). V35 is the new tail: called after the OKF v0.3
+    // mirror; body and stamp both gated on V22 (§6.1 step 2), and the stamp
+    // additionally requires the fresh stamp to equal the preceding tail.
+    apply_deposit_ledger_skipped(conn)?;
 
     // Deposit-time attribution index (user-confirmation-queue Task 1, spec
     // rev 4.1 §1/D4): the deposit file's frontmatter is authoritative; this
@@ -1453,6 +1489,15 @@ pub(crate) const ENGINE9_MIRROR_VERSION: i64 = 33;
 /// renumber is one visible edit here.
 pub(crate) const OKF_V03_MIRROR_VERSION: i64 = 34;
 
+/// Slot of the deposit-ledger `skipped` step (spec
+/// 2026-12-08-synthesis-ledger-honesty D1/§6.1): the next free slot after
+/// the frozen 34; released builds already stamp 34. A literal, not an
+/// expression, so a renumber is one visible edit here — if another lane
+/// takes 35, bump this const and renumber the step (V27 renumber
+/// precedent). NOTE: the schema_guard fresh-brain test additionally pins
+/// 31/32/33/34/35 as literals, as historical fact.
+pub(crate) const DEPOSIT_LEDGER_SKIPPED_VERSION: i64 = 35;
+
 /// Columns the 9.18.0 engine adds by `ALTER TABLE` in migrations v16/v18/v19
 /// — `(table, column, declared type)`, the type copied verbatim from the
 /// engine's ALTER text (`dist/index.js` of core-llm-wiki 9.18.0):
@@ -1696,6 +1741,151 @@ fn apply_okf_v03_mirror(conn: &Connection) -> Result<()> {
         conn.execute(
             "INSERT OR IGNORE INTO schema_version (version) VALUES (?1)",
             [OKF_V03_MIRROR_VERSION],
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether the live `deposit_kick_state` table SQL still lacks `'skipped'`.
+/// Absent table → `false` (nothing to rebuild; the caller's gate keeps this
+/// unreachable past a settled V22).
+fn deposit_ledger_lacks_skipped(conn: &Connection) -> Result<bool> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master
+              WHERE type = 'table' AND name = 'deposit_kick_state'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(matches!(sql, Some(s) if !s.contains("'skipped'")))
+}
+
+/// V35 body + stamp: admit the `skipped` state in the `deposit_kick_state`
+/// CHECK (spec 2026-12-08-synthesis-ledger-honesty D1/§6.1). Same shape as
+/// [`apply_okf_v03_mirror`], with two spec-mandated differences:
+///
+/// The state meanings live in the schema comment on the V25 `CREATE TABLE
+/// deposit_kick_state` (D9); this rebuild only widens the CHECK list.
+///
+/// - **Both the body and the stamp are gated on `stamped >= 22`.** V25
+///   creates `deposit_kick_state` and stamps only past a settled V22, so on
+///   a brain with a deferred V22 the table does not exist yet.
+/// - **The stamp fires only when the fresh stamp equals the immediately
+///   preceding tail** — `OKF_V03_MIRROR_VERSION` (34) today, re-read just
+///   before the stamp. Call order alone does not guarantee the preceding
+///   gated step stamped (the sso9 exact-membership rule lets a gated step
+///   decline to stamp in one open), so V35 must never advance the stamp past
+///   a gated step that has not run. The predicate is the preceding tail
+///   constant, never a fixed 35: if another lane later takes slot 35, this
+///   step renumbers and the fresh read is that lane's stamp.
+///
+/// The body is idempotent: it reads the table SQL from `sqlite_master` and
+/// rebuilds only when that SQL lacks `'skipped'` (a fresh brain's base DDL
+/// already carries the widened CHECK, §6.1 step 4). The rebuild runs in one
+/// transaction, in the V15 shape: create `deposit_kick_state_v35` with the
+/// column definitions copied verbatim (only the CHECK list changes, and
+/// `path TEXT PRIMARY KEY` survives — the D5.2 `ON CONFLICT(path)` fallback
+/// needs it), copy the four columns with `INSERT ... SELECT`, drop the old
+/// table. One mechanical deviation from §6.1 step 3's literal wording,
+/// recorded for the Errata: the final table is created fresh with the
+/// base-DDL text and copied back from the temp table, instead of renaming
+/// the temp table — SQLite's `ALTER TABLE ... RENAME` rewrites the stored
+/// `sqlite_master.sql` with a quoted table name, which would make a
+/// migrated brain's stored SQL differ textually from a fresh brain's and
+/// break the engine9 parity invariant (fresh-vs-migrated normalized table
+/// SQL, spec §5 test 6 / erratum E8). Indexes/triggers on the old table
+/// (inventory: none, per the T0 sweep, but read live here) are re-created
+/// from their stored SQL after the final table exists.
+fn apply_deposit_ledger_skipped(conn: &Connection) -> Result<()> {
+    let stamped: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+        [],
+        |r| r.get(0),
+    )?;
+    if stamped >= 22 && deposit_ledger_lacks_skipped(conn)? {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let applied = (|| -> Result<bool> {
+            // Re-inspect under the lock (the concurrent desktop/`--mcp`
+            // open race): a sibling open may have rebuilt already.
+            if !deposit_ledger_lacks_skipped(conn)? {
+                return Ok(false);
+            }
+            // Inventory before the drop: every named index/trigger on the
+            // table must be re-created by the fresh CREATE below (the
+            // rebuild does not rename — Errata §6.1 step 4; auto-indexes
+            // have NULL sql and are excluded).
+            let mut inv = conn.prepare(
+                "SELECT sql FROM sqlite_master
+                  WHERE tbl_name = 'deposit_kick_state'
+                    AND type IN ('index', 'trigger')
+                    AND sql IS NOT NULL",
+            )?;
+            let recreate: Vec<String> = inv
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(inv);
+            conn.execute_batch(
+                "CREATE TABLE deposit_kick_state_v35 (
+                     path       TEXT PRIMARY KEY,
+                     state      TEXT NOT NULL
+                                CHECK(state IN ('pending','chunked','ingested','failed',
+                                                'no_ingest_host','queued_watcher','skipped')),
+                     error      TEXT,
+                     updated_ms INTEGER NOT NULL
+                 );
+                 INSERT INTO deposit_kick_state_v35 (path, state, error, updated_ms)
+                     SELECT path, state, error, updated_ms FROM deposit_kick_state;
+                 DROP TABLE deposit_kick_state;
+                 CREATE TABLE deposit_kick_state (
+                     path       TEXT PRIMARY KEY,
+                     state      TEXT NOT NULL
+                                CHECK(state IN ('pending','chunked','ingested','failed',
+                                                'no_ingest_host','queued_watcher','skipped')),
+                     error      TEXT,
+                     updated_ms INTEGER NOT NULL
+                 );
+                 INSERT INTO deposit_kick_state (path, state, error, updated_ms)
+                     SELECT path, state, error, updated_ms FROM deposit_kick_state_v35;
+                 DROP TABLE deposit_kick_state_v35;",
+            )?;
+            for sql in &recreate {
+                conn.execute_batch(sql)?;
+            }
+            Ok(true)
+        })();
+
+        match applied.and_then(|rebuilt| {
+            conn.execute_batch("COMMIT;")?;
+            Ok(rebuilt)
+        }) {
+            Ok(true) => {
+                // stderr: under `--mcp` stdout is the JSON-RPC channel.
+                eprintln!(
+                    "[ct::migrate] deposit ledger skipped (slot \
+                     {DEPOSIT_LEDGER_SKIPPED_VERSION}): rebuilt \
+                     deposit_kick_state with the widened CHECK"
+                );
+            }
+            Ok(false) => {}
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
+    }
+    // Stamp only when the fresh stamp equals the immediately preceding tail
+    // (§6.1 step 2). This also keeps the house `>= 22` gate: the tail (34
+    // today) can only be stamped on a settled V22.
+    let stamped_now: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+        [],
+        |r| r.get(0),
+    )?;
+    if stamped_now == OKF_V03_MIRROR_VERSION {
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_version (version) VALUES (?1)",
+            [DEPOSIT_LEDGER_SKIPPED_VERSION],
         )?;
     }
     Ok(())
@@ -3969,7 +4159,7 @@ mod tests {
         let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, OKF_V03_MIRROR_VERSION, "V34 is the stamp tail");
+        assert_eq!(v, DEPOSIT_LEDGER_SKIPPED_VERSION, "V35 is the stamp tail");
 
         // One-shot backfill semantics: an indexed row was backfilled from `hash`;
         // embed_key got NO migration backfill (NULL until a writer stamps it).
@@ -6002,14 +6192,15 @@ mod tests {
         )
         .expect("migrate with resolvable vault root must succeed");
 
-        let version: i64 = conn
+        let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            version, OKF_V03_MIRROR_VERSION,
-            "V34 is the tail: V22 then V23 then V24 then V25 then V26 then V27 then V28 then V29 \
-             then V30 then V33 (engine9 mirror) then V34 (OKF v0.3 mirror; V22-gated, \
-             sso9 31/32 skip in-memory) must be stamped when the migration runs"
+            v, DEPOSIT_LEDGER_SKIPPED_VERSION,
+            "V35 is the tail: V22 then V23 then V24 then V25 then V26 then V27 then V28 then V29 \
+             then V30 then V33 (engine9 mirror) then V34 (OKF v0.3 mirror) then V35 (deposit \
+             ledger `skipped`; V22-gated, sso9 31/32 skip in-memory) must be stamped when the \
+             migration runs"
         );
 
         let rewritten_path: String = conn
@@ -6053,10 +6244,12 @@ mod tests {
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            version, OKF_V03_MIRROR_VERSION,
+            version, DEPOSIT_LEDGER_SKIPPED_VERSION,
             "rooted open stamps 26 (ontology gate wave), 27 (embed scheme), \
-             28 (two-stage columns), 29 (adjudication hold), 30 (area) and \
-             33 (engine9 mirror; sso9 31/32 skip in-memory); V34 (OKF v0.3 mirror) is the tail, MAX must be 34",
+             28 (two-stage columns), 29 (adjudication hold), 30 (area), \
+             33 (engine9 mirror; sso9 31/32 skip in-memory) and \
+             34 (OKF v0.3 mirror); V35 (deposit ledger `skipped`) is the tail, \
+             MAX must be 35",
         );
 
         let agents: String = conn
@@ -6327,8 +6520,9 @@ mod tests {
         );
         assert_eq!(
             max_version(&conn),
-            OKF_V03_MIRROR_VERSION,
-            "rooted open stamps 22..29, V30, V33 and V34 (the tail; the last three gated on V22)"
+            DEPOSIT_LEDGER_SKIPPED_VERSION,
+            "rooted open stamps 22..29, V30, V33, V34 and V35 (the tail; the \
+             last four gated on V22)"
         );
     }
 
@@ -8414,6 +8608,394 @@ mod tests {
         assert_eq!(ENGINE9_MIRROR_VERSION, 33);
         assert_eq!(ENGINE9_MIRROR_VERSION, SSO9_RETYPE_VERSION + 1);
         assert_eq!(OKF_V03_MIRROR_VERSION, ENGINE9_MIRROR_VERSION + 1);
+        assert_eq!(DEPOSIT_LEDGER_SKIPPED_VERSION, OKF_V03_MIRROR_VERSION + 1);
+    }
+
+    // ── V35 deposit-ledger `skipped` step tests (spec 2026-12-08-synthesis-
+    // ledger-honesty §7.1) ────────────────────────────────────────────────
+    //
+    // Every test works on a scratch brain (INTENT rule 13). The V33/V34
+    // brains are built with the pattern the V34 tests already use (rewind a
+    // freshly-migrated rooted in-memory brain), falling back to the pre-V35
+    // DDL literal for the ledger table (§7.1 closing note).
+
+    const V35_OLD_STATES: [&str; 6] = [
+        "pending",
+        "chunked",
+        "ingested",
+        "failed",
+        "no_ingest_host",
+        "queued_watcher",
+    ];
+
+    /// Rewind a freshly-migrated rooted brain to the pre-V35 ledger shape
+    /// with its stamp tail at `tail` (33 or 34): rebuild the ledger with the
+    /// pre-V35 CHECK literal, drop the v20 columns for the V33 variant, and
+    /// delete stamps past `tail`.
+    fn v35_rewind_to_pre_v35(conn: &Connection, tail: i64) {
+        conn.execute_batch(
+            "CREATE TABLE deposit_kick_state_pre_v35 (
+                 path       TEXT PRIMARY KEY,
+                 state      TEXT NOT NULL
+                            CHECK(state IN ('pending','chunked','ingested','failed',
+                                            'no_ingest_host','queued_watcher')),
+                 error      TEXT,
+                 updated_ms INTEGER NOT NULL
+             );
+             INSERT INTO deposit_kick_state_pre_v35 (path, state, error, updated_ms)
+                 SELECT path, state, error, updated_ms FROM deposit_kick_state;
+             DROP TABLE deposit_kick_state;
+             ALTER TABLE deposit_kick_state_pre_v35 RENAME TO deposit_kick_state;",
+        )
+        .unwrap();
+        if tail < OKF_V03_MIRROR_VERSION {
+            okf_v03_seed_and_drop(conn);
+        }
+        conn.execute("DELETE FROM schema_version WHERE version > ?1", [tail])
+            .unwrap();
+    }
+
+    /// A fresh rooted in-memory brain through the full ladder (the v25/v28
+    /// rooted re-migrate pattern).
+    fn v35_rooted_fresh_brain() -> Connection {
+        let conn = open_in_memory().unwrap();
+        conn.execute("DELETE FROM schema_version WHERE version >= 22", [])
+            .unwrap();
+        migrate(
+            &conn,
+            Some(VaultRoots {
+                configured: "/Users/kurt/vault".to_string(),
+                canonical: "/private/var/vault".to_string(),
+            }),
+            None,
+        )
+        .unwrap();
+        conn
+    }
+
+    /// Seed one ledger row per pre-V35 state, each with a distinct `error`
+    /// (one NULL) and a distinct `updated_ms`.
+    fn v35_seed_ledger_rows(conn: &Connection) {
+        for (i, state) in V35_OLD_STATES.iter().enumerate() {
+            let error = if i == 2 {
+                None
+            } else {
+                Some(format!("err-{state}"))
+            };
+            conn.execute(
+                "INSERT INTO deposit_kick_state (path, state, error, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![format!("/p/{i}.md"), state, error, 1000 + i as i64],
+            )
+            .unwrap();
+        }
+    }
+
+    fn v35_stamp_rows(conn: &Connection, version: i64) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM schema_version WHERE version = ?1",
+            [version],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Every seeded row must read back byte-identical in all four columns.
+    fn v35_assert_ledger_rows_survive(conn: &Connection) {
+        let rows: Vec<(String, String, Option<String>, i64)> = conn
+            .prepare("SELECT path, state, error, updated_ms FROM deposit_kick_state ORDER BY path")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), V35_OLD_STATES.len(), "all six rows survive");
+        for (i, row) in rows.iter().enumerate() {
+            let expected = (
+                format!("/p/{i}.md"),
+                V35_OLD_STATES[i].to_string(),
+                if i == 2 {
+                    None
+                } else {
+                    Some(format!("err-{}", V35_OLD_STATES[i]))
+                },
+                1000 + i as i64,
+            );
+            assert_eq!(
+                *row, expected,
+                "row {i} must survive the rebuild byte-identical"
+            );
+        }
+    }
+
+    /// §7.1 test 1: a V33 brain (the released 3.33.1 dogfood shape) upgrades
+    /// in one open — V34 re-adds the v20 columns and V35 rebuilds the
+    /// ledger — and every pre-existing row survives byte-identical. The
+    /// widened CHECK accepts `skipped` and still rejects unknown values.
+    #[test]
+    fn v35_from_v33_keeps_ledger_rows() {
+        let conn = v35_rooted_fresh_brain();
+        v35_rewind_to_pre_v35(&conn, 33);
+        v35_seed_ledger_rows(&conn);
+
+        migrate_open_db(&conn, None).expect("V33 brain re-opens through the ladder");
+
+        let v: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 35, "V35 is the stamp tail after the upgrade open");
+        assert_eq!(
+            v35_stamp_rows(&conn, 34),
+            1,
+            "the V34 step stamped in the same open"
+        );
+        v35_assert_ledger_rows_survive(&conn);
+
+        conn.execute(
+            "UPDATE deposit_kick_state SET state = 'skipped' WHERE path = '/p/0.md'",
+            [],
+        )
+        .expect("the widened CHECK must accept 'skipped'");
+        assert!(
+            conn.execute(
+                "UPDATE deposit_kick_state SET state = 'bogus' WHERE path = '/p/0.md'",
+                [],
+            )
+            .is_err(),
+            "the widened CHECK must still reject unknown states"
+        );
+    }
+
+    /// §7.1 test 2: the same upgrade from a V34 brain (v20 columns present,
+    /// stamp tail 34).
+    #[test]
+    fn v35_from_v34_keeps_ledger_rows() {
+        let conn = v35_rooted_fresh_brain();
+        v35_rewind_to_pre_v35(&conn, 34);
+        v35_seed_ledger_rows(&conn);
+
+        migrate_open_db(&conn, None).expect("V34 brain re-opens through the ladder");
+
+        let v: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 35, "V35 is the stamp tail after the upgrade open");
+        v35_assert_ledger_rows_survive(&conn);
+
+        conn.execute(
+            "UPDATE deposit_kick_state SET state = 'skipped' WHERE path = '/p/1.md'",
+            [],
+        )
+        .expect("the widened CHECK must accept 'skipped'");
+        assert!(
+            conn.execute(
+                "UPDATE deposit_kick_state SET state = 'bogus' WHERE path = '/p/1.md'",
+                [],
+            )
+            .is_err(),
+            "the widened CHECK must still reject unknown states"
+        );
+    }
+
+    /// §7.1 test 3: a fresh rooted brain stamps 35 directly and its ledger
+    /// accepts `skipped` (the base DDL carries the widened CHECK; the V35
+    /// body must not rebuild a fresh table, §6.1 step 4).
+    #[test]
+    fn v35_fresh_brain_accepts_skipped() {
+        let conn = v35_rooted_fresh_brain();
+        let v: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 35, "a fresh rooted brain stamps V35 as the tail");
+
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master
+                  WHERE type = 'table' AND name = 'deposit_kick_state'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            sql.contains("'skipped'"),
+            "the fresh-brain base DDL carries 'skipped'"
+        );
+        conn.execute(
+            "INSERT INTO deposit_kick_state (path, state, error, updated_ms)
+             VALUES ('/fresh.md', 'skipped', NULL, 7)",
+            [],
+        )
+        .expect("a fresh brain accepts 'skipped'");
+    }
+
+    /// §7.1 test 4: re-opening a V35 brain is a no-op — the rows and the
+    /// stamp stay exactly as they were.
+    #[test]
+    fn v35_reopen_is_noop() {
+        let conn = v35_rooted_fresh_brain();
+        conn.execute(
+            "INSERT INTO deposit_kick_state (path, state, error, updated_ms)
+             VALUES ('/a.md', 'skipped', NULL, 1)",
+            [],
+        )
+        .expect("the V35 brain accepts 'skipped'");
+        conn.execute(
+            "INSERT INTO deposit_kick_state (path, state, error, updated_ms)
+             VALUES ('/b.md', 'pending', 'err', 2)",
+            [],
+        )
+        .unwrap();
+        let before: Vec<(String, String, Option<String>, i64)> = conn
+            .prepare("SELECT path, state, error, updated_ms FROM deposit_kick_state ORDER BY path")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        migrate_open_db(&conn, None).expect("re-open");
+
+        let after: Vec<(String, String, Option<String>, i64)> = conn
+            .prepare("SELECT path, state, error, updated_ms FROM deposit_kick_state ORDER BY path")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(before, after, "rows stay identical across the re-open");
+        let v: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 35, "the stamp stays 35 across the re-open");
+    }
+
+    /// §7.1 test 6 (first part): a brain with the V22 gate closed (rootless
+    /// open) stays below 33 and the V35 body does not run — the ledger table
+    /// does not exist before V22 settles (V25 creates it, gated). Settling
+    /// V22 stamps the whole ladder — 33, 34 and 35 in that order, in the
+    /// same open — and the widened CHECK lands.
+    #[test]
+    fn v35_waits_for_v22_gate() {
+        let conn = open_in_memory().unwrap();
+        migrate(&conn, None, None).expect("rootless open");
+        let v: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            v < 33,
+            "the V22 gate stays closed on a rootless open (stamped {v})"
+        );
+        let table: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                  WHERE type = 'table' AND name = 'deposit_kick_state'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            table, 0,
+            "the V35 body did not run: no ledger table before V22 settles"
+        );
+
+        // Open the gate with the fixture's deferred-V22 mechanism: the
+        // rooted re-migrate the v25/v28 tests use.
+        migrate(
+            &conn,
+            Some(VaultRoots {
+                configured: "/Users/kurt/vault".to_string(),
+                canonical: "/private/var/vault".to_string(),
+            }),
+            None,
+        )
+        .expect("rooted open settles V22");
+        for slot in [33, 34, 35] {
+            assert_eq!(
+                v35_stamp_rows(&conn, slot),
+                1,
+                "V{slot} stamps once V22 settles, in the same open"
+            );
+        }
+        conn.execute(
+            "INSERT INTO deposit_kick_state (path, state, error, updated_ms)
+             VALUES ('/g.md', 'skipped', NULL, 1)",
+            [],
+        )
+        .expect("the widened CHECK lands with the ladder");
+    }
+
+    /// §7.1 test 7: the rebuild keeps `path TEXT PRIMARY KEY` — the D5.2
+    /// `ON CONFLICT(path)` degraded-fallback statement prepares and runs,
+    /// against an existing row (DO UPDATE arm) and a new path (plain INSERT
+    /// arm), on the brain migrated from V33.
+    #[test]
+    fn v35_keeps_path_primary_key() {
+        let conn = v35_rooted_fresh_brain();
+        v35_rewind_to_pre_v35(&conn, 33);
+        v35_seed_ledger_rows(&conn);
+        migrate_open_db(&conn, None).expect("V33 brain re-opens through the ladder");
+
+        // Against an existing row: the DO UPDATE arm applies.
+        conn.execute(
+            "INSERT INTO deposit_kick_state (path, state, error, updated_ms)
+             VALUES ('/p/0.md', 'queued_watcher', NULL, 42)
+             ON CONFLICT(path) DO UPDATE
+                SET state = 'queued_watcher', error = NULL,
+                    updated_ms = excluded.updated_ms
+             WHERE deposit_kick_state.state
+                       NOT IN ('ingested','skipped','failed')",
+            [],
+        )
+        .expect("the ON CONFLICT(path) statement must run against an existing row");
+        let (state, updated): (String, i64) = conn
+            .query_row(
+                "SELECT state, updated_ms FROM deposit_kick_state WHERE path = '/p/0.md'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (state.as_str(), updated),
+            ("queued_watcher", 42),
+            "the DO UPDATE arm applied to the existing row"
+        );
+
+        // Against a new path: the plain INSERT arm fires.
+        conn.execute(
+            "INSERT INTO deposit_kick_state (path, state, error, updated_ms)
+             VALUES ('/new.md', 'queued_watcher', NULL, 43)
+             ON CONFLICT(path) DO UPDATE
+                SET state = 'queued_watcher', error = NULL,
+                    updated_ms = excluded.updated_ms
+             WHERE deposit_kick_state.state
+                       NOT IN ('ingested','skipped','failed')",
+            [],
+        )
+        .expect("the ON CONFLICT(path) statement must run against a new path");
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM deposit_kick_state WHERE path = '/new.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "the plain INSERT arm inserted the new path");
+    }
+
+    /// §7.1 test 6 (second part, §6.1 step 2): the V35 step stamps only when
+    /// the fresh stamp equals the immediately preceding tail (34). On a
+    /// settled-V22 brain whose fresh stamp is 33 — the V34 step has not run
+    /// — the step must not stamp 35.
+    #[test]
+    fn v35_does_not_stamp_past_a_skipped_tail() {
+        let conn = v35_rooted_fresh_brain();
+        v35_rewind_to_pre_v35(&conn, 33);
+        apply_deposit_ledger_skipped(&conn).expect("the V35 step runs on a settled-V22 brain");
+        assert_eq!(
+            v35_stamp_rows(&conn, 35),
+            0,
+            "the V35 step must not stamp past the unrun V34 tail"
+        );
     }
 
     /// Spec §5 test 2 (Rust half): an existing 8.0.2-shape brain passes the

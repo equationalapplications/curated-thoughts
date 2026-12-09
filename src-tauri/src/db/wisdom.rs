@@ -1887,8 +1887,11 @@ mod tests {
             assert!(rel2.trim_end_matches(".md").ends_with("-2"));
             assert!(vault.join(&rel1).is_file());
             assert!(vault.join(&rel2).is_file());
-            // No generation host in this env: the kicks recorded `chunked`
-            // honestly instead of pretending the librarian ran.
+            // No generation host in this env: OQ-4 part 2 ruling A (spec
+            // 2026-12-08-synthesis-ledger-honesty) rewrites the parked row
+            // to `no_ingest_host` at the host-unavailable exit (D5.3-
+            // guarded, NULL error) instead of parking a processed deposit
+            // at `chunked`.
             let state: String = conn
                 .query_row(
                     "SELECT state FROM deposit_kick_state WHERE path = ?1",
@@ -1896,7 +1899,7 @@ mod tests {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(state, "chunked");
+            assert_eq!(state, "no_ingest_host");
         });
     }
 
