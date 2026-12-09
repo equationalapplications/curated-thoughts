@@ -1,3 +1,11 @@
+## [3.35.5](https://github.com/equationalapplications/curated-thoughts/compare/v3.35.4...v3.35.5) (2026-12-09)
+
+### Bug Fixes
+
+* **a11y:** contain focus while disclosure acks are pending (CodeRabbit + PR [#478](https://github.com/equationalapplications/curated-thoughts/issues/478)) ([e4084d1](https://github.com/equationalapplications/curated-thoughts/commit/e4084d170525c720e07e74364d128a9be9a220d5))
+* **privacy:** emit privacy-mode-changed on ephemeral ack; harden MigrationDisclosureModal ([8a623fc](https://github.com/equationalapplications/curated-thoughts/commit/8a623fcf646235d1138b173c82c9bf107e0d7114)), closes [post-#461](https://github.com/equationalapplications/post-/issues/461)
+* **test:** Event::payload() is &str — from_str not from_slice; drop unused atomic imports ([53e50c7](https://github.com/equationalapplications/curated-thoughts/commit/53e50c79813d7df46a283a496a0afa2f4eb403d4))
+
 ## [3.35.4](https://github.com/equationalapplications/curated-thoughts/compare/v3.35.3...v3.35.4) (2026-12-09)
 
 ## [3.35.3](https://github.com/equationalapplications/curated-thoughts/compare/v3.35.2...v3.35.3) (2026-12-09)
