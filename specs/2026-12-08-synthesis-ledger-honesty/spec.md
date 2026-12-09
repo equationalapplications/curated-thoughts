@@ -1616,13 +1616,11 @@ the literal `skipped` token rather than silently misreporting it as
 `pending` or `ingested`; the description's state list (D9) documents
 the token for newer consumers.
 
-**Two-machine benchmark (§11).** PENDING OWNER WAIVER — the same
-waiver pattern as #396 (its §8 Errata, waived by owner ruling
-2026-12-05): D6 changes only the synthesis completion path (an
-all-dropped output produces zero facts before and after; only the
-watermark and the ledger differ). The lane cannot produce the
-two-machine benchmark alone; the ready flip waits for the owner's
-waiver or benchmark (plan §7 open item 6).
+**Two-machine benchmark (§11).** WAIVED by owner ruling 2026-12-09
+(Kurt VanDusen, Discord msg 1580332408295657663): same rationale as the
+Dec 5 #396 waiver — synthesis completion and local deposit-ledger state
+transitions only; zero cross-machine fact/outbox changes. Recorded here
+and in the PR body (T10 appendix).
 
 **V35 slot renumber (§6.1 step 6).** None — slot 35 was free and held;
 the tail predicate reads the live preceding stamp (`OKF_V03_MIRROR_VERSION`).
