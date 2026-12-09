@@ -31,9 +31,10 @@
   §Standing exceptions); single-PR waivers live in that spec's Errata
   and the PR body (other mentions are pointers, not authority).
 - **The roadmap is the plan's status carrier** (`docs/ROADMAP.md`): when
-  a roadmap step completes, its dated done mark is written in the
-  completing PR's pre-merge commit, per that file's "How status works"
-  rules; when a PR absorbs a spec-folder cleanup, the corrected status
+  a roadmap step completes, its dated done mark is written in a
+  pre-merge commit of the completing PR (never in the post-merge
+  follow-through commit), per that file's "How status works"
+  rules; when a PR absorbs part of a step, the corrected status
   line lands in the same PR.
 
 ## Disk storage & build locations (read before running cargo)
