@@ -3564,8 +3564,10 @@ mod tests {
 
             // Non-JSON garbage: parse_json_only (which validates the full
             // schema) rejects it after the retry, landing the JSON-failure
-            // arm. validate_llm_output has no hard-fail paths, so this arm
-            // is the only reachable synthesis failure stimulus (spec §8).
+            // arm. Before D6 (spec 2026-12-08-synthesis-ledger-honesty),
+            // validate_llm_output had no hard-fail paths and this arm was
+            // the only reachable synthesis failure stimulus (spec §8); D6
+            // adds the all-dropped arm (pinned by synth331_case_a_* below).
             let completer = WatcherLegCompleter {
                 response: "I could not produce valid JSON for this document.".to_string(),
             };
@@ -3626,6 +3628,88 @@ mod tests {
             );
             // The agent-facing surface #298 is about: what
             // `wisdom_deposit_status` answers, not just the raw ledger row.
+            let agent_view = deposit_status_row(&conn, rel, None).unwrap();
+            assert_eq!(agent_view["state"], "failed", "got: {agent_view}");
+            assert_eq!(agent_view["error"], error, "got: {agent_view}");
+        });
+    }
+
+    /// §7.2 ledger end-to-end pair, kick-owned lane (D6, #331): case a — an
+    /// all-dropped synthesis output (the only proposal targets an unknown
+    /// non-hub `existing_id`) — ends `failed` in the kick ledger with the
+    /// D7 reason in `error`, through the same `run_kick_with` seam the #298
+    /// test drives. Before D6 this run stamped the watermark and landed
+    /// `ingested`, sealing the drop as a permanent silent loss.
+    #[test]
+    fn synth331_case_a_kick_lane_ledger_failed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let rel = "immutable-source-files/agents/s331-case-a.md";
+            dispatch_wisdom_deposit_awaiting_kick(
+                &ctx,
+                WisdomDepositParams {
+                    repo_path: None,
+                    path: rel.into(),
+                    title: "Case a ledger".into(),
+                    body: "The exporter ships with retry budgets disabled.".into(),
+                    tags: None,
+                    attribution: None,
+                    kind: None,
+                },
+            )
+            .await
+            .unwrap();
+
+            // Valid JSON, but every item drops: the target is an unknown
+            // non-hub id (the D7 silent-drop class).
+            let llm = serde_json::json!({
+                "proposals": [{
+                    "target": { "existing_id": "ent-nowhere" },
+                    "reasoning": "Because",
+                    "facts": [{
+                        "op": "add",
+                        "body": "Never lands.",
+                        "tags": [],
+                        "evidence": ["C1"]
+                    }],
+                    "edges": [],
+                    "tasks": []
+                }]
+            })
+            .to_string();
+            let completer = WatcherLegCompleter { response: llm };
+            let kick_ctx = ctx.clone();
+            let kick_rel = rel.to_string();
+            let profile = kick_ctx.profile.clone();
+            let db_path = kick_ctx.db_path.clone();
+            let vault_dir = kick_ctx.vault_dir.clone().unwrap();
+            let handle = tokio::task::spawn_blocking(move || {
+                run_kick_with(db_path, vault_dir, kick_rel, profile, Some(&completer));
+            });
+            handle.await.unwrap();
+
+            let conn = ctx.conn.lock().unwrap();
+            let (state, error): (String, Option<String>) = conn
+                .query_row(
+                    "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                    [rel],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .expect("kick ledger row keyed by the rel handle");
+            assert_eq!(
+                state, "failed",
+                "RED (#331): an all-dropped output must not land `ingested`"
+            );
+            let error = error.as_deref().unwrap_or_default();
+            assert!(
+                error.contains("unknown existing_id ent-nowhere: not a candidate entity"),
+                "the D7 reason rides the ledger error, got: {error}"
+            );
+            // The agent-facing surface carries the same cleaned text.
             let agent_view = deposit_status_row(&conn, rel, None).unwrap();
             assert_eq!(agent_view["state"], "failed", "got: {agent_view}");
             assert_eq!(agent_view["error"], error, "got: {agent_view}");

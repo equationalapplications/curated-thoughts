@@ -541,9 +541,21 @@ fn e2e_repo_path_outside_every_checkout_is_no_prefix_with_null_area() {
             )
             .unwrap();
         assert!(
-            matches!(kstate.as_str(), "chunked" | "ingested"),
-            "kick must complete: {kstate} {kerr:?}"
+            matches!(kstate.as_str(), "chunked" | "ingested" | "failed"),
+            "kick must reach a settled state: {kstate} {kerr:?}"
         );
+        if kstate == "failed" {
+            // D6 (#331, §7.2 case d): a candidate-gate-only drop FAILS the
+            // leg — the settled Task-6 "completes with zero facts" behavior
+            // was superseded. The reason rides the ledger error; the
+            // no-commit pin below is unchanged.
+            assert!(
+                kerr.as_deref()
+                    .unwrap_or_default()
+                    .contains("candidate gate"),
+                "the failed leg carries the candidate-gate reason: {kerr:?}"
+            );
+        }
         // M4 ruling (non-vacuous): pin ONE concrete branch, distinguishing
         // "no row" (§6.6 drop) from "row committed degraded with area NULL".
         let (n_rows, n_null_area): (i64, i64) = conn
@@ -560,9 +572,10 @@ fn e2e_repo_path_outside_every_checkout_is_no_prefix_with_null_area() {
                 "committed-degraded rows must carry area IS NULL ({n_rows} rows)"
             );
         } else {
-            // §6.6 drop branch: the kick COMPLETED (asserted above) yet no
-            // hub-a fact committed at all — the drop is the pinned outcome.
-            assert_eq!(n_rows, 0, "§6.6 drop branch: no hub-a entry may exist");
+            // Drop branch: the kick reached a settled state (asserted above)
+            // yet no hub-a fact committed at all — the drop is the pinned
+            // outcome.
+            assert_eq!(n_rows, 0, "drop branch: no hub-a entry may exist");
         }
         // And NEVER a stamped area anywhere: a committed fact must not carry
         // an area without a resolved deposit hub.

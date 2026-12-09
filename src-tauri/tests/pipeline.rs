@@ -491,6 +491,18 @@ struct WiringOutcome {
 /// that must never be contacted. Its `model_name` is also the model string
 /// the worker resolves, which pins the watermark's `synth_model`.
 fn run_wiring_case(synth_model: Option<&str>, with_provider: bool) -> WiringOutcome {
+    run_wiring_case_with(synth_model, with_provider, None)
+}
+
+/// `run_wiring_case` with an LLM response body: when `llm_response` is
+/// `Some`, a REAL responding provider (mockito, OpenAI chat-completions
+/// shape) serves the body instead of the never-responding listener — the
+/// vehicle for the §7.2 ledger end-to-end pair's watcher lane (D6, #331).
+fn run_wiring_case_with(
+    synth_model: Option<&str>,
+    with_provider: bool,
+    llm_response: Option<&str>,
+) -> WiringOutcome {
     // The ledger keys deposits by the vault-relative handle.
     const REL: &str = "immutable-source-files/agents/wiring.md";
 
@@ -578,7 +590,31 @@ fn run_wiring_case(synth_model: Option<&str>, with_provider: bool) -> WiringOutc
 
     let provider = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     provider.set_nonblocking(true).unwrap();
-    if with_provider {
+    // A REAL responding provider for cases that supply an LLM response
+    // body (the §7.2 ledger end-to-end pair's watcher lane). The server
+    // guard must outlive the second `run_vault_ingest` below.
+    let mut _mock_server: Option<mockito::ServerGuard> = None;
+    if let Some(body) = llm_response {
+        let mut server = mockito::Server::new();
+        server
+            .mock("POST", "/v1/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(format!(
+                "{{\"choices\":[{{\"message\":{{\"content\":{}}}}}]}}",
+                serde_json::to_string(&body).unwrap()
+            ))
+            .create();
+        config["generation"] = serde_json::json!({
+            "provider": "external",
+            "external_url": format!("{}/v1", server.url()),
+            "model_name": WIRING_MODEL,
+            "timeout_secs": 5,
+        });
+        config["privacy"] = serde_json::json!({ "mode": "connected", "chosen": true });
+        std::fs::write(&config_path, config.to_string()).unwrap();
+        _mock_server = Some(server);
+    } else if with_provider {
         config["generation"] = serde_json::json!({
             "provider": "external",
             "external_url": format!("http://{}/v1", provider.local_addr().unwrap()),
@@ -648,4 +684,40 @@ fn deposit_watcher_lane_non_synthesis_error_leaves_ledger_untouched() {
         out.errors_log
     );
     assert_eq!((out.state.as_str(), out.error), ("queued_watcher", None));
+}
+
+/// §7.2 ledger end-to-end pair, watcher lane (D6, #331): case a — the
+/// provider returns an all-dropped output (the only proposal targets an
+/// unknown non-hub `existing_id`) — the typed-failure arm records `failed`
+/// with the D7 reason in `error`. Before D6 the librarian leg completed Ok,
+/// stamped the watermark, and the row landed `ingested`.
+#[test]
+fn ledger442_worker_case_a_all_dropped_watcher_lane_ledger_failed() {
+    let llm = serde_json::json!({
+        "proposals": [{
+            "target": { "existing_id": "ent-nowhere" },
+            "reasoning": "Because",
+            "facts": [{
+                "op": "add",
+                "body": "Never lands.",
+                "tags": [],
+                "evidence": ["C1"]
+            }],
+            "edges": [],
+            "tasks": []
+        }]
+    })
+    .to_string();
+    // Stale watermark: the librarian leg runs and contacts the provider.
+    let out = run_wiring_case_with(Some("stale-model"), false, Some(&llm));
+    assert_eq!(
+        out.state, "failed",
+        "RED (#331): an all-dropped output must not land `ingested`, got: {:?}",
+        out.error
+    );
+    let error = out.error.as_deref().unwrap_or_default();
+    assert!(
+        error.contains("unknown existing_id ent-nowhere: not a candidate entity"),
+        "the D7 reason rides the ledger error, got: {error}"
+    );
 }

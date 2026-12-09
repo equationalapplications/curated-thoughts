@@ -475,10 +475,26 @@ fn measurement_attach_rate_four_buckets() {
                 .create();
             set_url(&server.url());
             let result = generate_summary(&mut conn, &source_str, "test-model", false);
-            assert!(
-                result.is_ok(),
-                "deposit {file} must never refuse ingest: {result:?}"
-            );
+            match &result {
+                Ok(()) => {}
+                Err(e) => {
+                    // D6 (#331, §7.2 case d) + D7: two fixtures in this
+                    // measurement carry model outputs whose ONLY proposal
+                    // drops — gate-bait.md by the candidate gate,
+                    // unconf-note.md as an unknown non-hub `existing_id`
+                    // (the D7 silent-drop class). Both legs now FAIL
+                    // instead of completing with zero facts; the buckets
+                    // themselves are dispatch-time counters and are
+                    // unchanged (each fixture still commits nothing it
+                    // didn't before). No other deposit may refuse, and the
+                    // failure must be one of those two drop classes.
+                    let msg = format!("{e:#}");
+                    assert!(
+                        msg.contains("candidate gate") || msg.contains("unknown existing_id"),
+                        "deposit {file} must never refuse ingest for any other reason: {result:?}"
+                    );
+                }
+            }
             server
         };
 
