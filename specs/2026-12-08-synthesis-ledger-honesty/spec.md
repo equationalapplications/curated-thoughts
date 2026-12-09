@@ -1657,3 +1657,22 @@ the failure-helper pending case; the non-synthesis-error rename to
 `_lands_failed_under_oq2_a`; the clobber-test pending case; the T6
 `chunked`→`no_ingest_host` flips (same as (4)). Each verified in code
 and green by the reviewer.
+
+**Post-T10 pre-merge ladder additions (2026-12-09, ready-state review).**
+
+(14) **Kick probe DB error is `Err`, never `skipped`** — the probe
+error propagates through the closure `Err` arm and the outer failure
+write records `failed` with the reason;
+`resolve_kick_outcome_probe` pins it (RED→GREEN: the
+pre-fix helper returned `Ok("skipped")` on a probe DB error, silently
+recording a terminal state for a successfully synthesized deposit —
+ladder rung 1 finding, verified against the census table). The D2
+file-read degradation (None hash → not-current skip) is unchanged.
+(15) **`two_lane_all_dropped_is_bounded_at_two` load-sensitivity
+(known limitation, no code change).** The test's shape is normative
+(§7.5 item 4: the modeled watcher stop must land inside the kick's
+~2.5 s lock-retry window); a poll/barrier restructure would deviate
+from the mandated description. Under CI scheduler load the kick could
+give up as `queued_watcher` before the release (count stays 1, row
+reads `queued_watcher` — a diagnosable failure signature, not a
+silent false pass). Accepted with that signature documented here.

@@ -781,6 +781,37 @@ fn any_document_clean(
     Ok(false)
 }
 
+/// Resolve the kick `Ok`-arm outcome from the watermark probe (D3, spec
+/// 2026-12-08-synthesis-ledger-honesty). `disk_hash` `None` is the D2
+/// file-read degradation (§7.3.6): the path was unreadable, ONE stderr
+/// line was already logged by the caller, and the outcome is the
+/// not-current `skipped`. A probe DB error is NOT a skip (§7.5.6 census
+/// rule: a transient condition must never reach `Ok` without a current
+/// watermark; D4 treats a watermark-read error as `Err`): it returns
+/// `Err` and the caller's outer failure write records `failed` with the
+/// reason.
+fn resolve_kick_outcome_probe(
+    conn: &rusqlite::Connection,
+    doc_keys: &[String],
+    disk_hash: Option<String>,
+    model: &str,
+) -> Result<&'static str> {
+    let clean = match disk_hash {
+        Some(h) => match any_document_clean(conn, doc_keys, &h, model) {
+            Ok(clean) => clean,
+            // §7.5.6 census rule: a transient probe condition must never
+            // reach `Ok` without a current watermark (D4 treats a
+            // watermark-read error as `Err`, never a skip). The closure
+            // `Err` rides the outer failure write, which records `failed`
+            // with the reason instead of the silent terminal `skipped`
+            // this arm recorded before ladder rung 1 (2026-12-09).
+            Err(e) => return Err(anyhow!("watermark probe read failed: {e:#}")),
+        },
+        None => false,
+    };
+    Ok(if clean { "ingested" } else { "skipped" })
+}
+
 /// The shared watcher-lane row match + guarded flip (D4/D5.1, spec
 /// 2026-12-08-synthesis-ledger-honesty). The gate sees the matched row's
 /// document key forms and CHOSES the outcome state (`ingested`, `skipped`
@@ -1089,9 +1120,10 @@ pub(crate) fn run_kick_with(
                 // sealing skip classes as a lane disagreement with the
                 // watcher lane). A probe-side FILE-READ error logs ONE
                 // stderr line naming the path and the error (D2 stderr
-                // rule, §7.3.6) and degrades to not-current; a watermark
-                // read miss degrades the same way (probe misses never
-                // error, mirroring the D5 contended probe).
+                // rule, §7.3.6) and degrades to not-current. A probe-side
+                // DB error is NOT a skip: the probe helper returns `Err`
+                // (§7.5.6 census rule, D4's watermark-read error rule) and
+                // the outer failure write records `failed` with the reason.
                 let disk_hash = match std::fs::read(&read_path) {
                     Ok(bytes) => Some(crate::hasher::hash_bytes(&bytes)),
                     Err(e) => {
@@ -1102,11 +1134,12 @@ pub(crate) fn run_kick_with(
                         None
                     }
                 };
-                let clean = disk_hash.is_some_and(|h| {
-                    any_document_clean(&conn, std::slice::from_ref(&doc_key), &h, model.as_str())
-                        .unwrap_or(false)
-                });
-                let state = if clean { "ingested" } else { "skipped" };
+                let state = resolve_kick_outcome_probe(
+                    &conn,
+                    std::slice::from_ref(&doc_key),
+                    disk_hash,
+                    model.as_str(),
+                )?;
                 set_kick_state(&conn, &rel_path, state, None)?;
                 Ok(state.to_string())
             }
@@ -1947,6 +1980,43 @@ mod tests {
                     .block_on(body());
             },
         );
+    }
+
+    /// D3 outcome probe (ladder rung 1, 2026-12-09): a probe DB error is an
+    /// `Err`, never the terminal `skipped` (§7.5.6 census rule: a transient
+    /// condition must never reach `Ok` without a current watermark; D4
+    /// treats a watermark-read error as `Err`). The D2 file-read
+    /// degradation (None hash) stays the not-current skip.
+    #[test]
+    fn kick_probe_db_error_is_err_not_terminal_skip() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dir.path().to_owned();
+        let dir_for_env = dir.clone();
+        with_brain(&dir_for_env, || async move {
+            let db = crate::db::connection::AppDb::open_with_config(
+                &dir.join("brain.db"),
+                dir.join("config.json"),
+            )
+            .unwrap();
+            let conn = db.0;
+            let doc_keys = ["doc".to_string()];
+
+            // The injected DB error: the probe SELECT runs against a
+            // missing `documents` table.
+            conn.execute("DROP TABLE documents", []).unwrap();
+            let err =
+                resolve_kick_outcome_probe(&conn, &doc_keys, Some("hash".to_string()), "model")
+                    .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("watermark probe read failed"),
+                "probe DB error must surface as Err with a reason, got: {err:#}"
+            );
+
+            // The D2 degradation is untouched: an unreadable path (None
+            // hash) is the not-current skip — it must never hit the DB.
+            let state = resolve_kick_outcome_probe(&conn, &doc_keys, None, "model").unwrap();
+            assert_eq!(state, "skipped");
+        });
     }
 
     #[test]
