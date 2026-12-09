@@ -8,7 +8,7 @@
 | 4 | Frontend test pins (focus, in-flight, failure, Esc) | ✅ 22/22 across the two disclosure-modal suites + 17/17 trap suite at the fold head (8 zero-candidate a11y pins added per the CodeRabbit round; was 16/16 pre-fold) |
 | 5 | Rust seam test (persist + single emit, FakeTokenStore) | ✅ integration-target receipt: `provider_privacy_gates` 20/20 at 92af4b6e incl. the resolve-failure pin (targeted run exit 0; the lib count in row 6 does not cover this file — T3 cycle-2 correction) |
 | 6 | Wrapped gate chain (fmt/clippy/suites) | ✅ attempt 4 receipts at 639c7fab (fmt clean, clippy 0D, serial lib 2364/0/2, integration 4/4); ⏳ fold-head full re-run verified before merge |
-| 7 | Review ladder (T1.5 × 3 + T3 Opus + CodeRabbit) | ⏳ T3 cycle 2 REQUEST CHANGES (2 MAJOR / 5 MINOR, all governance-record fixes) folded; confirming delta pending |
+| 7 | Review ladder (T1.5 × 3 + T3 Opus + CodeRabbit) | ✅ CONVERGED at T3: cycle 3 APPROVE (0B/0M), conditions folded, same-session resume returned CONDITIONS SATISFIED at 01d79ef3; status flips Reviewed as the verdict's recorded consequence |
 | 8 | CI green on final head | ✅ 8/8 on 639c7fab and 88e226f1; ⏳ the FINAL fold head re-verified green before merge (88e226f1 receipts do not cover the folds) |
 | 9 | Owner word: draft→ready flip + `--merge` | ⏳ HELD (both) |
 | 10 | Post-merge: status flip follow-through, cleanup, card closeout | ⏳ pending |
@@ -82,3 +82,16 @@
   code change; React 18 discrete-click flushing + the disabled attribute
   block double-fire, and the spec's "same in-flight discipline" claim
   refers to the disabled-while-pending behaviour both modals share.
+- T3 Opus cycle 3 (confirmation delta, opus effort high, cap $1.00 —
+  cost $0.6440, turns=8): VERDICT **APPROVE with minor fixes** — 0
+  BLOCKER / 0 MAJOR / 3 MINOR. MINOR 1 (new-pin count said 7, diff adds
+  8 — verified by counting added it() blocks) → corrected in Errata E2 +
+  LEDGER rows 4/trail. MINOR 2 (three comments re-carried ladder IDs
+  against the lane's rationale-only ruling) → reworded to rationale
+  alone. MINOR 3 (onAcknowledged throw reported as a failed save) →
+  known/recorded parity debt (T1.5 r2), no action. Conditions folded at
+  01d79ef3; same-session resume (session 1512eb0b) returned **VERDICT:
+  CONDITIONS SATISFIED** — T3 CONVERGED. Cumulative T3 spend $1.79
+  ($0.5448 + $0.5966 + $0.6440 + confirmation resume). Spec frontmatter
+  flips Draft → Reviewed as the approving verdict's recorded consequence
+  (this commit; docs-only, post-verdict per the corrected lifecycle).
