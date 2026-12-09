@@ -1734,3 +1734,22 @@ worker lacks the kick's generation-config gate, so the same no-host
 condition lands `no_ingest_host` on the kick and `failed` on the
 watcher — is recorded as follow-up #483 (harmonization candidate;
 owner ruling required before implementation).
+
+(19) **Rung 3 (Haiku depth-max, 2026-12-09, APPROVE WITH NITS) —
+dispositions.** (a) MINOR, spec gap → owner menu: the `archive` op's
+unresolvable/unknown-target paths (`synthesis.rs` ~1273/~1295)
+`continue` without pushing a D7 reason, so an archive-only bad output
+fails with the defensive "no drop reason recorded" text. Amending the
+D7 table (a fourth reported drop class) is an owner amendment — NOT
+folded in this PR. (b) MINOR, explicitly non-blocking per the rung
+("consistent with the spec's D5.1 wording… not a defect against the
+spec"): a terminal `failed` row is not overridden by a later
+current-watermark success on this lane; this is D8's own
+no-autonomous-retry design (recovery: new bytes/deposit → new row
+lifecycle, or a person's pass, pinned by
+`status_suppresses_stale_failed_error_after_later_success`) — recorded
+here as an accepted limitation; overriding `failed` on success would
+need a ruling. (c) MINOR, fixed here: the ROADMAP done-mark wording
+now follows the ROADMAP/AGENTS lifecycle rule (done mark written
+pre-merge, recording the expected merge day; the follow-through
+commit touches the spec folder only).
