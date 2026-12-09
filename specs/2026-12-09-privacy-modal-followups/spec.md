@@ -1,5 +1,5 @@
 ---
-status: Draft
+status: Reviewed
 date: 2026-12-09
 lane: PR D — issues #463 + #464 (privacy/modal follow-ups), branch `lane/privacy-modal-followups`
 ---
