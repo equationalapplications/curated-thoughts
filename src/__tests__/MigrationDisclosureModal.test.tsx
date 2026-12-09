@@ -76,10 +76,15 @@ describe("MigrationDisclosureModal a11y + in-flight (#464)", () => {
   // and the component wires no Esc keydown handler of its own, so Esc
   // cannot leave the acknowledgement unanswered.
   it("does not dismiss on Escape — the acknowledgement is mandatory (#464)", () => {
-    render(<MigrationDisclosureModal onAcknowledged={() => {}} />);
+    // vi.fn (not an inline no-op): if someone later wires the trap's
+    // onEscape to onAcknowledged, the dialog would stay mounted but the
+    // callback would fire — this pin must catch that (T1.5 r1 minor 4).
+    const onAcknowledged = vi.fn();
+    render(<MigrationDisclosureModal onAcknowledged={onAcknowledged} />);
     fireEvent.keyDown(window, { key: "Escape" });
     fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
     expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(onAcknowledged).not.toHaveBeenCalled();
     expect(
       screen.queryByRole("button", { name: "I understand" }),
     ).toBeEnabled();

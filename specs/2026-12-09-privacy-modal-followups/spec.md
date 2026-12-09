@@ -1,12 +1,15 @@
 ---
-status: Implemented
+status: Reviewed
 date: 2026-12-09
 lane: PR D — issues #463 + #464 (privacy/modal follow-ups), branch `lane/privacy-modal-followups`
 ---
 
 # Spec: privacy disclosure follow-ups — ack event emit + migration modal hardening
 
-Status: Implemented. Owner directive (Kurt, Discord msg 1580189312476250224,
+Status: Reviewed (2026-12-09, T1.5 ladder in flight on PR #478; the
+post-merge follow-through commit on main flips this line to
+`Implemented`, citing #478's merge commit). Owner directive (Kurt, Discord
+msg 1580189312476250224,
 2026-12-09): transition straight into PR D (#463 + #464 privacy/modal
 follow-ups) from the fmt-clean main after PR #476 merges; merge held for
 the owner's word. Source issues carry the verified premises (both deferred
@@ -27,7 +30,10 @@ from the #455 frontend lane, PR #461 merged c81020f3).
   `set_privacy_mode_inner` pattern; keyring store is GLOBAL, so the seam
   takes an injected `PairingTokenStore`), which after the ack write resolves
   the full privacy state and emits `privacy-mode-changed` with the
-  standard payload (`privacy_state_payload`).
+  standard payload (`privacy_state_payload`). Resolve + emit are
+  best-effort (T1.5 r1 minor 3): the ack is on disk once the write lands,
+  so a resolve failure (e.g. keyring read on the `!chosen` upgrade path)
+  logs and returns Ok instead of reporting a failed save.
 - Payload/name ruling (the issue's open question): the existing
   `privacy-mode-changed` payload already carries every privacy flag
   (`mode`, `chosen`, `needs_migration_disclosure`,
