@@ -1715,3 +1715,22 @@ with NULL `embed_key` can re-enter synthesis autonomously (and
 re-pay an LLM call). Whether that path needs a D8-style guard is
 OPEN (follow-up issue #480); the census table above is otherwise
 unchanged.
+
+(18) **Rung 2 (Sonnet xhigh, 2026-12-09) MAJOR refuted as
+spec-conformant; residue tracked.** The rung claimed the watcher lane
+"defeats OQ-4 part 1 ruling A" by landing a seeded `no_ingest_host`
+row at terminal `failed` when no provider is configured. Verified
+against the settled rulings: OQ-2 → A mandates `failed` on EVERY
+watcher synthesis error (zero exceptions; the §7.3.8 table pins
+untyped → failed; two tests + the Errata pin-flip record the
+behavior), OQ-4 part 1 → A is satisfied because synthesis DID run
+(and errored) — the outcome write advanced the row — and D8's
+normative conclusion pins that no autonomous scheduler re-drives a
+`failed` row (recovery: new bytes/deposit → new row lifecycle, or a
+person's pass, pinned by
+`status_suppresses_stale_failed_error_after_later_success`). §12
+settles the rulings; no amendment. The REAL residue — the watcher
+worker lacks the kick's generation-config gate, so the same no-host
+condition lands `no_ingest_host` on the kick and `failed` on the
+watcher — is recorded as follow-up #483 (harmonization candidate;
+owner ruling required before implementation).
