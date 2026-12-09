@@ -57,11 +57,12 @@ use tauri_app_lib::embed_scheme::{read_scheme_for_reader, OpenActivation, Scheme
 use tauri_app_lib::embedder::{embed_one, EmbedProfile};
 use tauri_app_lib::vault::VaultConfig;
 use tauri_app_lib::wisdom_match::{
-    gate_model_key, two_stage_pre_embed_check, wisdom_match, wisdom_match_with_floor,
-    QueryKind, TwoStageEmbedPlan, WisdomMatch, GATE_UNCALIBRATED,
+    gate_model_key, two_stage_pre_embed_check, wisdom_match, wisdom_match_with_floor, QueryKind,
+    TwoStageEmbedPlan, WisdomMatch, GATE_UNCALIBRATED,
 };
 
-const UNCALIBRATED_CONFIG: &str = r#"{"vault_path":"~/vault","generation":{"model":"gpt4"},"embedding":{},"privacy":{}}"#;
+const UNCALIBRATED_CONFIG: &str =
+    r#"{"vault_path":"~/vault","generation":{"model":"gpt4"},"embedding":{},"privacy":{}}"#;
 const STUB: &str = "constant8";
 const NOW: i64 = 1_000_000;
 

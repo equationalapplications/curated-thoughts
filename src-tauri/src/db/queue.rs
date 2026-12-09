@@ -2067,7 +2067,15 @@ mod signature_list_tests {
         )
         .unwrap();
         let proposal = format!("prop_{id}");
-        seed_proposal(conn, &proposal, model, "approved", "retire/x: r", doc, attributed);
+        seed_proposal(
+            conn,
+            &proposal,
+            model,
+            "approved",
+            "retire/x: r",
+            doc,
+            attributed,
+        );
         crate::db::commit::insert_librarian_evidence(
             conn,
             id,
@@ -2153,15 +2161,17 @@ mod signature_list_tests {
         let routed = &got[1];
         assert_eq!(routed.proposal_id.as_deref(), Some("prop_routed"));
         assert_eq!(routed.item_ids, ["item_r"]);
-        assert_eq!((routed.title.as_str(), routed.body.as_str()), ("Port", "9090"));
+        assert_eq!(
+            (routed.title.as_str(), routed.body.as_str()),
+            ("Port", "9090")
+        );
 
         // Owner ruling on PR #441 (2026-12-04, Q3 = No): a CLI
         // `ct proposals review` approval is NOT a confirmation — the
         // correction stays listed until the person signs it in the app.
         conn.execute(
             "UPDATE curated_proposals SET reviewed_by = ?1 WHERE id = 'prop_fact_mine'",
-            [crate::db::proposals_review::os_account()
-                .unwrap_or_else(|| "cli-operator".into())],
+            [crate::db::proposals_review::os_account().unwrap_or_else(|| "cli-operator".into())],
         )
         .unwrap();
         assert_eq!(
@@ -2252,9 +2262,12 @@ mod signature_list_tests {
                 // false), reviewed_by = the OS account.
                 let reviewer = crate::db::proposals_review::os_account()
                     .unwrap_or_else(|| "cli-operator".into());
-                let out =
-                    crate::db::proposals_review::review_approve(&mut conn, "prop_cli_rt", &reviewer)
-                        .unwrap();
+                let out = crate::db::proposals_review::review_approve(
+                    &mut conn,
+                    "prop_cli_rt",
+                    &reviewer,
+                )
+                .unwrap();
                 assert_eq!(out.status, "approved", "{out:?}");
             },
         );
@@ -2363,7 +2376,11 @@ mod signature_list_tests {
             .unwrap();
         assert_eq!(status, "pending", "no off-app decision may be recorded");
         let listed = signature_list(&conn).unwrap();
-        assert_eq!(listed.len(), 1, "the routed row must stay listed: {listed:?}");
+        assert_eq!(
+            listed.len(),
+            1,
+            "the routed row must stay listed: {listed:?}"
+        );
         assert_eq!(listed[0].proposal_id.as_deref(), Some("prop_routed_reject"));
 
         // PR #441 T3-tail item 2: the queue must flag the routed row for the
@@ -2379,12 +2396,8 @@ mod signature_list_tests {
             "/v/plain.md",
             true,
         );
-        let queue = crate::db::proposals_review::pending_review_queue(
-            &conn,
-            "pending",
-            10,
-        )
-        .unwrap();
+        let queue =
+            crate::db::proposals_review::pending_review_queue(&conn, "pending", 10).unwrap();
         let routed_row = queue
             .iter()
             .find(|q| q.proposal_id == "prop_routed_reject")
@@ -2423,7 +2436,10 @@ mod signature_list_tests {
         let brain_dir = tempfile::TempDir::new().unwrap();
         temp_env::with_vars(
             [
-                ("CURATED_BRAIN_DIR", Some(brain_dir.path().to_str().unwrap())),
+                (
+                    "CURATED_BRAIN_DIR",
+                    Some(brain_dir.path().to_str().unwrap()),
+                ),
                 ("CURATED_BRAIN_CONFIG", None::<&str>),
                 ("CURATED_BRAIN_DB", None::<&str>),
             ],
@@ -2505,8 +2521,7 @@ mod signature_list_tests {
     /// W6.2 item 2: flag mode adds automatic retirers of a listed kind.
     #[test]
     fn signature_list_flag_mode_adds_automatic_retirers_of_listed_kinds() {
-        let config =
-            r#"{"contradiction":{"mode":"flag_unsigned","signature_kinds":["decision"]}}"#;
+        let config = r#"{"contradiction":{"mode":"flag_unsigned","signature_kinds":["decision"]}}"#;
         with_file_brain(config, |conn| {
             seed_correction(conn, "fact_auto", "some-model", "/v/a.md", false);
             seed_correction(conn, "fact_other_kind", "some-model", "/v/b.md", false);

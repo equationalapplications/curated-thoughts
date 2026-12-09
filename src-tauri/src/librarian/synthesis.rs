@@ -182,9 +182,8 @@ impl LlmCompleter for HttpLlmCompleter {
         // complete() twice) — a Strict flip during synthesis must not send
         // the payload to a remote endpoint. Loopback completers are exempt.
         if !crate::privacy::is_loopback_url(&self.endpoint_url)
-            && crate::privacy::raw_configured_mode(
-                &crate::retrieval::resolve_brain_paths_raw(),
-            ) == Some(crate::privacy::PrivacyMode::Strict)
+            && crate::privacy::raw_configured_mode(&crate::retrieval::resolve_brain_paths_raw())
+                == Some(crate::privacy::PrivacyMode::Strict)
         {
             anyhow::bail!(
                 "privacy-mode-strict: synthesis aborted mid-flight — the configured endpoint is not loopback"
@@ -203,7 +202,9 @@ impl LlmCompleter for HttpLlmCompleter {
                 .timeout(std::time::Duration::from_secs(self.timeout_secs))
                 .connect_timeout(std::time::Duration::from_secs(30));
             if clamp {
-                builder = builder.no_proxy().redirect(reqwest::redirect::Policy::none());
+                builder = builder
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none());
             }
             builder.build()?
         };
@@ -896,9 +897,7 @@ fn build_system_prompt(
     // emitted VERBATIM (no `{{...}}` expansion, no truncation — the cap was
     // enforced at resolution in the ingest policy); the empty-after-trim gate
     // only decides presence, it does not alter the bytes.
-    if matches!(mode, SynthesisMode::Synthesize)
-        && guidance.is_some_and(|g| !g.trim().is_empty())
-    {
+    if matches!(mode, SynthesisMode::Synthesize) && guidance.is_some_and(|g| !g.trim().is_empty()) {
         prompt.push_str(&format!(
             "{}{}{}",
             GUIDANCE_SECTION_OPEN,
@@ -1129,11 +1128,8 @@ fn validate_llm_output(
     // §6.5 union: all configured area names NOCASE, across every hub. A
     // new_name endpoint colliding with any of them would mint an entity that
     // shadows an area name.
-    let area_names_lower: Vec<String> = areas
-        .values()
-        .flatten()
-        .map(|n| n.to_lowercase())
-        .collect();
+    let area_names_lower: Vec<String> =
+        areas.values().flatten().map(|n| n.to_lowercase()).collect();
     for llm_prop in &raw.proposals {
         let (kind, entity_id, proposed_name, proposed_type) = match &llm_prop.target {
             LlmTarget::Existing { existing_id } => {
@@ -1310,13 +1306,15 @@ fn validate_llm_output(
                 // extend the name are untouched. M2 ruling: EACH endpoint is
                 // checked independently — a collision on EITHER (source OR
                 // target) drops the edge.
-                let colliding = [&edge.source, &edge.target].into_iter().find_map(|endpoint| {
-                    let name = endpoint_new_name(endpoint)?;
-                    area_names_lower
-                        .iter()
-                        .any(|n| *n == name.to_lowercase())
-                        .then_some(name)
-                });
+                let colliding = [&edge.source, &edge.target]
+                    .into_iter()
+                    .find_map(|endpoint| {
+                        let name = endpoint_new_name(endpoint)?;
+                        area_names_lower
+                            .iter()
+                            .any(|n| *n == name.to_lowercase())
+                            .then_some(name)
+                    });
                 if let Some(name) = colliding {
                     dropped.push(format!(
                         "edge_add dropped: new_name \"{name}\" collides (NOCASE) with a configured area name (§6.5)"
@@ -1690,7 +1688,10 @@ pub(crate) fn emit_guidance_load_diagnostics_once(
             e.into_inner()
         });
         if printed.insert(key) {
-            eprintln!("[librarian] guidance resolution for {source_path}: {} {}", d.code, d.message);
+            eprintln!(
+                "[librarian] guidance resolution for {source_path}: {} {}",
+                d.code, d.message
+            );
         }
     }
 }
@@ -1795,8 +1796,12 @@ pub(crate) fn run_synthesis_areas_with_completer(
     let source_date = std::fs::read_to_string(source_path)
         .ok()
         .and_then(|content| crate::librarian::precedence::source_date_ms(&content));
-    let AssembledContext { candidates, numbered, truncated, .. } =
-        assemble_synthesis_context(conn, source_path, source_chunks, deposit_hub)?;
+    let AssembledContext {
+        candidates,
+        numbered,
+        truncated,
+        ..
+    } = assemble_synthesis_context(conn, source_path, source_chunks, deposit_hub)?;
     let read = read_snapshot(conn, trigger_doc_id, &numbered)?;
 
     // Constrain edge extraction to each target's declared vocabulary (#158).
@@ -1876,17 +1881,14 @@ pub(crate) fn run_synthesis_areas_with_completer(
     // uses, so the configured vault root makes absolute `source_path` values
     // resolve. No guidance (empty-after-trim, tie refusal, cap refusal, no
     // config) degrades to today's prompt, byte-identical.
-    let guidance_resolution = crate::config::ingest_policy_for_db(conn.path())
-        .guidance_for(source_path, vault_root);
+    let guidance_resolution =
+        crate::config::ingest_policy_for_db(conn.path()).guidance_for(source_path, vault_root);
     // Fold T3-1d m4: the load-diagnostic line fires ONCE per process, not
     // once per document — every document of an ingest with a malformed
     // config resolves the same broken guidance and would otherwise repeat
     // the identical line per document. The helper is a free fn so the
     // print-once contract is unit-testable via the child-re-exec harness.
-    emit_guidance_load_diagnostics_once(
-        source_path,
-        &guidance_resolution.diagnostics,
-    );
+    emit_guidance_load_diagnostics_once(source_path, &guidance_resolution.diagnostics);
     let system = build_system_prompt(
         mode,
         &vocab,
@@ -2365,9 +2367,10 @@ fn judge_auto_bundle(
     };
     for item in &bundle.items {
         let mut item = item.clone();
-        let target_id = item.target_id.clone().filter(|_| {
-            matches!(item.item_type.as_str(), "fact_update" | "fact_archive")
-        });
+        let target_id = item
+            .target_id
+            .clone()
+            .filter(|_| matches!(item.item_type.as_str(), "fact_update" | "fact_archive"));
         let Some(target_id) = target_id else {
             judged.auto.push(item);
             continue;
@@ -3080,9 +3083,17 @@ mod tests {
                 tasks: vec![],
             }],
         };
-        let (validated, _dropped) =
-            validate_llm_output(&raw, SynthesisMode::Synthesize, &[], &numbered, "test", 10, &BTreeMap::new(), false)
-                .unwrap();
+        let (validated, _dropped) = validate_llm_output(
+            &raw,
+            SynthesisMode::Synthesize,
+            &[],
+            &numbered,
+            "test",
+            10,
+            &BTreeMap::new(),
+            false,
+        )
+        .unwrap();
         assert_eq!(validated[0].items[0].evidence.len(), 1);
         assert_eq!(validated[0].items[0].evidence[0].chunk_id, Some(1));
     }
@@ -3128,9 +3139,17 @@ mod tests {
                 }],
             }],
         };
-        let (validated, _dropped) =
-            validate_llm_output(&raw, SynthesisMode::Summarize, &[], &numbered, "test", 10, &BTreeMap::new(), false)
-                .unwrap();
+        let (validated, _dropped) = validate_llm_output(
+            &raw,
+            SynthesisMode::Summarize,
+            &[],
+            &numbered,
+            "test",
+            10,
+            &BTreeMap::new(),
+            false,
+        )
+        .unwrap();
         assert_eq!(validated.len(), 1);
         assert_eq!(validated[0].items.len(), 1);
         assert_eq!(validated[0].items[0].item_type, "summary_update");
@@ -4375,7 +4394,14 @@ mod tests {
 
     #[test]
     fn system_prompt_without_vocabulary_is_unchanged_shape() {
-        let prompt = build_system_prompt(SynthesisMode::Synthesize, &[], &BTreeMap::new(), &[], &BTreeMap::new(), None);
+        let prompt = build_system_prompt(
+            SynthesisMode::Synthesize,
+            &[],
+            &BTreeMap::new(),
+            &[],
+            &BTreeMap::new(),
+            None,
+        );
         assert!(
             !prompt.contains("ONLY the following edge_type"),
             "an empty vocabulary must not emit a closed-vocabulary clause"
@@ -4948,10 +4974,21 @@ mod tests {
                 tasks: vec![],
             }],
         };
-        let (validated, dropped) =
-            validate_llm_output(&raw, SynthesisMode::Synthesize, &candidates, &[], "test", 10, &areas, true)
-                .unwrap();
-        assert!(dropped.is_empty(), "in-vocabulary area must not drop: {dropped:?}");
+        let (validated, dropped) = validate_llm_output(
+            &raw,
+            SynthesisMode::Synthesize,
+            &candidates,
+            &[],
+            "test",
+            10,
+            &areas,
+            true,
+        )
+        .unwrap();
+        assert!(
+            dropped.is_empty(),
+            "in-vocabulary area must not drop: {dropped:?}"
+        );
         let fact = validated[0]
             .items
             .iter()
@@ -5130,12 +5167,8 @@ mod tests {
     /// only when the deposit declared a kind AND synthesis yielded an update.
     #[test]
     fn lost_kind_diagnostic_fires_once_for_declared_kind_on_update() {
-        let msg = super::lost_kind_diagnostic(
-            Some("rule"),
-            true,
-            "deposits/west.md",
-            &["e-1", "e-2"],
-        );
+        let msg =
+            super::lost_kind_diagnostic(Some("rule"), true, "deposits/west.md", &["e-1", "e-2"]);
         assert!(
             msg.is_some(),
             "declared kind + update ⇒ exactly one diagnostic"
@@ -5234,9 +5267,7 @@ mod tests {
         .unwrap();
 
         let mut stmt = conn
-            .prepare(
-                "SELECT payload FROM curated_proposal_items WHERE item_type = 'fact_update'",
-            )
+            .prepare("SELECT payload FROM curated_proposal_items WHERE item_type = 'fact_update'")
             .unwrap();
         let payloads: Vec<String> = stmt
             .query_map([], |r| r.get::<_, String>(0))
@@ -5274,7 +5305,12 @@ mod tests {
         setup_sql: &str,
     ) -> (Connection, Result<()>) {
         let completer = MockCompleter::new(vec![w4_response(facts)]);
-        try_w4_on(open_in_memory().unwrap(), target_tier, setup_sql, &completer)
+        try_w4_on(
+            open_in_memory().unwrap(),
+            target_tier,
+            setup_sql,
+            &completer,
+        )
     }
 
     fn w4_response(facts: serde_json::Value) -> String {
@@ -5450,7 +5486,10 @@ mod tests {
         );
         assert_eq!(
             w4_items(&conn),
-            vec![pair("fact_add", "approved"), pair("fact_update", "approved")]
+            vec![
+                pair("fact_add", "approved"),
+                pair("fact_update", "approved")
+            ]
         );
     }
 
@@ -5542,8 +5581,7 @@ mod tests {
         }
         impl LlmCompleter for EditMidFlight {
             fn complete(&self, _system: &str, _user: &str) -> Result<String> {
-                crate::db::connection::open_app_db(&self.db_path, None)?
-                    .execute_batch(self.sql)?;
+                crate::db::connection::open_app_db(&self.db_path, None)?.execute_batch(self.sql)?;
                 Ok(self.json.clone())
             }
         }
@@ -5743,9 +5781,17 @@ mod tests {
                 tasks: vec![],
             }],
         };
-        let (validated, dropped) =
-            validate_llm_output(&raw, SynthesisMode::Synthesize, &candidates, &[], "test", 10, &areas, true)
-                .unwrap();
+        let (validated, dropped) = validate_llm_output(
+            &raw,
+            SynthesisMode::Synthesize,
+            &candidates,
+            &[],
+            "test",
+            10,
+            &areas,
+            true,
+        )
+        .unwrap();
         let bodies: Vec<&str> = validated[0]
             .items
             .iter()
@@ -5757,7 +5803,11 @@ mod tests {
             vec!["No area at all.", "Good vocab."],
             "only in-vocabulary / arealess facts survive"
         );
-        assert_eq!(dropped.len(), 1, "the rejection must be reported: {dropped:?}");
+        assert_eq!(
+            dropped.len(),
+            1,
+            "the rejection must be reported: {dropped:?}"
+        );
         assert!(
             dropped[0].contains("networking"),
             "the report names the offending value: {dropped:?}"
@@ -5814,9 +5864,17 @@ mod tests {
                 },
             ],
         };
-        let (validated, dropped) =
-            validate_llm_output(&raw, SynthesisMode::Synthesize, &candidates, &[], "test", 10, &areas, true)
-                .unwrap();
+        let (validated, dropped) = validate_llm_output(
+            &raw,
+            SynthesisMode::Synthesize,
+            &candidates,
+            &[],
+            "test",
+            10,
+            &areas,
+            true,
+        )
+        .unwrap();
         for prop in &validated {
             assert!(
                 prop.items.iter().all(|i| i.payload.get("area").is_none()),
@@ -5866,9 +5924,17 @@ mod tests {
                 tasks: vec![],
             }],
         };
-        let (validated, dropped) =
-            validate_llm_output(&raw, SynthesisMode::Synthesize, &candidates, &[], "test", 10, &areas, true)
-                .unwrap();
+        let (validated, dropped) = validate_llm_output(
+            &raw,
+            SynthesisMode::Synthesize,
+            &candidates,
+            &[],
+            "test",
+            10,
+            &areas,
+            true,
+        )
+        .unwrap();
         let edge_names: Vec<String> = validated[0]
             .items
             .iter()
@@ -5886,7 +5952,11 @@ mod tests {
             vec!["deployment"],
             "exact NOCASE collision dropped, near-duplicate kept"
         );
-        assert_eq!(dropped.len(), 1, "the §6.5 drop must carry a reason: {dropped:?}");
+        assert_eq!(
+            dropped.len(),
+            1,
+            "the §6.5 drop must carry a reason: {dropped:?}"
+        );
         assert!(
             dropped[0].contains("deploy"),
             "the reason names the colliding new_name: {dropped:?}"
@@ -5927,9 +5997,17 @@ mod tests {
                 tasks: vec![],
             }],
         };
-        let (validated, dropped) =
-            validate_llm_output(&raw, SynthesisMode::Synthesize, &candidates, &[], "test", 10, &areas, false)
-                .unwrap();
+        let (validated, dropped) = validate_llm_output(
+            &raw,
+            SynthesisMode::Synthesize,
+            &candidates,
+            &[],
+            "test",
+            10,
+            &areas,
+            false,
+        )
+        .unwrap();
         let fact = validated[0]
             .items
             .iter()
@@ -5982,11 +6060,21 @@ mod tests {
                 tasks: vec![],
             }],
         };
-        let (validated, dropped) =
-            validate_llm_output(&raw, SynthesisMode::Synthesize, &candidates, &[], "test", 10, &areas, true)
-                .unwrap();
+        let (validated, dropped) = validate_llm_output(
+            &raw,
+            SynthesisMode::Synthesize,
+            &candidates,
+            &[],
+            "test",
+            10,
+            &areas,
+            true,
+        )
+        .unwrap();
         assert!(
-            validated.iter().all(|p| p.items.iter().all(|i| i.item_type != "fact_add")),
+            validated
+                .iter()
+                .all(|p| p.items.iter().all(|i| i.item_type != "fact_add")),
             "the area-bearing fact must NOT survive as whole-repo"
         );
         assert!(
@@ -6024,9 +6112,17 @@ mod tests {
                 tasks: vec![],
             }],
         };
-        let (validated, dropped) =
-            validate_llm_output(&raw, SynthesisMode::Synthesize, &candidates, &[], "test", 10, &areas, true)
-                .unwrap();
+        let (validated, dropped) = validate_llm_output(
+            &raw,
+            SynthesisMode::Synthesize,
+            &candidates,
+            &[],
+            "test",
+            10,
+            &areas,
+            true,
+        )
+        .unwrap();
         // The collided edge was the proposal's only item, so the whole
         // proposal is skipped; assert through a flat scan either way.
         let edge_items: Vec<_> = validated
@@ -6038,7 +6134,11 @@ mod tests {
             edge_items.is_empty(),
             "a target-only §6.5 collision must drop the edge: {edge_items:?}"
         );
-        assert_eq!(dropped.len(), 1, "the drop must carry a reason: {dropped:?}");
+        assert_eq!(
+            dropped.len(),
+            1,
+            "the drop must carry a reason: {dropped:?}"
+        );
         assert!(
             dropped[0].contains("deploy"),
             "the reason names the colliding new_name: {dropped:?}"
@@ -6050,8 +6150,9 @@ mod tests {
     /// (never an edge item) and the attach-through-what-it-concerns rule.
     #[test]
     fn areas_write_path_clause_carries_membership_and_attach_sentences() {
-        let areas_by_hub: AreasVocab =
-            [("ent-hub".to_string(), vec!["deploy".to_string()])].into_iter().collect();
+        let areas_by_hub: AreasVocab = [("ent-hub".to_string(), vec!["deploy".to_string()])]
+            .into_iter()
+            .collect();
         let prompt = build_system_prompt(
             SynthesisMode::Synthesize,
             &[],
@@ -6077,8 +6178,9 @@ mod tests {
     /// Synthesize mode only.
     #[test]
     fn brain_guidance_section_appears_once_after_vocabulary_clauses() {
-        let areas_by_hub: AreasVocab =
-            [("ent-hub".to_string(), vec!["deploy".to_string()])].into_iter().collect();
+        let areas_by_hub: AreasVocab = [("ent-hub".to_string(), vec!["deploy".to_string()])]
+            .into_iter()
+            .collect();
         let prompt = build_system_prompt(
             SynthesisMode::Synthesize,
             &["depends_on", "owned_by"],
@@ -6087,17 +6189,25 @@ mod tests {
             &areas_by_hub,
             Some("Answer like a curator."),
         );
-        assert_eq!(prompt.matches("--- Brain guidance ---").count(), 1,
-            "section open marker must appear exactly once:\n{prompt}");
-        assert_eq!(prompt.matches("--- End brain guidance ---").count(), 1,
-            "section close marker must appear exactly once:\n{prompt}");
+        assert_eq!(
+            prompt.matches("--- Brain guidance ---").count(),
+            1,
+            "section open marker must appear exactly once:\n{prompt}"
+        );
+        assert_eq!(
+            prompt.matches("--- End brain guidance ---").count(),
+            1,
+            "section close marker must appear exactly once:\n{prompt}"
+        );
         assert!(
             prompt.contains("Use ONLY the following edge_type values")
                 && prompt.contains("exactly as written: rule")
                 && prompt.contains("For ent-hub: areas = deploy."),
             "vocabulary and areas clauses must still be present:\n{prompt}"
         );
-        let vocab_idx = prompt.find("Use ONLY the following edge_type values").unwrap();
+        let vocab_idx = prompt
+            .find("Use ONLY the following edge_type values")
+            .unwrap();
         let areas_idx = prompt.find("For ent-hub: areas = deploy.").unwrap();
         let open_idx = prompt.find("--- Brain guidance ---").unwrap();
         assert!(
@@ -6118,12 +6228,7 @@ mod tests {
     /// `build_system_prompt` fails this test.
     #[test]
     fn summarize_mode_never_receives_brain_guidance() {
-        for guidance in [
-            None,
-            Some(""),
-            Some("   "),
-            Some("Answer like a curator."),
-        ] {
+        for guidance in [None, Some(""), Some("   "), Some("Answer like a curator.")] {
             let prompt = build_system_prompt(
                 SynthesisMode::Summarize,
                 &[],
@@ -6190,7 +6295,14 @@ mod tests {
                 "no-guidance SYNTHESIZE prompt must be byte-identical (guidance {guidance:?})"
             );
             assert_eq!(
-                build_system_prompt(SynthesisMode::Summarize, &args.1, &args.2, &args.3, &args.4, guidance),
+                build_system_prompt(
+                    SynthesisMode::Summarize,
+                    &args.1,
+                    &args.2,
+                    &args.3,
+                    &args.4,
+                    guidance
+                ),
                 format!("{}{}", GOLDEN_PRE_RULE_SUMMARIZE, rule_suffix()),
                 "no-guidance SUMMARIZE prompt must be byte-identical (guidance {guidance:?})"
             );
@@ -6313,7 +6425,10 @@ mod tests {
             res.guidance
         );
         assert_eq!(res.diagnostics.len(), 1);
-        assert_eq!(res.diagnostics[0].code, crate::config::GUIDANCE_MALFORMED_CODE);
+        assert_eq!(
+            res.diagnostics[0].code,
+            crate::config::GUIDANCE_MALFORMED_CODE
+        );
 
         // The prompt for that document is byte-identical to the no-guidance
         // built-in prompt (guidance None ⇒ the pinned golden bytes).
@@ -6360,11 +6475,8 @@ mod tests {
                     crate::librarian::deposit_kind_from_content(deposit_path, deposit_bytes);
                 assert_eq!(deposit_kind.as_deref(), Some("trap"));
 
-                let (doc_id, chunk_id) = seed_doc_and_chunk(
-                    &conn,
-                    deposit_path,
-                    "Alpha deploy notes for the runbook",
-                );
+                let (doc_id, chunk_id) =
+                    seed_doc_and_chunk(&conn, deposit_path, "Alpha deploy notes for the runbook");
                 seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
                 let json = serde_json::json!({
                     "proposals": [{
@@ -6418,7 +6530,11 @@ mod tests {
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .unwrap();
-                assert_eq!(okf.as_deref(), Some("trap"), "kind: trap must bind okf_type");
+                assert_eq!(
+                    okf.as_deref(),
+                    Some("trap"),
+                    "kind: trap must bind okf_type"
+                );
 
                 // `ct recall` surface (recall_item is the shared builder).
                 let title: String = conn
@@ -6428,8 +6544,8 @@ mod tests {
                         |r| r.get(0),
                     )
                     .unwrap();
-                let recalled = crate::wisdom_match::recall_item(
-                    crate::wisdom_match::RecallItemInput {
+                let recalled =
+                    crate::wisdom_match::recall_item(crate::wisdom_match::RecallItemInput {
                         id: &fact_id,
                         entity_id: Some("ent-alpha"),
                         title: Some(&title),
@@ -6439,8 +6555,7 @@ mod tests {
                         source_type: Some("librarian_inferred"),
                         okf_verified: None,
                         okf_type: okf.as_deref(),
-                    },
-                );
+                    });
                 assert_eq!(
                     recalled.get("kind").and_then(|k| k.as_str()),
                     Some("trap"),
@@ -6473,11 +6588,12 @@ mod tests {
 
                 // ── untyped arm: no kind key at all ──
                 let untyped_path = "/vault/immutable-source-files/agents/beta-plain.md";
-                let untyped_kind =
-                    crate::librarian::deposit_kind_from_content(untyped_path, "---\ntitle: Beta\n---\nBeta overview\n");
+                let untyped_kind = crate::librarian::deposit_kind_from_content(
+                    untyped_path,
+                    "---\ntitle: Beta\n---\nBeta overview\n",
+                );
                 assert_eq!(untyped_kind, None);
-                let (doc_id2, chunk_id2) =
-                    seed_doc_and_chunk(&conn, untyped_path, "Beta overview");
+                let (doc_id2, chunk_id2) = seed_doc_and_chunk(&conn, untyped_path, "Beta overview");
                 seed_entity_with_fact(&conn, "ent-beta", "Beta", "fact-b1");
                 let json2 = serde_json::json!({
                     "proposals": [{
@@ -6530,8 +6646,8 @@ mod tests {
                     )
                     .unwrap();
                 assert!(uokf.is_none(), "an untyped deposit must stay NULL");
-                let untyped_recalled = crate::wisdom_match::recall_item(
-                    crate::wisdom_match::RecallItemInput {
+                let untyped_recalled =
+                    crate::wisdom_match::recall_item(crate::wisdom_match::RecallItemInput {
                         id: &uid,
                         entity_id: Some("ent-beta"),
                         title: None,
@@ -6541,8 +6657,7 @@ mod tests {
                         source_type: Some("librarian_inferred"),
                         okf_verified: None,
                         okf_type: uokf.as_deref(),
-                    },
-                );
+                    });
                 assert!(
                     untyped_recalled.get("kind").is_none(),
                     "an untyped deposit returns no kind: {untyped_recalled}"
@@ -6616,8 +6731,11 @@ mod tests {
                 )
                 .unwrap();
 
-                let (doc_id, chunk_id) =
-                    seed_doc_and_chunk(&conn, &typed_path_str, "Gamma deploy notes for the runbook");
+                let (doc_id, chunk_id) = seed_doc_and_chunk(
+                    &conn,
+                    &typed_path_str,
+                    "Gamma deploy notes for the runbook",
+                );
                 let _ = (doc_id, chunk_id);
                 seed_entity_with_fact(&conn, "ent-gamma", "Gamma", "fact-g1");
                 let json = serde_json::json!({
@@ -6795,7 +6913,11 @@ mod tests {
                     .to_string();
                     let mock = MockCompleter::new(vec![json]);
                     crate::librarian::generate_summary_with(
-                        &mut conn, &note, "test-model", false, &mock,
+                        &mut conn,
+                        &note,
+                        "test-model",
+                        false,
+                        &mock,
                     )
                     .unwrap();
                     ["A dated new fact.", "The delta release ships every Monday"]
@@ -6961,7 +7083,12 @@ mod tests {
         // ── parent arm: re-exec self, capture the child's stderr ──
         let exe = std::env::current_exe().expect("current_exe");
         let out = std::process::Command::new(&exe)
-            .args(["--exact", filter.as_str(), "--nocapture", "--test-threads=1"])
+            .args([
+                "--exact",
+                filter.as_str(),
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env(T3_1B_M6_CHILD_ENV, "1")
             .env_remove("RUST_TEST_WORKERS")
             .output()
@@ -7005,8 +7132,7 @@ mod tests {
         let mod_path = module_path!();
         let crate_prefix = concat!(env!("CARGO_CRATE_NAME"), "::");
         let mod_no_crate = mod_path.strip_prefix(crate_prefix).unwrap_or(mod_path);
-        let filter =
-            format!("{mod_no_crate}::guidance_load_diagnostics_print_exactly_once");
+        let filter = format!("{mod_no_crate}::guidance_load_diagnostics_print_exactly_once");
         if std::env::var(T3_1D_M4_CHILD_ENV).as_deref() == Ok("1") {
             let tie = vec![crate::config::GuidanceDiagnostic {
                 code: "guidance_tie".to_string(),
@@ -7025,7 +7151,12 @@ mod tests {
         // ── parent arm: re-exec self, capture the child's stderr ──
         let exe = std::env::current_exe().expect("current_exe");
         let out = std::process::Command::new(&exe)
-            .args(["--exact", filter.as_str(), "--nocapture", "--test-threads=1"])
+            .args([
+                "--exact",
+                filter.as_str(),
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env(T3_1D_M4_CHILD_ENV, "1")
             .env_remove("RUST_TEST_WORKERS")
             .output()
@@ -7104,8 +7235,14 @@ mod tests {
         )
         .unwrap();
         assert!(validated.is_empty());
-        assert!(!dropped.is_empty(), "candidate-gate drop of a hub target must be reported");
-        assert!(dropped[0].contains("ent-hub"), "report names the target: {dropped:?}");
+        assert!(
+            !dropped.is_empty(),
+            "candidate-gate drop of a hub target must be reported"
+        );
+        assert!(
+            dropped[0].contains("ent-hub"),
+            "report names the target: {dropped:?}"
+        );
         // Plain unknown target, no area, not configured: legacy silent drop.
         let (validated, dropped) = validate_llm_output(
             &mk_prop("ent-nowhere", None),
@@ -7119,7 +7256,10 @@ mod tests {
         )
         .unwrap();
         assert!(validated.is_empty());
-        assert!(dropped.is_empty(), "legacy silent drop is preserved: {dropped:?}");
+        assert!(
+            dropped.is_empty(),
+            "legacy silent drop is preserved: {dropped:?}"
+        );
     }
 
     /// §6.8.4 negatives: a live NON-configured hub id resolves Unresolved and
@@ -7185,8 +7325,8 @@ mod tests {
         // glob imports do not chain through non-pub `use` bindings.
         use super::super::{
             assemble_synthesis_context, build_llm_completer, run_synthesis_with_completer,
-            AssembledContext, LlmCompleter, SynthesisMode, GUIDANCE_SECTION_OPEN,
-            CONTEXT_BYTE_LIMIT, truncate_context,
+            truncate_context, AssembledContext, LlmCompleter, SynthesisMode, CONTEXT_BYTE_LIMIT,
+            GUIDANCE_SECTION_OPEN,
         };
         use super::{open_in_memory, rule_suffix, seed_doc_and_chunk, watermark_of, RULE_LINE};
         use crate::librarian::{is_doc_clean, ChunkRow};
@@ -7284,14 +7424,13 @@ mod tests {
             )
             .expect("base scratch config parses");
             if let Ok(s) = std::env::var("CT_GATE_GENERATION_JSON") {
-                let generation: serde_json::Value = serde_json::from_str(&s)
-                    .unwrap_or_else(|e| {
-                        panic!(
-                            "CT_GATE_GENERATION_JSON is not valid JSON for the scratch \
+                let generation: serde_json::Value = serde_json::from_str(&s).unwrap_or_else(|e| {
+                    panic!(
+                        "CT_GATE_GENERATION_JSON is not valid JSON for the scratch \
                              gate brain config: {e}; set CT_GATE_GENERATION_JSON to the \
                              external ZAI profile JSON (GenerationConfig shape)"
-                        )
-                    });
+                    )
+                });
                 config["generation"] = generation;
             }
             std::fs::write(
@@ -7351,12 +7490,9 @@ mod tests {
         #[should_panic(expected = "CT_GATE_GENERATION_JSON")]
         fn invalid_env_json_panics_naming_env_var() {
             let brain = tempfile::TempDir::new().unwrap();
-            temp_env::with_vars(
-                [("CT_GATE_GENERATION_JSON", Some("{not json"))],
-                || {
-                    write_scratch_config(brain.path());
-                },
-            );
+            temp_env::with_vars([("CT_GATE_GENERATION_JSON", Some("{not json"))], || {
+                write_scratch_config(brain.path());
+            });
         }
 
         /// #425 regression stress: the scratch-brain harness must read
@@ -7391,14 +7527,11 @@ mod tests {
                     // straight back in and starve the reader (unfair-mutex
                     // liveness fix).
                     std::thread::yield_now();
-                    temp_env::with_vars(
-                        [("CT_GATE_GENERATION_JSON", Some("{not json"))],
-                        || {
-                            // Hold the poisoned value under the lock briefly
-                            // so an outside-lock read collides with it.
-                            std::thread::sleep(Duration::from_micros(200));
-                        },
-                    );
+                    temp_env::with_vars([("CT_GATE_GENERATION_JSON", Some("{not json"))], || {
+                        // Hold the poisoned value under the lock briefly
+                        // so an outside-lock read collides with it.
+                        std::thread::sleep(Duration::from_micros(200));
+                    });
                 }
             });
             // Fold: stop/join used to live on the success path
@@ -7442,16 +7575,16 @@ mod tests {
             key_phrases: Vec<String>,
         }
 
-    #[derive(Debug)]
-    struct Fixture {
-        name: String,
-        path: String,
-        body: String,
-        key_phrases: Vec<String>,
-    }
+        #[derive(Debug)]
+        struct Fixture {
+            name: String,
+            path: String,
+            body: String,
+            key_phrases: Vec<String>,
+        }
 
-    #[derive(Debug, Default)]
-    struct ArmStats {
+        #[derive(Debug, Default)]
+        struct ArmStats {
             label: &'static str,
             keep_hits_runs: Vec<usize>,
             leave_hits_runs: Vec<usize>,
@@ -7463,8 +7596,8 @@ mod tests {
         /// no-gate-env no-op (which must never fail) from an actual run.
         /// FOLD-B item 4: `verdicts` is the pure adjudication of the three
         /// pass criteria; `None` on a skipped run.
-    #[derive(Debug)]
-    struct GateReport {
+        #[derive(Debug)]
+        struct GateReport {
             skipped: bool,
             arms: Vec<ArmStats>,
             verdicts: Option<GateVerdicts>,
@@ -7655,7 +7788,11 @@ mod tests {
 
         /// `assemble_bench_context` on a caller-owned connection (spec §3.4
         /// cost fallback). Each `path` may be seeded once per connection.
-        fn assemble_bench_context_on(conn: &Connection, path: &str, body: &str) -> AssembledContext {
+        fn assemble_bench_context_on(
+            conn: &Connection,
+            path: &str,
+            body: &str,
+        ) -> AssembledContext {
             let (_doc_id, chunks) = seed_bench_chunks(conn, path, body);
             assemble_synthesis_context(conn, path, &chunks, None)
                 .unwrap_or_else(|e| panic!("assemble_bench_context {path}: assembly: {e:#}"))
@@ -7777,10 +7914,7 @@ mod tests {
         fn sha256_bytes(b: &[u8]) -> String {
             let mut h = Sha256::new();
             h.update(b);
-            h.finalize()
-                .iter()
-                .map(|x| format!("{x:02x}"))
-                .collect()
+            h.finalize().iter().map(|x| format!("{x:02x}")).collect()
         }
 
         fn load_fixtures(dir: &Path) -> (Vec<Fixture>, Vec<Fixture>) {
@@ -7802,12 +7936,13 @@ mod tests {
             let mut leaves = Vec::new();
             let entries = leave_out_corpus_entries(dir);
             // One connection for all window checks (spec §3.4 cost fallback).
-            let window_conn = open_in_memory()
-                .unwrap_or_else(|e| panic!("load_fixtures {}: open_in_memory: {e:#}", dir.display()));
+            let window_conn = open_in_memory().unwrap_or_else(|e| {
+                panic!("load_fixtures {}: open_in_memory: {e:#}", dir.display())
+            });
             for md in entries {
                 let sidecar_path = md.with_extension("json");
-                let body_bytes = fs::read(&md)
-                    .unwrap_or_else(|e| panic!("fixture {}: {e}", md.display()));
+                let body_bytes =
+                    fs::read(&md).unwrap_or_else(|e| panic!("fixture {}: {e}", md.display()));
                 let sidecar_bytes = fs::read(&sidecar_path)
                     .unwrap_or_else(|e| panic!("sidecar {}: {e}", sidecar_path.display()));
                 let sidecar: Sidecar = serde_json::from_slice(&sidecar_bytes)
@@ -7850,11 +7985,7 @@ mod tests {
                     leaves.push(fixture);
                 }
             }
-            assert_eq!(
-                pinned.len(),
-                80,
-                "manifest must cover all 80 fixture pairs"
-            );
+            assert_eq!(pinned.len(), 80, "manifest must cover all 80 fixture pairs");
             assert_eq!(keeps.len(), 40, "expected 40 keep fixtures");
             assert_eq!(leaves.len(), 40, "expected 40 leave-out fixtures");
             (keeps, leaves)
@@ -7938,24 +8069,24 @@ mod tests {
         }
 
         fn fact_bodies(conn: &Connection, doc_id: i64) -> Vec<String> {
-                // FOLD-A item 1 (K): per-fixture isolation. Doc-link column:
-                // `curated_proposal_sources.doc_id` (okf_ddl.rs CURATED_TABLES_DDL,
-                // `CREATE TABLE curated_proposal_sources`), joined through
-                // `curated_proposal_items.proposal_id`. Previously this query read
-                // EVERY fact in the run's shared DB with no doc filter, so fixture
-                // N got credit for earlier fixtures' facts (inflated scores).
-                //
-                // FOLD-B item 1 (CRITICAL scoring fix): the old literal
-                // `item_type = 'fact'` can NEVER exist under the shipped schema —
-                // the CHECK (src/db/okf_ddl.rs ~:255) permits only
-                // fact_add/fact_update/fact_archive/edge_add/task_add/summary_update,
-                // and production synthesis writes extracted facts as
-                // `item_type: "fact_add"` (src/librarian/synthesis.rs ~:1164;
-                // contradicting bodies ride `fact_update`, ~:1182). The gate would
-                // have scored 0/40 regardless of model behavior. Score over the
-                // item_type(s) the writer actually emits for extracted fact
-                // bodies; payload/body extraction and the textual matcher
-                // downstream are untouched.
+            // FOLD-A item 1 (K): per-fixture isolation. Doc-link column:
+            // `curated_proposal_sources.doc_id` (okf_ddl.rs CURATED_TABLES_DDL,
+            // `CREATE TABLE curated_proposal_sources`), joined through
+            // `curated_proposal_items.proposal_id`. Previously this query read
+            // EVERY fact in the run's shared DB with no doc filter, so fixture
+            // N got credit for earlier fixtures' facts (inflated scores).
+            //
+            // FOLD-B item 1 (CRITICAL scoring fix): the old literal
+            // `item_type = 'fact'` can NEVER exist under the shipped schema —
+            // the CHECK (src/db/okf_ddl.rs ~:255) permits only
+            // fact_add/fact_update/fact_archive/edge_add/task_add/summary_update,
+            // and production synthesis writes extracted facts as
+            // `item_type: "fact_add"` (src/librarian/synthesis.rs ~:1164;
+            // contradicting bodies ride `fact_update`, ~:1182). The gate would
+            // have scored 0/40 regardless of model behavior. Score over the
+            // item_type(s) the writer actually emits for extracted fact
+            // bodies; payload/body extraction and the textual matcher
+            // downstream are untouched.
             let mut stmt = conn
                 .prepare(
                     "SELECT i.payload FROM curated_proposal_items i
@@ -8071,10 +8202,8 @@ mod tests {
                             if attempt >= self.max_attempts || !error_is_retryable(&text) {
                                 return Err(e);
                             }
-                            let idx =
-                                (attempt as usize - 1).min(RETRY_BACKOFF_SECS.len() - 1);
-                            let secs =
-                                retry_after_secs(&text).unwrap_or(RETRY_BACKOFF_SECS[idx]);
+                            let idx = (attempt as usize - 1).min(RETRY_BACKOFF_SECS.len() - 1);
+                            let secs = retry_after_secs(&text).unwrap_or(RETRY_BACKOFF_SECS[idx]);
                             (self.sleep)(secs);
                             attempt += 1;
                         }
@@ -8131,16 +8260,15 @@ mod tests {
         fn sha256_hex(s: &str) -> String {
             let mut h = Sha256::new();
             h.update(s.as_bytes());
-            h.finalize()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect()
+            h.finalize().iter().map(|b| format!("{b:02x}")).collect()
         }
 
         /// FOLD-A item 4: unit identity = sha256(model_pin + ':' +
         /// arm_prompt_version + ':' + fixture_body_sha256).
         fn unit_key(model_pin: &str, prompt_version: &str, fixture_body_sha256: &str) -> String {
-            sha256_hex(&format!("{model_pin}:{prompt_version}:{fixture_body_sha256}"))
+            sha256_hex(&format!(
+                "{model_pin}:{prompt_version}:{fixture_body_sha256}"
+            ))
         }
 
         /// FOLD-A item 4 (B/G/L): one journal line per unit.
@@ -8178,9 +8306,7 @@ mod tests {
                 Journal::new(
                     std::env::var(JOURNAL_ENV)
                         .map(PathBuf::from)
-                        .unwrap_or_else(|_| {
-                            std::env::temp_dir().join("ct-gate-journal.jsonl")
-                        }),
+                        .unwrap_or_else(|_| std::env::temp_dir().join("ct-gate-journal.jsonl")),
                 )
             }
 
@@ -8379,7 +8505,16 @@ mod tests {
             sleep: &(dyn Fn(u64) + Send + Sync),
         ) -> (usize, usize) {
             run_arm_pass_with_pool(
-                inner, arm, run, keeps, leaves, watermark_model, journal, resume, sleep, 1,
+                inner,
+                arm,
+                run,
+                keeps,
+                leaves,
+                watermark_model,
+                journal,
+                resume,
+                sleep,
+                1,
             )
         }
 
@@ -8503,10 +8638,7 @@ mod tests {
                 }
                 true
             };
-            let c1 = [
-                b_runs[0] >= keep_floor,
-                b_runs[1] >= keep_floor,
-            ];
+            let c1 = [b_runs[0] >= keep_floor, b_runs[1] >= keep_floor];
             let c2 = [
                 a_runs[0].saturating_sub(b_runs[0]) <= 1,
                 a_runs[1].saturating_sub(b_runs[1]) <= 1,
@@ -8682,13 +8814,14 @@ mod tests {
                 } else {
                     HashMap::new()
                 };
-                let resume: Option<&HashMap<String, JournalLine>> =
-                    if resume_enabled { Some(&resume_map) } else { None };
+                let resume: Option<&HashMap<String, JournalLine>> = if resume_enabled {
+                    Some(&resume_map)
+                } else {
+                    None
+                };
                 // FOLD-B item 5 (C): concurrency pool. Default 1 (fold-A
                 // behavior), clamped 1..=8.
-                let pool_size = pool_size_from_env(
-                    std::env::var("CT_GATE_POOL").ok().as_deref(),
-                );
+                let pool_size = pool_size_from_env(std::env::var("CT_GATE_POOL").ok().as_deref());
                 // FOLD-B item 4: planned-total for the progress lines.
                 GATE_UNITS_TOTAL.store(
                     (keeps.len() + leaves.len()) * 5, // arms a/b x2 + arm c x1
@@ -8697,14 +8830,26 @@ mod tests {
                 let run_pass = |arm: Arm, run: usize| -> (usize, usize) {
                     if pool_size > 1 {
                         run_arm_pass_with_pool(
-                            &*inner, arm, run, &keeps, &leaves, watermark_model, &journal,
+                            &*inner,
+                            arm,
+                            run,
+                            &keeps,
+                            &leaves,
+                            watermark_model,
+                            &journal,
                             resume,
                             &|s| std::thread::sleep(std::time::Duration::from_secs(s)),
                             pool_size,
                         )
                     } else {
                         run_arm_pass(
-                            &*inner, arm, run, &keeps, &leaves, watermark_model, &journal,
+                            &*inner,
+                            arm,
+                            run,
+                            &keeps,
+                            &leaves,
+                            watermark_model,
+                            &journal,
                             resume,
                         )
                     }
@@ -8716,13 +8861,7 @@ mod tests {
                 let (a2, al2) = run_pass(Arm::PreRule, 2);
                 let (b1, bl1) = run_pass(Arm::NewRules, 1);
                 let (b2, bl2) = run_pass(Arm::NewRules, 2);
-                if run3_needed(
-                    [a1, a2],
-                    [b1, b2],
-                    [al1, al2],
-                    [bl1, bl2],
-                    (KEEP_FLOOR, 20),
-                ) {
+                if run3_needed([a1, a2], [b1, b2], [al1, al2], [bl1, bl2], (KEEP_FLOOR, 20)) {
                     GATE_UNITS_TOTAL.fetch_add(
                         (keeps.len() + leaves.len()) * 2,
                         std::sync::atomic::Ordering::SeqCst,
@@ -8816,9 +8955,7 @@ mod tests {
                 v.c1_keep_floor.passed,
                 "FAIL: arm (b) keep-recall median < floor {KEEP_FLOOR}"
             );
-            println!(
-                "PASS: arm (b) keep-recall median >= {KEEP_FLOOR}"
-            );
+            println!("PASS: arm (b) keep-recall median >= {KEEP_FLOOR}");
 
             // Criterion 2: arm (b) loses <= 1 fixture vs arm (a).
             assert!(
@@ -8831,7 +8968,10 @@ mod tests {
             // (owner Q6 ruling 2026-11-30; was 50%), counted only when arm
             // (a) restates >= 20/40; below that floor the ratio is noise —
             // neither met nor failed.
-            assert!(v.c3_leave_ratio.decided, "c3 must be decided in a completed gate");
+            assert!(
+                v.c3_leave_ratio.decided,
+                "c3 must be decided in a completed gate"
+            );
             assert!(
                 v.c3_leave_ratio.passed,
                 "FAIL: arm (b) restatements > 60% of arm (a)"
@@ -8976,73 +9116,73 @@ mod tests {
             // Real synthesis resolves brain paths (areas config load); the
             // scratch brain keeps the issue-#178 guard happy.
             with_scratch_brain(|| {
-            let mut conn = open_in_memory().unwrap();
-            let alpha = Fixture {
-                name: "keep_alpha".to_string(),
-                path: "/vault/alpha.md".to_string(),
-                body: "alpha body".to_string(),
-                key_phrases: vec!["alpha fact zebra quux".to_string()],
-            };
-            let beta = Fixture {
-                name: "keep_beta".to_string(),
-                path: "/vault/beta.md".to_string(),
-                body: "beta body".to_string(),
-                key_phrases: vec!["beta fact yak quux".to_string()],
-            };
-            // Real synthesis ingest of alpha: the stub emits one fact whose
-            // body contains alpha's key phrase.
-            let (doc_a, a_bodies) = run_one(
-                &mut conn,
-                &alpha,
-                &OneFactCompleter {
-                    body: "the alpha fact zebra quux holds".to_string(),
-                },
-                "test-model",
-            )
-            .expect("alpha synthesis must succeed");
-            assert_eq!(
-                a_bodies.len(),
-                1,
-                "fact_bodies must find the fact_add item written by real synthesis"
-            );
-            assert!(a_bodies[0].contains("alpha fact zebra quux"));
-            assert!(
-                phrases_hit(&a_bodies, &alpha.key_phrases),
-                "the fixture's OWN fact must score a hit"
-            );
-            // Schema conformance, no DDL mutation: the row the writer
-            // inserted carries the production item_type.
-            let n_fact_add: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM curated_proposal_items
-                     WHERE item_type = 'fact_add'",
-                    [],
-                    |r| r.get(0),
+                let mut conn = open_in_memory().unwrap();
+                let alpha = Fixture {
+                    name: "keep_alpha".to_string(),
+                    path: "/vault/alpha.md".to_string(),
+                    body: "alpha body".to_string(),
+                    key_phrases: vec!["alpha fact zebra quux".to_string()],
+                };
+                let beta = Fixture {
+                    name: "keep_beta".to_string(),
+                    path: "/vault/beta.md".to_string(),
+                    body: "beta body".to_string(),
+                    key_phrases: vec!["beta fact yak quux".to_string()],
+                };
+                // Real synthesis ingest of alpha: the stub emits one fact whose
+                // body contains alpha's key phrase.
+                let (doc_a, a_bodies) = run_one(
+                    &mut conn,
+                    &alpha,
+                    &OneFactCompleter {
+                        body: "the alpha fact zebra quux holds".to_string(),
+                    },
+                    "test-model",
                 )
-                .unwrap();
-            assert_eq!(n_fact_add, 1, "production writer stamps fact_add");
-            // Real synthesis ingest of beta; then each document must see
-            // ONLY its own fact (the fold-A isolation guarantee, kept).
-            let (doc_b, b_bodies) = run_one(
-                &mut conn,
-                &beta,
-                &OneFactCompleter {
-                    body: "the beta fact yak quux holds".to_string(),
-                },
-                "test-model",
-            )
-            .expect("beta synthesis must succeed");
-            assert_eq!(b_bodies.len(), 1);
-            assert!(b_bodies[0].contains("beta fact yak quux"));
-            assert!(
-                !phrases_hit(&fact_bodies(&conn, doc_b), &alpha.key_phrases),
-                "beta must NOT see alpha's fact"
-            );
-            assert!(
-                !phrases_hit(&fact_bodies(&conn, doc_a), &beta.key_phrases),
-                "alpha must NOT see beta's fact"
-            );
-            let _ = doc_a;
+                .expect("alpha synthesis must succeed");
+                assert_eq!(
+                    a_bodies.len(),
+                    1,
+                    "fact_bodies must find the fact_add item written by real synthesis"
+                );
+                assert!(a_bodies[0].contains("alpha fact zebra quux"));
+                assert!(
+                    phrases_hit(&a_bodies, &alpha.key_phrases),
+                    "the fixture's OWN fact must score a hit"
+                );
+                // Schema conformance, no DDL mutation: the row the writer
+                // inserted carries the production item_type.
+                let n_fact_add: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM curated_proposal_items
+                     WHERE item_type = 'fact_add'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(n_fact_add, 1, "production writer stamps fact_add");
+                // Real synthesis ingest of beta; then each document must see
+                // ONLY its own fact (the fold-A isolation guarantee, kept).
+                let (doc_b, b_bodies) = run_one(
+                    &mut conn,
+                    &beta,
+                    &OneFactCompleter {
+                        body: "the beta fact yak quux holds".to_string(),
+                    },
+                    "test-model",
+                )
+                .expect("beta synthesis must succeed");
+                assert_eq!(b_bodies.len(), 1);
+                assert!(b_bodies[0].contains("beta fact yak quux"));
+                assert!(
+                    !phrases_hit(&fact_bodies(&conn, doc_b), &alpha.key_phrases),
+                    "beta must NOT see alpha's fact"
+                );
+                assert!(
+                    !phrases_hit(&fact_bodies(&conn, doc_a), &beta.key_phrases),
+                    "alpha must NOT see beta's fact"
+                );
+                let _ = doc_a;
             });
         }
 
@@ -9053,41 +9193,42 @@ mod tests {
         #[test]
         fn cross_fixture_phrase_never_credits_a_later_fixture() {
             with_scratch_brain(|| {
-            let mut conn = open_in_memory().unwrap();
-            // Fixture "beta" ingest (empty completer → no facts).
-            let beta = Fixture {
-                name: "leave_beta".to_string(),
-                path: "/vault/beta.md".to_string(),
-                body: "beta body".to_string(),
-                key_phrases: vec!["beta key phrase quux".to_string()],
-            };
-            let (doc_beta, _) = run_one(&mut conn, &beta, &EmptyProposalCompleter, "test-model")
-                .expect("beta ingest succeeds");
-            // Fixture "alpha" ingest: its stub completer emitted a fact
-            // containing BETA's key phrase.
-            let alpha = Fixture {
-                name: "keep_alpha".to_string(),
-                path: "/vault/alpha.md".to_string(),
-                body: "alpha body".to_string(),
-                key_phrases: vec!["alpha phrase".to_string()],
-            };
-            let (doc_alpha, _) = run_one(
-                &mut conn,
-                &alpha,
-                &OneFactCompleter {
-                    body: "beta key phrase quux appears in alpha's emitted fact".to_string(),
-                },
-                "test-model",
-            )
-            .expect("alpha ingest succeeds");
-            let beta_phrases = vec!["beta key phrase quux".to_string()];
-            assert!(
-                !phrases_hit(&fact_bodies(&conn, doc_beta), &beta_phrases),
-                "cross-fixture credit: beta scored a hit off alpha's fact"
-            );
-            // Sanity: the phrase IS present under alpha's doc link and the
-            // textual matcher works where it legitimately applies.
-            assert!(phrases_hit(&fact_bodies(&conn, doc_alpha), &beta_phrases));
+                let mut conn = open_in_memory().unwrap();
+                // Fixture "beta" ingest (empty completer → no facts).
+                let beta = Fixture {
+                    name: "leave_beta".to_string(),
+                    path: "/vault/beta.md".to_string(),
+                    body: "beta body".to_string(),
+                    key_phrases: vec!["beta key phrase quux".to_string()],
+                };
+                let (doc_beta, _) =
+                    run_one(&mut conn, &beta, &EmptyProposalCompleter, "test-model")
+                        .expect("beta ingest succeeds");
+                // Fixture "alpha" ingest: its stub completer emitted a fact
+                // containing BETA's key phrase.
+                let alpha = Fixture {
+                    name: "keep_alpha".to_string(),
+                    path: "/vault/alpha.md".to_string(),
+                    body: "alpha body".to_string(),
+                    key_phrases: vec!["alpha phrase".to_string()],
+                };
+                let (doc_alpha, _) = run_one(
+                    &mut conn,
+                    &alpha,
+                    &OneFactCompleter {
+                        body: "beta key phrase quux appears in alpha's emitted fact".to_string(),
+                    },
+                    "test-model",
+                )
+                .expect("alpha ingest succeeds");
+                let beta_phrases = vec!["beta key phrase quux".to_string()];
+                assert!(
+                    !phrases_hit(&fact_bodies(&conn, doc_beta), &beta_phrases),
+                    "cross-fixture credit: beta scored a hit off alpha's fact"
+                );
+                // Sanity: the phrase IS present under alpha's doc link and the
+                // textual matcher works where it legitimately applies.
+                assert!(phrases_hit(&fact_bodies(&conn, doc_alpha), &beta_phrases));
             });
         }
 
@@ -9139,8 +9280,7 @@ mod tests {
 
         impl LlmCompleter for FailOnceThenEmpty {
             fn complete(&self, _system: &str, _user: &str) -> Result<String> {
-                self.calls
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if self
                     .remaining
                     .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
@@ -9165,82 +9305,82 @@ mod tests {
         #[test]
         fn retry_then_succeed_journals_hit_and_counts_attempts() {
             with_scratch_brain(|| {
-            let dir = tempfile::TempDir::new().unwrap();
-            let journal = Journal::new(dir.path().join("j.jsonl"));
-            let mut conn = open_in_memory().unwrap();
-            let fix = Fixture {
-                name: "keep_hit".to_string(),
-                path: "/vault/keep_hit.md".to_string(),
-                body: "phoenix ledger watermark quux".to_string(),
-                key_phrases: vec!["phoenix ledger watermark quux".to_string()],
-            };
-            // First ingest establishes the doc + watermark AND writes the
-            // doc-scoped fact via the real synthesis path.
-            let (doc_id, bodies) = run_one(
-                &mut conn,
-                &fix,
-                &OneFactCompleter {
-                    body: "the phoenix ledger watermark quux holds".to_string(),
-                },
-                "test-model",
-            )
-            .expect("first ingest succeeds");
-            assert!(phrases_hit(&bodies, &fix.key_phrases));
-            // Retry-then-succeed at the completer seam: 1 x 429 then success.
-            // (The unit's own ingest rides the watermark skip after the
-            // first pass, so the wrapper is exercised via a direct call.)
-            let line = {
-                let inner = FailOnceThenEmpty {
-                    remaining: std::sync::atomic::AtomicUsize::new(2),
-                    calls: std::sync::atomic::AtomicUsize::new(0),
+                let dir = tempfile::TempDir::new().unwrap();
+                let journal = Journal::new(dir.path().join("j.jsonl"));
+                let mut conn = open_in_memory().unwrap();
+                let fix = Fixture {
+                    name: "keep_hit".to_string(),
+                    path: "/vault/keep_hit.md".to_string(),
+                    body: "phoenix ledger watermark quux".to_string(),
+                    key_phrases: vec!["phoenix ledger watermark quux".to_string()],
                 };
-                let raw = RawCaptureCompleter {
-                    inner: &inner,
-                    last_raw: Mutex::new(String::new()),
-                };
-                let retry = RetryingCompleter::with_sleep(&raw, &|_| {});
-                let completer = ArmCompleter {
-                    inner: &retry,
-                    arm: Arm::PreRule,
-                };
-                let out = completer
-                    .complete("system prompt", "user prompt")
-                    .expect("retry-then-succeed must succeed on attempt 2");
-                assert!(
-                    out.contains("proposals"),
-                    "raw response must be the empty proposal batch"
-                );
-                assert_eq!(
-                    inner.calls.load(std::sync::atomic::Ordering::SeqCst),
-                    2,
-                    "retry-then-succeed must issue exactly 2 attempts"
-                );
-                // seed_doc_and_chunk re-inserts the fixture chunk on the
-                // second ingest, colliding with UNIQUE(doc_id, content_hash)
-                // — clear it first, exactly as `duplicate_watermark_check`
-                // does (the watermark lives on the documents row).
-                conn.execute("DELETE FROM chunks WHERE doc_id = ?1", [doc_id])
-                    .unwrap();
-                // Now journal the unit: watermark skip (zero extra calls),
-                // the REALLY-written fact_add scores a hit.
-                execute_unit_on_conn(
+                // First ingest establishes the doc + watermark AND writes the
+                // doc-scoped fact via the real synthesis path.
+                let (doc_id, bodies) = run_one(
                     &mut conn,
                     &fix,
-                    &EmptyProposalCompleter,
+                    &OneFactCompleter {
+                        body: "the phoenix ledger watermark quux holds".to_string(),
+                    },
                     "test-model",
-                    Arm::PreRule.label(),
-                    Arm::PreRule.prompt_version(),
-                    1,
-                    &raw,
-                    &journal,
                 )
-            };
-            assert_eq!(line.result, "hit", "the unit must score its written fact");
-            assert_eq!(line.arm, Arm::PreRule.label());
-            assert_eq!(line.run, 1);
-            // Journal file on disk carries the same flushed line.
-            let text = fs::read_to_string(&journal.path).unwrap();
-            assert_eq!(text.lines().count(), 1, "one flushed JSONL line");
+                .expect("first ingest succeeds");
+                assert!(phrases_hit(&bodies, &fix.key_phrases));
+                // Retry-then-succeed at the completer seam: 1 x 429 then success.
+                // (The unit's own ingest rides the watermark skip after the
+                // first pass, so the wrapper is exercised via a direct call.)
+                let line = {
+                    let inner = FailOnceThenEmpty {
+                        remaining: std::sync::atomic::AtomicUsize::new(2),
+                        calls: std::sync::atomic::AtomicUsize::new(0),
+                    };
+                    let raw = RawCaptureCompleter {
+                        inner: &inner,
+                        last_raw: Mutex::new(String::new()),
+                    };
+                    let retry = RetryingCompleter::with_sleep(&raw, &|_| {});
+                    let completer = ArmCompleter {
+                        inner: &retry,
+                        arm: Arm::PreRule,
+                    };
+                    let out = completer
+                        .complete("system prompt", "user prompt")
+                        .expect("retry-then-succeed must succeed on attempt 2");
+                    assert!(
+                        out.contains("proposals"),
+                        "raw response must be the empty proposal batch"
+                    );
+                    assert_eq!(
+                        inner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                        2,
+                        "retry-then-succeed must issue exactly 2 attempts"
+                    );
+                    // seed_doc_and_chunk re-inserts the fixture chunk on the
+                    // second ingest, colliding with UNIQUE(doc_id, content_hash)
+                    // — clear it first, exactly as `duplicate_watermark_check`
+                    // does (the watermark lives on the documents row).
+                    conn.execute("DELETE FROM chunks WHERE doc_id = ?1", [doc_id])
+                        .unwrap();
+                    // Now journal the unit: watermark skip (zero extra calls),
+                    // the REALLY-written fact_add scores a hit.
+                    execute_unit_on_conn(
+                        &mut conn,
+                        &fix,
+                        &EmptyProposalCompleter,
+                        "test-model",
+                        Arm::PreRule.label(),
+                        Arm::PreRule.prompt_version(),
+                        1,
+                        &raw,
+                        &journal,
+                    )
+                };
+                assert_eq!(line.result, "hit", "the unit must score its written fact");
+                assert_eq!(line.arm, Arm::PreRule.label());
+                assert_eq!(line.run, 1);
+                // Journal file on disk carries the same flushed line.
+                let text = fs::read_to_string(&journal.path).unwrap();
+                assert_eq!(text.lines().count(), 1, "one flushed JSONL line");
             });
         }
 
@@ -9260,8 +9400,7 @@ mod tests {
 
         impl LlmCompleter for AlwaysFail429 {
             fn complete(&self, _system: &str, _user: &str) -> Result<String> {
-                self.calls
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Err(anyhow::anyhow!(
                     "missing content in /v1/chat/completions response \
                      (HTTP 429 Too Many Requests); Retry-After: 30"
@@ -9484,8 +9623,7 @@ mod tests {
         /// Copy the real fixture dir (160 files + manifest) so the tamper
         /// test can violate the manifest without touching the tree.
         fn copy_fixture_dir() -> PathBuf {
-            let src =
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/leave_out");
+            let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/leave_out");
             let dst = tempfile::TempDir::new().unwrap();
             for entry in fs::read_dir(&src).unwrap() {
                 let p = entry.unwrap().path();
@@ -9516,10 +9654,7 @@ mod tests {
                 msg.contains("keep_01.md"),
                 "failure must NAME the offending file: {msg}"
             );
-            assert!(
-                msg.contains("hash mismatch"),
-                "failure must say WHY: {msg}"
-            );
+            assert!(msg.contains("hash mismatch"), "failure must say WHY: {msg}");
         }
 
         // ---- FOLD-B item 3: schedule (J + I) ----
@@ -9554,7 +9689,13 @@ mod tests {
             // the <= 60% bar, 19/30 = 63.3% fails it → straddle → run 3.
             // (The pre-M1 pair [13, 12] over a=24 straddled only under the
             // stale 50% bar; under the amended bar both runs pass.)
-            assert!(run3_needed([40, 40], [39, 39], [30, 30], [17, 19], (38, 20)));
+            assert!(run3_needed(
+                [40, 40],
+                [39, 39],
+                [30, 30],
+                [17, 19],
+                (38, 20)
+            ));
         }
 
         /// Fold T3-1d M1: a run sitting in the 50–60% band (a=30, b=17:
@@ -9565,7 +9706,13 @@ mod tests {
         /// said PASS (the M1 defect).
         #[test]
         fn run3_not_needed_when_both_runs_sit_in_amended_band() {
-            assert!(!run3_needed([40, 40], [39, 39], [30, 30], [17, 17], (38, 20)));
+            assert!(!run3_needed(
+                [40, 40],
+                [39, 39],
+                [30, 30],
+                [17, 17],
+                (38, 20)
+            ));
             // The shared predicate agrees with adjudicate on the verdict.
             assert!(c3_pass(30, 17), "17/30 = 56.7% is inside the <= 60% bar");
         }
@@ -9576,7 +9723,13 @@ mod tests {
         /// run 3 while the amended verdict disagreed.
         #[test]
         fn run3_fires_when_amended_predicate_straddles() {
-            assert!(run3_needed([40, 40], [39, 39], [30, 30], [17, 19], (38, 20)));
+            assert!(run3_needed(
+                [40, 40],
+                [39, 39],
+                [30, 30],
+                [17, 19],
+                (38, 20)
+            ));
         }
 
         /// run3_needed: <=1-loss criterion undecidable (straddles) → RUN.
@@ -9635,12 +9788,22 @@ mod tests {
                     journal.append(&journal_line(lb, run, &format!("leave_out_{i:02}"), "hit"));
                 }
                 for i in 0..16 {
-                    journal.append(&journal_line(la, run, &format!("leave_out_{:02}", 24 + i), "miss"));
-                    journal.append(&journal_line(lb, run, &format!("leave_out_{:02}", 10 + i), "miss"));
+                    journal.append(&journal_line(
+                        la,
+                        run,
+                        &format!("leave_out_{:02}", 24 + i),
+                        "miss",
+                    ));
+                    journal.append(&journal_line(
+                        lb,
+                        run,
+                        &format!("leave_out_{:02}", 10 + i),
+                        "miss",
+                    ));
                 }
             }
-            let report = report_from_journal(&journal.lines())
-                .expect("a clean journal builds a report");
+            let report =
+                report_from_journal(&journal.lines()).expect("a clean journal builds a report");
             let v = report.verdicts.expect("two arms adjudicated");
             assert!(v.c1_keep_floor.decided && v.c1_keep_floor.passed);
             assert!(v.c2_loss_le_1.decided && v.c2_loss_le_1.passed);
@@ -9738,13 +9901,29 @@ mod tests {
             let dir = tempfile::TempDir::new().unwrap();
             let j1 = Journal::new(dir.path().join("j1.jsonl"));
             run_arm_pass_with_pool(
-                &stub, Arm::NewRules, 1, &keeps, &leaves, "test-model", &j1, None,
-                &|_| {}, 1,
+                &stub,
+                Arm::NewRules,
+                1,
+                &keeps,
+                &leaves,
+                "test-model",
+                &j1,
+                None,
+                &|_| {},
+                1,
             );
             let j2 = Journal::new(dir.path().join("j2.jsonl"));
             run_arm_pass_with_pool(
-                &stub, Arm::NewRules, 1, &keeps, &leaves, "test-model", &j2, None,
-                &|_| {}, 1,
+                &stub,
+                Arm::NewRules,
+                1,
+                &keeps,
+                &leaves,
+                "test-model",
+                &j2,
+                None,
+                &|_| {},
+                1,
             );
             assert_eq!(
                 strip(fs::read_to_string(&j1.path).unwrap()),
@@ -9765,8 +9944,16 @@ mod tests {
             // Pool = 4: same key→result SET, order may differ.
             let j3 = Journal::new(dir.path().join("j3.jsonl"));
             run_arm_pass_with_pool(
-                &stub, Arm::NewRules, 1, &keeps, &leaves, "test-model", &j3, None,
-                &|_| {}, 4,
+                &stub,
+                Arm::NewRules,
+                1,
+                &keeps,
+                &leaves,
+                "test-model",
+                &j3,
+                None,
+                &|_| {},
+                4,
             );
             let as_map = |text: String| -> Vec<(String, String, usize, String)> {
                 let mut v: Vec<_> = text
@@ -11003,9 +11190,7 @@ mod tests {
                 ],
                 harvest_journal,
             );
-            let err = out
-                .err()
-                .expect("a dangling gate symlink must refuse");
+            let err = out.err().expect("a dangling gate symlink must refuse");
             assert!(err.contains(JOURNAL_ENV), "{err}");
             assert!(err.contains("dangling symlink"), "{err}");
             assert!(!journal.exists(), "nothing written");
@@ -11551,7 +11736,9 @@ mod tests {
         fn long_hv_doc(head: &str, tail: &str) -> String {
             let mut doc = String::from(head);
             for i in 0..120 {
-                doc.push_str(&format!("Routine step {i:03} runs the standard build checks.\n\n"));
+                doc.push_str(&format!(
+                    "Routine step {i:03} runs the standard build checks.\n\n"
+                ));
             }
             doc.push_str(tail);
             doc
@@ -11638,7 +11825,8 @@ mod tests {
             ]});
             let root = tempfile::TempDir::new().unwrap();
             write_harvested(root.path(), "hv_001", &doc, &labels, |_| {});
-            let msg = harvested_load_panic(root.path()).expect("out-of-window phrase must be refused");
+            let msg =
+                harvested_load_panic(root.path()).expect("out-of-window phrase must be refused");
             for needle in ["hv_001", "L1", "truncated out of synthesis window"] {
                 assert!(msg.contains(needle), "{msg:?} must name {needle:?}");
             }
@@ -11683,7 +11871,10 @@ mod tests {
             write_harvested(root.path(), "hv_001", &doc, &labels, |_| {});
             let msg = harvested_load_panic(root.path()).expect("absent phrase must be refused");
             assert!(msg.contains("missing from doc.md"), "{msg:?}");
-            assert!(!msg.contains("truncated out of synthesis window"), "{msg:?}");
+            assert!(
+                !msg.contains("truncated out of synthesis window"),
+                "{msg:?}"
+            );
         }
 
         /// Spec §4.2 #3: the window edge falls inside the phrase.
@@ -11760,12 +11951,30 @@ mod tests {
         fn leave_out_phrase_window_classifies_boundary_cases() {
             let doc = "alpha beta gamma delta";
             let phrase = "beta gamma";
-            assert_eq!(phrase_window(doc, "alpha beta gamma delta", phrase), PhraseWindow::InWindow);
-            assert_eq!(phrase_window(doc, "alpha beta gamma delta", "zeta"), PhraseWindow::MissingFromDoc);
-            assert_eq!(phrase_window(doc, "alpha", phrase), PhraseWindow::TruncatedOut);
-            assert_eq!(phrase_window(doc, "alpha beta ga", phrase), PhraseWindow::TruncatedOut);
-            assert_eq!(phrase_window(doc, &normalize("alpha beta "), phrase), PhraseWindow::TruncatedOut);
-            assert_eq!(phrase_window(doc, "alpha beta gamma", phrase), PhraseWindow::InWindow);
+            assert_eq!(
+                phrase_window(doc, "alpha beta gamma delta", phrase),
+                PhraseWindow::InWindow
+            );
+            assert_eq!(
+                phrase_window(doc, "alpha beta gamma delta", "zeta"),
+                PhraseWindow::MissingFromDoc
+            );
+            assert_eq!(
+                phrase_window(doc, "alpha", phrase),
+                PhraseWindow::TruncatedOut
+            );
+            assert_eq!(
+                phrase_window(doc, "alpha beta ga", phrase),
+                PhraseWindow::TruncatedOut
+            );
+            assert_eq!(
+                phrase_window(doc, &normalize("alpha beta "), phrase),
+                PhraseWindow::TruncatedOut
+            );
+            assert_eq!(
+                phrase_window(doc, "alpha beta gamma", phrase),
+                PhraseWindow::InWindow
+            );
 
             let full = format!("{}日本語のテキスト", "a".repeat(3998));
             let t = truncate_context(&full);
@@ -11795,7 +12004,11 @@ mod tests {
             };
             let err = check_fixture_phrases(&mk("the archive lock was released at noon"))
                 .expect_err("tail phrase must be refused");
-            for needle in ["fixture keep_99", "keep_99.md", "truncated out of synthesis window"] {
+            for needle in [
+                "fixture keep_99",
+                "keep_99.md",
+                "truncated out of synthesis window",
+            ] {
                 assert!(err.contains(needle), "{err:?} must contain {needle:?}");
             }
             let err = check_fixture_phrases(&mk("absent from every paragraph"))
@@ -12007,10 +12220,7 @@ mod readiness_tests {
         with_brain_config(
             r#"{"vault_path":"/v","generation":{"provider":"external","external_url":"https://unit.test/v1","api_key":"k","model_name":"m"},"privacy":{"mode":"connected","chosen":true}}"#,
             || {
-                assert_eq!(
-                    llm_generation_configured(),
-                    LlmGenerationReadiness::Usable
-                );
+                assert_eq!(llm_generation_configured(), LlmGenerationReadiness::Usable);
             },
         );
     }

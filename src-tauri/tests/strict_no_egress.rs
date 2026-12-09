@@ -853,7 +853,10 @@ fn networked_sites_are_audited() {
         .iter()
         .filter_map(|path| {
             let text = std::fs::read_to_string(path).expect("read source");
-            let count = NETWORK_SYMBOLS.iter().map(|s| text.matches(s).count()).sum();
+            let count = NETWORK_SYMBOLS
+                .iter()
+                .map(|s| text.matches(s).count())
+                .sum();
             (count > 0).then(|| {
                 (
                     path.strip_prefix(repo)

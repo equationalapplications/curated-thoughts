@@ -438,12 +438,7 @@ fn review_gate_refusal_writes_audit_row_and_keeps_message() {
             "refusal message must stay byte-identical: {stderr}"
         );
         let conn = rusqlite::Connection::open(dir.join("brain.db")).unwrap();
-        let (client, tool, operation, summary): (
-            String,
-            String,
-            String,
-            Option<String>,
-        ) = conn
+        let (client, tool, operation, summary): (String, String, String, Option<String>) = conn
             .query_row(
                 "SELECT client, tool, operation, summary FROM curated_agent_log
                   WHERE tool = 'proposals_review_gate'",
@@ -455,7 +450,10 @@ fn review_gate_refusal_writes_audit_row_and_keeps_message() {
         assert_eq!(tool, "proposals_review_gate");
         assert_eq!(operation, "write");
         assert!(
-            summary.as_deref().unwrap_or_default().contains("is_terminal=false"),
+            summary
+                .as_deref()
+                .unwrap_or_default()
+                .contains("is_terminal=false"),
             "summary names the refused stdin state: {summary:?}"
         );
         let extra: i64 = conn
@@ -518,7 +516,8 @@ fn review_gate_refusal_message_survives_unmigrated_brain() {
         // A brain.db file that exists but carries NO curated_agent_log
         // table — the "older build touched it" shape.
         let conn = rusqlite::Connection::open(dir.join("brain.db")).unwrap();
-        conn.execute_batch("CREATE TABLE unrelated_legacy (id INTEGER);").unwrap();
+        conn.execute_batch("CREATE TABLE unrelated_legacy (id INTEGER);")
+            .unwrap();
         drop(conn);
         let out = run_ct_with_stdin(&dir, &["proposals", "review"], b"y\n");
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -602,9 +601,7 @@ fn run_review_decision_writes_resolution_audit_rows() {
                   WHERE tool = 'proposals_review' ORDER BY rowid",
             )
             .unwrap()
-            .query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
@@ -612,8 +609,18 @@ fn run_review_decision_writes_resolution_audit_rows() {
         assert_eq!(
             rows,
             vec![
-                ("cli".into(), "proposals_review".into(), "write".into(), Some("prop-approve".into())),
-                ("cli".into(), "proposals_review".into(), "write".into(), Some("prop-reject".into())),
+                (
+                    "cli".into(),
+                    "proposals_review".into(),
+                    "write".into(),
+                    Some("prop-approve".into())
+                ),
+                (
+                    "cli".into(),
+                    "proposals_review".into(),
+                    "write".into(),
+                    Some("prop-reject".into())
+                ),
             ],
             "one audit row per resolution, entity_id = proposal_id: {rows:?}"
         );

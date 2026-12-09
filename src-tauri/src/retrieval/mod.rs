@@ -268,13 +268,11 @@ mod hint_tests {
     /// append.
     #[test]
     fn structured_error_objects_keep_their_shape_and_fold_guidance() {
-        let err = anyhow::anyhow!(
-            serde_json::json!({
-                "error": "read_failed",
-                "hint": "could not read rows: database is locked"
-            })
-            .to_string()
-        );
+        let err = anyhow::anyhow!(serde_json::json!({
+            "error": "read_failed",
+            "hint": "could not read rows: database is locked"
+        })
+        .to_string());
         let out = mcp_error_hint(&err);
         let v: serde_json::Value =
             serde_json::from_str(&out).expect("structured error must stay parseable JSON");
@@ -308,7 +306,10 @@ mod hint_tests {
         assert!(!out.contains("check reachability"), "got: {out}");
         let bare = mcp_error_hint(&anyhow::Error::new(crate::embedder::EmbedPrivacyRefused));
         assert!(bare.starts_with(crate::embedder::EMBED_PRIVACY_REFUSAL_MSG));
-        assert!(bare.contains("\n\nHint: Strict privacy mode"), "got: {bare}");
+        assert!(
+            bare.contains("\n\nHint: Strict privacy mode"),
+            "got: {bare}"
+        );
     }
 
     #[test]

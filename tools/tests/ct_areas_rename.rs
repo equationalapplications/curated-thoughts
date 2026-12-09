@@ -102,7 +102,9 @@ fn fact_area(id: &str) -> Option<String> {
 fn dry_run_is_the_default_and_writes_nothing() {
     with_seeded_brain(|| {
         let _guard = fixture_areas_and_config();
-        let out = run_ct(&["wisdom", "areas", "rename", "--hub", "ent-hub", "old", "new"]);
+        let out = run_ct(&[
+            "wisdom", "areas", "rename", "--hub", "ent-hub", "old", "new",
+        ]);
         assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
         let so = stdout(&out);
         assert!(so.contains("dry-run"), "stdout={so}");
@@ -130,17 +132,14 @@ fn yes_executes_the_rename_through_the_outbox() {
     with_seeded_brain(|| {
         let _guard = fixture_areas_and_config();
         let out = run_ct(&[
-            "wisdom",
-            "areas",
-            "rename",
-            "--hub",
-            "ent-hub",
-            "old",
-            "new",
-            "--yes",
+            "wisdom", "areas", "rename", "--hub", "ent-hub", "old", "new", "--yes",
         ]);
         assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
-        assert!(stdout(&out).contains("renamed 2"), "stdout={}", stdout(&out));
+        assert!(
+            stdout(&out).contains("renamed 2"),
+            "stdout={}",
+            stdout(&out)
+        );
 
         assert_eq!(fact_area("fact-surv"), Some("new".into()));
         assert_eq!(fact_area("fact-lose"), Some("new".into()));
@@ -190,14 +189,7 @@ fn unknown_hub_error_lists_configured_keys() {
     with_seeded_brain(|| {
         let _guard = fixture_areas_and_config();
         let out = run_ct(&[
-            "wisdom",
-            "areas",
-            "rename",
-            "--hub",
-            "ent-nope",
-            "old",
-            "new",
-            "--yes",
+            "wisdom", "areas", "rename", "--hub", "ent-nope", "old", "new", "--yes",
         ]);
         assert_ne!(out.status.code(), Some(0), "stderr={}", stderr(&out));
         let err = stderr(&out);
@@ -212,14 +204,7 @@ fn undefined_new_area_is_refused() {
     with_seeded_brain(|| {
         let _guard = fixture_areas_and_config();
         let out = run_ct(&[
-            "wisdom",
-            "areas",
-            "rename",
-            "--hub",
-            "ent-hub",
-            "old",
-            "bogus",
-            "--yes",
+            "wisdom", "areas", "rename", "--hub", "ent-hub", "old", "bogus", "--yes",
         ]);
         assert_ne!(out.status.code(), Some(0), "stderr={}", stderr(&out));
         assert!(stderr(&out).contains("refus"), "stderr={}", stderr(&out));

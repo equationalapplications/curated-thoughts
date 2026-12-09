@@ -475,7 +475,13 @@ mod tests {
 
     #[test]
     fn source_date_rejects_free_text() {
-        for bad in ["yesterday", "5 January 2026", "2026-13-01", "1767571200000", ""] {
+        for bad in [
+            "yesterday",
+            "5 January 2026",
+            "2026-13-01",
+            "1767571200000",
+            "",
+        ] {
             let content = format!("---\nstated_at: {bad}\n---\nbody\n");
             assert_eq!(source_date_ms(&content), None, "{bad:?}");
         }

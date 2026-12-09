@@ -1414,7 +1414,10 @@ mod clear_vault_tables_tests {
             let n: i64 = swept_conn
                 .query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(n, 0, "{t} is listed as SWEPT but holds rows after the sweep");
+            assert_eq!(
+                n, 0,
+                "{t} is listed as SWEPT but holds rows after the sweep"
+            );
         }
         let disposition_of = |name: &str| -> Result<&'static str, String> {
             if SWEPT.contains(&name) {

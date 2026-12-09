@@ -672,8 +672,7 @@ fn set_privacy_mode_does_not_live_start_the_outbox_worker_when_leaving_strict() 
                 guard.as_ref().map(|h| !h.is_finished())
             };
             assert_eq!(
-                live,
-                None,
+                live, None,
                 "no live worker spawned on a flip away from Strict (spec §11)"
             );
             assert!(

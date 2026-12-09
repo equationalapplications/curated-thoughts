@@ -18,7 +18,7 @@ use tempfile::tempdir;
 
 use tauri_app_lib::chunker::{Chunk, ChunkStrategyTag};
 use tauri_app_lib::retrieval::{
-    self, AppDb, insert_chunk, insert_embedding, mark_document_indexed, upsert_document,
+    self, insert_chunk, insert_embedding, mark_document_indexed, upsert_document, AppDb,
 };
 use tauri_app_lib::search;
 use tauri_app_lib::search::cosine_similarity;
@@ -164,7 +164,11 @@ fn hit_rate_gate_filter_active_vs_inactive() {
                 results
                     .iter()
                     .enumerate()
-                    .filter(|(j, top)| top[..K.min(top.len())].iter().any(|p| p == &fresh_paths[*j]))
+                    .filter(|(j, top)| {
+                        top[..K.min(top.len())]
+                            .iter()
+                            .any(|p| p == &fresh_paths[*j])
+                    })
                     .count() as f64
                     / QUERIES as f64
             };
@@ -180,7 +184,12 @@ fn hit_rate_gate_filter_active_vs_inactive() {
             let aged_in_top_k = |results: &[Vec<String>]| -> usize {
                 results
                     .iter()
-                    .map(|top| top[..K.min(top.len())].iter().filter(|p| p.contains("/records/")).count())
+                    .map(|top| {
+                        top[..K.min(top.len())]
+                            .iter()
+                            .filter(|p| p.contains("/records/"))
+                            .count()
+                    })
                     .sum()
             };
             // Unaged ranking must be IDENTICAL between configs: filter only

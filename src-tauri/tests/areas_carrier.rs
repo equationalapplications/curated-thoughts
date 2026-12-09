@@ -248,7 +248,13 @@ fn e2e_hub_only_render_reparses_and_librarian_resolves() {
         let v = dispatch_wisdom_deposit_awaiting_kick(
             &ctx,
             WisdomDepositParams {
-                repo_path: Some(checkout.join("src").join("f.rs").to_string_lossy().into_owned()),
+                repo_path: Some(
+                    checkout
+                        .join("src")
+                        .join("f.rs")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
                 ..deposit_params(rel, "Test title", "Beta is written in Rust.")
             },
         )
@@ -261,8 +267,7 @@ fn e2e_hub_only_render_reparses_and_librarian_resolves() {
         // the same load succeeds seconds later. Print the state as seen at
         // dispatch RETURN so the transient is pinned to a moment.
         {
-            let brain_env =
-                std::env::var("CURATED_BRAIN_DIR").unwrap_or_else(|_| "<unset>".into());
+            let brain_env = std::env::var("CURATED_BRAIN_DIR").unwrap_or_else(|_| "<unset>".into());
             let paths = tauri_app_lib::retrieval::resolve_brain_paths();
             let cfg_exists = paths.config_path.exists();
             let load = match tauri_app_lib::config::BrainConfig::load_lenient(&paths) {
@@ -355,7 +360,8 @@ fn e2e_hub_only_render_reparses_and_librarian_resolves() {
                     // the brain config through resolve_brain_paths(); dump its
                     // exact inputs and result so a CI-only failure names
                     // itself.
-                    let brain_env = std::env::var("CURATED_BRAIN_DIR").unwrap_or_else(|_| "<unset>".into());
+                    let brain_env =
+                        std::env::var("CURATED_BRAIN_DIR").unwrap_or_else(|_| "<unset>".into());
                     let home = std::env::var("HOME").unwrap_or_else(|_| "<unset>".into());
                     let paths = tauri_app_lib::retrieval::resolve_brain_paths();
                     let cfg_exists = paths.config_path.exists();
@@ -404,7 +410,10 @@ fn e2e_hub_only_render_reparses_and_librarian_resolves() {
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(hub_entries >= 1, "Librarian must resolve the hub from the file");
+        assert!(
+            hub_entries >= 1,
+            "Librarian must resolve the hub from the file"
+        );
     });
 }
 
@@ -516,7 +525,10 @@ fn e2e_repo_path_outside_every_checkout_is_no_prefix_with_null_area() {
             !content.contains("hub:"),
             "no_prefix stamps NO hub line: {content:?}"
         );
-        assert!(content.starts_with("# Test title\n"), "no frontmatter block at all");
+        assert!(
+            content.starts_with("# Test title\n"),
+            "no frontmatter block at all"
+        );
 
         // Through the REAL ingest leg: model proposed `deploy`, but without a
         // resolved hub the committed entry's area stays NULL.
@@ -550,10 +562,7 @@ fn e2e_repo_path_outside_every_checkout_is_no_prefix_with_null_area() {
         } else {
             // §6.6 drop branch: the kick COMPLETED (asserted above) yet no
             // hub-a fact committed at all — the drop is the pinned outcome.
-            assert_eq!(
-                n_rows, 0,
-                "§6.6 drop branch: no hub-a entry may exist"
-            );
+            assert_eq!(n_rows, 0, "§6.6 drop branch: no hub-a entry may exist");
         }
         // And NEVER a stamped area anywhere: a committed fact must not carry
         // an area without a resolved deposit hub.
@@ -626,10 +635,7 @@ fn empty_or_whitespace_repo_path_is_refused_at_the_door() {
         let ctx = carrier_ctx(&vault);
         write_generation_config(&vault);
         patch_config(&vault, "wisdom", wisdom_block(&checkout, "hub-a"));
-        for (label, rp) in [
-            ("empty", ""),
-            ("whitespace", "   \t "),
-        ] {
+        for (label, rp) in [("empty", ""), ("whitespace", "   \t ")] {
             let rel = format!("immutable-source-files/agents/m2_{label}.md");
             let v = dispatch_wisdom_deposit_awaiting_kick(
                 &ctx,
@@ -692,7 +698,8 @@ fn number_like_hub_value_is_refused_at_the_door() {
         .expect_err("a number-like hub value must be refused at the door");
         let msg = format!("{err:#}").to_lowercase();
         assert!(
-            msg.contains("hub") && (msg.contains("quote") || msg.contains("scalar") || msg.contains("misread")),
+            msg.contains("hub")
+                && (msg.contains("quote") || msg.contains("scalar") || msg.contains("misread")),
             "refusal must name the quoting hazard: {msg}"
         );
         assert!(
@@ -1046,7 +1053,10 @@ fn hand_written_hub_to_live_nonconfigured_entity_unresolved() {
             serde_json::Value::Null,
             "a live NON-configured entity resolves to hub: null"
         );
-        assert!(s.get("hub_reason").is_none(), "status never echoes hub_reason");
+        assert!(
+            s.get("hub_reason").is_none(),
+            "status never echoes hub_reason"
+        );
         assert_eq!(
             deposit_hub_unresolved_count(),
             unresolved_before,

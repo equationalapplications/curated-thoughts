@@ -616,12 +616,7 @@ mod tests {
     #[test]
     fn dot_ignore_file_not_honored() {
         let dir = tempfile::tempdir().unwrap();
-        let path = fixture(
-            dir.path(),
-            YAML_SRC_ONLY,
-            &["src/a.rs", "secret.txt"],
-            None,
-        );
+        let path = fixture(dir.path(), YAML_SRC_ONLY, &["src/a.rs", "secret.txt"], None);
         fs::write(path.parent().unwrap().join(".ignore"), "secret.txt\n").unwrap();
         let f = areas_check_walk(&path).unwrap();
         assert!(
@@ -723,11 +718,7 @@ mod tests {
 
         // Case 1: the symlink is NOT an uncovered finding.
         let path = fixture(dir.path(), YAML_SRC_ONLY, &["src/a.rs"], None);
-        std::os::unix::fs::symlink(
-            "src/a.rs",
-            path.parent().unwrap().join("lnk.txt"),
-        )
-        .unwrap();
+        std::os::unix::fs::symlink("src/a.rs", path.parent().unwrap().join("lnk.txt")).unwrap();
         let f = areas_check_walk(&path).unwrap();
         assert!(f.uncovered_files.is_empty(), "{:?}", f.uncovered_files);
 
@@ -739,11 +730,7 @@ mod tests {
             &["src/a.rs"],
             None,
         );
-        std::os::unix::fs::symlink(
-            "src/a.rs",
-            path2.parent().unwrap().join("lnk.txt"),
-        )
-        .unwrap();
+        std::os::unix::fs::symlink("src/a.rs", path2.parent().unwrap().join("lnk.txt")).unwrap();
         let f2 = areas_check_walk(&path2).unwrap();
         assert!(
             !f2.dead_patterns.is_empty(),
@@ -826,7 +813,12 @@ mod tests {
         );
         let f = areas_check_walk_capped(&path, 2).unwrap();
         assert!(f.truncated);
-        assert_eq!(f.uncovered_files, ["a.txt", "b.txt"], "{:?}", f.uncovered_files);
+        assert_eq!(
+            f.uncovered_files,
+            ["a.txt", "b.txt"],
+            "{:?}",
+            f.uncovered_files
+        );
     }
 
     /// Test 9 (§3.2): overlap does not un-cover — a file matched by two
@@ -1027,8 +1019,14 @@ mod tests {
             err_chain.contains("areas file is not valid YAML"),
             "parse cause must survive the context chain: {err_chain}"
         );
-        assert!(err_chain.contains(':'), "chain separator present: {err_chain}");
-        assert!(err_chain.len() > err.len(), "chain adds the cause: {err_chain}");
+        assert!(
+            err_chain.contains(':'),
+            "chain separator present: {err_chain}"
+        );
+        assert!(
+            err_chain.len() > err.len(),
+            "chain adds the cause: {err_chain}"
+        );
         assert_eq!(areas_check_exit_code(AreasCheckOutcome::from_refusal()), 1);
     }
 

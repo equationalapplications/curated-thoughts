@@ -19,7 +19,7 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use rusqlite::{Connection, OptionalExtension};
 
 use super::WisdomConfig;
-use crate::db::merge_duplicates::{ChainResolution, resolve_redirect_chain};
+use crate::db::merge_duplicates::{resolve_redirect_chain, ChainResolution};
 
 /// The outcome of resolving a deposit target (or an entity id) to its
 /// wisdom repo hub (spec §6.8.2). `Unresolved` CARRIES the reason string
@@ -521,7 +521,10 @@ pub fn resolve_brief_scope(
     // `resolve_repo_step` (shared with `resolve_scoped`, whose behavior must
     // not change) would report first.
     let canonical_path = super::canonicalize_lenient(path);
-    if matches!(longest_prefix_match(cfg, &canonical_path), PrefixMatch::None) {
+    if matches!(
+        longest_prefix_match(cfg, &canonical_path),
+        PrefixMatch::None
+    ) {
         return BriefScope {
             repo_group: None,
             org_group,
@@ -548,7 +551,11 @@ pub fn resolve_brief_scope(
         RepoStep::Hub { group, .. } => BriefScope {
             repo_group: Some(group),
             org_group,
-            reason: if org_failed { Some("org_unresolved") } else { None },
+            reason: if org_failed {
+                Some("org_unresolved")
+            } else {
+                None
+            },
             diagnostics,
         },
     }
@@ -647,7 +654,10 @@ mod checkout_root_tests {
     #[test]
     fn parse_and_load_accept_empty_pattern_list() {
         let parsed = parse_areas_file("areas:\n  docs: []\n").expect("empty list must parse");
-        assert_eq!(parsed.areas, vec![("docs".to_string(), Vec::<String>::new())]);
+        assert_eq!(
+            parsed.areas,
+            vec![("docs".to_string(), Vec::<String>::new())]
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".ct-areas.yaml");

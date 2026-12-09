@@ -1642,17 +1642,14 @@ fn status(json_mode: bool) -> Result<i32> {
             tauri_app_lib::embedder::EmbedProfile::default()
         });
     let stub = std::env::var("CURATED_EMBED_STUB").ok();
-    let floor_str = match tauri_app_lib::wisdom_match::wisdom_floor_state(
-        &profile,
-        stub.as_deref(),
-        &conn,
-    ) {
-        tauri_app_lib::wisdom_match::WisdomFloorState::Calibrated => "calibrated",
-        // SchemeUnreadable is the fail-closed arm: report the abstaining
-        // state, keep the JSON field two-valued per spec §8.4.
-        tauri_app_lib::wisdom_match::WisdomFloorState::SchemeUnreadable => "uncalibrated",
-        tauri_app_lib::wisdom_match::WisdomFloorState::Uncalibrated { .. } => "uncalibrated",
-    };
+    let floor_str =
+        match tauri_app_lib::wisdom_match::wisdom_floor_state(&profile, stub.as_deref(), &conn) {
+            tauri_app_lib::wisdom_match::WisdomFloorState::Calibrated => "calibrated",
+            // SchemeUnreadable is the fail-closed arm: report the abstaining
+            // state, keep the JSON field two-valued per spec §8.4.
+            tauri_app_lib::wisdom_match::WisdomFloorState::SchemeUnreadable => "uncalibrated",
+            tauri_app_lib::wisdom_match::WisdomFloorState::Uncalibrated { .. } => "uncalibrated",
+        };
 
     if json_mode {
         print_json(&json!({

@@ -21,8 +21,11 @@ fn ids_at(conn: &Connection) -> Vec<String> {
 }
 
 fn set(conn: &Connection, id: &str, assignments: &str) {
-    conn.execute(&format!("UPDATE llm_wiki_entries SET {assignments} WHERE id = ?1"), [id])
-        .unwrap();
+    conn.execute(
+        &format!("UPDATE llm_wiki_entries SET {assignments} WHERE id = ?1"),
+        [id],
+    )
+    .unwrap();
 }
 
 #[test]
@@ -41,7 +44,11 @@ fn future_superseded_at_is_still_included() {
     with_seeded_brain(|| {
         seed_fact("soon");
         let conn = brain_db();
-        set(&conn, "soon", "superseded_by = 'x', superseded_at = 5000000");
+        set(
+            &conn,
+            "soon",
+            "superseded_by = 'x', superseded_at = 5000000",
+        );
         assert_eq!(ids_at(&conn), vec!["soon"]);
     });
 }
@@ -78,7 +85,11 @@ fn text_temporal_values_are_excluded() {
         seed_fact("textsup");
         seed_fact("textexp");
         let conn = brain_db();
-        set(&conn, "textsup", "superseded_by = 'live', superseded_at = 'garbage'");
+        set(
+            &conn,
+            "textsup",
+            "superseded_by = 'live', superseded_at = 'garbage'",
+        );
         set(&conn, "textexp", "valid_to = '2099-01-01'");
         assert_eq!(ids_at(&conn), vec!["live"]);
     });
@@ -126,7 +137,10 @@ fn items_carry_source_type_and_verified() {
         let inf = by("inf");
         assert_eq!(inf["source_type"], "librarian_inferred");
         assert!(inf.get("verified").is_none());
-        assert!(by("junk").get("source_type").is_none(), "out-of-vocabulary omitted");
+        assert!(
+            by("junk").get("source_type").is_none(),
+            "out-of-vocabulary omitted"
+        );
     });
 }
 
@@ -165,9 +179,16 @@ fn confidence_ordinal_orders_confirmed_before_inferred() {
             ("con", "confirmed", 100),
         ] {
             seed_fact(id);
-            set(&brain_db(), id, &format!("confidence = '{conf}', updated_at = {at}"));
+            set(
+                &brain_db(),
+                id,
+                &format!("confidence = '{conf}', updated_at = {at}"),
+            );
         }
-        assert_eq!(ids_at(&brain_db()), vec!["cer", "ver", "con", "inf", "tent"]);
+        assert_eq!(
+            ids_at(&brain_db()),
+            vec!["cer", "ver", "con", "inf", "tent"]
+        );
     });
 }
 
@@ -211,8 +232,11 @@ fn degraded(missing: &[&str]) -> Connection {
         .map(|(n, t)| format!("{n} {t}"))
         .collect();
     let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(&format!("CREATE TABLE llm_wiki_entries ({});", cols.join(", ")))
-        .unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TABLE llm_wiki_entries ({});",
+        cols.join(", ")
+    ))
+    .unwrap();
     let events = if missing.contains(&"forgotten_at") {
         "CREATE TABLE llm_wiki_events (id TEXT, related_entry_id TEXT);"
     } else {
@@ -287,8 +311,11 @@ fn forgotten_arm_without_source_type_fails_closed() {
 #[test]
 fn blob_okf_type_row_is_still_returned_without_kind() {
     let conn = degraded(&[]);
-    conn.execute("UPDATE llm_wiki_entries SET okf_type = x'0102' WHERE id = 'd1'", [])
-        .unwrap();
+    conn.execute(
+        "UPDATE llm_wiki_entries SET okf_type = x'0102' WHERE id = 'd1'",
+        [],
+    )
+    .unwrap();
     let hits = rank_wiki_entries_at(&conn, "Body", 5, NOW).unwrap();
     assert_eq!(hits.len(), 1);
     assert!(hits[0].get("kind").is_none());

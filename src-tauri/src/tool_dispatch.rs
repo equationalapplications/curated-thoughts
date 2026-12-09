@@ -4063,7 +4063,11 @@ mod digest_read_tests {
                  production MCP maps refusals typed — see mcp_server::error_mapping_tests)",
             );
             assert_eq!(parsed["error"], "schema_too_old");
-            assert_eq!(hinted, err.to_string(), "no arm matches a refusal: byte-identical");
+            assert_eq!(
+                hinted,
+                err.to_string(),
+                "no arm matches a refusal: byte-identical"
+            );
             // The likeliest REAL failure (T4 delta r2 M1): a locked-DB chain
             // matches mcp_error_hint's "database is locked" arm — the object
             // must stay parseable with the guidance folded into its hint.

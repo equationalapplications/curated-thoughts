@@ -274,7 +274,10 @@ pub fn verify_llm_wiki_schema(conn: &Connection) -> Result<()> {
 /// Verify `expects` against the live schema after schema V7. No-op on older
 /// schema versions. `verify_llm_wiki_schema` is this over `LLM_WIKI_TABLES`;
 /// tests pass other expectation sets (e.g. the 8.0.2 fixture).
-pub(crate) fn verify_schema_with(conn: &Connection, expects: &[TableExpectation<'_>]) -> Result<()> {
+pub(crate) fn verify_schema_with(
+    conn: &Connection,
+    expects: &[TableExpectation<'_>],
+) -> Result<()> {
     if schema_version(conn)? < 7 {
         return Ok(());
     }
@@ -414,8 +417,9 @@ mod tests {
             serde_json::json!({ "vault_path": vault.to_str().unwrap() }).to_string(),
         )
         .unwrap();
-        let db = crate::db::connection::AppDb::open_with_config(&tmp.path().join("brain.db"), &config)
-            .expect("fresh rooted brain opens (migrate + every-open guard)");
+        let db =
+            crate::db::connection::AppDb::open_with_config(&tmp.path().join("brain.db"), &config)
+                .expect("fresh rooted brain opens (migrate + every-open guard)");
         let stamped: Vec<i64> = {
             let mut s = db
                 .0

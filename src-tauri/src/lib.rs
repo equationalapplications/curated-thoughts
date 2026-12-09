@@ -993,11 +993,9 @@ fn release_global_db_lock(db_state: &DbState) -> Result<PathBuf, String> {
     // absent) config.json and falls through to a vault_root = None
     // migration, which is safe for an empty stub DB. This open must NOT
     // activate (#414): the stub is not a host brain.
-    let stub = AppDb::open_with_config_without_activation(
-        &stub_path,
-        VaultConfig::default_config_path(),
-    )
-    .map_err(|e| e.to_string())?;
+    let stub =
+        AppDb::open_with_config_without_activation(&stub_path, VaultConfig::default_config_path())
+            .map_err(|e| e.to_string())?;
     let mut guard = db_state.0.lock().unwrap();
     let prev = std::mem::replace(&mut *guard, stub);
     drop(guard);
@@ -8017,7 +8015,9 @@ mod i10_stub_swap_tests {
     fn i10_inventory_without_activation() {
         let lib = include_str!("lib.rs");
         let start = lib.find("fn release_global_db_lock").expect("fn present");
-        let end = lib.find("fn cleanup_temp_stub_db").expect("next fn present");
+        let end = lib
+            .find("fn cleanup_temp_stub_db")
+            .expect("next fn present");
         let body = &lib[start..end];
         assert!(body.contains("open_with_config_without_activation("));
         assert!(!body.contains("open_with_config("));
@@ -8035,7 +8035,10 @@ mod i10_stub_swap_tests {
                 include_str!("../../tools/src/bin/bulk_reindex.rs"),
             ),
         ] {
-            assert!(src.contains("open_with_config_without_activation("), "{name}");
+            assert!(
+                src.contains("open_with_config_without_activation("),
+                "{name}"
+            );
             assert!(!src.contains("AppDb::open_with_config("), "{name}");
         }
     }
@@ -8145,7 +8148,8 @@ mod i2_i3_reopen_tests {
             {
                 let conn = Connection::open(&src).unwrap();
                 insert_row(&conn, "fact_bak", WRITE_SCHEME);
-                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                    .unwrap();
             }
             let backup = tmp.path().join("brain.db.bak");
             std::fs::copy(&src, &backup).unwrap();
@@ -8171,7 +8175,11 @@ mod i2_i3_reopen_tests {
                 .unwrap();
             assert_eq!(m.entries.len(), 1, "gate delivers the restored fact");
             assert_eq!(m.entries[0].id, "fact_bak");
-            assert_eq!(std::fs::read(&backup).unwrap(), bak_bytes, ".bak bytes unchanged");
+            assert_eq!(
+                std::fs::read(&backup).unwrap(),
+                bak_bytes,
+                ".bak bytes unchanged"
+            );
         });
     }
 }

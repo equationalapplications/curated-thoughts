@@ -287,8 +287,12 @@ pub fn stage_backup(backup_path: &Path, db_path: &Path) -> Result<PathBuf> {
 /// checkpointed and fsynced so the rename cannot publish a half-journaled
 /// file.
 pub fn clear_staged_rederive_stamp(staged: &Path) -> Result<()> {
-    let conn = rusqlite::Connection::open(staged)
-        .with_context(|| format!("open staged backup {} for the stamp clear", staged.display()))?;
+    let conn = rusqlite::Connection::open(staged).with_context(|| {
+        format!(
+            "open staged backup {} for the stamp clear",
+            staged.display()
+        )
+    })?;
     let cleared = conn.execute(
         "DELETE FROM llm_wiki_meta WHERE key = 'stated_ledger_rederived'",
         [],
@@ -1191,7 +1195,10 @@ mod tests {
             .unwrap();
         let payload: serde_json::Value = serde_json::from_str(&raw).unwrap();
         let obj = payload.as_object().expect("task payload is an object");
-        assert!(obj.contains_key("stale_after_raw"), "v0.3 key present: {payload}");
+        assert!(
+            obj.contains_key("stale_after_raw"),
+            "v0.3 key present: {payload}"
+        );
         assert!(obj.contains_key("okf_extra"), "v0.3 key present: {payload}");
         assert_eq!(payload["stale_after_raw"], serde_json::json!("2027-03-01"));
         assert!(

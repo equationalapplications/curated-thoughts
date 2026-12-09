@@ -59,7 +59,13 @@ fn target(conn: &Connection, id: &str, source_type: &str) {
 }
 
 /// Write a supersession deposit against `target_id` and ingest it.
-fn deposit(conn: &mut Connection, root: &Path, name: &str, target_id: &str, stamp: &str) -> PathBuf {
+fn deposit(
+    conn: &mut Connection,
+    root: &Path,
+    name: &str,
+    target_id: &str,
+    stamp: &str,
+) -> PathBuf {
     let path = root
         .join("immutable-source-files/agents/supersessions")
         .join(format!("{name}.md"));
@@ -159,7 +165,13 @@ fn report_lists_every_verdict() {
         verdicts.sort_unstable();
         assert_eq!(
             verdicts,
-            ["already_replaced", "keep_both", "no_target", "retire", "route"]
+            [
+                "already_replaced",
+                "keep_both",
+                "no_target",
+                "retire",
+                "route"
+            ]
         );
         assert!(got.windows(2).all(|w| w[0].created_at >= w[1].created_at));
         assert_eq!(got[0].verdict, "already_replaced", "newest first");
@@ -213,7 +225,10 @@ fn reverse_restores_target_and_relinks() {
 
         reverse(conn, &retire.id).unwrap();
 
-        assert_eq!(link(conn, "fact_a"), (None, None, Some(4000000000000), None));
+        assert_eq!(
+            link(conn, "fact_a"),
+            (None, None, Some(4000000000000), None)
+        );
         let (by, at, _, deleted) = link(conn, &incoming);
         assert_eq!(by.as_deref(), Some("fact_a"));
         assert!(at.is_some() && deleted.is_none());

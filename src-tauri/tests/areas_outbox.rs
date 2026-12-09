@@ -11,7 +11,9 @@
 //! carry `area: null` (bundles carry no area).
 
 use rusqlite::params;
+use std::sync::{Arc, Mutex};
 use tauri_app_lib::chunker::{Chunk, ChunkStrategyTag};
+use tauri_app_lib::db::bundle_apply::{apply_import, ImportMode};
 use tauri_app_lib::db::commit::{resolve_proposal, ResolveOptions};
 use tauri_app_lib::db::connection::{open_app_db, open_in_memory};
 use tauri_app_lib::db::outbox_format::LLM_WIKI_OUTBOX_TABLE;
@@ -21,10 +23,8 @@ use tauri_app_lib::db::proposals::{
 };
 use tauri_app_lib::db::queries::{insert_chunk, upsert_document};
 use tauri_app_lib::okf::bundle_read::{ParsedBundle, ParsedEntity};
-use tauri_app_lib::okf::types::{LLM_WIKI_PROFILE_V2, WikiFact};
-use tauri_app_lib::db::bundle_apply::{apply_import, ImportMode};
+use tauri_app_lib::okf::types::{WikiFact, LLM_WIKI_PROFILE_V2};
 use tauri_app_lib::outbox::{OutboxConfig, OutboxEvent, Sink};
-use std::sync::{Arc, Mutex};
 
 fn seed_entity(conn: &rusqlite::Connection, id: &str) {
     conn.execute(
@@ -188,7 +188,12 @@ fn sync_batch_round_trip_delivers_area_payload_to_sink() {
     insert_area_proposal(&conn, "prop-ob2", doc_id, chunk_id);
 
     let decisions = accept_sole_decision(&conn, "prop-ob2");
-    let result = resolve_proposal(&mut conn, "prop-ob2", &decisions, None, ResolveOptions {
+    let result = resolve_proposal(
+        &mut conn,
+        "prop-ob2",
+        &decisions,
+        None,
+        ResolveOptions {
             auto_approve: false,
             ..Default::default()
         },
@@ -219,23 +224,26 @@ fn sync_batch_round_trip_delivers_area_payload_to_sink() {
         true,
     )
     .unwrap();
-    temp_env::with_vars([("CURATED_BRAIN_DIR", Some(tmp.path().as_os_str()))], || {
-        let full = tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(worker.sync_batch(&sink, &config))
-            .unwrap();
-        assert!(!full, "one event must not fill the batch");
+    temp_env::with_vars(
+        [("CURATED_BRAIN_DIR", Some(tmp.path().as_os_str()))],
+        || {
+            let full = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(worker.sync_batch(&sink, &config))
+                .unwrap();
+            assert!(!full, "one event must not fill the batch");
 
-        let received = sink.0.lock().unwrap();
-        assert_eq!(received.len(), 1, "sink must receive exactly one event");
-        assert_eq!(
-            received[0]["area"],
-            serde_json::json!("deploy"),
-            "sink payload must carry the area unchanged, got: {}",
-            received[0]
-        );
-        assert_eq!(received[0]["id"], serde_json::json!(record_id));
-    });
+            let received = sink.0.lock().unwrap();
+            assert_eq!(received.len(), 1, "sink must receive exactly one event");
+            assert_eq!(
+                received[0]["area"],
+                serde_json::json!("deploy"),
+                "sink payload must carry the area unchanged, got: {}",
+                received[0]
+            );
+            assert_eq!(received[0]["id"], serde_json::json!(record_id));
+        },
+    );
 }
 
 /// Bundle fixture mirroring `bundle_apply.rs mod tests::sample_fact`.

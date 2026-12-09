@@ -258,7 +258,14 @@ fn fact_state(conn: &Connection, id: &str) -> Result<FactState> {
 
 fn push_update(conn: &Connection, entity_id: &str, id: &str, now_ms: i64) -> Result<()> {
     let payload = crate::db::drafts::fact_row_outbox_payload(conn, id, entity_id)?;
-    push_entries_outbox(conn, entity_id, id, OutboxOperation::Update, payload, now_ms)?;
+    push_entries_outbox(
+        conn,
+        entity_id,
+        id,
+        OutboxOperation::Update,
+        payload,
+        now_ms,
+    )?;
     Ok(())
 }
 
@@ -317,7 +324,13 @@ pub fn reverse_at(conn: &mut Connection, log_id: &str, now: i64) -> Result<()> {
             schedule.and_then(|s| s.prior_valid_to),
         ],
     )?;
-    link_superseded(&tx, &target.entity_id, &row.incoming_id, &row.target_id, now)?;
+    link_superseded(
+        &tx,
+        &target.entity_id,
+        &row.incoming_id,
+        &row.target_id,
+        now,
+    )?;
     for id in [&row.target_id, &row.incoming_id] {
         push_update(&tx, &target.entity_id, id, now)?;
     }

@@ -10,7 +10,7 @@ use std::fs;
 use tauri_app_lib::chunker::{Chunk, ChunkStrategyTag};
 use tauri_app_lib::embedder::embed_one;
 use tauri_app_lib::retrieval::{
-    self, AppDb, insert_chunk, insert_embedding, mark_document_indexed, upsert_document,
+    self, insert_chunk, insert_embedding, mark_document_indexed, upsert_document, AppDb,
 };
 
 pub const AGED_DOC_REL: &str = "records/aged.md";
@@ -79,11 +79,10 @@ pub fn seed_aged_brain(brain_path: &std::path::Path) -> (String, String) {
     // pushed past its 0-day cutoff, so the filter actually fires on a
     // scratch brain (everything here would otherwise be freshly indexed).
     let aged_id = doc_ids.iter().find(|(p, _)| *p == aged_path).unwrap().1;
-    db.0
-        .execute(
-            "UPDATE ingest_runs SET run_at = unixepoch() - 400*86400 WHERE doc_id = ?1",
-            rusqlite::params![aged_id],
-        )
-        .unwrap();
+    db.0.execute(
+        "UPDATE ingest_runs SET run_at = unixepoch() - 400*86400 WHERE doc_id = ?1",
+        rusqlite::params![aged_id],
+    )
+    .unwrap();
     (aged_path, fresh_path)
 }

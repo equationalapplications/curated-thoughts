@@ -111,13 +111,7 @@ fn happy_stdin_yes_writes_file_and_summarizes() {
         let _guard = fixture_config_with_hub();
         let out = run_ct_stdin(
             &[
-                "wisdom",
-                "areas",
-                "set",
-                "--hub",
-                "ent-hub",
-                "--stdin",
-                "--yes",
+                "wisdom", "areas", "set", "--hub", "ent-hub", "--stdin", "--yes",
             ],
             VALID_YAML,
         );
@@ -240,12 +234,25 @@ fn inline_area_without_pattern_refuses() {
     with_seeded_brain(|| {
         let (_guard, areas_path) = fixture_config_with_hub();
         let trailing = run_ct(&[
-            "wisdom", "areas", "set", "--hub", "ent-hub",
-            "--area", "deploy", "--pattern", "src/**",
-            "--area", "docs",
+            "wisdom",
+            "areas",
+            "set",
+            "--hub",
+            "ent-hub",
+            "--area",
+            "deploy",
+            "--pattern",
+            "src/**",
+            "--area",
+            "docs",
             "--yes",
         ]);
-        assert_ne!(trailing.status.code(), Some(0), "stderr={}", stderr(&trailing));
+        assert_ne!(
+            trailing.status.code(),
+            Some(0),
+            "stderr={}",
+            stderr(&trailing)
+        );
         assert!(
             stderr(&trailing).contains("has no --pattern"),
             "stderr={}",
@@ -254,9 +261,17 @@ fn inline_area_without_pattern_refuses() {
         assert!(!areas_path.exists(), "nothing written");
 
         let middle = run_ct(&[
-            "wisdom", "areas", "set", "--hub", "ent-hub",
-            "--area", "deploy",
-            "--area", "docs", "--pattern", "docs/**",
+            "wisdom",
+            "areas",
+            "set",
+            "--hub",
+            "ent-hub",
+            "--area",
+            "deploy",
+            "--area",
+            "docs",
+            "--pattern",
+            "docs/**",
             "--yes",
         ]);
         assert_ne!(middle.status.code(), Some(0), "stderr={}", stderr(&middle));
@@ -264,7 +279,10 @@ fn inline_area_without_pattern_refuses() {
         // T5 review m3 fold: pin that the refusal names the RIGHT area —
         // `deploy` (first) is the one left with no pattern, not `docs`.
         assert!(mid_err.contains("has no --pattern"), "stderr={mid_err}");
-        assert!(mid_err.contains("deploy"), "must name the refused area: {mid_err}");
+        assert!(
+            mid_err.contains("deploy"),
+            "must name the refused area: {mid_err}"
+        );
         assert!(!areas_path.exists(), "nothing written");
     });
 }
@@ -277,9 +295,15 @@ fn pattern_before_area_refuses() {
     with_seeded_brain(|| {
         let _guard = fixture_config_with_hub();
         let out = run_ct(&[
-            "wisdom", "areas", "set", "--hub", "ent-hub",
-            "--pattern", "src/**",
-            "--area", "deploy",
+            "wisdom",
+            "areas",
+            "set",
+            "--hub",
+            "ent-hub",
+            "--pattern",
+            "src/**",
+            "--area",
+            "deploy",
             "--yes",
         ]);
         assert_ne!(out.status.code(), Some(0), "stderr={}", stderr(&out));
@@ -301,7 +325,9 @@ fn stdin_empty_pattern_list_refuses() {
     with_seeded_brain(|| {
         let (_guard, areas_path) = fixture_config_with_hub();
         let out = run_ct_stdin(
-            &["wisdom", "areas", "set", "--hub", "ent-hub", "--stdin", "--yes"],
+            &[
+                "wisdom", "areas", "set", "--hub", "ent-hub", "--stdin", "--yes",
+            ],
             "areas:\n  docs: []\n",
         );
         assert_ne!(out.status.code(), Some(0), "stderr={}", stderr(&out));
@@ -320,13 +346,7 @@ fn unknown_hub_refusal_lists_configured_keys() {
         let _guard = fixture_config_with_hub();
         let out = run_ct_stdin(
             &[
-                "wisdom",
-                "areas",
-                "set",
-                "--hub",
-                "ent-nope",
-                "--stdin",
-                "--yes",
+                "wisdom", "areas", "set", "--hub", "ent-nope", "--stdin", "--yes",
             ],
             VALID_YAML,
         );
@@ -352,13 +372,7 @@ fn unconfigured_areas_paths_refuses() {
         .unwrap();
         let out = run_ct_stdin(
             &[
-                "wisdom",
-                "areas",
-                "set",
-                "--hub",
-                "ent-hub",
-                "--stdin",
-                "--yes",
+                "wisdom", "areas", "set", "--hub", "ent-hub", "--stdin", "--yes",
             ],
             VALID_YAML,
         );
@@ -384,13 +398,7 @@ fn existing_file_without_force_writes_nothing() {
 
         let out = run_ct_stdin(
             &[
-                "wisdom",
-                "areas",
-                "set",
-                "--hub",
-                "ent-hub",
-                "--stdin",
-                "--yes",
+                "wisdom", "areas", "set", "--hub", "ent-hub", "--stdin", "--yes",
             ],
             VALID_YAML,
         );
@@ -418,14 +426,7 @@ fn force_yes_replaces_verbatim_preserving_comments() {
         let candidate = "# my curated areas\nareas:\n  deploy:\n    - \"src/**\"\n";
         let out = run_ct_stdin(
             &[
-                "wisdom",
-                "areas",
-                "set",
-                "--hub",
-                "ent-hub",
-                "--stdin",
-                "--force",
-                "--yes",
+                "wisdom", "areas", "set", "--hub", "ent-hub", "--stdin", "--force", "--yes",
             ],
             candidate,
         );
@@ -451,13 +452,7 @@ fn duplicate_area_names_refuse_and_write_nothing() {
         let dup = "areas:\n  deploy:\n    - \"src/**\"\n  deploy:\n    - \"docs/**\"\n";
         let out = run_ct_stdin(
             &[
-                "wisdom",
-                "areas",
-                "set",
-                "--hub",
-                "ent-hub",
-                "--stdin",
-                "--yes",
+                "wisdom", "areas", "set", "--hub", "ent-hub", "--stdin", "--yes",
             ],
             dup,
         );
@@ -482,13 +477,7 @@ fn case_only_near_duplicate_refuses() {
         let near_dup = "areas:\n  Deploy:\n    - \"src/**\"\n  deploy:\n    - \"docs/**\"\n";
         let out = run_ct_stdin(
             &[
-                "wisdom",
-                "areas",
-                "set",
-                "--hub",
-                "ent-hub",
-                "--stdin",
-                "--yes",
+                "wisdom", "areas", "set", "--hub", "ent-hub", "--stdin", "--yes",
             ],
             near_dup,
         );
@@ -509,18 +498,16 @@ fn invalid_glob_refuses() {
         let bad = "areas:\n  deploy:\n    - \"src/[**\"\n";
         let out = run_ct_stdin(
             &[
-                "wisdom",
-                "areas",
-                "set",
-                "--hub",
-                "ent-hub",
-                "--stdin",
-                "--yes",
+                "wisdom", "areas", "set", "--hub", "ent-hub", "--stdin", "--yes",
             ],
             bad,
         );
         assert_ne!(out.status.code(), Some(0), "stderr={}", stderr(&out));
-        assert!(stderr(&out).contains("set refused"), "stderr={}", stderr(&out));
+        assert!(
+            stderr(&out).contains("set refused"),
+            "stderr={}",
+            stderr(&out)
+        );
         assert!(!areas_path.exists(), "nothing written");
     });
 }
@@ -540,7 +527,10 @@ fn dry_run_default_validates_and_writes_nothing() {
         assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
         let so = stdout(&out);
         assert!(so.contains("dry-run"), "stdout={so}");
-        assert!(so.contains("deploy") && so.contains("docs"), "preview lists areas: {so}");
+        assert!(
+            so.contains("deploy") && so.contains("docs"),
+            "preview lists areas: {so}"
+        );
         assert!(!areas_path.exists(), "dry run writes NOTHING");
     });
 }
@@ -564,14 +554,22 @@ fn walk_based_overlap_warns_for_distinct_patterns_on_one_file() {
                 args.push("--yes");
             }
             let out = run_ct_stdin(&args, yaml);
-            assert_eq!(out.status.code(), Some(0), "yes={yes} stderr={}", stderr(&out));
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "yes={yes} stderr={}",
+                stderr(&out)
+            );
             let so = stdout(&out);
             assert!(
                 so.contains("warning: files matched by pattern `docs/**/*.md` of area `guides` are also matched by area `named`"),
                 "yes={yes} stdout={so}"
             );
         }
-        assert!(areas_path.exists(), "overlap is legal — the --yes run wrote the file");
+        assert!(
+            areas_path.exists(),
+            "overlap is legal — the --yes run wrote the file"
+        );
     });
 }
 
@@ -585,7 +583,10 @@ fn walk_based_overlap_no_warning_without_a_shared_file() {
         std::fs::create_dir_all(checkout.join("src")).unwrap();
         std::fs::write(checkout.join("src/a.rs"), b"x").unwrap();
         let yaml = "areas:\n  one:\n    - \"docs/**/*.md\"\n  two:\n    - \"docs/**/*.md\"\n";
-        let out = run_ct_stdin(&["wisdom", "areas", "set", "--hub", "ent-hub", "--stdin"], yaml);
+        let out = run_ct_stdin(
+            &["wisdom", "areas", "set", "--hub", "ent-hub", "--stdin"],
+            yaml,
+        );
         assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
         assert!(!stdout(&out).contains("warning"), "stdout={}", stdout(&out));
     });
@@ -643,13 +644,7 @@ fn missing_parent_directory_refuses_naming_the_directory() {
         .unwrap();
         let out = run_ct_stdin(
             &[
-                "wisdom",
-                "areas",
-                "set",
-                "--hub",
-                "ent-hub",
-                "--stdin",
-                "--yes",
+                "wisdom", "areas", "set", "--hub", "ent-hub", "--stdin", "--yes",
             ],
             VALID_YAML,
         );
@@ -671,13 +666,7 @@ fn missing_brain_db_refuses_with_run_ingest_first() {
     let empty = TempDir::new().unwrap();
     let out = run_ct_with_env(
         &[
-            "wisdom",
-            "areas",
-            "set",
-            "--hub",
-            "ent-hub",
-            "--stdin",
-            "--yes",
+            "wisdom", "areas", "set", "--hub", "ent-hub", "--stdin", "--yes",
         ],
         [("CURATED_BRAIN_DIR", empty.path().to_str().unwrap())],
     );
@@ -724,7 +713,11 @@ fn file_registration_yes_writes_config_key() {
             serde_json::json!(target.display().to_string()),
             "config key registered"
         );
-        assert!(stdout(&out).contains("registered"), "stdout={}", stdout(&out));
+        assert!(
+            stdout(&out).contains("registered"),
+            "stdout={}",
+            stdout(&out)
+        );
     });
 }
 
@@ -807,9 +800,17 @@ fn file_registration_creating_same_survivor_collision_refuses() {
                 args.push("--yes");
             }
             let out = run_ct_stdin(&args, VALID_YAML);
-            assert_eq!(out.status.code(), Some(1), "yes={yes} stderr={}", stderr(&out));
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "yes={yes} stderr={}",
+                stderr(&out)
+            );
             let err = stderr(&out);
-            assert!(err.contains("same-survivor collision"), "yes={yes} stderr={err}");
+            assert!(
+                err.contains("same-survivor collision"),
+                "yes={yes} stderr={err}"
+            );
             assert!(err.contains("ent-dup") && err.contains("ent-hub"), "{err}");
             assert!(!target.exists(), "yes={yes}: NO areas file written");
             assert_eq!(
@@ -830,22 +831,13 @@ fn unregistered_hub_without_file_refuses() {
         seed_live_entity("ent-reg");
         let out = run_ct_stdin(
             &[
-                "wisdom",
-                "areas",
-                "set",
-                "--hub",
-                "ent-reg",
-                "--stdin",
-                "--yes",
+                "wisdom", "areas", "set", "--hub", "ent-reg", "--stdin", "--yes",
             ],
             VALID_YAML,
         );
         assert_ne!(out.status.code(), Some(0), "stderr={}", stderr(&out));
         let err = stderr(&out);
-        assert!(
-            err.contains("never infers a path"),
-            "stderr={err}"
-        );
+        assert!(err.contains("never infers a path"), "stderr={err}");
     });
 }
 
@@ -871,10 +863,7 @@ fn relative_file_path_refuses() {
         ]);
         assert_ne!(out.status.code(), Some(0), "stderr={}", stderr(&out));
         let err = stderr(&out);
-        assert!(
-            err.contains("must be absolute"),
-            "stderr={err}"
-        );
+        assert!(err.contains("must be absolute"), "stderr={err}");
     });
 }
 
@@ -917,7 +906,10 @@ fn reprefuse_registered_hub_with_file_refuses_repoint() {
             !err.contains("parent directory"),
             "must not surface the parent-dir pre-check: {err}"
         );
-        assert!(!areas_path.exists() && !elsewhere.exists(), "nothing written");
+        assert!(
+            !areas_path.exists() && !elsewhere.exists(),
+            "nothing written"
+        );
         assert_eq!(
             std::fs::read(
                 PathBuf::from(std::env::var("CURATED_BRAIN_DIR").unwrap()).join("config.json")
@@ -959,7 +951,10 @@ fn registered_hub_equivalent_spelling_missing_parent_refuses_naming_directory() 
             .join("..")
             .join("no-such-dir")
             .join(".ct-areas.yaml");
-        assert_ne!(equivalent, areas_path, "fixture must differ in raw spelling");
+        assert_ne!(
+            equivalent, areas_path,
+            "fixture must differ in raw spelling"
+        );
         let out = run_ct_stdin(
             &[
                 "wisdom",

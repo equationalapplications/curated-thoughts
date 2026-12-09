@@ -229,7 +229,10 @@ pub fn render_index_at(level: ShedLevel, input: &IndexInput) -> Index {
     let listed: Vec<AreaCount> = all
         .iter()
         .take(MAX_AREAS)
-        .map(|(n, c)| AreaCount { name: n.clone(), count: *c })
+        .map(|(n, c)| AreaCount {
+            name: n.clone(),
+            count: *c,
+        })
         .collect();
     let counts = Counts {
         repo: input.repo.as_ref().map_or(0, |b| b.count),
@@ -237,7 +240,11 @@ pub fn render_index_at(level: ShedLevel, input: &IndexInput) -> Index {
     };
     let nothing = counts.repo + counts.org == 0 && all.is_empty();
     if nothing || level.stage >= 4 {
-        return Index { text: String::new(), areas: listed, counts };
+        return Index {
+            text: String::new(),
+            areas: listed,
+            counts,
+        };
     }
     let mut parts: Vec<String> = Vec::new();
     let named = level.stage == 0;
@@ -278,7 +285,11 @@ pub fn render_index_at(level: ShedLevel, input: &IndexInput) -> Index {
     if level.stage <= 2 {
         parts.push(HINT.to_string());
     }
-    Index { text: parts.join(" "), areas: listed, counts }
+    Index {
+        text: parts.join(" "),
+        areas: listed,
+        counts,
+    }
 }
 
 /// Build the index at the finest level whose text fits `cap` (UTF-16 units).
@@ -288,18 +299,33 @@ pub fn build_index(input: &IndexInput, cap: usize) -> (Index, ShedLevel) {
     let kmax = input.areas.len().min(MAX_AREAS);
     let mut levels: Vec<ShedLevel> = (0..=kmax)
         .rev()
-        .map(|k| ShedLevel { stage: 0, areas_kept: k })
+        .map(|k| ShedLevel {
+            stage: 0,
+            areas_kept: k,
+        })
         .collect();
-    levels.push(ShedLevel { stage: 1, areas_kept: 0 });
-    levels.push(ShedLevel { stage: 2, areas_kept: 0 });
-    levels.push(ShedLevel { stage: 3, areas_kept: 0 });
+    levels.push(ShedLevel {
+        stage: 1,
+        areas_kept: 0,
+    });
+    levels.push(ShedLevel {
+        stage: 2,
+        areas_kept: 0,
+    });
+    levels.push(ShedLevel {
+        stage: 3,
+        areas_kept: 0,
+    });
     for level in levels {
         let idx = render_index_at(level, input);
         if utf16(&idx.text) <= cap {
             return (idx, level);
         }
     }
-    let level = ShedLevel { stage: 4, areas_kept: 0 };
+    let level = ShedLevel {
+        stage: 4,
+        areas_kept: 0,
+    };
     (render_index_at(level, input), level)
 }
 
@@ -360,11 +386,9 @@ pub struct Brief {
 
 fn hub_name(conn: &Connection, id: Option<&String>) -> Option<String> {
     let id = id?;
-    conn.query_row(
-        "SELECT name FROM live_entities WHERE id = ?1",
-        [id],
-        |r| r.get::<_, Option<String>>(0),
-    )
+    conn.query_row("SELECT name FROM live_entities WHERE id = ?1", [id], |r| {
+        r.get::<_, Option<String>>(0)
+    })
     .ok()
     .flatten()
 }
@@ -444,13 +468,20 @@ fn build_brief_in(
         (None, None) => "none",
     };
     let Some(primary) = primary else {
-        let input = IndexInput { repo: None, org: None, areas: Vec::new() };
+        let input = IndexInput {
+            repo: None,
+            org: None,
+            areas: Vec::new(),
+        };
         let (idx, _) = build_index(&input, 0);
         return Ok(Brief {
             schema: BRIEF_SCHEMA_VERSION,
             scope: scope_name,
             scope_reason: scope.reason,
-            budget: Budget { max_chars: opts.max_chars, used_chars: 0 },
+            budget: Budget {
+                max_chars: opts.max_chars,
+                used_chars: 0,
+            },
             statements: Vec::new(),
             index: idx,
             omitted: OmittedOut::from(&Omitted::default()),
@@ -464,7 +495,11 @@ fn build_brief_in(
     };
     let (band_sql, band_params) = band_predicate_where(&bindings, arms.has_area);
     let col = |present: bool, name: &str| {
-        if present { format!("e.{name}") } else { format!("NULL AS {name}") }
+        if present {
+            format!("e.{name}")
+        } else {
+            format!("NULL AS {name}")
+        }
     };
     let sql = format!(
         "SELECT e.id, e.entity_id, e.title, e.body, e.source_ref, e.confidence, {st}, {ov}, {ot}, e.created_at \
@@ -549,7 +584,8 @@ fn build_brief_in(
 
     // Area counts: repo merge group only, same eligibility, counted from the
     // rows with the SAME validity filters as the statement scan.
-    let mut area_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut area_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
     if repo_mode && arms.has_area {
         let repo_group = primary;
         let ins: Vec<String> = (0..repo_group.len()).map(|i| format!(":repo{i}")).collect();
@@ -579,7 +615,10 @@ fn build_brief_in(
             let body = text_cell(r.get::<_, Option<SqlValue>>(2)?);
             let area = text_cell(r.get::<_, Option<SqlValue>>(3)?);
             match area {
-                Some(a) if !a.is_empty() && deliverable(id.as_deref(), title.as_deref(), body.as_deref()) => {
+                Some(a)
+                    if !a.is_empty()
+                        && deliverable(id.as_deref(), title.as_deref(), body.as_deref()) =>
+                {
                     *area_counts.entry(a).or_insert(0) += 1;
                 }
                 _ => skipped_rows += 1,
@@ -607,7 +646,11 @@ fn build_brief_in(
             shown: n_repo,
         }),
         org: org_present.then(|| BandInfo {
-            name: if repo_mode { hub_name(conn, secondary.and_then(|g| g.first())) } else { hub_name(conn, primary.first()) },
+            name: if repo_mode {
+                hub_name(conn, secondary.and_then(|g| g.first()))
+            } else {
+                hub_name(conn, primary.first())
+            },
             count: n_org,
             shown: n_org,
         }),
@@ -631,7 +674,10 @@ fn build_brief_in(
         schema: BRIEF_SCHEMA_VERSION,
         scope: scope_name,
         scope_reason: scope.reason,
-        budget: Budget { max_chars: opts.max_chars, used_chars: used },
+        budget: Budget {
+            max_chars: opts.max_chars,
+            used_chars: used,
+        },
         statements: kept.into_iter().map(|c| c.item).collect(),
         index,
         omitted: OmittedOut::from(&omitted),
@@ -767,7 +813,10 @@ mod tests {
             om.rule_trap + om.decision + om.lesson + om.untyped,
             om.statements
         );
-        assert_eq!((om.rule_trap, om.decision, om.lesson, om.untyped), (1, 1, 1, 2));
+        assert_eq!(
+            (om.rule_trap, om.decision, om.lesson, om.untyped),
+            (1, 1, 1, 2)
+        );
     }
 
     #[test]
@@ -797,8 +846,16 @@ mod tests {
 
     fn input(repo_n: usize, org_n: usize, areas: &[(&str, usize)]) -> IndexInput {
         IndexInput {
-            repo: Some(BandInfo { name: Some("Repo Hub".into()), count: repo_n, shown: repo_n }),
-            org: Some(BandInfo { name: Some("Company".into()), count: org_n, shown: org_n }),
+            repo: Some(BandInfo {
+                name: Some("Repo Hub".into()),
+                count: repo_n,
+                shown: repo_n,
+            }),
+            org: Some(BandInfo {
+                name: Some("Company".into()),
+                count: org_n,
+                shown: org_n,
+            }),
             areas: areas.iter().map(|(n, c)| (n.to_string(), *c)).collect(),
         }
     }
@@ -807,14 +864,23 @@ mod tests {
     fn index_lists_areas_count_desc_name_asc() {
         let (idx, _) = build_index(&input(3, 1, &[("b", 2), ("a", 2), ("z", 5)]), 400);
         assert!(idx.text.contains("z (5), a (2), b (2)"), "{}", idx.text);
-        assert_eq!(idx.areas[0], AreaCount { name: "z".into(), count: 5 });
-        assert!(idx.text.starts_with("Covered: repo Repo Hub (3 statements, 3 shown); org Company (1, 1 shown)."));
+        assert_eq!(
+            idx.areas[0],
+            AreaCount {
+                name: "z".into(),
+                count: 5
+            }
+        );
+        assert!(idx.text.starts_with(
+            "Covered: repo Repo Hub (3 statements, 3 shown); org Company (1, 1 shown)."
+        ));
         assert!(idx.text.ends_with(HINT));
     }
 
     #[test]
     fn index_caps_areas_at_eight_with_more() {
-        let areas: Vec<(String, usize)> = (0..11).map(|i| (format!("area{i:02}"), 20 - i)).collect();
+        let areas: Vec<(String, usize)> =
+            (0..11).map(|i| (format!("area{i:02}"), 20 - i)).collect();
         let mut inp = input(3, 0, &[]);
         inp.areas = areas;
         let (idx, _) = build_index(&inp, 1000);
@@ -843,7 +909,11 @@ mod tests {
 
     #[test]
     fn index_empty_when_nothing_to_say() {
-        let inp = IndexInput { repo: None, org: None, areas: vec![] };
+        let inp = IndexInput {
+            repo: None,
+            org: None,
+            areas: vec![],
+        };
         let (idx, _) = build_index(&inp, 400);
         assert_eq!(idx.text, "");
         let zero = input(0, 0, &[]);
@@ -867,9 +937,17 @@ mod tests {
 
     #[test]
     fn index_cost_zero_when_text_empty() {
-        let e = Index { text: String::new(), areas: vec![], counts: Counts::default() };
+        let e = Index {
+            text: String::new(),
+            areas: vec![],
+            counts: Counts::default(),
+        };
         assert_eq!(index_cost(&e), 0);
-        let f = Index { text: "ab".into(), areas: vec![], counts: Counts::default() };
+        let f = Index {
+            text: "ab".into(),
+            areas: vec![],
+            counts: Counts::default(),
+        };
         assert_eq!(index_cost(&f), 4);
     }
 
@@ -915,7 +993,13 @@ mod tests {
         assert_eq!(la.stage, 0);
         assert!(a.text.contains(HINT));
         // Just the bare counts line fits, no hint.
-        let bare = render_index_at(ShedLevel { stage: 3, areas_kept: 0 }, &inp);
+        let bare = render_index_at(
+            ShedLevel {
+                stage: 3,
+                areas_kept: 0,
+            },
+            &inp,
+        );
         assert!(!bare.text.contains(HINT) && !bare.text.is_empty());
         let (b, lb) = build_index(&inp, utf16(&bare.text));
         assert_eq!(lb.stage, 3);
@@ -953,14 +1037,27 @@ mod tests {
             "INSERT INTO llm_wiki_entries
                (id, entity_id, title, body, created_at, updated_at, okf_type, area)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)",
-            rusqlite::params![id, ent, format!("T {id}"), format!("body {id}"), created, okf, area],
+            rusqlite::params![
+                id,
+                ent,
+                format!("T {id}"),
+                format!("body {id}"),
+                created,
+                okf,
+                area
+            ],
         )
         .unwrap();
     }
 
     fn scope(repo: &[&str], org: &[&str]) -> BriefScope {
         let v = |g: &[&str]| (!g.is_empty()).then(|| g.iter().map(|s| s.to_string()).collect());
-        BriefScope { repo_group: v(repo), org_group: v(org), reason: None, diagnostics: vec![] }
+        BriefScope {
+            repo_group: v(repo),
+            org_group: v(org),
+            reason: None,
+            diagnostics: vec![],
+        }
     }
 
     fn brief(conn: &Connection, sc: &BriefScope, max: usize) -> Brief {
@@ -968,7 +1065,10 @@ mod tests {
     }
 
     fn st_ids(b: &Brief) -> Vec<String> {
-        b.statements.iter().map(|v| v["id"].as_str().unwrap().to_string()).collect()
+        b.statements
+            .iter()
+            .map(|v| v["id"].as_str().unwrap().to_string())
+            .collect()
     }
 
     fn base() -> Connection {
@@ -986,9 +1086,18 @@ mod tests {
         for id in ["sup", "exp", "forg", "del"] {
             fact(&conn, id, "hub", None, 10, None);
         }
-        conn.execute("UPDATE llm_wiki_entries SET superseded_by='live', superseded_at=1 WHERE id='sup'", []).unwrap();
-        conn.execute("UPDATE llm_wiki_entries SET valid_to=1 WHERE id='exp'", []).unwrap();
-        conn.execute("UPDATE llm_wiki_entries SET deleted_at=1 WHERE id='del'", []).unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET superseded_by='live', superseded_at=1 WHERE id='sup'",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE llm_wiki_entries SET valid_to=1 WHERE id='exp'", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET deleted_at=1 WHERE id='del'",
+            [],
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO llm_wiki_events (id, entity_id, event_type, summary, related_entry_id, created_at, forgotten_at)
              VALUES ('ev', 'hub', 'synthesized', 's', 'forg', 1, 5)",
@@ -1008,8 +1117,16 @@ mod tests {
         fact(&conn, "ar3", "hub", None, 12, Some("deploy"));
         let b = brief(&conn, &scope(&["hub"], &[]), 2200);
         assert_eq!(st_ids(&b), vec!["a"]);
-        let names: Vec<(String, usize)> = b.index.areas.iter().map(|a| (a.name.clone(), a.count)).collect();
-        assert_eq!(names, vec![("auth".to_string(), 2), ("deploy".to_string(), 1)]);
+        let names: Vec<(String, usize)> = b
+            .index
+            .areas
+            .iter()
+            .map(|a| (a.name.clone(), a.count))
+            .collect();
+        assert_eq!(
+            names,
+            vec![("auth".to_string(), 2), ("deploy".to_string(), 1)]
+        );
         assert!(b.index.text.contains("auth (2)"));
     }
 
@@ -1066,7 +1183,8 @@ mod tests {
         fact(&conn, "rule-old", "hub", Some("rule"), 1, None);
         fact(&conn, "lesson-old", "hub", Some("lesson"), 2, None);
         // ~300-char bodies: at max 600 exactly one statement fits.
-        conn.execute("UPDATE llm_wiki_entries SET body = ?1", ["b".repeat(300)]).unwrap();
+        conn.execute("UPDATE llm_wiki_entries SET body = ?1", ["b".repeat(300)])
+            .unwrap();
         let sc = scope(&["hub"], &[]);
         let b = brief(&conn, &sc, 600);
         assert_eq!(st_ids(&b), vec!["rule-old"]);
@@ -1075,7 +1193,10 @@ mod tests {
         assert_eq!((t.rule_trap, t.decision, t.lesson, t.untyped), (0, 0, 1, 1));
         assert!(b.budget.used_chars <= 600);
         let roomy = brief(&conn, &sc, 2200);
-        assert_eq!(st_ids(&roomy), vec!["rule-old", "lesson-old", "untyped-new"]);
+        assert_eq!(
+            st_ids(&roomy),
+            vec!["rule-old", "lesson-old", "untyped-new"]
+        );
     }
 
     /// Spec test-plan 16 (deposit-kind-guidance :208): a typed fact enters
@@ -1103,7 +1224,13 @@ mod tests {
             .collect();
         assert_eq!(
             kinds,
-            vec![Some("rule"), Some("trap"), Some("decision"), Some("lesson"), None],
+            vec![
+                Some("rule"),
+                Some("trap"),
+                Some("decision"),
+                Some("lesson"),
+                None
+            ],
             "each statement carries its kind; the untyped statement carries none"
         );
     }
@@ -1112,11 +1239,25 @@ mod tests {
     fn statement_fields_present() {
         let conn = base();
         fact(&conn, "k1", "hub", Some("trap"), 10, None);
-        conn.execute("UPDATE llm_wiki_entries SET source_type='user_stated' WHERE id='k1'", []).unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET source_type='user_stated' WHERE id='k1'",
+            [],
+        )
+        .unwrap();
         fact(&conn, "bare", "org", None, 9, None);
         let b = brief(&conn, &scope(&["hub"], &["org"]), 2200);
         let s0 = &b.statements[0];
-        for k in ["id", "entity_id", "title", "text", "source_ref", "confidence", "source_type", "kind", "band"] {
+        for k in [
+            "id",
+            "entity_id",
+            "title",
+            "text",
+            "source_ref",
+            "confidence",
+            "source_type",
+            "kind",
+            "band",
+        ] {
             assert!(s0.get(k).is_some(), "missing {k}");
         }
         assert_eq!(s0["kind"], "trap");
@@ -1131,7 +1272,14 @@ mod tests {
     fn ids_unique() {
         let conn = base();
         for i in 0..20 {
-            fact(&conn, &format!("f{i}"), if i % 2 == 0 { "hub" } else { "org" }, None, i, None);
+            fact(
+                &conn,
+                &format!("f{i}"),
+                if i % 2 == 0 { "hub" } else { "org" },
+                None,
+                i,
+                None,
+            );
         }
         let b = brief(&conn, &scope(&["hub"], &["org"]), 8000);
         let ids = st_ids(&b);
@@ -1144,7 +1292,14 @@ mod tests {
     fn two_runs_byte_identical() {
         let conn = base();
         for i in 0..15 {
-            fact(&conn, &format!("f{i}"), "hub", if i % 3 == 0 { Some("rule") } else { None }, i % 4, None);
+            fact(
+                &conn,
+                &format!("f{i}"),
+                "hub",
+                if i % 3 == 0 { Some("rule") } else { None },
+                i % 4,
+                None,
+            );
         }
         let sc = scope(&["hub"], &["org"]);
         let a = serde_json::to_string(&brief(&conn, &sc, 700)).unwrap();
@@ -1185,13 +1340,20 @@ mod tests {
             fact(&conn, &format!("u{i}"), "hub", None, i, None);
         }
         fact(&conn, "r1", "hub", Some("rule"), 1, None);
-        conn.execute("UPDATE llm_wiki_entries SET body = ?1 WHERE id='r1'", ["x".repeat(3000)]).unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET body = ?1 WHERE id='r1'",
+            ["x".repeat(3000)],
+        )
+        .unwrap();
         let b = brief(&conn, &scope(&["hub"], &[]), 700);
         let o = &b.omitted;
         assert_eq!(o.oversize, 1);
         assert!(o.statements >= 1);
         let t = &o.by_tier;
-        assert_eq!(t.rule_trap + t.decision + t.lesson + t.untyped, o.statements);
+        assert_eq!(
+            t.rule_trap + t.decision + t.lesson + t.untyped,
+            o.statements
+        );
         assert!(b.budget.used_chars <= 700);
     }
 
@@ -1218,18 +1380,47 @@ mod tests {
         fact(&conn, "blank", "hub", None, 8, None);
         fact(&conn, "text-ts", "hub", None, 7, None);
         fact(&conn, "int-title", "hub", None, 6, None);
-        conn.execute("UPDATE llm_wiki_entries SET body = x'00ff80', title = x'01' WHERE id='blob-body'", []).unwrap();
-        conn.execute("UPDATE llm_wiki_entries SET title = '  ', body = ' \n ' WHERE id='blank'", []).unwrap();
-        conn.execute("UPDATE llm_wiki_entries SET created_at = 'not-a-number' WHERE id='text-ts'", []).unwrap();
-        conn.execute("UPDATE llm_wiki_entries SET source_ref = x'00' WHERE id='int-title'", []).unwrap();
-        let b = build_brief_at(&conn, &scope(&["hub"], &[]), &BriefOpts { max_chars: 2200 }, NOW).unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET body = x'00ff80', title = x'01' WHERE id='blob-body'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET title = '  ', body = ' \n ' WHERE id='blank'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET created_at = 'not-a-number' WHERE id='text-ts'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET source_ref = x'00' WHERE id='int-title'",
+            [],
+        )
+        .unwrap();
+        let b = build_brief_at(
+            &conn,
+            &scope(&["hub"], &[]),
+            &BriefOpts { max_chars: 2200 },
+            NOW,
+        )
+        .unwrap();
         let mut got = st_ids(&b);
         got.sort();
         // int-title keeps its TEXT body; text-ts keeps its row (sorts oldest).
         assert_eq!(got, vec!["good", "int-title", "text-ts"]);
         assert_eq!(*st_ids(&b).last().unwrap(), "text-ts");
-        let it = b.statements.iter().find(|s| s["id"] == "int-title").unwrap();
-        assert!(it["source_ref"].is_null(), "BLOB source_ref reads as absent");
+        let it = b
+            .statements
+            .iter()
+            .find(|s| s["id"] == "int-title")
+            .unwrap();
+        assert!(
+            it["source_ref"].is_null(),
+            "BLOB source_ref reads as absent"
+        );
     }
 
     #[test]
@@ -1240,10 +1431,23 @@ mod tests {
         fact(&conn, "blank", "hub", None, 1, Some("auth"));
         fact(&conn, "emptyarea", "hub", None, 1, Some(""));
         fact(&conn, "blobarea", "hub", None, 1, None);
-        conn.execute("UPDATE llm_wiki_entries SET title='', body='' WHERE id='blank'", []).unwrap();
-        conn.execute("UPDATE llm_wiki_entries SET area = x'6162' WHERE id='blobarea'", []).unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET title='', body='' WHERE id='blank'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET area = x'6162' WHERE id='blobarea'",
+            [],
+        )
+        .unwrap();
         let b = brief(&conn, &scope(&["hub"], &[]), 2200);
-        let areas: Vec<(String, usize)> = b.index.areas.iter().map(|a| (a.name.clone(), a.count)).collect();
+        let areas: Vec<(String, usize)> = b
+            .index
+            .areas
+            .iter()
+            .map(|a| (a.name.clone(), a.count))
+            .collect();
         assert_eq!(areas, vec![("auth".to_string(), 1)]);
     }
 
@@ -1252,7 +1456,11 @@ mod tests {
         let long_a = format!("{}a", "x".repeat(45));
         let long_b = format!("{}b", "x".repeat(45));
         let mk = |order: &[&str]| IndexInput {
-            repo: Some(BandInfo { name: None, count: 1, shown: 1 }),
+            repo: Some(BandInfo {
+                name: None,
+                count: 1,
+                shown: 1,
+            }),
             org: None,
             areas: order.iter().map(|n| (n.to_string(), 2)).collect(),
         };
@@ -1269,7 +1477,13 @@ mod tests {
         fact(&conn, "x", "hub", None, 10, None);
         let sc = scope(&["hub", "org"], &["org"]);
         let b = brief(&conn, &sc, 2200);
-        assert!(b.index.text.starts_with("Covered: repo hub (1 statements, 1 shown)."), "{}", b.index.text);
+        assert!(
+            b.index
+                .text
+                .starts_with("Covered: repo hub (1 statements, 1 shown)."),
+            "{}",
+            b.index.text
+        );
         assert!(!b.index.text.contains("org "), "{}", b.index.text);
     }
 }

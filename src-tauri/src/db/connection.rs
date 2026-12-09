@@ -2,8 +2,8 @@ use crate::db::okf_ddl;
 use crate::db::schema::{
     DELETED_SOURCES_DDL, MIGRATION_V1, MIGRATION_V10, MIGRATION_V11, MIGRATION_V12, MIGRATION_V13,
     MIGRATION_V14, MIGRATION_V15, MIGRATION_V16, MIGRATION_V18, MIGRATION_V19, MIGRATION_V2,
-    MIGRATION_V21, MIGRATION_V26, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5,
-    MIGRATION_V6, MIGRATION_V9,
+    MIGRATION_V21, MIGRATION_V26, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5, MIGRATION_V6,
+    MIGRATION_V9,
 };
 use crate::hasher::hash_bytes;
 use crate::vault::VaultConfig;
@@ -1398,10 +1398,7 @@ fn apply_v30_area_column(conn: &Connection) -> Result<()> {
                 |r| r.get(0),
             )?;
             if has_column == 0 {
-                conn.execute(
-                    "ALTER TABLE llm_wiki_entries ADD COLUMN area TEXT NULL",
-                    [],
-                )?;
+                conn.execute("ALTER TABLE llm_wiki_entries ADD COLUMN area TEXT NULL", [])?;
             }
             Ok(())
         })();
@@ -1869,7 +1866,8 @@ fn sso9_backup_before_migration(conn: &Connection, db_path: &Path) -> Result<std
 }
 
 fn sso9_read_manifests(conn: &Connection) -> Result<Vec<(String, String)>> {
-    let mut stmt = conn.prepare("SELECT entity_id, manifest_json FROM llm_wiki_entity_manifests")?;
+    let mut stmt =
+        conn.prepare("SELECT entity_id, manifest_json FROM llm_wiki_entity_manifests")?;
     let rows = stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2012,7 +2010,10 @@ struct Sso9Dispositions {
 }
 
 fn sso9_in_slugs_sql() -> String {
-    let list: Vec<String> = SSO9_RETYPE_MAP.iter().map(|(f, _)| format!("'{f}'")).collect();
+    let list: Vec<String> = SSO9_RETYPE_MAP
+        .iter()
+        .map(|(f, _)| format!("'{f}'"))
+        .collect();
     list.join(",")
 }
 
@@ -2096,7 +2097,10 @@ fn sso9_declared_edges(
     for (leg, lookup) in [entity_id, "tier_fact"].into_iter().enumerate() {
         match crate::wiki_graph::wiki_get_ontology(conn, lookup) {
             Ok(o) if o.mode == "strict" => {
-                set = o.manifest.as_ref().map(crate::db::entity_gate::manifest_declared_edges);
+                set = o
+                    .manifest
+                    .as_ref()
+                    .map(crate::db::entity_gate::manifest_declared_edges);
                 break;
             }
             // Present but not strict (or no row): fall through to the next
@@ -2217,8 +2221,9 @@ fn sso9_plan_edges(
     let mut plan = Sso9EdgePlan::default();
     let mut cache = std::collections::HashMap::new();
     let mut declared_cache: Sso9DeclaredEdgeCache = std::collections::HashMap::new();
-    let mut stmt = conn
-        .prepare("SELECT id, entity_id, source_id, target_id, edge_type FROM llm_wiki_edges ORDER BY id")?;
+    let mut stmt = conn.prepare(
+        "SELECT id, entity_id, source_id, target_id, edge_type FROM llm_wiki_edges ORDER BY id",
+    )?;
     let edges = stmt
         .query_map([], |r| {
             Ok(Sso9Edge {
@@ -2234,11 +2239,14 @@ fn sso9_plan_edges(
         let src_in = snapshot.contains(&e.source_id);
         let touches = src_in || snapshot.contains(&e.target_id);
         if touches {
-            *plan.touching_by_type.entry(e.edge_type.clone()).or_default() += 1;
+            *plan
+                .touching_by_type
+                .entry(e.edge_type.clone())
+                .or_default() += 1;
         }
         if e.edge_type == "handoffFor" {
-            let tt = sso9_resolve_type(conn, &mut cache, &e.target_id)?
-                .map(|t| t.trim().to_lowercase());
+            let tt =
+                sso9_resolve_type(conn, &mut cache, &e.target_id)?.map(|t| t.trim().to_lowercase());
             *plan
                 .handoff_for_by_target
                 .entry(tt.clone().unwrap_or_else(|| "unresolved".into()))
@@ -2329,7 +2337,10 @@ fn sso9_retype_census(conn: &Connection) -> Result<()> {
         ("llm_wiki_tasks", "okf_type", "tasks"),
     ] {
         for (slug, _) in SSO9_RETYPE_MAP {
-            for (state, pred) in [("live", "deleted_at IS NULL"), ("tombstoned", "deleted_at IS NOT NULL")] {
+            for (state, pred) in [
+                ("live", "deleted_at IS NULL"),
+                ("tombstoned", "deleted_at IS NOT NULL"),
+            ] {
                 let n: i64 = conn.query_row(
                     &format!("SELECT COUNT(*) FROM {table} WHERE {col} = ?1 AND {pred}"),
                     [slug],
@@ -2367,8 +2378,14 @@ fn sso9_retype_census(conn: &Connection) -> Result<()> {
     }
     let snapshot = sso9_snapshot_ids(conn)?;
     let plan = sso9_plan_edges(conn, &snapshot)?;
-    parts.push(format!("handoffFor_by_target={}", sso9_fmt_map(&plan.handoff_for_by_target)));
-    parts.push(format!("edges_touching_by_type={}", sso9_fmt_map(&plan.touching_by_type)));
+    parts.push(format!(
+        "handoffFor_by_target={}",
+        sso9_fmt_map(&plan.handoff_for_by_target)
+    ));
+    parts.push(format!(
+        "edges_touching_by_type={}",
+        sso9_fmt_map(&plan.touching_by_type)
+    ));
     parts.push(format!(
         "planned_remap={} planned_service_drop={} planned_parent_family_drop={} \
          kept_about_organization={} kept_declared_about={} kept_declared_parent={} \
@@ -2451,16 +2468,14 @@ fn run_sso9_retype_txn(conn: &Connection, backup: &Path) -> Result<Option<Sso9Di
             .chain(plan.parent_drop.iter())
             .collect();
         if !destructive.is_empty() {
-            let bk = Connection::open_with_flags(
-                backup,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "sso9 retype: cannot open the pre-migration backup {}: {e}",
-                    backup.display()
-                )
-            })?;
+            let bk =
+                Connection::open_with_flags(backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "sso9 retype: cannot open the pre-migration backup {}: {e}",
+                            backup.display()
+                        )
+                    })?;
             for e in &destructive {
                 let in_backup: Option<(String, String, String, String)> = bk
                     .query_row(
@@ -2494,7 +2509,14 @@ fn run_sso9_retype_txn(conn: &Connection, backup: &Path) -> Result<Option<Sso9Di
             remapped: plan
                 .remap
                 .iter()
-                .map(|e| (e.id.clone(), e.entity_id.clone(), e.source_id.clone(), e.target_id.clone()))
+                .map(|e| {
+                    (
+                        e.id.clone(),
+                        e.entity_id.clone(),
+                        e.source_id.clone(),
+                        e.target_id.clone(),
+                    )
+                })
                 .collect(),
             dropped: plan
                 .service_drop
@@ -2524,8 +2546,7 @@ fn run_sso9_retype_txn(conn: &Connection, backup: &Path) -> Result<Option<Sso9Di
         // 3. service targets: drop.
         let mut service_dropped = 0usize;
         for e in &plan.service_drop {
-            service_dropped +=
-                conn.execute("DELETE FROM llm_wiki_edges WHERE id = ?1", [&e.id])?;
+            service_dropped += conn.execute("DELETE FROM llm_wiki_edges WHERE id = ?1", [&e.id])?;
         }
         sso9_log!("[ct::migrate] sso9 retype: handoffFor->service dropped={service_dropped}");
         // 4. parent-family edges with an undeclared re-typed shape: drop.
@@ -2643,7 +2664,9 @@ fn sso9_verify(
         failures.push(f);
     }
     let q = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> rusqlite::Result<bool> {
-        conn.query_row(sql, p, |_| Ok(())).optional().map(|o| o.is_some())
+        conn.query_row(sql, p, |_| Ok(()))
+            .optional()
+            .map(|o| o.is_some())
     };
     // (a) STAMPS
     for v in [SSO9_REFRESH_VERSION, SSO9_RETYPE_VERSION] {
@@ -2735,12 +2758,20 @@ const SSO9_BACKUP_KEEP: usize = 3;
 /// its retry.
 fn sso9_prune_stale_backups(own: &Path) {
     let Some(dir) = own.parent() else { return };
-    let Some(name) = own.file_name().and_then(|s| s.to_str().map(str::to_string)) else { return };
-    let Some(prefix) = name.rsplit_once('-').map(|(p, _)| p.to_string()) else { return };
+    let Some(name) = own.file_name().and_then(|s| s.to_str().map(str::to_string)) else {
+        return;
+    };
+    let Some(prefix) = name.rsplit_once('-').map(|(p, _)| p.to_string()) else {
+        return;
+    };
     let mut stale: Vec<(u128, std::path::PathBuf)> = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
-        let Some(n) = entry.file_name().to_str().map(str::to_string) else { continue };
+        let Some(n) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
         if n == name {
             continue;
         }
@@ -6472,7 +6503,11 @@ mod tests {
             .into_iter()
             .find(|l| l.contains("sso9 backup ok:"))
             .expect("backup log line");
-        let tail = line.split("sanity(source/backup)").nth(1).unwrap().to_string();
+        let tail = line
+            .split("sanity(source/backup)")
+            .nth(1)
+            .unwrap()
+            .to_string();
         tail.split_whitespace()
             .map(|tok| {
                 let (t, c) = tok.split_once('=').unwrap();
@@ -6496,7 +6531,10 @@ mod tests {
             let mut s = conn
                 .prepare("SELECT version FROM schema_version ORDER BY version")
                 .unwrap();
-            s.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+            s.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
         };
         let memo = {
             let mut s = conn
@@ -6577,7 +6615,10 @@ mod tests {
         // 30 = highest stamped literal elsewhere in this file (V30 area column).
         assert_eq!(SSO9_REFRESH_VERSION, 30 + 1);
         let conn = open_in_memory().unwrap();
-        assert!(!sso9_stamped(&conn), "in-memory leaves the sso9 slot unstamped");
+        assert!(
+            !sso9_stamped(&conn),
+            "in-memory leaves the sso9 slot unstamped"
+        );
     }
 
     #[test]
@@ -6589,7 +6630,10 @@ mod tests {
         // P1/step 11: on the success path the backup is deleted (Task 5 step 10);
         // its row counts are proven from the migration log line, and its
         // existence is asserted only on the verification-failure path (5c).
-        assert!(sso9_backups(tmp.path()).is_empty(), "backup deleted after a verified pair");
+        assert!(
+            sso9_backups(tmp.path()).is_empty(),
+            "backup deleted after a verified pair"
+        );
         let counts = sso9_backup_log_counts();
         assert_eq!(counts.len(), SSO9_SANITY_TABLES.len());
         for (t, a, b) in &counts {
@@ -6675,9 +6719,15 @@ mod tests {
         sso9_clear_log();
         sso9_migrate(&conn, tmp.path()).unwrap();
         assert_eq!(sso9_snapshot(&conn), first);
-        assert_eq!(sso9_backups(tmp.path()).len(), 0, "no backup left; stamped slots take none");
+        assert_eq!(
+            sso9_backups(tmp.path()).len(),
+            0,
+            "no backup left; stamped slots take none"
+        );
         assert!(
-            sso9_log_lines().iter().all(|l| !l.contains("sso9 backup ok")),
+            sso9_log_lines()
+                .iter()
+                .all(|l| !l.contains("sso9 backup ok")),
             "a fully stamped pair takes no new backup"
         );
     }
@@ -6694,7 +6744,10 @@ mod tests {
         )
         .unwrap();
         let refreshed = run_sso9_refresh_txn(&conn).unwrap();
-        assert!(refreshed.is_empty(), "no row may change on a second body run");
+        assert!(
+            refreshed.is_empty(),
+            "no row may change on a second body run"
+        );
         assert_eq!(sso9_snapshot(&conn), first);
     }
 
@@ -6806,15 +6859,27 @@ mod tests {
     }
 
     fn okf(conn: &Connection, table: &str, id: &str) -> Option<String> {
-        q_str(conn, &format!("SELECT okf_type FROM {table} WHERE id = ?1"), id)
+        q_str(
+            conn,
+            &format!("SELECT okf_type FROM {table} WHERE id = ?1"),
+            id,
+        )
     }
 
     fn etype(conn: &Connection, id: &str) -> Option<String> {
-        q_str(conn, "SELECT edge_type FROM llm_wiki_edges WHERE id = ?1", id)
+        q_str(
+            conn,
+            "SELECT edge_type FROM llm_wiki_edges WHERE id = ?1",
+            id,
+        )
     }
 
     fn ce_type(conn: &Connection, id: &str) -> Option<String> {
-        q_str(conn, "SELECT entity_type FROM curated_entities WHERE id = ?1", id)
+        q_str(
+            conn,
+            "SELECT entity_type FROM curated_entities WHERE id = ?1",
+            id,
+        )
     }
 
     /// Every column the step may or may not change, for idempotency checks.
@@ -6844,37 +6909,70 @@ mod tests {
     #[test]
     fn sso9_retype_rewrites_entries_and_maps_handoff_for_to_about() {
         let (_tmp, conn, _log) = sso9_run_retype();
-        assert_eq!(okf(&conn, "llm_wiki_entries", "h1").as_deref(), Some("decision"));
-        assert_eq!(okf(&conn, "llm_wiki_entries", "s1").as_deref(), Some("lesson"));
+        assert_eq!(
+            okf(&conn, "llm_wiki_entries", "h1").as_deref(),
+            Some("decision")
+        );
+        assert_eq!(
+            okf(&conn, "llm_wiki_entries", "s1").as_deref(),
+            Some("lesson")
+        );
         assert_eq!(etype(&conn, "e_remap").as_deref(), Some("about"));
         assert_eq!(etype(&conn, "e_ce_src").as_deref(), Some("about"));
         // Case variants are counted, never rewritten.
-        assert_eq!(okf(&conn, "llm_wiki_entries", "hv").as_deref(), Some("Handoff"));
+        assert_eq!(
+            okf(&conn, "llm_wiki_entries", "hv").as_deref(),
+            Some("Handoff")
+        );
         assert!(sso9_version_stamped(&conn, SSO9_RETYPE_VERSION).unwrap());
     }
 
     #[test]
     fn sso9_retype_rewrites_tombstoned_entries() {
         let (_tmp, conn, _log) = sso9_run_retype();
-        assert_eq!(okf(&conn, "llm_wiki_entries", "h_tomb").as_deref(), Some("decision"));
-        assert_eq!(okf(&conn, "llm_wiki_entries", "s_tomb").as_deref(), Some("lesson"));
+        assert_eq!(
+            okf(&conn, "llm_wiki_entries", "h_tomb").as_deref(),
+            Some("decision")
+        );
+        assert_eq!(
+            okf(&conn, "llm_wiki_entries", "s_tomb").as_deref(),
+            Some("lesson")
+        );
     }
 
     #[test]
     fn sso9_retype_rewrites_tasks_tombstones_included() {
         let (_tmp, conn, _log) = sso9_run_retype();
-        assert_eq!(okf(&conn, "llm_wiki_tasks", "t_h").as_deref(), Some("decision"));
-        assert_eq!(okf(&conn, "llm_wiki_tasks", "t_s").as_deref(), Some("lesson"));
-        assert_eq!(okf(&conn, "llm_wiki_tasks", "t_c").as_deref(), Some("Session_Recap"));
+        assert_eq!(
+            okf(&conn, "llm_wiki_tasks", "t_h").as_deref(),
+            Some("decision")
+        );
+        assert_eq!(
+            okf(&conn, "llm_wiki_tasks", "t_s").as_deref(),
+            Some("lesson")
+        );
+        assert_eq!(
+            okf(&conn, "llm_wiki_tasks", "t_c").as_deref(),
+            Some("Session_Recap")
+        );
     }
 
     #[test]
     fn sso9_retype_collision_keeps_the_existing_about_and_logs_the_dedupe() {
         let (_tmp, conn, log) = sso9_run_retype();
-        assert_eq!(etype(&conn, "e_coll_ab").as_deref(), Some("about"), "pre-existing about survives");
-        assert_eq!(etype(&conn, "e_coll_hf"), None, "the handoffFor loser is gone");
+        assert_eq!(
+            etype(&conn, "e_coll_ab").as_deref(),
+            Some("about"),
+            "pre-existing about survives"
+        );
+        assert_eq!(
+            etype(&conn, "e_coll_hf"),
+            None,
+            "the handoffFor loser is gone"
+        );
         assert!(
-            log.iter().any(|l| l.contains("remapped=2") && l.contains("deduped=1")),
+            log.iter()
+                .any(|l| l.contains("remapped=2") && l.contains("deduped=1")),
             "dedupe count logged: {log:#?}"
         );
     }
@@ -6883,7 +6981,11 @@ mod tests {
     fn sso9_retype_drops_service_targets_with_a_count() {
         let (_tmp, conn, log) = sso9_run_retype();
         assert_eq!(etype(&conn, "e_svc"), None);
-        assert!(log.iter().any(|l| l.contains("handoffFor->service dropped=1")), "{log:#?}");
+        assert!(
+            log.iter()
+                .any(|l| l.contains("handoffFor->service dropped=1")),
+            "{log:#?}"
+        );
     }
 
     #[test]
@@ -6899,9 +7001,14 @@ mod tests {
         ] {
             assert_eq!(etype(&conn, id), None, "{id} must be dropped");
         }
-        assert_eq!(etype(&conn, "e_about_org").as_deref(), Some("about"), "about->organization kept");
+        assert_eq!(
+            etype(&conn, "e_about_org").as_deref(),
+            Some("about"),
+            "about->organization kept"
+        );
         assert!(
-            log.iter().any(|l| l.contains("dropped by type=[about:3,author:2,publisher:1,supersedes:1]")),
+            log.iter()
+                .any(|l| l.contains("dropped by type=[about:3,author:2,publisher:1,supersedes:1]")),
             "per-type counts logged: {log:#?}"
         );
     }
@@ -6930,15 +7037,27 @@ mod tests {
             assert!(etype(&conn, id).is_some(), "{id} must be untouched");
         }
         assert_eq!(etype(&conn, "e_undisp").as_deref(), Some("handoffFor"));
-        assert!(log.iter().any(|l| l.contains("declared about->sa/area kept=1")), "{log:#?}");
-        assert!(log.iter().any(|l| l.contains("undispositioned=2 (left untouched)")), "{log:#?}");
+        assert!(
+            log.iter()
+                .any(|l| l.contains("declared about->sa/area kept=1")),
+            "{log:#?}"
+        );
+        assert!(
+            log.iter()
+                .any(|l| l.contains("undispositioned=2 (left untouched)")),
+            "{log:#?}"
+        );
     }
 
     #[test]
     fn sso9_retype_leaves_updated_at_checked_at_and_outbox_byte_identical() {
         let (tmp, conn) = sso9_retype_brain();
         sso9_migrate(&conn, tmp.path()).unwrap();
-        for (table, id) in [("llm_wiki_entries", "h1"), ("llm_wiki_entries", "h_tomb"), ("llm_wiki_entries", "s1")] {
+        for (table, id) in [
+            ("llm_wiki_entries", "h1"),
+            ("llm_wiki_entries", "h_tomb"),
+            ("llm_wiki_entries", "s1"),
+        ] {
             let (u, o, h): (i64, i64, i64) = conn
                 .query_row(
                     &format!("SELECT updated_at, ontology_checked_at, heal_checked_at FROM {table} WHERE id = ?1"),
@@ -6950,7 +7069,11 @@ mod tests {
         }
         for table in ["llm_wiki_tasks", "curated_entities"] {
             let n: i64 = conn
-                .query_row(&format!("SELECT COUNT(*) FROM {table} WHERE updated_at <> 77"), [], |r| r.get(0))
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE updated_at <> 77"),
+                    [],
+                    |r| r.get(0),
+                )
                 .unwrap();
             assert_eq!(n, 0, "{table}.updated_at untouched");
         }
@@ -6961,14 +7084,22 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!((ob.as_str(), ca), (r#"{"okf_type":"handoff"}"#, 3), "outbox untouched");
+        assert_eq!(
+            (ob.as_str(), ca),
+            (r#"{"okf_type":"handoff"}"#, 3),
+            "outbox untouched"
+        );
         let obn: i64 = conn
             .query_row("SELECT COUNT(*) FROM llm_wiki_outbox", [], |r| r.get(0))
             .unwrap();
         assert_eq!(obn, 1, "no outbox rows added");
         // Pending proposal payloads are counted, never rewritten.
         let pl: String = conn
-            .query_row("SELECT payload FROM curated_proposal_items WHERE id = 'pi1'", [], |r| r.get(0))
+            .query_row(
+                "SELECT payload FROM curated_proposal_items WHERE id = 'pi1'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(pl, r#"{"type":"handoff"}"#);
     }
@@ -7004,7 +7135,11 @@ mod tests {
     fn sso9_retype_entity_types_rewrite_only_the_two_dropped_slugs() {
         let (_tmp, conn, log) = sso9_run_retype();
         assert_eq!(ce_type(&conn, "ce_h").as_deref(), Some("decision"));
-        assert_eq!(ce_type(&conn, "ce_s").as_deref(), Some("lesson"), "tombstone included");
+        assert_eq!(
+            ce_type(&conn, "ce_s").as_deref(),
+            Some("lesson"),
+            "tombstone included"
+        );
         for (id, t) in [
             ("ce_concept", "concept"),
             ("ce_process", "process"),
@@ -7012,26 +7147,35 @@ mod tests {
             ("ce_job", "job"),
             ("ce_cv", "HANDOFF"),
         ] {
-            assert_eq!(ce_type(&conn, id).as_deref(), Some(t), "{id} must be untouched");
+            assert_eq!(
+                ce_type(&conn, id).as_deref(),
+                Some(t),
+                "{id} must be untouched"
+            );
         }
         assert!(
-            log.iter().any(|l| l.contains("handoff->decision") && l.contains("curated_entities=1")),
+            log.iter()
+                .any(|l| l.contains("handoff->decision") && l.contains("curated_entities=1")),
             "{log:#?}"
         );
         let census = log.iter().find(|l| l.contains("retype census")).unwrap();
-        assert!(census.contains("entities_handoff=1") && census.contains("entities_session_recap=1"));
+        assert!(
+            census.contains("entities_handoff=1") && census.contains("entities_session_recap=1")
+        );
     }
 
     #[test]
     fn sso9_retype_does_not_run_when_the_refresh_slot_is_unstamped() {
         let (_tmp, conn) = sso9_retype_brain();
-        conn.execute("DELETE FROM schema_version WHERE version = ?1", [SSO9_REFRESH_VERSION]).unwrap();
+        conn.execute(
+            "DELETE FROM schema_version WHERE version = ?1",
+            [SSO9_REFRESH_VERSION],
+        )
+        .unwrap();
         let before = sso9_data_snapshot(&conn);
-        assert!(
-            run_sso9_retype_txn(&conn, Path::new("no-backup-here"))
-                .unwrap()
-                .is_none()
-        );
+        assert!(run_sso9_retype_txn(&conn, Path::new("no-backup-here"))
+            .unwrap()
+            .is_none());
         assert!(!sso9_version_stamped(&conn, SSO9_RETYPE_VERSION).unwrap());
         assert_eq!(sso9_data_snapshot(&conn), before);
     }
@@ -7043,8 +7187,16 @@ mod tests {
         let stamps = sso9_snapshot(&conn).1;
         sso9_clear_log();
         sso9_migrate(&conn, tmp.path()).unwrap();
-        assert_eq!(sso9_data_snapshot(&conn), data, "second run changes zero rows");
-        assert_eq!(sso9_snapshot(&conn).1, stamps, "second run stamps nothing new");
+        assert_eq!(
+            sso9_data_snapshot(&conn),
+            data,
+            "second run changes zero rows"
+        );
+        assert_eq!(
+            sso9_snapshot(&conn).1,
+            stamps,
+            "second run stamps nothing new"
+        );
         assert!(sso9_log_lines().iter().all(|l| !l.contains("backup ok")));
     }
 
@@ -7052,12 +7204,20 @@ mod tests {
     fn sso9_retype_body_is_idempotent_with_the_stamp_bypassed() {
         let (_tmp, conn, _log) = sso9_run_retype();
         let data = sso9_data_snapshot(&conn);
-        conn.execute("DELETE FROM schema_version WHERE version = ?1", [SSO9_RETYPE_VERSION]).unwrap();
+        conn.execute(
+            "DELETE FROM schema_version WHERE version = ?1",
+            [SSO9_RETYPE_VERSION],
+        )
+        .unwrap();
         let disp = run_sso9_retype_txn(&conn, Path::new("no-backup-here"))
             .unwrap()
             .expect("body ran");
         assert!(disp.remapped.is_empty() && disp.dropped.is_empty());
-        assert_eq!(sso9_data_snapshot(&conn), data, "zero rows change on a second body run");
+        assert_eq!(
+            sso9_data_snapshot(&conn),
+            data,
+            "zero rows change on a second body run"
+        );
         assert!(sso9_version_stamped(&conn, SSO9_RETYPE_VERSION).unwrap());
     }
 
@@ -7130,7 +7290,10 @@ mod tests {
             .unwrap();
         let result = sso9_migrate(&conn, tmp.path());
         let err = result.expect_err("a failed ensure fold must abort migrate()");
-        assert!(!sso9_stamped(&conn), "refresh slot must NOT be stamped: {err:#}");
+        assert!(
+            !sso9_stamped(&conn),
+            "refresh slot must NOT be stamped: {err:#}"
+        );
         let after: String = conn
             .query_row(
                 "SELECT manifest_json FROM llm_wiki_entity_manifests WHERE entity_id = 'tier_fact'",
@@ -7138,8 +7301,15 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(after, before, "the manifest refresh rolls back with the fold");
-        assert_eq!(sso9_backups(tmp.path()).len(), 1, "backup kept for the retry");
+        assert_eq!(
+            after, before,
+            "the manifest refresh rolls back with the fold"
+        );
+        assert_eq!(
+            sso9_backups(tmp.path()).len(),
+            1,
+            "backup kept for the retry"
+        );
         // Recreate the memo table; the next open retries and succeeds.
         conn.execute_batch(&format!("DROP TABLE manifest_ensure_memo; {};", ddl))
             .unwrap();
@@ -7276,10 +7446,7 @@ mod tests {
             "re-type slot unstamped"
         );
         assert_eq!(sso9_backups(tmp.path()).len(), 1, "backup preserved");
-        assert!(
-            etype(&conn, "e_remap").is_some(),
-            "no delete happened"
-        );
+        assert!(etype(&conn, "e_remap").is_some(), "no delete happened");
         // The next open retries cleanly with a fresh backup that holds the
         // late row: the remap loses to the pre-existing about row and the
         // dedupe DELETE runs against a row the backup now covers.
@@ -7529,8 +7696,7 @@ mod tests {
         let result = sso9_migrate(&conn, tmp.path());
         let err = result.expect_err("an unreadable partition manifest must abort the re-type");
         assert!(
-            format!("{err:#}")
-                .contains("cannot read the manifest for tier_fact"),
+            format!("{err:#}").contains("cannot read the manifest for tier_fact"),
             "{err:#}"
         );
         assert!(
@@ -7746,18 +7912,23 @@ mod tests {
         // ever removed its own file. It now prunes stale siblings, keeping
         // the newest three (each may be a crash-recovery copy).
         for ts in [10, 11, 12, 13, 14] {
-            std::fs::write(tmp.path().join(format!("brain.db.bak-pre-sso9-{ts}")), b"x")
-                .unwrap();
+            std::fs::write(tmp.path().join(format!("brain.db.bak-pre-sso9-{ts}")), b"x").unwrap();
         }
         sso9_migrate(&conn, tmp.path()).unwrap();
         let left = sso9_backups(tmp.path());
-        assert_eq!(left.len(), 3, "keep the newest three stale backups: {left:?}");
+        assert_eq!(
+            left.len(),
+            3,
+            "keep the newest three stale backups: {left:?}"
+        );
         let names: Vec<String> = left
             .iter()
             .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
             .collect();
         assert!(
-            names.iter().all(|n| n.ends_with("-12") || n.ends_with("-13") || n.ends_with("-14")),
+            names
+                .iter()
+                .all(|n| n.ends_with("-12") || n.ends_with("-13") || n.ends_with("-14")),
             "the OLDEST stale backups are the pruned ones: {names:?}"
         );
     }
@@ -7882,14 +8053,21 @@ mod tests {
     fn sso9_retype_backup_is_gone_after_both_steps_and_the_log_says_so() {
         let (tmp, _conn, log) = sso9_run_retype();
         assert!(sso9_backups(tmp.path()).is_empty());
-        assert!(log.iter().any(|l| l.contains("backup deleted: path=")), "{log:#?}");
+        assert!(
+            log.iter().any(|l| l.contains("backup deleted: path=")),
+            "{log:#?}"
+        );
     }
 
     #[test]
     fn sso9_retype_one_migrate_call_creates_exactly_one_backup() {
         // Proven from the LOG LINES only (the post-migrate listing is empty).
         let (_tmp, _conn, log) = sso9_run_retype();
-        assert_eq!(log.iter().filter(|l| l.contains("sso9 backup ok:")).count(), 1, "{log:#?}");
+        assert_eq!(
+            log.iter().filter(|l| l.contains("sso9 backup ok:")).count(),
+            1,
+            "{log:#?}"
+        );
         assert!(log.iter().any(|l| l.contains("manifest refresh committed")));
         assert!(log.iter().any(|l| l.contains("sso9 retype committed")));
     }
@@ -7898,7 +8076,9 @@ mod tests {
     fn sso9_retype_deletion_failure_is_logged_and_never_fatal() {
         let (tmp, conn) = sso9_retype_brain();
         SSO9_DELETE_OVERRIDE.with(|c| {
-            c.set(Some(|_p: &Path| Err(std::io::Error::other("injected delete failure"))))
+            c.set(Some(|_p: &Path| {
+                Err(std::io::Error::other("injected delete failure"))
+            }))
         });
         sso9_clear_log();
         let result = sso9_migrate(&conn, tmp.path());
@@ -7906,11 +8086,17 @@ mod tests {
         result.expect("the open still succeeds");
         assert!(sso9_version_stamped(&conn, SSO9_RETYPE_VERSION).unwrap());
         assert!(
-            sso9_log_lines().iter().any(|l| l.contains("could not be deleted") && l.contains("injected delete failure")),
+            sso9_log_lines().iter().any(
+                |l| l.contains("could not be deleted") && l.contains("injected delete failure")
+            ),
             "{:#?}",
             sso9_log_lines()
         );
-        assert_eq!(sso9_backups(tmp.path()).len(), 1, "the undeleted backup remains");
+        assert_eq!(
+            sso9_backups(tmp.path()).len(),
+            1,
+            "the undeleted backup remains"
+        );
     }
 
     /// Runs the full migrate with `hook` firing after the re-type COMMIT and
@@ -7924,16 +8110,30 @@ mod tests {
         SSO9_AFTER_RETYPE_COMMIT.with(|h| *h.borrow_mut() = None);
         result.expect("a verification failure is not propagated");
         let backups = sso9_backups(tmp.path());
-        assert_eq!(backups.len(), 1, "backup KEPT on the verification-failure path");
-        let name = backups[0].file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(
+            backups.len(),
+            1,
+            "backup KEPT on the verification-failure path"
+        );
+        let name = backups[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
         let log = sso9_log_lines();
         let crit = log
             .iter()
             .find(|l| l.contains("CRITICAL"))
             .unwrap_or_else(|| panic!("no CRITICAL line: {log:#?}"));
-        assert!(crit.contains(&name), "CRITICAL names the backup path: {crit}");
+        assert!(
+            crit.contains(&name),
+            "CRITICAL names the backup path: {crit}"
+        );
         assert!(crit.contains(marker), "CRITICAL names `{marker}`: {crit}");
-        assert!(log.iter().all(|l| !l.contains("backup deleted")), "no deletion on failure");
+        assert!(
+            log.iter().all(|l| !l.contains("backup deleted")),
+            "no deletion on failure"
+        );
         // The kept backup's row counts are proven from the log line.
         for (t, a, b) in sso9_backup_log_counts() {
             assert_eq!(a, b, "{t}");
@@ -7997,8 +8197,11 @@ mod tests {
         // V1: a successfully re-mapped captured row set BACK to handoffFor.
         sso9_assert_retype_verification_fires(
             |c| {
-                c.execute("UPDATE llm_wiki_edges SET edge_type = 'handoffFor' WHERE id = 'e_remap'", [])
-                    .unwrap();
+                c.execute(
+                    "UPDATE llm_wiki_edges SET edge_type = 'handoffFor' WHERE id = 'e_remap'",
+                    [],
+                )
+                .unwrap();
             },
             "(c) step-2 re-mapped edge e_remap",
         );
@@ -8023,10 +8226,20 @@ mod tests {
         result.expect("not propagated");
         let backups = sso9_backups(tmp.path());
         assert_eq!(backups.len(), 1, "backup KEPT");
-        let name = backups[0].file_name().unwrap().to_string_lossy().to_string();
+        let name = backups[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
         let log = sso9_log_lines();
-        let crit = log.iter().find(|l| l.contains("CRITICAL")).expect("CRITICAL line");
-        assert!(crit.contains(&name) && crit.contains("shape check"), "{crit}");
+        let crit = log
+            .iter()
+            .find(|l| l.contains("CRITICAL"))
+            .expect("CRITICAL line");
+        assert!(
+            crit.contains(&name) && crit.contains("shape check"),
+            "{crit}"
+        );
     }
 
     #[test]
@@ -8169,7 +8382,11 @@ mod tests {
 
         okf_v03_assert_restored(&conn);
         // Rootless opens cap at 21: the mirror runs, the stamp does not.
-        assert_eq!(okf_v03_stamp_rows(&conn), 0, "rootless open must not stamp V34");
+        assert_eq!(
+            okf_v03_stamp_rows(&conn),
+            0,
+            "rootless open must not stamp V34"
+        );
     }
 
     #[test]
@@ -8213,17 +8430,38 @@ mod tests {
             let n: i64 = conn
                 .query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(n, 0, "{t} holds no rows after migrate (engine v17 pre-condition)");
+            assert_eq!(
+                n, 0,
+                "{t} holds no rows after migrate (engine v17 pre-condition)"
+            );
         }
-        let docs = crate::db::ddl_compat::existing_columns(&conn, "llm_wiki_source_documents").unwrap();
+        let docs =
+            crate::db::ddl_compat::existing_columns(&conn, "llm_wiki_source_documents").unwrap();
         assert_eq!(
             docs,
-            ["id", "entity_id", "source_ref", "source_hash", "text", "text_hash", "char_count", "created_at"]
+            [
+                "id",
+                "entity_id",
+                "source_ref",
+                "source_hash",
+                "text",
+                "text_hash",
+                "char_count",
+                "created_at"
+            ]
         );
-        let passages = crate::db::ddl_compat::existing_columns(&conn, "llm_wiki_source_passages").unwrap();
+        let passages =
+            crate::db::ddl_compat::existing_columns(&conn, "llm_wiki_source_passages").unwrap();
         assert_eq!(
             passages,
-            ["id", "entity_id", "document_id", "seq", "start_offset", "end_offset"]
+            [
+                "id",
+                "entity_id",
+                "document_id",
+                "seq",
+                "start_offset",
+                "end_offset"
+            ]
         );
     }
 
@@ -8264,13 +8502,19 @@ mod tests {
         assert_eq!(engine9_ledger_rows(&conn, "e9_soft"), 1);
         // Hard delete, no external_index_in_use marker → nothing enqueued.
         let total = |c: &Connection| -> i64 {
-            c.query_row("SELECT COUNT(*) FROM llm_wiki_vector_removals", [], |r| r.get(0))
-                .unwrap()
+            c.query_row("SELECT COUNT(*) FROM llm_wiki_vector_removals", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
         };
         let before = total(&conn);
         conn.execute("DELETE FROM llm_wiki_entries WHERE id = 'e9_hard'", [])
             .unwrap();
-        assert_eq!(total(&conn), before, "unmarked hard delete enqueues nothing");
+        assert_eq!(
+            total(&conn),
+            before,
+            "unmarked hard delete enqueues nothing"
+        );
         // Positive control: with the marker set, a live hard delete
         // enqueues exactly one row — proves the hard-delete trigger exists.
         conn.execute(
@@ -8296,10 +8540,18 @@ mod tests {
                 .unwrap()
                 .map(|r| r.unwrap())
                 .collect();
-            let mut s = c.prepare("SELECT version FROM schema_version ORDER BY version").unwrap();
-            let stamps = s.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+            let mut s = c
+                .prepare("SELECT version FROM schema_version ORDER BY version")
+                .unwrap();
+            let stamps = s
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
             let ledger = c
-                .query_row("SELECT COUNT(*) FROM llm_wiki_vector_removals", [], |r| r.get(0))
+                .query_row("SELECT COUNT(*) FROM llm_wiki_vector_removals", [], |r| {
+                    r.get(0)
+                })
                 .unwrap();
             (master, stamps, ledger)
         };
@@ -8318,10 +8570,20 @@ mod tests {
     fn engine9_rootless_open_gets_shape_without_stamping_v33() {
         let conn = open_in_memory().unwrap();
         let max: i64 = conn
-            .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", [], |r| r.get(0))
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert!(max < 22, "precondition: rootless open defers V22 (got V{max})");
-        assert!(!engine9_v33_stamped(&conn), "V33 must not stamp past a deferred V22");
+        assert!(
+            max < 22,
+            "precondition: rootless open defers V22 (got V{max})"
+        );
+        assert!(
+            !engine9_v33_stamped(&conn),
+            "V33 must not stamp past a deferred V22"
+        );
         for t in [
             "llm_wiki_source_documents",
             "llm_wiki_source_passages",
@@ -8329,7 +8591,10 @@ mod tests {
         ] {
             assert_eq!(engine9_master_count(&conn, "table", t), 1, "{t}");
         }
-        for t in ["llm_wiki_vector_removals_enqueue", "llm_wiki_vector_removals_hard_delete"] {
+        for t in [
+            "llm_wiki_vector_removals_enqueue",
+            "llm_wiki_vector_removals_hard_delete",
+        ] {
             assert_eq!(engine9_master_count(&conn, "trigger", t), 1, "{t}");
         }
         crate::db::schema_guard::verify_llm_wiki_schema(&conn).unwrap();
@@ -8342,11 +8607,12 @@ mod tests {
     #[test]
     fn engine9_mirror_body_adds_columns_tables_and_triggers_on_raw_fixture() {
         let (_tmp, conn) = engine9_fixture_copy();
-        assert_eq!(engine9_master_count(&conn, "table", "llm_wiki_vector_removals"), 0);
+        assert_eq!(
+            engine9_master_count(&conn, "table", "llm_wiki_vector_removals"),
+            0
+        );
         conn.execute(
-            &format!(
-                "INSERT INTO schema_version (version) VALUES ({ENGINE9_MIRROR_VERSION});"
-            ),
+            &format!("INSERT INTO schema_version (version) VALUES ({ENGINE9_MIRROR_VERSION});"),
             [],
         )
         .unwrap();
@@ -8357,10 +8623,22 @@ mod tests {
         }
         let events = crate::db::ddl_compat::existing_columns(&conn, "llm_wiki_events").unwrap();
         assert!(events.iter().any(|c| c == "forgotten_at"));
-        assert_eq!(engine9_master_count(&conn, "index", "llm_wiki_vector_removals_pending"), 1);
-        assert_eq!(engine9_master_count(&conn, "trigger", "llm_wiki_vector_removals_enqueue"), 1);
-        assert_eq!(engine9_master_count(&conn, "trigger", "llm_wiki_vector_removals_hard_delete"), 1);
-        assert!(engine9_v33_stamped(&conn), "V32 fixture is past V22 → stamps");
+        assert_eq!(
+            engine9_master_count(&conn, "index", "llm_wiki_vector_removals_pending"),
+            1
+        );
+        assert_eq!(
+            engine9_master_count(&conn, "trigger", "llm_wiki_vector_removals_enqueue"),
+            1
+        );
+        assert_eq!(
+            engine9_master_count(&conn, "trigger", "llm_wiki_vector_removals_hard_delete"),
+            1
+        );
+        assert!(
+            engine9_v33_stamped(&conn),
+            "V32 fixture is past V22 → stamps"
+        );
     }
 
     /// Desktop-upgrade proof (#376): an engine-generated 8.0.2 brain that
@@ -8384,7 +8662,8 @@ mod tests {
         .unwrap();
 
         let count = |c: &Connection, t: &str| -> i64 {
-            c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0)).unwrap()
+            c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
+                .unwrap()
         };
         let fts_objects = |c: &Connection| -> Vec<(String, String, Option<String>)> {
             let mut stmt = c
@@ -8403,7 +8682,10 @@ mod tests {
         let entries_before = count(&conn, "llm_wiki_entries");
         let content_before = count(&conn, "llm_wiki_entries_fts_content");
         let fts_before = fts_objects(&conn);
-        assert!(entries_before >= 24, "fixture seeds >= 8 entities x 3 entries");
+        assert!(
+            entries_before >= 24,
+            "fixture seeds >= 8 entities x 3 entries"
+        );
         assert_eq!(content_before, entries_before, "FTS at-rest text present");
         assert!(!fts_before.is_empty());
 
@@ -8413,7 +8695,11 @@ mod tests {
 
         assert_eq!(count(&conn, "llm_wiki_entries"), entries_before);
         assert_eq!(count(&conn, "llm_wiki_entries_fts_content"), content_before);
-        assert_eq!(fts_objects(&conn), fts_before, "mirror must not touch engine FTS");
+        assert_eq!(
+            fts_objects(&conn),
+            fts_before,
+            "mirror must not touch engine FTS"
+        );
         let entries = crate::db::ddl_compat::existing_columns(&conn, "llm_wiki_entries").unwrap();
         for col in ["source_pointer", "prior_valid_to", "derived_events"] {
             assert!(entries.iter().any(|c| c == col), "entries.{col}");
@@ -8466,7 +8752,11 @@ mod tests {
             "llm_wiki_source_passages",
             "llm_wiki_vector_removals",
         ] {
-            assert_eq!(engine9_master_count(&conn, "table", t), 1, "{t} created once");
+            assert_eq!(
+                engine9_master_count(&conn, "table", t),
+                1,
+                "{t} created once"
+            );
         }
     }
 
@@ -8660,7 +8950,9 @@ mod tests {
                 .prepare(&format!("SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info('{name}')"))
                 .unwrap();
             let info: Engine9Columns = p
-                .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))))
+                .query_map([], |r| {
+                    Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                })
                 .unwrap()
                 .map(|r| r.unwrap())
                 .collect();
@@ -8687,7 +8979,8 @@ mod tests {
         };
         let (fnames, mnames) = (names(&fm), names(&mm));
         assert_eq!(
-            fnames, mnames,
+            fnames,
+            mnames,
             "object name sets differ — fresh-only: {:?}; migrated-only: {:?}",
             fnames.difference(&mnames).collect::<Vec<_>>(),
             mnames.difference(&fnames).collect::<Vec<_>>()
@@ -8715,7 +9008,10 @@ mod tests {
                 .iter()
                 .filter(|(kind, name)| engine9_master_count(conn, kind, name) != 1)
                 .collect();
-            assert!(missing.is_empty(), "{label} brain lacks helper objects: {missing:?}");
+            assert!(
+                missing.is_empty(),
+                "{label} brain lacks helper objects: {missing:?}"
+            );
         }
     }
 
@@ -8733,7 +9029,10 @@ mod tests {
             )
             .unwrap()
         };
-        assert!(sql(&conn).contains("embedding_failed_at"), "level 2 on a CT brain");
+        assert!(
+            sql(&conn).contains("embedding_failed_at"),
+            "level 2 on a CT brain"
+        );
         conn.execute_batch(
             "DROP TRIGGER llm_wiki_vector_removals_resurrect;
              CREATE TRIGGER llm_wiki_vector_removals_resurrect
@@ -8744,7 +9043,10 @@ mod tests {
         .unwrap();
         crate::db::okf_ddl::apply_llm_wiki_resurrect_trigger(&conn).unwrap();
         let upgraded = sql(&conn);
-        assert!(upgraded.contains("embedding_failed_at"), "level 0 → 2: {upgraded}");
+        assert!(
+            upgraded.contains("embedding_failed_at"),
+            "level 0 → 2: {upgraded}"
+        );
         crate::db::okf_ddl::apply_llm_wiki_resurrect_trigger(&conn).unwrap();
         assert_eq!(sql(&conn), upgraded, "equal level is left alone");
 
@@ -8757,13 +9059,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(engine9_ledger_rows(&conn, "e9_res"), 1);
-        conn.execute("UPDATE llm_wiki_entries SET deleted_at = NULL WHERE id = 'e9_res'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE llm_wiki_entries SET deleted_at = NULL WHERE id = 'e9_res'",
+            [],
+        )
+        .unwrap();
         assert_eq!(engine9_ledger_rows(&conn, "e9_res"), 0);
         let emb: Option<String> = conn
-            .query_row("SELECT embedding FROM llm_wiki_entries WHERE id = 'e9_res'", [], |r| r.get(0))
+            .query_row(
+                "SELECT embedding FROM llm_wiki_entries WHERE id = 'e9_res'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(emb.as_deref(), Some("v"), "unconfirmed removal keeps the vector");
+        assert_eq!(
+            emb.as_deref(),
+            Some("v"),
+            "unconfirmed removal keeps the vector"
+        );
     }
 
     // ── schema dump for the TS setup() proof tests ───────
@@ -8845,9 +9158,16 @@ mod tests {
             )
             .unwrap();
         }
-        conn.execute("UPDATE llm_wiki_entries SET deleted_at = 5 WHERE id = 't9_soft'", [])
-            .unwrap();
-        assert_eq!(engine9_ledger_rows(conn, "t9_soft"), 1, "seed: soft delete enqueued");
+        conn.execute(
+            "UPDATE llm_wiki_entries SET deleted_at = 5 WHERE id = 't9_soft'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            engine9_ledger_rows(conn, "t9_soft"),
+            1,
+            "seed: soft delete enqueued"
+        );
         assert_eq!(engine9_ledger_rows(conn, "t9_live"), 0);
     }
 
@@ -8867,11 +9187,20 @@ mod tests {
             engine9_ledger_rows(conn, "t9_live"),
         );
         if marker {
-            assert_eq!(soft, 1, "{path}: pre-existing ledger row survives the hard delete");
+            assert_eq!(
+                soft, 1,
+                "{path}: pre-existing ledger row survives the hard delete"
+            );
             assert_eq!(live, 1, "{path}: live hard delete enqueues exactly one row");
         } else {
-            assert_eq!(soft, 0, "{path}: unmarked — engine drops the row nothing can owe");
-            assert_eq!(live, 0, "{path}: unmarked live hard delete enqueues nothing");
+            assert_eq!(
+                soft, 0,
+                "{path}: unmarked — engine drops the row nothing can owe"
+            );
+            assert_eq!(
+                live, 0,
+                "{path}: unmarked live hard delete enqueues nothing"
+            );
         }
     }
 

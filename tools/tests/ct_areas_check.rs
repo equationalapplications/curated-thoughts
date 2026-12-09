@@ -180,11 +180,7 @@ fn dead_pattern_is_finding_b_exit_three() {
 #[test]
 fn unknown_stored_area_exact_compare_with_case_only_label() {
     with_seeded_brain(|| {
-        let _guard = fixture_check_hub(
-            "areas:\n  deploy:\n    - \"**\"\n",
-            &["src/a.rs"],
-            None,
-        );
+        let _guard = fixture_check_hub("areas:\n  deploy:\n    - \"**\"\n", &["src/a.rs"], None);
         seeded_fact_with_entity("c-rust", "ent-hub", Some("Rust"));
         seeded_fact_with_entity("c-deploy", "ent-hub", Some("Deploy"));
         let out = run_ct(&["wisdom", "areas", "check", "--hub", "ent-hub"]);
@@ -235,7 +231,10 @@ fn gitignored_and_hard_skipped_dirs_produce_no_findings() {
             !so.contains("target/lib.js"),
             "hard-skipped target/ never uncovered: {so}"
         );
-        assert!(so.contains(".gitignore"), "walked dot-file IS uncovered: {so}");
+        assert!(
+            so.contains(".gitignore"),
+            "walked dot-file IS uncovered: {so}"
+        );
         assert!(so.contains("check: 1 finding(s)"), "stdout={so}");
     });
 }
@@ -275,8 +274,7 @@ fn empty_areas_paths_map_refuses_as_unconfigured() {
         let brain_dir = std::env::var("CURATED_BRAIN_DIR").unwrap();
         std::fs::write(
             PathBuf::from(&brain_dir).join("config.json"),
-            serde_json::json!({ "vault_path": null, "wisdom": { "areas_paths": {} } })
-                .to_string(),
+            serde_json::json!({ "vault_path": null, "wisdom": { "areas_paths": {} } }).to_string(),
         )
         .unwrap();
         let out = run_ct(&["wisdom", "areas", "check", "--hub", "ent-hub"]);
@@ -328,11 +326,7 @@ fn dropped_wisdom_block_reports_actual_parse_error() {
 #[test]
 fn unknown_hub_refusal_lists_configured_keys() {
     with_seeded_brain(|| {
-        let _guard = fixture_check_hub(
-            "areas:\n  deploy:\n    - \"**\"\n",
-            &["src/a.rs"],
-            None,
-        );
+        let _guard = fixture_check_hub("areas:\n  deploy:\n    - \"**\"\n", &["src/a.rs"], None);
         // Text mode: the refusal text goes to STDERR (§5.3).
         let out = run_ct(&["wisdom", "areas", "check", "--hub", "ent-nope"]);
         assert_eq!(out.status.code(), Some(1), "stderr={}", stderr(&out));
@@ -344,7 +338,10 @@ fn unknown_hub_refusal_lists_configured_keys() {
         let out = run_ct(&["wisdom", "areas", "check", "--hub", "ent-nope", "--json"]);
         assert_eq!(out.status.code(), Some(1), "stderr={}", stderr(&out));
         let v = stdout_json(&out);
-        assert!(v["error"].as_str().unwrap().contains("ent-nope"), "json={v}");
+        assert!(
+            v["error"].as_str().unwrap().contains("ent-nope"),
+            "json={v}"
+        );
     });
 }
 
@@ -537,10 +534,7 @@ fn missing_brain_db_refuses_with_own_json_error_object() {
     assert_eq!(out.status.code(), Some(1), "stderr={}", stderr(&out));
     let v = stdout_json(&out);
     assert!(
-        v["error"]
-            .as_str()
-            .unwrap()
-            .contains("run ingest first"),
+        v["error"].as_str().unwrap().contains("run ingest first"),
         "json={v}"
     );
 }
@@ -568,11 +562,7 @@ fn missing_hub_clap_usage_error_stdout_empty() {
 #[test]
 fn dead_hub_refuses_exit_one() {
     with_seeded_brain(|| {
-        let _guard = fixture_check_hub(
-            "areas:\n  deploy:\n    - \"**\"\n",
-            &["src/a.rs"],
-            None,
-        );
+        let _guard = fixture_check_hub("areas:\n  deploy:\n    - \"**\"\n", &["src/a.rs"], None);
         brain_db()
             .execute(
                 // Controller fixup (T7 gate 1, 12/2): NOT NULL created_at on
@@ -586,10 +576,7 @@ fn dead_hub_refuses_exit_one() {
         assert_eq!(out.status.code(), Some(1), "stderr={}", stderr(&out));
         let v = stdout_json(&out);
         assert!(
-            v["error"]
-                .as_str()
-                .unwrap()
-                .contains("unresolvable"),
+            v["error"].as_str().unwrap().contains("unresolvable"),
             "json={v}"
         );
     });

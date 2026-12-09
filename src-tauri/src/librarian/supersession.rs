@@ -163,29 +163,28 @@ pub fn apply_supersession_deposit(
         let (verdict, reason) = split_reasoning(reasoning.as_deref().unwrap_or(""));
         // A terminal row ends the retries.
         let mut refused = false;
-        let committed =
-            if status == "pending" && verdict != Verdict::Route.as_str() && !terminal {
-                match approve_by_rule(conn, &proposal_id) {
-                    Ok(committed) => committed,
-                    // CR-6: the target was replaced meanwhile. Unlike a first
-                    // application, which returns its failure once, this retry
-                    // only warns, so the catch-up row below is still written.
-                    // Any other error fails the ingest and is retried.
-                    Err(error) if error.downcast_ref::<TargetAlreadyReplaced>().is_some() => {
-                        tracing::warn!(
-                            source_path,
-                            %proposal_id,
-                            error = format!("{error:#}"),
-                            "retried approval refused; the proposal stays pending"
-                        );
-                        refused = true;
-                        None
-                    }
-                    Err(error) => return Err(error),
+        let committed = if status == "pending" && verdict != Verdict::Route.as_str() && !terminal {
+            match approve_by_rule(conn, &proposal_id) {
+                Ok(committed) => committed,
+                // CR-6: the target was replaced meanwhile. Unlike a first
+                // application, which returns its failure once, this retry
+                // only warns, so the catch-up row below is still written.
+                // Any other error fails the ingest and is retried.
+                Err(error) if error.downcast_ref::<TargetAlreadyReplaced>().is_some() => {
+                    tracing::warn!(
+                        source_path,
+                        %proposal_id,
+                        error = format!("{error:#}"),
+                        "retried approval refused; the proposal stays pending"
+                    );
+                    refused = true;
+                    None
                 }
-            } else {
-                None
-            };
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         // The application stopped before its log row, or a retry succeeded
         // or was refused after a failed one: write the row now.
         let fact = committed.as_ref().and_then(sole_fact);
@@ -272,7 +271,10 @@ pub fn apply_supersession_deposit(
 
     let evidence = deposit_evidence(conn, doc.id)?;
     if evidence.is_empty() {
-        tracing::warn!(source_path, "supersession deposit has no chunks; not applied");
+        tracing::warn!(
+            source_path,
+            "supersession deposit has no chunks; not applied"
+        );
         return Ok(None);
     }
     // A deposit file carries no tags, so the replacement keeps the target's.

@@ -259,7 +259,10 @@ fn i5_read_only_openers_leave_raw_then_pending_flips() {
         // the test output clean.
         let mut report = Vec::new();
         let code = tauri_app_lib::doctor::run_doctor_to(&mut report).unwrap();
-        assert_eq!(code, 3, "doctor on a block-less fixture must exit 3 (blocks absent)");
+        assert_eq!(
+            code, 3,
+            "doctor on a block-less fixture must exit 3 (blocks absent)"
+        );
 
         // The fixture config has no vault root, so V22 defers and the later
         // migrations never create `deposit_kick_state`: `pending`'s query may

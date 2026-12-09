@@ -65,8 +65,8 @@ fn v30_area_column_present_on_fresh_brain() {
     let tmp = TempDir::new().unwrap();
     let conn = rooted_fresh_brain(&tmp);
 
-    let (ctype, notnull, dflt) = column_info(&conn, "area")
-        .expect("fresh brain must carry llm_wiki_entries.area");
+    let (ctype, notnull, dflt) =
+        column_info(&conn, "area").expect("fresh brain must carry llm_wiki_entries.area");
     assert_eq!(ctype, "TEXT", "area must be TEXT");
     assert_eq!(notnull, 0, "area must be nullable");
     assert_eq!(dflt, None, "area must default to NULL");
@@ -127,8 +127,8 @@ fn v30_area_column_added_when_migrating_a_v29_brain() {
 
     migrate_open_db(&conn, Some(tmp.path())).expect("migrate must upgrade the V29 brain");
 
-    let (ctype, notnull, dflt) = column_info(&conn, "area")
-        .expect("migration must add llm_wiki_entries.area");
+    let (ctype, notnull, dflt) =
+        column_info(&conn, "area").expect("migration must add llm_wiki_entries.area");
     assert_eq!(ctype, "TEXT", "migrated area must be TEXT");
     assert_eq!(notnull, 0, "migrated area must be nullable");
     assert_eq!(dflt, None, "migrated area must default to NULL");
