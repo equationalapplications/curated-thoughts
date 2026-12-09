@@ -12,12 +12,15 @@
   answer a question, STOP and ask — never invent. Cite INTENT by rule
   number or part name, never by line; rule numbers are permanent.
 - **Specs live in `specs/<name>/`** — one folder per cycle: `spec.md`,
-  `plan.md`, `LEDGER.md`. The folder is the unit of review and of cleanup.
+  `plan.md`, `LEDGER.md`. The folder is the unit of review.
 - **Lifecycle:** the spec's status line carries `Draft` → `Reviewed` →
   `Implemented`; one PR carries spec + plan + implementation and stays
-  draft until implemented; `plan.md` + `LEDGER.md` are transient
-  scaffolding deleted in the same-PR cleanup commit — never a separate
-  cleanup PR, never written after a merge.
+  draft until implemented; `plan.md` + `LEDGER.md` are archived in-tree
+  with the PR and are NOT deleted pre-merge; after merge, a follow-through
+  commit — a direct commit on main touching spec-folder status lines only —
+  flips the spec status line to `Implemented` (citing the
+  merge commit). A cleanup PR that only deletes scaffolding is never
+  needed.
 - **INTENT.md is static** — not a status ledger (Kurt ruling 2026-11-04):
   no Built/Planned status lines, no delivery progress. Implementation
   status lives in the spec's status line and LEDGER while in flight, and
@@ -28,9 +31,10 @@
   §Standing exceptions); single-PR waivers live in that spec's Errata
   and the PR body (other mentions are pointers, not authority).
 - **The roadmap is the plan's status carrier** (`docs/ROADMAP.md`): when
-  a roadmap step completes, its dated done mark is written in the
-  completing PR's cleanup commit, per that file's "How status works"
-  rules; when a PR absorbs a spec-folder cleanup, the corrected status
+  a roadmap step completes, its dated done mark is written in a
+  pre-merge commit of the completing PR (never in the post-merge
+  follow-through commit), per that file's "How status works"
+  rules; when a PR absorbs part of a step, the corrected status
   line lands in the same PR.
 
 ## Disk storage & build locations (read before running cargo)

@@ -39,14 +39,16 @@
   starts. No step carries a forecast date.
 - **Done mark**: when a step completes, dated line(s) go under its
   heading — `Done — merged YYYY-MM-DD, PR #N, spec <link>` — written only
-  in a pull request that works on the step: the completing PR's cleanup
-  commit, or an absorbing PR's cleanup commit for its part.
-  Dates are Eastern. The date is the merge day; a cleanup commit written
+  in a pull request that works on the step: a pre-merge commit in the
+  completing PR, or the same in an absorbing PR for its part — never the
+  post-merge follow-through commit on main, which touches the spec
+  folder only (AGENTS.md lifecycle).
+  Dates are Eastern. The date is the merge day; a done mark written
   before the merge records the day it expects, and a line whose date
   turned out wrong is corrected in the next pull request that works on
   this file. A step that ships as several pull requests lists
-  several; when one pull request absorbs part of a step, its cleanup
-  commit may carry a dated per-issue line under that step. Never a
+  several; when one pull request absorbs part of a step, its pre-merge
+  commits may carry a dated per-issue line under that step. Never a
   status-only pull request.
 - **Past tense only.** This file records facts that are already true,
   never forecasts. A step's body freezes when the step is done; the
@@ -77,19 +79,29 @@ into an ordered plan for the open issues.
   `build.yml` runs the Tauri release build; pull-request CI has no
   npm↔crate alignment check. **PLANNED** until it lands, then a
   permanent gate.
-- **Spec-folder tidiness.** No `plan.md` or `LEDGER.md` stays on `main`
-  after a merge, and every merged spec's status line tells the truth
-  (AGENTS.md lifecycle). *Why:* a stale "Draft" or a leftover ledger
-  misleads the next reader about what shipped. *Current state:* the known
-  violations are corrected in PR #426 (owner ruling D7 of 2026-12-01,
+- **Spec-folder tidiness.** `plan.md` + `LEDGER.md` are archived in-tree
+  with their PR and are NOT deleted pre-merge; after merge, a follow-through
+  commit on main flips the spec's status line to `Implemented` (citing the
+  merge commit), so every merged spec's status line tells the truth
+  (AGENTS.md lifecycle, amended by #462 — owner-approved 2026-12-08 in
+  the PR #466/#467 sequence approval, Discord msg 1579908570978324594:
+  "AGENTS.md updated
+  to codify keeping `plan.md`/`LEDGER.md` archived in-tree + post-merge
+  `Status → Implemented (<merge_sha>)`"). *Why:* a stale "Draft" misleads
+  the next reader about what shipped. *Current
+  state:* the three known violations were corrected under the prior
+  transient-scaffolding rule in PR #426 (owner ruling D7 of 2026-12-01,
   extended by the owner in the same session to the engine9x folder; the
-  third folder rests on the AGENTS.md lifecycle rule and was found by
+  third folder rests on the then-current AGENTS.md lifecycle rule and was found by
   the Fable round): `specs/2026-11-13-working-memory-age/` — honest status line,
   plan and ledger deleted; `specs/engine9x-followups/` — ledger deleted,
   status line records PR #379 merged 2026-11-25 Eastern (`02f05b8e`);
   and `specs/2026-11-28-expo-llm-wiki-9.20-bump-fmt-ci/` — status line
   corrected to PR #411's 2026-11-28 Eastern merge, found by the Fable
-  round with the same stale line the other two had.
+  round with the same stale line the other two had. Later spec folders
+  (from #456 on) archive their plan and ledger in-tree with post-merge
+  status flips; the #462 amendment codifies that practice rather than
+  the old deletion rule.
 
 ## The plan
 
@@ -160,11 +172,13 @@ review leftovers from piling up.
 #418, has merged, and D8 settles #296's summaries half. #390, #367 and
 #351's condition start now too; #324 needs a short spec first. #354's
 doc corrections fold into PR #426 (D7); its residual
-ask — opt-in to search older records — stays here. #351 joins only if
+ask — opt-in to search older records — spun out to #465 (2026-12-08)
+and starts here. #351 joins only if
 one green CI log shows the test still fails; otherwise it closes.
 **Absorbs:** #420, #390 (plus the one leftover from #376: engine
 columns lost on wipe-and-reinsert; #390's item 4 is "keep as-is" and
-drops out of scope), #367, #324, #297, #296, #354, and #351
+drops out of scope), #367, #324, #297, #296, #465 (the #354
+residual ask), and #351
 conditionally.
 **Promise:** **PLANNED**.
 
@@ -315,6 +329,8 @@ log `records/decision-logs/2026-12-01-ct-roadmap-pr426-owner-rulings.md`
    request.
 6. **#354 cleanup (D7).** Folded into PR #426; the residual
    ask (opt-in to search older records) stays tracked by #354 in step 3.
+   (Dated note 2026-12-08, PR #466: #354 closes with that PR; the
+   residual ask now tracks #465.)
 7. **#296 summaries (D8).** Agent-written session summaries stay agent
    tier and never surface in the human confirm queue.
 8. **#331 retry policy (D9).** Stamp a "dropped" marker, auto-retry
@@ -339,6 +355,6 @@ log `records/decision-logs/2026-12-01-ct-roadmap-pr426-owner-rulings.md`
 ## Where progress goes
 
 When a step completes, its dated done mark is written under its heading
-here, only in a pull request that works on the step — the completing
-PR's cleanup commit, or an absorbing PR's cleanup commit for its part —
+here, only in a pull request that works on the step — a pre-merge commit
+in the completing PR, or the same in an absorbing PR for its part —
 never in a separate status pull request, and never in INTENT.md.
