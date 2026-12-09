@@ -612,13 +612,15 @@ pub(crate) fn register_app_kick(conn: &rusqlite::Connection, rel_path: &str) -> 
     set_kick_state(conn, rel_path, "pending", None)
 }
 
-/// Watcher-lane outcome honesty (#325, #396): when a watcher holds the vault
-/// lock the kick records `queued_watcher` and the pipeline worker owns the
-/// deposit's outcome, through a pair of flips: this one (`failed`, with the
-/// reason, on a typed `SynthesisFailure`) and
-/// [`mark_watcher_lane_synthesis_succeeded`] (`ingested`, on a current
-/// watermark). Both write ONLY while the row still reads `queued_watcher`, so
-/// a newer kick's state (a re-deposit's `pending`, a second kick's own
+/// Watcher-lane outcome honesty (#325, #396; D5.1/OQ-4 part 1 A): when a
+/// watcher holds the vault lock the kick records `queued_watcher` and the
+/// pipeline worker owns the deposit's outcome, through a pair of flips:
+/// this one (`failed`, with the reason, on EVERY watcher synthesis error —
+/// typed or untyped, OQ-2 ruling A) and
+/// [`mark_watcher_lane_synthesis_succeeded`] (`ingested` on a current
+/// watermark, `skipped` on a skip class, D4). Both write ONLY into rows
+/// still in `pending`, `queued_watcher` or `no_ingest_host` (D5.1), so a
+/// newer kick's state or a terminal row (`chunked`, `ingested`, `skipped`,
 /// `failed`) is never clobbered.
 /// `doc_path` is the worker's document path (the VIRTUAL absolute form the
 /// watcher/walker stage, issue #204); the ledger row is matched by deriving
@@ -634,30 +636,44 @@ pub(crate) fn mark_watcher_lane_synthesis_failed(
     doc_path: &str,
     reason: &str,
 ) -> Result<usize> {
-    flip_queued_watcher_row(conn, vault_root, doc_path, "failed", Some(reason), |_| {
-        Ok(true)
-    })
+    flip_queued_watcher_row(conn, vault_root, doc_path, Some(reason), |_| Ok("failed"))
 }
 
-/// Watcher-lane success twin of [`mark_watcher_lane_synthesis_failed`] (#396):
-/// flips a `queued_watcher` row to `ingested` ONLY when the document's
-/// watermark certifies the bytes now on disk under `active_model` (the exact
-/// string the worker handed the librarian). Skip paths leave the watermark
-/// stale or NULL, and an unreadable file reads as not current: both write
-/// nothing. Returns how many rows were updated (0 or 1).
+/// Watcher-lane success twin of [`mark_watcher_lane_synthesis_failed`]
+/// (#396; D4 resolves the state from the probe): the probe reads the
+/// deposit file and checks its watermark under `active_model` (the exact
+/// string the worker handed the librarian). A CURRENT watermark writes
+/// `ingested`; a NOT-CURRENT watermark — every skip class: NULL or stale
+/// watermark — writes `skipped` (spec D4; before D4 these wrote nothing
+/// and stranded the row). A probe-side FILE-READ error logs ONE stderr
+/// line naming the path and the error (D2 stderr rule, §7.3.6) and counts
+/// as not-current → `skipped`; a watermark-read (DB) error returns `Err`
+/// (the worker prints `kick ledger write failed`; the row keeps its
+/// state, D4). Returns how many rows were updated (0 or 1).
 pub(crate) fn mark_watcher_lane_synthesis_succeeded(
     conn: &rusqlite::Connection,
     vault_root: &std::path::Path,
     doc_path: &str,
     active_model: &str,
 ) -> Result<usize> {
-    flip_queued_watcher_row(conn, vault_root, doc_path, "ingested", None, |doc_keys| {
-        let Ok(bytes) = std::fs::read(doc_path) else {
-            return Ok(false);
+    flip_queued_watcher_row(conn, vault_root, doc_path, None, |doc_keys| {
+        let bytes = match std::fs::read(doc_path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                // D2 stderr rule (§7.3.6): ONE stderr line naming the path
+                // and the read error; an unreadable file is not-current →
+                // the row lands `skipped`, never a silent write-nothing.
+                eprintln!("[watcher] watermark probe could not read {doc_path}: {e}");
+                return Ok("skipped");
+            }
         };
         let disk_hash = crate::hasher::hash_bytes(&bytes);
-        any_document_clean(conn, doc_keys, &disk_hash, active_model)
-            .map_err(|e| anyhow!("watermark read failed: {e}"))
+        match any_document_clean(conn, doc_keys, &disk_hash, active_model)
+            .map_err(|e| anyhow!("watermark read failed: {e}"))?
+        {
+            true => Ok("ingested"),
+            false => Ok("skipped"),
+        }
     })
 }
 
@@ -688,20 +704,30 @@ fn any_document_clean(
     Ok(false)
 }
 
-/// The shared watcher-lane row match + guarded flip. `gate` sees the matched
-/// row's document key forms and may veto the write.
+/// The shared watcher-lane row match + guarded flip (D4/D5.1, spec
+/// 2026-12-08-synthesis-ledger-honesty). The gate sees the matched row's
+/// document key forms and CHOSES the outcome state (`ingested`, `skipped`
+/// or `failed` — D4 lets the probe resolve `skipped`). The select and the
+/// update guard cover `pending`, `queued_watcher` and `no_ingest_host`
+/// rows (D5.1 + OQ-4 part 1 ruling A: a deposit made before a generation
+/// host was configured resolves honestly once synthesis runs); no other
+/// state is touched — `chunked` and terminal rows are fenced (§7.4.5).
+/// A gate error (the watermark-read DB fault) propagates before the write,
+/// so the row keeps its state (D4).
 fn flip_queued_watcher_row(
     conn: &rusqlite::Connection,
     vault_root: &std::path::Path,
     doc_path: &str,
-    state: &str,
     error: Option<&str>,
-    gate: impl FnOnce(&[String]) -> Result<bool>,
+    gate: impl FnOnce(&[String]) -> Result<&'static str>,
 ) -> Result<usize> {
     let want = crate::db::queue::virtual_path_key(std::path::Path::new(doc_path))
         .map_err(|e| anyhow!("watcher-lane doc key: {e:#}"))?;
     let mut stmt = conn
-        .prepare("SELECT path FROM deposit_kick_state WHERE state = 'queued_watcher'")
+        .prepare(
+            "SELECT path FROM deposit_kick_state
+              WHERE state IN ('pending','queued_watcher','no_ingest_host')",
+        )
         .map_err(|e| anyhow!("kick-state read failed: {e}"))?;
     let rows: Vec<String> = stmt
         .query_map([], |r| r.get(0))
@@ -721,13 +747,11 @@ fn flip_queued_watcher_row(
     let Some((rel, keys)) = matched else {
         return Ok(0);
     };
-    if !gate(&keys)? {
-        return Ok(0);
-    }
+    let state = gate(&keys)?;
     conn.execute(
         "UPDATE deposit_kick_state
             SET state = ?2, error = ?3, updated_ms = ?4
-          WHERE path = ?1 AND state = 'queued_watcher'",
+          WHERE path = ?1 AND state IN ('pending','queued_watcher','no_ingest_host')",
         rusqlite::params![rel, state, error, now_ms()],
     )
     .map_err(|e| anyhow!("kick-state write failed: {e}"))
@@ -4267,10 +4291,14 @@ mod tests {
         .unwrap()
     }
 
-    /// #396: the success flip is governed by the watermark over the bytes
-    /// on disk; skips, newer kicks and non-deposits are left alone.
+    /// #396 pin, D4-UPDATED (spec 2026-12-08-synthesis-ledger-honesty): the
+    /// success flip resolves by the watermark over the bytes on disk — a
+    /// current watermark ends `ingested`, a skip class or stale watermark
+    /// ends `skipped` (pre-D4 these wrote nothing and stranded the row);
+    /// non-deposits still match no ledger row; D5.1 admits `pending` and
+    /// `no_ingest_host` rows.
     #[test]
-    fn watcher_lane_success_marks_ledger_ingested_only_when_current_and_queued() {
+    fn watcher_lane_success_resolves_ingested_or_skipped_by_watermark() {
         let dir = tempfile::TempDir::new().unwrap();
         let real = dir.path().join("vault");
         std::fs::create_dir_all(&real).unwrap();
@@ -4287,15 +4315,23 @@ mod tests {
             };
             set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
 
-            // Skip classes and stale watermarks write nothing (spec D2).
+            // Skip classes and stale watermarks land `skipped` (spec D4 —
+            // pre-D4 these wrote nothing and stranded the row).
             for (body, model) in [
                 (None, None),
                 (Some("predecessor bytes"), Some(LEDGER_MODEL)),
                 (Some(LEDGER_BODY), Some("another-model")),
             ] {
                 seed_watermark(&conn, &key, body, model);
-                assert_eq!(flip(&key), 0, "not current: {body:?} {model:?}");
-                assert_eq!(ledger_row(&conn, rel).0, "queued_watcher");
+                // Each flip lands the row in a terminal state, so the next
+                // iteration re-seeds a fresh `queued_watcher` row.
+                set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+                assert_eq!(flip(&key), 1, "not current: {body:?} {model:?}");
+                assert_eq!(
+                    ledger_row(&conn, rel),
+                    ("skipped".to_string(), None),
+                    "not current: {body:?} {model:?}"
+                );
             }
 
             seed_watermark(&conn, &key, Some(LEDGER_BODY), Some(LEDGER_MODEL));
@@ -4304,10 +4340,13 @@ mod tests {
             write_deposit(&root, "notes.md", LEDGER_BODY);
             seed_watermark(&conn, &other, Some(LEDGER_BODY), Some(LEDGER_MODEL));
             assert_eq!(flip(&other), 0);
-            // A newer kick's pending row is never clobbered.
+            // D5.1 + OQ-4 part 1 ruling A: a newer kick's `pending` row now
+            // RECEIVES the outcome (it is in the guarded state set) — the
+            // pre-D5.1 "never clobbered" pin is superseded; terminal rows
+            // and `chunked` stay fenced (§7.4.5 fence test).
             set_kick_state(&conn, rel, "pending", None).unwrap();
-            assert_eq!(flip(&key), 0);
-            assert_eq!(ledger_row(&conn, rel).0, "pending");
+            assert_eq!(flip(&key), 1);
+            assert_eq!(ledger_row(&conn, rel), ("ingested".to_string(), None));
             // Current + queued flips, with a NULL error.
             set_kick_state(&conn, rel, "queued_watcher", Some("old")).unwrap();
             assert_eq!(flip(&key), 1);
@@ -4370,6 +4409,319 @@ mod tests {
             assert_eq!(status["state"], "chunked");
             assert_eq!(status["facts"], serde_json::json!([]));
         });
+    }
+
+    // ── #442 §7.3 watcher-lane tests (T4: D4, D5.1, OQ-2 A) ──────────────
+
+    /// §7.3.2 (helper level) + §7.3.5 (one model string for stamp and
+    /// probe): through the Ok-arm success helper on a `queued_watcher` row,
+    /// a skip class — NULL watermark or a stale model — ends `skipped`, and
+    /// a real watermark match ends `ingested`. RED (pre-D4): the skip
+    /// classes write nothing and the row stays `queued_watcher`.
+    #[test]
+    fn ledger442_watcher_ok_arm_resolves_skipped_and_ingested() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/matrix.md";
+            let doc_path = root.join(rel).to_string_lossy().into_owned();
+            let key = crate::db::queue::virtual_path_key(&root.join(rel)).unwrap();
+            write_deposit(&root, rel, LEDGER_BODY);
+            let conn = ctx.conn.lock().unwrap();
+
+            // Skip class: the watermark is NULL (synthesis skipped before
+            // stamping). The probe resolves `skipped`.
+            seed_watermark(&conn, &key, None, None);
+            set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+            let n = mark_watcher_lane_synthesis_succeeded(&conn, &root, &doc_path, LEDGER_MODEL)
+                .unwrap();
+            assert_eq!(n, 1, "NULL watermark: the outcome write lands");
+            assert_eq!(
+                ledger_row(&conn, rel),
+                ("skipped".to_string(), None),
+                "RED (D4): a skip class must end `skipped`, not stranded"
+            );
+
+            // Skip class: the watermark is stale (another model string).
+            seed_watermark(&conn, &key, Some(LEDGER_BODY), Some("another-model"));
+            set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+            mark_watcher_lane_synthesis_succeeded(&conn, &root, &doc_path, LEDGER_MODEL).unwrap();
+            assert_eq!(
+                ledger_row(&conn, rel),
+                ("skipped".to_string(), None),
+                "stale watermark must end `skipped`"
+            );
+
+            // Real synthesis: the same model string stamps and probes.
+            seed_watermark(&conn, &key, Some(LEDGER_BODY), Some(LEDGER_MODEL));
+            set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+            mark_watcher_lane_synthesis_succeeded(&conn, &root, &doc_path, LEDGER_MODEL).unwrap();
+            assert_eq!(
+                ledger_row(&conn, rel),
+                ("ingested".to_string(), None),
+                "a current watermark ends `ingested`"
+            );
+        });
+    }
+
+    /// D5.1 + OQ-4 part 1 ruling A: outcome writes reach `pending`,
+    /// `queued_watcher` AND `no_ingest_host` rows — a deposit made before a
+    /// generation host was configured resolves honestly once synthesis
+    /// runs. RED (pre-D5.1): the guard matches only `queued_watcher`, so a
+    /// `pending` or `no_ingest_host` row is left untouched.
+    #[test]
+    fn ledger442_watcher_outcome_writes_reach_pending_queued_and_no_ingest_host() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/d51.md";
+            let doc_path = root.join(rel).to_string_lossy().into_owned();
+            let key = crate::db::queue::virtual_path_key(&root.join(rel)).unwrap();
+            write_deposit(&root, rel, LEDGER_BODY);
+            let conn = ctx.conn.lock().unwrap();
+            seed_watermark(&conn, &key, Some(LEDGER_BODY), Some(LEDGER_MODEL));
+
+            for state in ["pending", "queued_watcher", "no_ingest_host"] {
+                set_kick_state(&conn, rel, state, None).unwrap();
+                let n =
+                    mark_watcher_lane_synthesis_succeeded(&conn, &root, &doc_path, LEDGER_MODEL)
+                        .unwrap();
+                assert_eq!(n, 1, "{state}: the success outcome write lands");
+                assert_eq!(
+                    ledger_row(&conn, rel),
+                    ("ingested".to_string(), None),
+                    "{state}: D5.1 guard must admit the outcome"
+                );
+
+                set_kick_state(&conn, rel, state, None).unwrap();
+                let n = mark_watcher_lane_synthesis_failed(
+                    &conn,
+                    &root,
+                    &doc_path,
+                    "typed failure reason",
+                )
+                .unwrap();
+                assert_eq!(n, 1, "{state}: the failure outcome write lands");
+                assert_eq!(
+                    ledger_row(&conn, rel),
+                    ("failed".to_string(), Some("typed failure reason".into())),
+                    "{state}: D5.1 guard must admit the failure outcome"
+                );
+            }
+        });
+    }
+
+    /// §7.4.5 state fence: outcome writes do NOT touch rows in `chunked` or
+    /// any terminal state; against `no_ingest_host` an outcome write lands
+    /// its outcome (OQ-4 part 1 ruling A). This pin replaces #396 §7.2.
+    #[test]
+    fn ledger442_watcher_state_fence_leaves_chunked_and_terminal_rows() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/fence.md";
+            let doc_path = root.join(rel).to_string_lossy().into_owned();
+            let key = crate::db::queue::virtual_path_key(&root.join(rel)).unwrap();
+            write_deposit(&root, rel, LEDGER_BODY);
+            let conn = ctx.conn.lock().unwrap();
+            seed_watermark(&conn, &key, Some(LEDGER_BODY), Some(LEDGER_MODEL));
+
+            for state in ["chunked", "ingested", "skipped", "failed"] {
+                set_kick_state(&conn, rel, state, None).unwrap();
+                let n =
+                    mark_watcher_lane_synthesis_succeeded(&conn, &root, &doc_path, LEDGER_MODEL)
+                        .unwrap();
+                assert_eq!(n, 0, "{state}: the success helper must write nothing");
+                let n = mark_watcher_lane_synthesis_failed(&conn, &root, &doc_path, "late failure")
+                    .unwrap();
+                assert_eq!(n, 0, "{state}: the failure helper must write nothing");
+                assert_eq!(
+                    ledger_row(&conn, rel),
+                    (state.to_string(), None),
+                    "{state}: terminal and `chunked` rows are fenced"
+                );
+            }
+        });
+    }
+
+    /// §7.3.3: the #396 key-form matrix gains the `skipped` outcome — a
+    /// NULL-watermark skip resolves through every document key form
+    /// (canonical, virtual, symlinked root, legacy relative key).
+    #[cfg(unix)]
+    #[test]
+    fn ledger442_watcher_key_forms_carry_the_skipped_outcome() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real = tmp.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = tmp.path().join("vault-link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let link_for_env = link.clone();
+        with_brain(&link_for_env, || async move {
+            let ctx = wisdom_ctx(&link);
+            let canonical = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/skipped-forms.md";
+            write_deposit(&canonical, rel, LEDGER_BODY);
+            let canonical_key = crate::db::queue::virtual_path_key(&canonical.join(rel)).unwrap();
+            let virtual_key = crate::db::queue::virtual_path_key(&link.join(rel)).unwrap();
+            assert_ne!(canonical_key, virtual_key, "harness: forms must diverge");
+            let conn = ctx.conn.lock().unwrap();
+            for (root, doc_path, stored) in [
+                (&canonical, &canonical_key, canonical_key.as_str()),
+                (&link, &virtual_key, virtual_key.as_str()),
+                (&link, &canonical_key, canonical_key.as_str()),
+                (&canonical, &canonical_key, rel),
+            ] {
+                conn.execute("DELETE FROM documents", []).unwrap();
+                seed_watermark(&conn, stored, None, None);
+                set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+                let n = mark_watcher_lane_synthesis_succeeded(&conn, root, doc_path, LEDGER_MODEL)
+                    .unwrap();
+                assert_eq!(
+                    n, 1,
+                    "stored key {stored}, worker path {doc_path}: the skip outcome lands"
+                );
+                assert_eq!(
+                    ledger_row(&conn, rel).0,
+                    "skipped",
+                    "stored key {stored}: the skip outcome lands under every key form"
+                );
+            }
+        });
+    }
+
+    /// §7.3.7 (watcher side): the probe is mode-agnostic — a completed
+    /// `summarize`-mode attempt (watermark current under the lane's one
+    /// model string) ends `ingested`; a `summarize`-mode skip path (NULL
+    /// watermark) ends `skipped`.
+    #[test]
+    fn ledger442_watcher_summarize_watermarks_ingest_and_skip() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/summarize-mode.md";
+            let doc_path = root.join(rel).to_string_lossy().into_owned();
+            let key = crate::db::queue::virtual_path_key(&root.join(rel)).unwrap();
+            write_deposit(&root, rel, LEDGER_BODY);
+            let conn = ctx.conn.lock().unwrap();
+
+            // Completed summarize-mode attempt: current watermark.
+            seed_watermark(&conn, &key, Some(LEDGER_BODY), Some(LEDGER_MODEL));
+            set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+            mark_watcher_lane_synthesis_succeeded(&conn, &root, &doc_path, LEDGER_MODEL).unwrap();
+            assert_eq!(
+                ledger_row(&conn, rel),
+                ("ingested".to_string(), None),
+                "a completed summarize-mode attempt ends `ingested`"
+            );
+
+            // Summarize-mode skip path: the watermark never stamps.
+            seed_watermark(&conn, &key, None, None);
+            set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+            mark_watcher_lane_synthesis_succeeded(&conn, &root, &doc_path, LEDGER_MODEL).unwrap();
+            assert_eq!(
+                ledger_row(&conn, rel),
+                ("skipped".to_string(), None),
+                "a summarize-mode skip path ends `skipped`"
+            );
+        });
+    }
+
+    const T4_STDERR_CHILD_ENV: &str = "T4_STDERR_CHILD";
+
+    /// §7.3.6 (D2 stderr rule, watcher side): when the probe cannot read the
+    /// deposit file after an `Ok` attempt, the row still lands `skipped`
+    /// and stderr carries EXACTLY ONE line naming the path and the read
+    /// error. The stderr surface is observed through the child-re-exec
+    /// harness (Task 9 / m6 precedent): libtest intercepts `eprintln!`
+    /// in-process, so the parent re-execs this binary with a real pipe.
+    #[test]
+    fn ledger442_watcher_unreadable_file_lands_skipped_with_one_stderr_line() {
+        let mod_path = module_path!();
+        let crate_prefix = concat!(env!("CARGO_CRATE_NAME"), "::");
+        let mod_no_crate = mod_path.strip_prefix(crate_prefix).unwrap_or(mod_path);
+        let filter = format!(
+            "{mod_no_crate}::ledger442_watcher_unreadable_file_lands_skipped_with_one_stderr_line"
+        );
+        if std::env::var(T4_STDERR_CHILD_ENV).as_deref() == Ok("1") {
+            // ── child arm: real fd 2 ──
+            let dir = tempfile::TempDir::new().unwrap();
+            let real = dir.path().join("vault");
+            std::fs::create_dir_all(&real).unwrap();
+            let real_for_env = real.clone();
+            with_brain(&real_for_env, || async move {
+                let ctx = wisdom_ctx(&real);
+                let root = real.canonicalize().unwrap();
+                let rel = "immutable-source-files/agents/vanished.md";
+                let doc_path = root.join(rel).to_string_lossy().into_owned();
+                let key = crate::db::queue::virtual_path_key(&root.join(rel)).unwrap();
+                write_deposit(&root, rel, LEDGER_BODY);
+                let conn = ctx.conn.lock().unwrap();
+                seed_watermark(&conn, &key, Some(LEDGER_BODY), Some(LEDGER_MODEL));
+                set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+                // The probe can no longer read the file after the Ok attempt.
+                std::fs::remove_file(root.join(rel)).unwrap();
+                let n =
+                    mark_watcher_lane_synthesis_succeeded(&conn, &root, &doc_path, LEDGER_MODEL)
+                        .expect("the read error must NOT take the helper's Err path (D2)");
+                assert_eq!(n, 1, "the skip outcome lands despite the read error");
+                assert_eq!(
+                    ledger_row(&conn, rel),
+                    ("skipped".to_string(), None),
+                    "RED (§7.3.6): an unreadable file ends `skipped`, not stranded"
+                );
+            });
+            return;
+        }
+
+        // ── parent arm: re-exec self, capture the child's stderr ──
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                filter.as_str(),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(T4_STDERR_CHILD_ENV, "1")
+            .env_remove("RUST_TEST_WORKERS")
+            .output()
+            .expect("re-exec test binary");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "child arm must pass, stderr: {stderr} stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let lines: Vec<&str> = stderr
+            .lines()
+            .filter(|l| l.contains("watermark probe could not read"))
+            .collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "exactly one stderr line names the path and the read error: {lines:?}"
+        );
+        assert!(
+            lines[0].contains("vanished.md"),
+            "the line names the deposit path: {}",
+            lines[0]
+        );
     }
 
     /// #396 key-form mirrors: canonical, virtual, symlinked-root and legacy
@@ -4675,12 +5027,13 @@ mod tests {
         });
     }
 
-    /// #325 watcher lane: when a watcher holds the vault lock the kick
-    /// records `queued_watcher` and the pipeline WORKER owns the deposit's
-    /// outcome. On a typed `SynthesisFailure` the worker must flip the
-    /// ledger row to `failed` with the reason — but ONLY while the row still
-    /// reads `queued_watcher`, so a newer kick's state (a re-deposit's
-    /// `pending`, a second kick's own `failed`) is never clobbered.
+    /// #325 watcher lane, D5.1-UPDATED (spec 2026-12-08-synthesis-ledger-
+    /// honesty): when a watcher holds the vault lock the kick records
+    /// `queued_watcher` and the pipeline WORKER owns the deposit's outcome.
+    /// On a synthesis failure the worker flips the ledger row to `failed`
+    /// with the reason; the D5.1 guard admits `pending`, `queued_watcher`
+    /// AND `no_ingest_host` rows (OQ-4 part 1 A), while terminal rows and
+    /// `chunked` stay fenced.
     #[test]
     fn watcher_lane_synthesis_failure_marks_ledger_failed_only_when_queued() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -4750,15 +5103,23 @@ mod tests {
                     "synthesis JSON failure: connection refused",
                 )
                 .unwrap();
-                assert_eq!(n, 0, "a newer kick's pending row must not flip");
-                let state: String = conn
+                // D5.1 + OQ-4 part 1 A: a newer kick's `pending` row now
+                // RECEIVES the failure outcome (it is in the guarded state
+                // set) — the pre-D5.1 "must not flip" pin is superseded;
+                // terminal rows and `chunked` stay fenced (§7.4.5).
+                assert_eq!(n, 1, "a pending row receives the failure outcome");
+                let (state, error): (String, Option<String>) = conn
                     .query_row(
-                        "SELECT state FROM deposit_kick_state WHERE path = ?1",
+                        "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
                         [rel],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .unwrap();
-                assert_eq!(state, "pending");
+                assert_eq!(state, "failed");
+                assert_eq!(
+                    error.as_deref(),
+                    Some("synthesis JSON failure: connection refused")
+                );
             }
             // Already failed with its own older reason: not overwritten.
             {

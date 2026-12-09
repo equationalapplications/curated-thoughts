@@ -491,17 +491,27 @@ struct WiringOutcome {
 /// that must never be contacted. Its `model_name` is also the model string
 /// the worker resolves, which pins the watermark's `synth_model`.
 fn run_wiring_case(synth_model: Option<&str>, with_provider: bool) -> WiringOutcome {
-    run_wiring_case_with(synth_model, with_provider, None)
+    run_wiring_case_with(synth_model, with_provider, None, None)
 }
 
-/// `run_wiring_case` with an LLM response body: when `llm_response` is
-/// `Some`, a REAL responding provider (mockito, OpenAI chat-completions
-/// shape) serves the body instead of the never-responding listener — the
-/// vehicle for the §7.2 ledger end-to-end pair's watcher lane (D6, #331).
+/// The LLM stimulus for [`run_wiring_case_with`]: a 200 JSON body, or a
+/// bare status (500 = untyped transport-class provider error, §7.3.8).
+enum MockLlm {
+    Json(String),
+    Status(usize),
+}
+
+/// `run_wiring_case` with an LLM stimulus and an optional deposit content
+/// override: when `llm` is `Some`, a REAL responding provider (mockito,
+/// OpenAI chat-completions shape) serves it instead of the never-responding
+/// listener; when `doc_content` is `Some`, the deposit file carries that
+/// content (e.g. a `wisdom: false` note, §7.3.4). The vehicle for the §7.2
+/// ledger end-to-end pair's watcher lane (D6, #331) and the T4 worker tests.
 fn run_wiring_case_with(
     synth_model: Option<&str>,
     with_provider: bool,
-    llm_response: Option<&str>,
+    llm: Option<MockLlm>,
+    doc_content: Option<&str>,
 ) -> WiringOutcome {
     // The ledger keys deposits by the vault-relative handle.
     const REL: &str = "immutable-source-files/agents/wiring.md";
@@ -512,7 +522,9 @@ fn run_wiring_case_with(
     std::fs::create_dir_all(doc.parent().unwrap()).unwrap();
     std::fs::write(
         &doc,
-        "---\nkind: decision\n---\n# Wiring\n\nThe exporter ships with retry budgets disabled.\n",
+        doc_content.unwrap_or(
+            "---\nkind: decision\n---\n# Wiring\n\nThe exporter ships with retry budgets disabled.\n",
+        ),
     )
     .unwrap();
     let doc_path = doc.to_string_lossy().to_string();
@@ -588,23 +600,42 @@ fn run_wiring_case_with(
     )
     .unwrap();
 
+    // §7.3.8 companion fault injection (env-gated, test-only): the ledger
+    // table is dropped BETWEEN the ingest pass and the worker pass, so the
+    // outcome write itself faults and the best-effort stderr rule is the
+    // only observable.
+    if std::env::var(T4_LEDGER_FAULT_CHILD).as_deref() == Ok("1") {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("DROP TABLE deposit_kick_state", []).unwrap();
+    }
+
     let provider = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     provider.set_nonblocking(true).unwrap();
     // A REAL responding provider for cases that supply an LLM response
     // body (the §7.2 ledger end-to-end pair's watcher lane). The server
     // guard must outlive the second `run_vault_ingest` below.
     let mut _mock_server: Option<mockito::ServerGuard> = None;
-    if let Some(body) = llm_response {
+    if let Some(llm) = llm {
         let mut server = mockito::Server::new();
-        server
-            .mock("POST", "/v1/chat/completions")
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(format!(
-                "{{\"choices\":[{{\"message\":{{\"content\":{}}}}}]}}",
-                serde_json::to_string(&body).unwrap()
-            ))
-            .create();
+        match llm {
+            MockLlm::Json(body) => {
+                server
+                    .mock("POST", "/v1/chat/completions")
+                    .with_status(200)
+                    .with_header("content-type", "application/json")
+                    .with_body(format!(
+                        "{{\"choices\":[{{\"message\":{{\"content\":{}}}}}]}}",
+                        serde_json::to_string(&body).unwrap()
+                    ))
+                    .create();
+            }
+            MockLlm::Status(status) => {
+                server
+                    .mock("POST", "/v1/chat/completions")
+                    .with_status(status)
+                    .create();
+            }
+        }
         config["generation"] = serde_json::json!({
             "provider": "external",
             "external_url": format!("{}/v1", server.url()),
@@ -630,13 +661,19 @@ fn run_wiring_case_with(
 
     run_vault_ingest(&db_path, &vault, &doc_path);
 
-    let (state, error): (String, Option<String>) = conn
-        .query_row(
+    // With the fault injected the ledger table is gone: the outcome cannot
+    // be read and none is asserted (the stderr line IS the evidence).
+    let fault = std::env::var(T4_LEDGER_FAULT_CHILD).as_deref() == Ok("1");
+    let (state, error): (String, Option<String>) = if fault {
+        ("fault-injected".to_string(), None)
+    } else {
+        conn.query_row(
             "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
             [REL],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .unwrap();
+        .unwrap()
+    };
     WiringOutcome {
         state,
         error,
@@ -670,10 +707,12 @@ fn deposit_watcher_lane_kick_with_stale_watermark_calls_provider_and_fails() {
     assert!(out.error.is_some(), "the failure reason must ride along");
 }
 
-/// #396 (spec §7.1): an error that is not a `SynthesisFailure` (here: no
-/// generation provider configured) writes nothing to the ledger.
+/// #396 §7.1 pin, FLIPPED by OQ-2 ruling A (T4): the no-provider librarian
+/// error is UNTYPED, and under "zero exceptions" it now lands `failed` with
+/// the error text — `queued_watcher` is strictly transient. The worker's
+/// journal/stderr line ("provider not configured") is unchanged.
 #[test]
-fn deposit_watcher_lane_non_synthesis_error_leaves_ledger_untouched() {
+fn deposit_watcher_lane_non_synthesis_error_lands_failed_under_oq2_a() {
     let out = run_wiring_case(None, false);
     // Proof the worker really took the error arm. Match a stable marker,
     // not the full sentence (round-1 MINOR: wording changes must not
@@ -683,7 +722,16 @@ fn deposit_watcher_lane_non_synthesis_error_leaves_ledger_untouched() {
         "got: {}",
         out.errors_log
     );
-    assert_eq!((out.state.as_str(), out.error), ("queued_watcher", None));
+    assert_eq!(
+        out.state, "failed",
+        "OQ-2 A: an untyped error lands `failed` with the reason, got: {:?}",
+        out.error
+    );
+    let error = out.error.as_deref().unwrap_or_default();
+    assert!(
+        error.contains("provider not configured") || error.contains("privacy"),
+        "the error column carries the reason, got: {error}"
+    );
 }
 
 /// §7.2 ledger end-to-end pair, watcher lane (D6, #331): case a — the
@@ -709,7 +757,7 @@ fn ledger442_worker_case_a_all_dropped_watcher_lane_ledger_failed() {
     })
     .to_string();
     // Stale watermark: the librarian leg runs and contacts the provider.
-    let out = run_wiring_case_with(Some("stale-model"), false, Some(&llm));
+    let out = run_wiring_case_with(Some("stale-model"), false, Some(MockLlm::Json(llm)), None);
     assert_eq!(
         out.state, "failed",
         "RED (#331): an all-dropped output must not land `ingested`, got: {:?}",
@@ -719,5 +767,99 @@ fn ledger442_worker_case_a_all_dropped_watcher_lane_ledger_failed() {
     assert!(
         error.contains("unknown existing_id ent-nowhere: not a candidate entity"),
         "the D7 reason rides the ledger error, got: {error}"
+    );
+}
+
+/// §7.3.4 (T4): a `wisdom: false` deposit on a `queued_watcher` row — the
+/// librarian skips synthesis (no watermark stamps), the worker's Ok arm
+/// calls the success helper, and the probe resolves the skip class to
+/// `skipped`. RED (pre-D4): the helper writes nothing and the row stays
+/// `queued_watcher`.
+#[test]
+fn ledger442_worker_wisdom_false_deposit_ends_skipped() {
+    let out = run_wiring_case_with(
+        None,
+        false,
+        None,
+        Some("---\nwisdom: false\n---\n# Wiring\n\nThe exporter ships with retry budgets disabled.\n"),
+    );
+    assert_eq!(
+        out.state, "skipped",
+        "RED (D4): a wisdom:false skip class must end `skipped`, got: {:?}",
+        out.error
+    );
+    assert_eq!(out.error, None, "the skip outcome carries a NULL error");
+}
+
+/// §7.3.8 (T4, OQ-2 ruling A): the librarian fails with an UNTYPED error —
+/// no generation provider configured ("provider not configured" is an
+/// anyhow error, not a `SynthesisFailure`; the completer itself never
+/// builds). The worker's Err arm must call the failure helper for EVERY
+/// error — `queued_watcher` is strictly transient with zero exceptions —
+/// so the row ends `failed` with the error text. RED (pre-T4): the arm
+/// gates on `SynthesisFailure` and the untyped error strands the row at
+/// `queued_watcher`. NOTE: this stimulus flips the #396 §7.1 pin
+/// (`deposit_watcher_lane_non_synthesis_error_leaves_ledger_untouched`)
+/// — the flip is recorded in the LEDGER for the Errata.
+#[test]
+fn ledger442_worker_untyped_error_lands_failed_with_text() {
+    let out = run_wiring_case_with(Some("stale-model"), false, None, None);
+    assert_eq!(
+        out.state, "failed",
+        "RED (OQ-2 A): an untyped librarian error must land `failed`, got: {:?}",
+        out.error
+    );
+    let error = out.error.as_deref().unwrap_or_default();
+    assert!(
+        error.contains("provider not configured") || error.contains("privacy"),
+        "the error column carries the untyped error text (OQ-2 A), got: {error}"
+    );
+}
+
+const T4_LEDGER_FAULT_CHILD: &str = "T4_LEDGER_FAULT_CHILD";
+
+/// §7.3.8 companion (T4, best-effort rule): the LEDGER WRITE itself fails
+/// (the `deposit_kick_state` table is dropped mid-flight). The worker prints
+/// ONE stderr line ("kick ledger write failed"), does not crash or retry in
+/// a loop, and continues. Observed through the child-re-exec harness (libtest
+/// intercepts `eprintln!` in-process, so the parent re-execs with a pipe).
+#[test]
+fn ledger442_worker_ledger_fault_prints_one_stderr_line_and_continues() {
+    let filter = "ledger442_worker_ledger_fault_prints_one_stderr_line_and_continues";
+    if std::env::var(T4_LEDGER_FAULT_CHILD).as_deref() == Ok("1") {
+        // ── child arm: real fd 2 ──
+        // Stale watermark + provider 500: the librarian leg errors, the Err
+        // arm calls the failure helper, and the ledger write faults (the
+        // harness drops `deposit_kick_state` between the passes under the
+        // env flag). The row cannot land; the stderr line is the evidence
+        // and the clean exit is the no-crash-loop proof.
+        let out =
+            run_wiring_case_with(Some("stale-model"), false, Some(MockLlm::Status(500)), None);
+        let _ = out;
+        return;
+    }
+
+    // ── parent arm: re-exec self, capture the child's stderr ──
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = std::process::Command::new(&exe)
+        .args(["--exact", filter, "--nocapture", "--test-threads=1"])
+        .env(T4_LEDGER_FAULT_CHILD, "1")
+        .env_remove("RUST_TEST_WORKERS")
+        .output()
+        .expect("re-exec test binary");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "child arm must pass (no crash loop), stderr: {stderr} stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let hits: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains("kick ledger write failed"))
+        .collect();
+    assert_eq!(
+        hits.len(),
+        1,
+        "exactly one stderr line surfaces the fault: {hits:?}"
     );
 }
