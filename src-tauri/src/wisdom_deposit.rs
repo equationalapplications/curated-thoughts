@@ -6125,6 +6125,73 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // T8 — consumer sweep (spec §6.3/§7.6; D9). Prefix `ledger442_sweep_`.
+    // -----------------------------------------------------------------------
+
+    /// §7.6.2: `wisdom_deposit_status` on a `skipped` row returns the
+    /// processed, not-pending status — the state passes through as stored.
+    #[test]
+    fn ledger442_sweep_status_skipped_row_is_processed_not_pending() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let rel = "immutable-source-files/agents/sweep-skipped.md";
+            let root = real.canonicalize().unwrap();
+            write_deposit(&root, rel, LEDGER_BODY);
+            {
+                let conn = ctx.conn.lock().unwrap();
+                set_kick_state(&conn, rel, "skipped", None).unwrap();
+            }
+            let value = deposit_status_row(&ctx.conn.lock().unwrap(), rel, Some(&real)).unwrap();
+            assert_eq!(
+                value["state"], "skipped",
+                "the skipped row must read processed, not pending: {value}"
+            );
+        });
+    }
+
+    /// §7.6.3: the `wisdom_deposit_status` tool description carries the D9
+    /// supersession text, the OQ-4 ruling text, the no-untyped-exception
+    /// statement, and the #396 skip-gap wording is GONE. Source-level pin:
+    /// the description literal lives in the `#[tool]` attribute of
+    /// `mcp_server.rs` (the rmcp macro has no runtime description surface).
+    #[test]
+    fn ledger442_sweep_status_description_carries_d9_text() {
+        let src = include_str!("mcp_server.rs");
+        assert!(
+            src.contains("A supersession deposit ends skipped, which means handled by the fixed rules, not ignored"),
+            "the D9 supersession text must be in the wisdom_deposit_status description"
+        );
+        assert!(
+            src.contains("must not re-deposit the supersession"),
+            "the agent guidance (never re-deposit a supersession) must be in the description"
+        );
+        assert!(
+            src.contains("every synthesis error ends failed"),
+            "OQ-2 ruling A: no untyped watcher-lane exception text; every error ends failed"
+        );
+        assert!(
+            src.contains("follow-up issue #475"),
+            "the OQ-4 part 2 ruling B known gap must cite #475"
+        );
+        assert!(
+            src.contains("rewritten to no_ingest_host at the host-unavailable exit"),
+            "OQ-4 part 2 ruling A text must be in the description"
+        );
+        assert!(
+            !src.contains("may remain when synthesis is skipped"),
+            "the #396 skip-gap wording must be GONE (D9)"
+        );
+        assert!(
+            !src.contains("errors without a typed synthesis verdict"),
+            "the no-exception carve-out must be GONE (OQ-2 ruling A)"
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // T6 — the fast-failure race (spec 2026-12-08-synthesis-ledger-honesty
     // D5.2, D5.3, OQ-4 part 2; §7.4). Prefix `ledger442_race_`.
     // -----------------------------------------------------------------------

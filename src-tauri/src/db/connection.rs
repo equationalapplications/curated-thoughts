@@ -790,7 +790,38 @@ fn migrate(conn: &Connection, vault_root: Option<VaultRoots>, db_dir: Option<&Pa
              INSERT OR IGNORE INTO folder_rules
                  (folder_path, librarian_mode, auto_approve)
                  VALUES ('stated', 'synthesize', 1);
-             CREATE TABLE IF NOT EXISTS deposit_kick_state (
+             -- The deposit ledger (spec 2026-12-08-synthesis-ledger-honesty
+            -- §1/D9). One row per deposit path. State meanings:
+            --   pending        seeded at deposit/dispatch time; a kick will run.
+            --   chunked        the kick's ingest leg finished; the librarian leg
+            --                  is still to run. A typed ingest refusal parks the
+            --                  row here with a NULL error and it does not advance
+            --                  (known gap, follow-up issue #475); any other parked
+            --                  chunked row is rewritten to no_ingest_host at the
+            --                  host-unavailable exit (OQ-4 part 2 ruling A).
+            --   no_ingest_host the seed state when no usable generation host is
+            --                  configured at deposit time. Nothing drives the row
+            --                  automatically; the outcome writes advance it once
+            --                  synthesis runs (OQ-4 part 1 ruling A).
+            --   queued_watcher the kick lost the vault lock; the watcher's
+            --                  pipeline worker owns the outcome, and it advances
+            --                  to ingested, skipped or failed — with OQ-2 ruling
+            --                  A there is NO untyped-error exception: every
+            --                  synthesis error ends failed.
+            --   ingested       TERMINAL: a synthesis attempt completed and the
+            --                  watermark certifies the bytes on disk. Only a
+            --                  kick-owned outcome write may replace a terminal
+            --                  state (D3); other kick writes never do (D5.2/D5.3).
+            --   skipped        TERMINAL: a skip class or a vanished source — the
+            --                  librarian processed the document without synthesis
+            --                  and stamped no watermark. A supersession deposit
+            --                  ends here: skipped means handled by the fixed
+            --                  rules, NOT ignored — an agent that reads skipped
+            --                  must not re-deposit the supersession.
+            --   failed         TERMINAL: the synthesis attempt errored; error
+            --                  carries the reason. Every synthesis error — typed
+            --                  or untyped — lands here (OQ-2 ruling A).
+            CREATE TABLE IF NOT EXISTS deposit_kick_state (
                  path       TEXT PRIMARY KEY,
                  state      TEXT NOT NULL
                             CHECK(state IN ('pending','chunked','ingested','failed',
@@ -1733,6 +1764,9 @@ fn deposit_ledger_lacks_skipped(conn: &Connection) -> Result<bool> {
 /// V35 body + stamp: admit the `skipped` state in the `deposit_kick_state`
 /// CHECK (spec 2026-12-08-synthesis-ledger-honesty D1/§6.1). Same shape as
 /// [`apply_okf_v03_mirror`], with two spec-mandated differences:
+///
+/// The state meanings live in the schema comment on the V25 `CREATE TABLE
+/// deposit_kick_state` (D9); this rebuild only widens the CHECK list.
 ///
 /// - **Both the body and the stamp are gated on `stamped >= 22`.** V25
 ///   creates `deposit_kick_state` and stamps only past a settled V22, so on
