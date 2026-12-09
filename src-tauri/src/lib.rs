@@ -5649,11 +5649,11 @@ pub fn acknowledge_ephemeral_disclosure_inner<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> Result<(), String> {
     privacy::acknowledge_ephemeral_disclosure(brain_dir).map_err(|e| e.to_string())?;
-    // T1.5 r1 minor 3: the ack is ON DISK at this point — the command's
-    // contract is fulfilled. resolve_privacy_state can still fail (e.g. a
-    // keyring read on the !chosen upgrade path); reporting that as a command
-    // error would tell the user the save failed when it landed, and skip the
-    // refresh emit — the exact stale-ack bug #463 fixes. Resolve + emit are
+    // The ack is ON DISK at this point — the command's contract is
+    // fulfilled. resolve_privacy_state can still fail (e.g. a keyring read
+    // on the !chosen upgrade path); reporting that as a command error would
+    // tell the user the save failed when it landed, and skip the refresh
+    // emit — the exact stale-ack bug #463 fixes. Resolve + emit are
     // therefore best-effort: a resolve failure logs and returns Ok.
     let state = match privacy::resolve_privacy_state(brain_dir, token_store) {
         Ok(state) => state,

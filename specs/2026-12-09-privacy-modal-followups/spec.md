@@ -1,14 +1,15 @@
 ---
-status: Reviewed
+status: Draft
 date: 2026-12-09
 lane: PR D — issues #463 + #464 (privacy/modal follow-ups), branch `lane/privacy-modal-followups`
 ---
 
 # Spec: privacy disclosure follow-ups — ack event emit + migration modal hardening
 
-Status: Reviewed (2026-12-09, T1.5 ladder in flight on PR #478; the
-post-merge follow-through commit on main flips this line to
-`Implemented`, citing #478's merge commit). Owner directive (Kurt, Discord
+Status is carried by the frontmatter above (`Draft` until the T1.5 ladder
+converges; the post-merge follow-through commit on main flips it to
+`Implemented`, citing #478's merge commit — no duplicate status line here,
+so frontmatter and body cannot drift). Owner directive (Kurt, Discord
 msg 1580189312476250224,
 2026-12-09): transition straight into PR D (#463 + #464 privacy/modal
 follow-ups) from the fmt-clean main after PR #476 merges; merge held for

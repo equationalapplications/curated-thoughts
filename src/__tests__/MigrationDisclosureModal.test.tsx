@@ -78,7 +78,7 @@ describe("MigrationDisclosureModal a11y + in-flight (#464)", () => {
   it("does not dismiss on Escape — the acknowledgement is mandatory (#464)", () => {
     // vi.fn (not an inline no-op): if someone later wires the trap's
     // onEscape to onAcknowledged, the dialog would stay mounted but the
-    // callback would fire — this pin must catch that (T1.5 r1 minor 4).
+    // callback would fire — this pin must catch that.
     const onAcknowledged = vi.fn();
     render(<MigrationDisclosureModal onAcknowledged={onAcknowledged} />);
     fireEvent.keyDown(window, { key: "Escape" });

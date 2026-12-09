@@ -23,12 +23,18 @@ export function MigrationDisclosureModal({ onAcknowledged }: Props) {
 
   const handleAcknowledge = async () => {
     setAcknowledging(true);
+    // A retry clears the previous attempt's error — a stale alert next to
+    // a fresh in-flight spinner would claim the new attempt already failed.
+    setAckError(false);
     try {
       await acknowledgeMigrationDisclosure();
       onAcknowledged();
     } catch {
       // Stay open and say so — a silently failing ack would leave the user
-      // reading a modal that never saves.
+      // reading a modal that never saves. (Known parity debt: a throwing
+      // onAcknowledged would also land here after a successful save, in
+      // EphemeralDisclosureModal identically — pre-existing shape, recorded
+      // in the LEDGER rather than fixed mid-lane.)
       setAcknowledging(false);
       setAckError(true);
     }

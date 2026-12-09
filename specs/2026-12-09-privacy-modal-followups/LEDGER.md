@@ -19,5 +19,14 @@
   CHANGES — 0 BLOCKER / 2 MAJOR (spec lifecycle: pre-merge `Implemented`,
   missing plan.md + LEDGER.md) / 2 MINOR (ack reports failure after
   successful write; Esc pin couldn't catch an onEscape regression).
-  All four folded in the same session; r2 runs with this verdict as
-  context.
+  All four folded (commit 9059edeb).
+- T1.5 r2 (sonnet, high, cap $1.50 — cost $0.3372): REQUEST CHANGES —
+  1 BLOCKER (from_slice vs &str payload) / 1 MAJOR (unused imports) —
+  both already fixed in 53e50c79 while r2 was in flight; 4 MINOR: spec
+  status premature + duplicated line (→ `Draft`, deduped), stale error
+  alert not cleared on retry (→ cleared; the throwing-`onAcknowledged`
+  misattribution is pre-existing shape shared with EphemeralDisclosureModal
+  — recorded as parity debt, not fixed mid-lane), sync keyring read on
+  main thread (pre-existing pattern per `get_privacy_mode` — noted only),
+  ladder-ID cites in code comments (→ rationale-only comments).
+- T1.5 r3: pending, on the post-r2-fold head.
