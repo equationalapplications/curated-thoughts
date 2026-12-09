@@ -1209,7 +1209,7 @@ dependencies = [
 
 [[package]]
 name = "curated-thoughts"
-version = "3.35.2"
+version = "3.35.3"
 dependencies = [
  "anyhow",
  "chrono",

@@ -1,3 +1,13 @@
+## [3.35.3](https://github.com/equationalapplications/curated-thoughts/compare/v3.35.2...v3.35.3) (2026-12-09)
+
+### Bug Fixes
+
+* **deps:** move schema_guard pin to 9.23.1 with the bump ([318092c](https://github.com/equationalapplications/curated-thoughts/commit/318092c5c2f6ee6925ecfa88d7eda230d0990420))
+
+### Dependencies
+
+* **deps:** bump first-party llm-wiki packages 9.23.0 -> 9.23.1 ([ca2f53c](https://github.com/equationalapplications/curated-thoughts/commit/ca2f53cfca7e417eea107e675401b0810d3b5e60)), closes [#456](https://github.com/equationalapplications/curated-thoughts/issues/456)
+
 ## [3.35.2](https://github.com/equationalapplications/curated-thoughts/compare/v3.35.1...v3.35.2) (2026-12-08)
 
 ### Bug Fixes
