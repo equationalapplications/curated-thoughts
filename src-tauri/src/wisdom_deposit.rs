@@ -954,8 +954,35 @@ pub(crate) fn run_kick_with(
         };
         match gen_result {
             Ok(()) => {
-                set_kick_state(&conn, &rel_path, "ingested", None)?;
-                Ok("ingested".to_string())
+                // D3: run the watermark probe BEFORE the outcome write — the
+                // same `model` binding the librarian leg used and the same
+                // `doc_key` the ingest staged. A current watermark writes
+                // `ingested`; ANY other result — every skip class (NULL or
+                // stale watermark) and a probe miss — writes `skipped`
+                // (before D3 this arm wrote `ingested` for every `Ok`,
+                // sealing skip classes as a lane disagreement with the
+                // watcher lane). A probe-side FILE-READ error logs ONE
+                // stderr line naming the path and the error (D2 stderr
+                // rule, §7.3.6) and degrades to not-current; a watermark
+                // read miss degrades the same way (probe misses never
+                // error, mirroring the D5 contended probe).
+                let disk_hash = match std::fs::read(&read_path) {
+                    Ok(bytes) => Some(crate::hasher::hash_bytes(&bytes)),
+                    Err(e) => {
+                        eprintln!(
+                            "[wisdom_deposit] watermark probe could not read {}: {e}",
+                            read_path
+                        );
+                        None
+                    }
+                };
+                let clean = disk_hash.is_some_and(|h| {
+                    any_document_clean(&conn, std::slice::from_ref(&doc_key), &h, model.as_str())
+                        .unwrap_or(false)
+                });
+                let state = if clean { "ingested" } else { "skipped" };
+                set_kick_state(&conn, &rel_path, state, None)?;
+                Ok(state.to_string())
             }
             Err(e) => {
                 set_kick_state(&conn, &rel_path, "failed", Some(&format!("{e:#}")))?;
@@ -3738,6 +3765,348 @@ mod tests {
             assert_eq!(agent_view["state"], "failed", "got: {agent_view}");
             assert_eq!(agent_view["error"], error, "got: {agent_view}");
         });
+    }
+
+    // ── #442 §7.3.1 kick-owned lane tests (T5: D3 probe) ─────────────────
+
+    /// §7.3.1: every skip class through the REAL kick (`run_kick_with`) ends
+    /// `skipped` — D3 runs the watermark probe before the Ok-arm outcome
+    /// write, and a skip class never stamps. RED (pre-D3): the kick-owned
+    /// lane writes `ingested` for every `Ok`, so all five classes read
+    /// `ingested` today. The completer returns a valid zero-proposal
+    /// synthesis, so a class that FAILED to suppress would stamp the
+    /// watermark and land `ingested` — the discriminator is exact.
+    #[test]
+    fn ledger442_kick_skip_classes_end_skipped() {
+        struct ZeroProposalCompleter;
+        impl crate::librarian::LlmCompleter for ZeroProposalCompleter {
+            fn complete(&self, _system: &str, _user: &str) -> anyhow::Result<String> {
+                Ok(r#"{"proposals": []}"#.to_string())
+            }
+        }
+        // One scratch brain per class; `mutate` applies the class setup
+        // AFTER the dispatch staged the file + ledger row.
+        let run_class =
+            |label: &str, rel: &str, mutate: &dyn Fn(&ToolDispatchContext, &std::path::Path)| {
+                let dir = tempfile::TempDir::new().unwrap();
+                let real = dir.path().join("vault");
+                std::fs::create_dir_all(&real).unwrap();
+                let real_for_env = real.clone();
+                with_brain(&real_for_env, || async move {
+                    let ctx = wisdom_ctx(&real);
+                    dispatch_wisdom_deposit_awaiting_kick(
+                        &ctx,
+                        WisdomDepositParams {
+                            repo_path: None,
+                            path: rel.into(),
+                            title: format!("{label} deposit"),
+                            body: "The exporter ships with retry budgets disabled.".into(),
+                            tags: None,
+                            attribution: None,
+                            kind: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    mutate(&ctx, &real);
+
+                    let kick_ctx = ctx.clone();
+                    let kick_rel = rel.to_string();
+                    let profile = kick_ctx.profile.clone();
+                    let db_path = kick_ctx.db_path.clone();
+                    let vault_dir = kick_ctx.vault_dir.clone().unwrap();
+                    let handle = tokio::task::spawn_blocking(move || {
+                        run_kick_with(
+                            db_path,
+                            vault_dir,
+                            kick_rel,
+                            profile,
+                            Some(&ZeroProposalCompleter),
+                        );
+                    });
+                    handle.await.unwrap();
+
+                    let conn = ctx.conn.lock().unwrap();
+                    assert_eq!(
+                        ledger_row(&conn, rel),
+                        ("skipped".to_string(), None),
+                        "RED (D3): skip class {label} must end `skipped`, got {:?}",
+                        ledger_row(&conn, rel)
+                    );
+                });
+            };
+
+        // (a) `index`-mode folder: the agents folder rule demoted to index.
+        run_class(
+            "index-mode",
+            "immutable-source-files/agents/index-mode.md",
+            &|ctx, real| {
+                let conn = ctx.conn.lock().unwrap();
+                let agents = std::fs::canonicalize(real.join("immutable-source-files/agents"))
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                conn.execute(
+                    "INSERT OR REPLACE INTO folder_rules (folder_path, librarian_mode, auto_approve)
+                     VALUES (?1, 'index', 0)",
+                    rusqlite::params![agents],
+                )
+                .unwrap();
+            },
+        );
+
+        // (b) chunks-only tier: config folder_tiers suppress extraction.
+        run_class(
+            "chunks-only-tier",
+            "immutable-source-files/agents/chunks-only.md",
+            &|ctx, _real| {
+                // The brain's config.json sits beside brain.db (CURATED_BRAIN_DIR).
+                let cfg_path = ctx.db_path.parent().unwrap().join("config.json");
+                let mut cfg: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+                cfg["ingest"] = serde_json::json!({
+                    "folder_tiers": { "immutable-source-files": "chunks-only" }
+                });
+                std::fs::write(&cfg_path, serde_json::to_string(&cfg).unwrap()).unwrap();
+            },
+        );
+
+        // (c) `wisdom: false` note: the file is overwritten after dispatch
+        // with the literal per-note override.
+        run_class(
+            "wisdom-false-note",
+            "immutable-source-files/agents/no-wisdom.md",
+            &|_ctx, real| {
+                let rel = real.join("immutable-source-files/agents/no-wisdom.md");
+                std::fs::write(&rel, "---\nwisdom: false\n---\nThe exporter ships.\n").unwrap();
+            },
+        );
+
+        // (d) supersession deposit: fixed rules, never synthesis. The
+        // dispatch lane REFUSES supersessions paths (the deposit lane and
+        // the supersession lane are distinct entries), so this class seeds
+        // the scratch brain directly: file + `pending` ledger row, then the
+        // real kick.
+        {
+            let dir = tempfile::TempDir::new().unwrap();
+            let real = dir.path().join("vault");
+            std::fs::create_dir_all(&real).unwrap();
+            let real_for_env = real.clone();
+            with_brain(&real_for_env, || async move {
+                let ctx = wisdom_ctx(&real);
+                let rel = "immutable-source-files/agents/supersessions/super-deposit.md";
+                std::fs::create_dir_all(real.join("immutable-source-files/agents/supersessions"))
+                    .unwrap();
+                std::fs::write(
+                    real.join(rel),
+                    "---\ntitle: Super deposit\n---\nThe exporter ships.\n",
+                )
+                .unwrap();
+                {
+                    let conn = ctx.conn.lock().unwrap();
+                    set_kick_state(&conn, rel, "pending", None).unwrap();
+                }
+                let kick_ctx = ctx.clone();
+                let kick_rel = rel.to_string();
+                let profile = kick_ctx.profile.clone();
+                let db_path = kick_ctx.db_path.clone();
+                let vault_dir = kick_ctx.vault_dir.clone().unwrap();
+                struct ZeroProposal;
+                impl crate::librarian::LlmCompleter for ZeroProposal {
+                    fn complete(&self, _system: &str, _user: &str) -> anyhow::Result<String> {
+                        Ok(r#"{"proposals": []}"#.to_string())
+                    }
+                }
+                let handle = tokio::task::spawn_blocking(move || {
+                    run_kick_with(db_path, vault_dir, kick_rel, profile, Some(&ZeroProposal));
+                });
+                handle.await.unwrap();
+
+                let conn = ctx.conn.lock().unwrap();
+                assert_eq!(
+                    ledger_row(&conn, rel),
+                    ("skipped".to_string(), None),
+                    "RED (D3): the supersession class must end `skipped`, got {:?}",
+                    ledger_row(&conn, rel)
+                );
+            });
+        }
+
+        // (e) empty chunk set: the file is emptied after dispatch, so the
+        // kick's own ingest leg stages a documents row with ZERO chunks and
+        // the librarian's chunk query returns the empty set (the Ok-without-
+        // watermark path). Deleting pre-staged chunks alone does not work:
+        // the kick re-ingests and re-chunks.
+        run_class(
+            "empty-chunk-set",
+            "immutable-source-files/agents/empty-chunks.md",
+            &|_ctx, real| {
+                let rel = real.join("immutable-source-files/agents/empty-chunks.md");
+                std::fs::write(&rel, "").unwrap();
+            },
+        );
+    }
+
+    /// §7.3.1 keep-green pair (kick side): a real zero-proposal synthesis —
+    /// the completer runs, stamps the watermark, and the D3 probe finds it
+    /// current — ends `ingested`, not `skipped`.
+    #[test]
+    fn ledger442_kick_zero_proposal_synthesis_ends_ingested() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let rel = "immutable-source-files/agents/zero-prop-kick.md";
+            dispatch_wisdom_deposit_awaiting_kick(
+                &ctx,
+                WisdomDepositParams {
+                    repo_path: None,
+                    path: rel.into(),
+                    title: "Zero proposal kick".into(),
+                    body: "The exporter ships with retry budgets disabled.".into(),
+                    tags: None,
+                    attribution: None,
+                    kind: None,
+                },
+            )
+            .await
+            .unwrap();
+            struct ZeroProposalCompleter;
+            impl crate::librarian::LlmCompleter for ZeroProposalCompleter {
+                fn complete(&self, _system: &str, _user: &str) -> anyhow::Result<String> {
+                    Ok(r#"{"proposals": []}"#.to_string())
+                }
+            }
+            let kick_ctx = ctx.clone();
+            let kick_rel = rel.to_string();
+            let profile = kick_ctx.profile.clone();
+            let db_path = kick_ctx.db_path.clone();
+            let vault_dir = kick_ctx.vault_dir.clone().unwrap();
+            let handle = tokio::task::spawn_blocking(move || {
+                run_kick_with(
+                    db_path,
+                    vault_dir,
+                    kick_rel,
+                    profile,
+                    Some(&ZeroProposalCompleter),
+                );
+            });
+            handle.await.unwrap();
+
+            let conn = ctx.conn.lock().unwrap();
+            assert_eq!(
+                ledger_row(&conn, rel),
+                ("ingested".to_string(), None),
+                "a real zero-proposal synthesis ends `ingested` (unchanged)"
+            );
+        });
+    }
+
+    /// §7.3.6 (D2 stderr rule, kick side): the deposit file becomes
+    /// unreadable DURING the librarian leg — the side-effecting completer
+    /// deletes it after the ingest leg staged chunks — so the synthesis
+    /// completes Ok and stamps, and the D3 probe then cannot read the file.
+    /// The row still lands `skipped` and stderr carries EXACTLY ONE line
+    /// naming the path and the read error (child-re-exec harness; libtest
+    /// intercepts `eprintln!` in-process).
+    #[test]
+    fn ledger442_kick_unreadable_file_lands_skipped_with_one_stderr_line() {
+        const CHILD_ENV: &str = "T5_KICK_STDERR_CHILD";
+        let mod_path = module_path!();
+        let crate_prefix = concat!(env!("CARGO_CRATE_NAME"), "::");
+        let mod_no_crate = mod_path.strip_prefix(crate_prefix).unwrap_or(mod_path);
+        let filter = format!(
+            "{mod_no_crate}::ledger442_kick_unreadable_file_lands_skipped_with_one_stderr_line"
+        );
+        if std::env::var(CHILD_ENV).as_deref() == Ok("1") {
+            // ── child arm: real fd 2 ──
+            struct VanishingCompleter {
+                path: std::path::PathBuf,
+            }
+            impl crate::librarian::LlmCompleter for VanishingCompleter {
+                fn complete(&self, _system: &str, _user: &str) -> anyhow::Result<String> {
+                    std::fs::remove_file(&self.path).ok();
+                    Ok(r#"{"proposals": []}"#.to_string())
+                }
+            }
+            let dir = tempfile::TempDir::new().unwrap();
+            let real = dir.path().join("vault");
+            std::fs::create_dir_all(&real).unwrap();
+            let real_for_env = real.clone();
+            with_brain(&real_for_env, || async move {
+                let ctx = wisdom_ctx(&real);
+                let rel = "immutable-source-files/agents/vanishing.md";
+                dispatch_wisdom_deposit_awaiting_kick(
+                    &ctx,
+                    WisdomDepositParams {
+                        repo_path: None,
+                        path: rel.into(),
+                        title: "Vanishing deposit".into(),
+                        body: "The exporter ships with retry budgets disabled.".into(),
+                        tags: None,
+                        attribution: None,
+                        kind: None,
+                    },
+                )
+                .await
+                .unwrap();
+                let vanishing = real.canonicalize().unwrap().join(rel);
+                let completer = VanishingCompleter { path: vanishing };
+                let kick_ctx = ctx.clone();
+                let kick_rel = rel.to_string();
+                let profile = kick_ctx.profile.clone();
+                let db_path = kick_ctx.db_path.clone();
+                let vault_dir = kick_ctx.vault_dir.clone().unwrap();
+                let handle = tokio::task::spawn_blocking(move || {
+                    run_kick_with(db_path, vault_dir, kick_rel, profile, Some(&completer));
+                });
+                handle.await.unwrap();
+
+                let conn = ctx.conn.lock().unwrap();
+                assert_eq!(
+                    ledger_row(&conn, rel),
+                    ("skipped".to_string(), None),
+                    "RED (§7.3.6 kick side): an unreadable file ends `skipped`"
+                );
+            });
+            return;
+        }
+
+        // ── parent arm: re-exec self, capture the child's stderr ──
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                filter.as_str(),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, "1")
+            .env_remove("RUST_TEST_WORKERS")
+            .output()
+            .expect("re-exec test binary");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "child arm must pass, stderr: {stderr} stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let lines: Vec<&str> = stderr
+            .lines()
+            .filter(|l| l.contains("watermark probe could not read"))
+            .collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "exactly one stderr line names the path and the read error: {lines:?}"
+        );
+        assert!(
+            lines[0].contains("vanishing.md"),
+            "the line names the deposit path: {}",
+            lines[0]
+        );
     }
 
     /// #298 twin: the completer itself erroring (transport class — network,
