@@ -1407,11 +1407,13 @@ fn validate_llm_output(
 /// eligibility only — a mode-eligible fact with an empty body still counts,
 /// so the empty-item reason fires for it (§7.2 case c), while a
 /// Summarize-mode proposal carrying only facts is a designed empty and gets
-/// no reason (§7.2 case h).
+/// no reason (§7.2 case h). A PRESENT `summary_update` counts as carried
+/// even when BLANK — §1 normative: "a blank field counts as carried; only
+/// a missing field does not" — so a blank-summary proposal is all-dropped,
+/// not a designed empty (T3 ladder M1, 2026-12-09; the empty-item reason
+/// fires for it).
 fn has_mode_eligible_item(mode: SynthesisMode, prop: &LlmProposal) -> bool {
-    prop.summary_update
-        .as_ref()
-        .is_some_and(|s| !s.trim().is_empty())
+    prop.summary_update.is_some()
         || (mode == SynthesisMode::Synthesize
             && (!prop.facts.is_empty() || !prop.edges.is_empty() || !prop.tasks.is_empty()))
 }
@@ -5826,6 +5828,76 @@ mod tests {
             queue.is_empty(),
             "a designed empty writes no proposal: {queue:?}"
         );
+    }
+
+    /// §7.2 case-c twin for Summarize mode (T3 ladder M1, 2026-12-09): a
+    /// PRESENT but blank `summary_update` CARRIES a mode-eligible item per
+    /// the §1 normative definition ("a blank field counts as carried; only
+    /// a missing field does not"). The proposal is therefore an ALL-DROPPED
+    /// output, not a designed empty: the leg FAILS with the empty-item
+    /// reason. RED (pre-fix): the blank summary was silently filtered, the
+    /// proposal read as a designed empty, and the leg stamped the watermark
+    /// and landed `ingested` — the §2.1 silent-success defect on the
+    /// Summarize lane.
+    #[test]
+    fn synth331_summarize_blank_summary_update_is_all_dropped_not_designed_empty() {
+        let mut conn = open_in_memory().unwrap();
+        let (doc_id, chunk_id) = seed_doc_and_chunk(
+            &conn,
+            "/vault/immutable-source-files/s331-blank-summary.md",
+            "Blank summary notes for the runbook",
+        );
+        seed_entity_with_fact(&conn, "ent-alpha", "Alpha", "fact-a1");
+        let areas = areas_vocab(&[("ent-alpha", &["deploy"])]);
+        let json = serde_json::json!({
+            "proposals": [{
+                "target": { "existing_id": "ent-alpha" },
+                "reasoning": "Because",
+                "summary_update": "   ",
+                "facts": [],
+                "edges": [],
+                "tasks": []
+            }]
+        })
+        .to_string();
+        let mock = MockCompleter::new(vec![json]);
+        let chunks = vec![ChunkRow {
+            id: chunk_id,
+            entity_id: "tier_working::abc".into(),
+            text: "Blank summary notes for the runbook".into(),
+            symbol_name: None,
+            start_line: 1,
+            end_line: 3,
+            tier: "user_doc".into(),
+            path: "/vault/immutable-source-files/s331-blank-summary.md".into(),
+        }];
+
+        let result = run_synthesis_areas_with_completer(
+            &mut conn,
+            "/vault/immutable-source-files/s331-blank-summary.md",
+            &chunks,
+            doc_id,
+            SynthesisMode::Summarize,
+            false,
+            None,
+            &mock,
+            "test-model",
+            false,
+            Some("ent-alpha"),
+            None,
+            &areas,
+            true,
+        );
+        let err = result.expect_err(
+            "a blank-but-present summary_update is carried (§1): the leg is all-dropped and must fail",
+        );
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("has no non-empty item"),
+            "the empty-item reason must fire for the carried blank item: {msg}"
+        );
+        let (hash, _) = watermark_of(&conn, doc_id);
+        assert!(hash.is_none(), "a failed leg must not stamp the watermark");
     }
 
     /// §6.6/§6.5 MIXED DROP (CodeRabbit #368 follow-up): when every item was

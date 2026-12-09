@@ -1753,3 +1753,29 @@ need a ruling. (c) MINOR, fixed here: the ROADMAP done-mark wording
 now follows the ROADMAP/AGENTS lifecycle rule (done mark written
 pre-merge, recording the expected merge day; the follow-through
 commit touches the spec folder only).
+
+(20) **T3 (Opus effort medium, 2026-12-09, REQUEST CHANGES, no
+blockers) — dispositions.** M1 VERIFIED REAL and fixed RED→GREEN
+(`synth331_summarize_blank_summary_update_is_all_dropped_not_
+designed_empty`): a PRESENT-but-blank `summary_update` was silently
+filtered out of the Summarize-mode eligibility count, contradicting
+the §1 normative definition ("a blank field counts as carried; only a
+missing field does not") and leaving the §2.1 silent-success path open
+on the Summarize lane (blank summary → designed empty → `Ok` +
+watermark → `ingested`). The fix counts a present `summary_update` as
+carried; the existing empty-item mechanism then fails the leg with the
+reported reason. M2 (a `queued_watcher` row is never advanced when the
+watcher-lane INGEST leg errors — embed failures, read errors, panics —
+though the description promises transience) is an owner menu item: the
+OQ-2 ruling covers SYNTHESIS errors only and the spec does not answer
+the ingest-leg case → follow-up #484 (options: a best-effort failure
+write in the ingest `Err` arm, or a scoped caveat in the description).
+m1 (in-code `#475` citations) fixed: retargeted to #474 per the owner's
+duplicates ruling (Errata (16); the LEDGER records the retarget). m2
+(the D7 unknown-target reason failing a Summarize designed empty) is
+the same class as follow-up #481 and is cited there. m3 (LEDGER vs
+Errata/ROADMAP drift) fixed (see the LEDGER reconciliation). m4 (the
+`sweep`/`InFlightClaims` re-export shipped ungated) fixed: gated on
+`test-utils` like the Heartbeat export it mirrors — CI builds all
+integration targets with the feature. m5 (schema-comment indent)
+fixed.

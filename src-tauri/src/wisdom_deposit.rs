@@ -375,7 +375,7 @@ fn fallback_queued_watcher_write(conn: &rusqlite::Connection, path: &str) -> Res
 /// parked row is rewritten to `no_ingest_host` (NULL error) through the D5.3
 /// guard, so a late lock win never parks a processed deposit at `chunked`.
 /// Ruling B: a typed ingest refusal takes NO rewrite — the row stays
-/// `chunked` with a NULL error (known gap tracked by #475). Returns the
+/// `chunked` with a NULL error (known gap tracked by #474). Returns the
 /// state on the row (read-back rule).
 fn host_unavailable_exit(
     conn: &rusqlite::Connection,
@@ -1119,7 +1119,7 @@ pub(crate) fn run_kick_with(
         // `chunked`, NEVER as a kick failure. Downcast BEFORE the map_err.
         // OQ-4 part 2 ruling B: the refusal flag rides to the host gate — a
         // refused ingest's `chunked` row takes NO `no_ingest_host` rewrite
-        // (known gap tracked by #475).
+        // (known gap tracked by #474).
         let ingest_refused = crate::pipeline::ingest_document_virtual(
             &conn,
             &profile,
@@ -1163,7 +1163,7 @@ pub(crate) fn run_kick_with(
             // `no_ingest_host` (D5.3-guarded — a terminal state survives),
             // so a late lock win never parks a processed deposit at
             // `chunked`. Ruling B: a typed ingest refusal skips the rewrite
-            // and keeps its `chunked` row (known gap #475). Returns the
+            // and keeps its `chunked` row (known gap #474). Returns the
             // state on the row (read-back rule).
             return host_unavailable_exit(&conn, &rel_path, ingest_refused);
         }
@@ -6313,8 +6313,8 @@ mod tests {
             "OQ-2 ruling A: no untyped watcher-lane exception text; every error ends failed"
         );
         assert!(
-            src.contains("follow-up issue #475"),
-            "the OQ-4 part 2 ruling B known gap must cite #475"
+            src.contains("follow-up issue #474"),
+            "the OQ-4 part 2 ruling B known gap must cite #474"
         );
         assert!(
             src.contains("rewritten to no_ingest_host at the host-unavailable exit"),
@@ -6869,7 +6869,7 @@ mod tests {
     /// §7.4.10 (OQ-4 part 2 ruling B): a typed ingest refusal takes NO
     /// `no_ingest_host` rewrite — the row keeps the verified `:901` shape
     /// (`chunked` with a NULL `error`), pinning the known-gap behavior as
-    /// deliberate (#475). COMPILE-GATED (direct `host_unavailable_exit`
+    /// deliberate (#474). COMPILE-GATED (direct `host_unavailable_exit`
     /// symbol refs — lands with the implementation, recorded in the LEDGER).
     /// DEVIATION from the letter of §7.4.10, recorded in the LEDGER: the
     /// real kick path cannot trigger a typed refusal today — the sole

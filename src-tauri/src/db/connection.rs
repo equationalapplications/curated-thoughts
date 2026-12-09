@@ -790,13 +790,13 @@ fn migrate(conn: &Connection, vault_root: Option<VaultRoots>, db_dir: Option<&Pa
              INSERT OR IGNORE INTO folder_rules
                  (folder_path, librarian_mode, auto_approve)
                  VALUES ('stated', 'synthesize', 1);
-             -- The deposit ledger (spec 2026-12-08-synthesis-ledger-honesty
+            -- The deposit ledger (spec 2026-12-08-synthesis-ledger-honesty
             -- §1/D9). One row per deposit path. State meanings:
             --   pending        seeded at deposit/dispatch time; a kick will run.
             --   chunked        the kick's ingest leg finished; the librarian leg
             --                  is still to run. A typed ingest refusal parks the
             --                  row here with a NULL error and it does not advance
-            --                  (known gap, follow-up issue #475); any other parked
+            --                  (known gap, follow-up issue #474); any other parked
             --                  chunked row is rewritten to no_ingest_host at the
             --                  host-unavailable exit (OQ-4 part 2 ruling A).
             --   no_ingest_host the seed state when no usable generation host is

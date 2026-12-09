@@ -1,6 +1,6 @@
 # LEDGER — synthesis-ledger-honesty (#331, #396, #442)
 
-**Standing note.** Implementation is blocked until PR C (`#476`, the `cargo fmt` sweep) merges. The lane reconciles this ledger against the disk at every
+**Standing note.** ~~Implementation is blocked until PR C (`#476`, the `cargo fmt` sweep) merges.~~ RESOLVED: #476 MERGED 2026-12-09 (11:59Z). The lane reconciles this ledger against the disk at every
 session start. If the ledger claims work that the disk does not show,
 the lane trusts the disk, rolls the ledger back, and logs the
 discrepancy below.
@@ -27,3 +27,5 @@ carrying commit's hash — a commit cannot cite itself.
 ## Discrepancy log
 
 _(empty)_
+
+**Reconciled 2026-12-09 (T15, kanban 1 ready-state ladder).** The T10 HOLD is LIFTED: the owner granted the §11 two-machine benchmark waiver AND the Draft→Ready flip on 2026-12-09 (Discord msg 1580332408295657663; Errata §11 addendum, commit 81ec77ab) — PR #477 is Ready and in the paid review ladder. The standing-note blocker resolved (#476 merged 2026-12-09). #474/#475 verified DUPLICATES (both track the OQ-4 part 2 ruling-B refusal gap); owner ruling 2026-12-09 (Discord msg 1580344389643931759): option 1 — the PR body's `closes #475` stands, #475 closes at merge, and #474 REMAINS OPEN as the single tracked gap; all in-code citations of #475 (mcp_server description, schema comment, kick comments, the D9 source pin) retargeted to #474 this task (Errata (20)).
