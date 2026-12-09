@@ -1,3 +1,5 @@
+## [3.35.4](https://github.com/equationalapplications/curated-thoughts/compare/v3.35.3...v3.35.4) (2026-12-09)
+
 ## [3.35.3](https://github.com/equationalapplications/curated-thoughts/compare/v3.35.2...v3.35.3) (2026-12-09)
 
 ### Bug Fixes
