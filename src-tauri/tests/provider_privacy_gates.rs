@@ -759,12 +759,11 @@ fn acknowledge_ephemeral_seam_swallows_resolve_failure_and_stays_ok() {
     use tauri_app_lib::cloud_bridge::pairing::PairingTokenStore;
     use tauri_app_lib::make_test_app;
 
-    // The best-effort resolve contract (T1.5 r1 minor 3, pinned per T3
-    // cycle-1 minor 6): a keyring read failure on the resolve path (the
-    // !chosen upgrade path's shape — resolve_privacy_state calls get()
-    // exactly there) must NOT fail the command, because the ack is already
-    // on disk once the write lands. The seam logs and returns Ok WITHOUT
-    // the refresh emit.
+    // The best-effort resolve contract: a keyring read failure on the
+    // resolve path (the !chosen upgrade path's shape —
+    // resolve_privacy_state calls get() exactly there) must NOT fail the
+    // command, because the ack is already on disk once the write lands.
+    // The seam logs and returns Ok WITHOUT the refresh emit.
     struct FailingTokenStore;
     impl PairingTokenStore for FailingTokenStore {
         fn get(&self) -> anyhow::Result<Option<String>> {

@@ -161,5 +161,5 @@ The amendment, folded at `e4084d17`:
   possible. This is the class sweep of the CodeRabbit finding, which
   named only `MigrationDisclosureModal` — `EphemeralDisclosureModal`
   shares the mechanism (BOTH footer buttons disable mid-ack).
-- Pins: 7 new vitest tests (trap unit + both modals) and a Rust pin for
+- Pins: 8 new vitest tests (trap unit + both modals) and a Rust pin for
   the seam's swallowed-resolve-failure arm.

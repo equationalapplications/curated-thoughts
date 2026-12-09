@@ -31,7 +31,7 @@ export function EphemeralDisclosureModal({ onAcknowledged, onCancel }: Props) {
   // (tabIndex={-1}) for the pending window; hand focus back to Continue
   // when a retry is possible.
   const continueRef = useRef<HTMLButtonElement | null>(null);
-  // useLayoutEffect (T3 cycle-2 minor 4): close the focus-to-<body> window
+  // Park focus in a layout effect to close the focus-to-<body> window
   // before paint — see MigrationDisclosureModal's note.
   useLayoutEffect(() => {
     if (acknowledging) dialogRef.current?.focus();

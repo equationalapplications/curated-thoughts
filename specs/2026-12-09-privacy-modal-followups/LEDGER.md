@@ -5,7 +5,7 @@
 | 1 | T1 premise verification (issues + tree reads) | ✅ done 2026-12-09 |
 | 2 | T2 #463 seam + emit (best-effort resolve per r1 minor 3) | ✅ done 2026-12-09 |
 | 3 | T3 #464 modal hardening + mandatory-Esc decision (implementer; flagged for owner confirmation) | ✅ done 2026-12-09 |
-| 4 | Frontend test pins (focus, in-flight, failure, Esc) | ✅ 22/22 across the two disclosure-modal suites + 17/17 trap suite at the fold head (7 zero-candidate a11y pins added per the CodeRabbit round; was 16/16 pre-fold) |
+| 4 | Frontend test pins (focus, in-flight, failure, Esc) | ✅ 22/22 across the two disclosure-modal suites + 17/17 trap suite at the fold head (8 zero-candidate a11y pins added per the CodeRabbit round; was 16/16 pre-fold) |
 | 5 | Rust seam test (persist + single emit, FakeTokenStore) | ✅ integration-target receipt: `provider_privacy_gates` 20/20 at 92af4b6e incl. the resolve-failure pin (targeted run exit 0; the lib count in row 6 does not cover this file — T3 cycle-2 correction) |
 | 6 | Wrapped gate chain (fmt/clippy/suites) | ✅ attempt 4 receipts at 639c7fab (fmt clean, clippy 0D, serial lib 2364/0/2, integration 4/4); ⏳ fold-head full re-run verified before merge |
 | 7 | Review ladder (T1.5 × 3 + T3 Opus + CodeRabbit) | ⏳ T3 cycle 2 REQUEST CHANGES (2 MAJOR / 5 MINOR, all governance-record fixes) folded; confirming delta pending |
@@ -46,7 +46,7 @@
   (zero-candidate branch releases Tab; disabling the focused button drops
   focus to `<body>` in real browsers). Adjudicated REAL, and worse than
   described; folded at e4084d17 with a class sweep into
-  EphemeralDisclosureModal (7 new vitest pins; eslint + tsc clean; vitest
+  EphemeralDisclosureModal (8 new vitest pins; eslint + tsc clean; vitest
   713 passed). Thread reply posted (comment 4857943830).
 - T3 Opus cycle 1 (opus, effort high, cap $1.00 — cost $0.5448, turns=6):
   REQUEST CHANGES — 0 BLOCKER / 2 MAJOR / 7 MINOR, all adjudicated REAL and

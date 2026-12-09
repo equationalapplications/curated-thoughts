@@ -27,10 +27,10 @@ export function MigrationDisclosureModal({ onAcknowledged }: Props) {
   // (tabIndex={-1}): park focus there for the pending window and hand it
   // back to the re-enabled button when a retry is possible.
   const buttonRef = useRef<HTMLButtonElement | null>(null);
-  // useLayoutEffect (T3 cycle-2 minor 4): a real browser drops focus to
-  // <body> the moment the disabled attribute commits; a paint-time effect
-  // would leave a pre-effect window where focus sits outside the trap's
-  // container, where its capture listener can't see a Tab.
+  // Park focus in a layout effect: a real browser drops focus to <body>
+  // the moment the disabled attribute commits, and a paint-time effect
+  // would leave a window where focus sits outside the trap's container,
+  // where its capture listener can't see a Tab.
   useLayoutEffect(() => {
     if (acknowledging) dialogRef.current?.focus();
   }, [acknowledging]);
