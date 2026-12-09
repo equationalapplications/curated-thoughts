@@ -99,7 +99,6 @@ describe("MigrationDisclosureModal a11y + in-flight (#464)", () => {
   it("parks focus on the dialog while the ack is in flight (PR #478)", () => {
     render(<MigrationDisclosureModal onAcknowledged={() => {}} />);
     fireEvent.click(screen.getByRole("button", { name: "I understand" }));
-    expect(screen.getByRole("dialog")).toBe(document.activeElement);
     expect(screen.getByRole("dialog")).toHaveFocus();
   });
 

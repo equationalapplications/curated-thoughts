@@ -1,5 +1,5 @@
 ---
-status: Reviewed
+status: Draft
 date: 2026-12-09
 lane: PR D — issues #463 + #464 (privacy/modal follow-ups), branch `lane/privacy-modal-followups`
 ---
@@ -9,9 +9,14 @@ lane: PR D — issues #463 + #464 (privacy/modal follow-ups), branch `lane/priva
 Status is carried by the frontmatter above. Lifecycle path (per
 AGENTS.md `Draft → Reviewed → Implemented`, matching
 `specs/2026-12-08-access-pair-carry/` precedent): the frontmatter flips
-to `Reviewed` in this PR when the T1.5 ladder converges, and the
-post-merge follow-through commit on main flips it to `Implemented`,
-citing #478's merge commit. Owner directive (Kurt, Discord
+to `Reviewed` only when an APPROVING review rung confirms the lane at the
+final head, and the post-merge follow-through commit on main flips it to
+`Implemented`, citing #478's merge commit. T3 cycle-1 correction (fold
+commit e4084d17-era): folding every condition of REQUEST-CHANGES rungs is
+not an approving verdict, and a status flip must not precede code that no
+rung has seen — the earlier `Reviewed` flip (88e226f1) was reverted to
+`Draft` on that ruling and re-flips only after the approving rung.
+Owner directive (Kurt, Discord
 msg 1580189312476250224,
 2026-12-09): transition straight into PR D (#463 + #464 privacy/modal
 follow-ups) from the fmt-clean main after PR #476 merges; merge held for
@@ -91,8 +96,37 @@ substitute (owner ruling 2026-11-27) is a Fable design/code review plus
 sonnet-high → haiku-max) per the owner's explicit directive (msg
 1580189312476250224: "run a proportional review ladder (e.g., T1.5 like
 #461)"). Composition and per-rung verdicts/costs are recorded in
-`LEDGER.md` (Review trail) and the PR body. Ladder findings are docs +
-test-hygiene only; the code verdicts across all three rungs were sound.
+`LEDGER.md` (Review trail) and the PR body. The T1.5 rungs' findings were
+not docs-only: r1 minor 3 reshaped the seam's resolve-failure error
+handling, r2 raised a compile BLOCKER (`from_slice` on `&str`), and r3
+minor 8 changed EphemeralDisclosureModal behaviour (ackError reset on
+retry) — recorded here because an earlier §1b revision claimed the code
+verdicts were uniformly sound, which the LEDGER contradicts.
+
+## 1c. Scope amendment: zero-candidate focus containment (T3 cycle-1 major 2)
+
+The owner's 2026-12-09 escalation order ("do the escalatory review ladder
+until tier 3 converges; address CodeRabbit reviews as they land") brought
+a CodeRabbit finding into this PR's scope, and its fix grew past §1's
+"two scoped fixes". Recorded here as the governing scope text:
+
+- `useFocusTrap` (shared hook, all five consumers — `PeekPanel`,
+  `UnverifiedPromptModal`, `ConfirmDenyModal`, and both disclosure
+  modals): the zero-candidate branch now contains Tab inside the
+  container (preventDefault + hold focus) instead of releasing it to the
+  page behind the backdrop. Trigger: an active trap whose last tab stop
+  disables itself mid-flight. Containers that can reach that state carry
+  `tabIndex={-1}` as the focusable fallback (`ConfirmDenyModal` never
+  reaches it — its Cancel stays enabled while busy).
+- Both disclosure modals: focus parks on the dialog for the ack-in-flight
+  window (disabling the focused button drops focus to `<body>` in real
+  browsers, outside the trap's container, so its capture listener never
+  sees the next Tab) and returns to the re-enabled button when a retry is
+  possible. This is the class sweep of the CodeRabbit finding, which
+  named only `MigrationDisclosureModal` — `EphemeralDisclosureModal`
+  shares the mechanism (BOTH footer buttons disable mid-ack).
+- Pins: 7 new vitest tests (trap unit + both modals) and a Rust pin for
+  the seam's swallowed-resolve-failure arm.
 
 ## 2. Gates
 

@@ -751,3 +751,66 @@ fn acknowledge_ephemeral_seam_persists_and_emits_privacy_mode_changed() {
     assert_eq!(got[0]["mode"], serde_json::json!("connected"));
     assert_eq!(got[0]["chosen"], serde_json::json!(true));
 }
+
+#[cfg(feature = "test-utils")]
+#[test]
+fn acknowledge_ephemeral_seam_swallows_resolve_failure_and_stays_ok() {
+    use tauri::Listener;
+    use tauri_app_lib::cloud_bridge::pairing::PairingTokenStore;
+    use tauri_app_lib::make_test_app;
+
+    // The best-effort resolve contract (T1.5 r1 minor 3, pinned per T3
+    // cycle-1 minor 6): a keyring read failure on the resolve path (the
+    // !chosen upgrade path's shape — resolve_privacy_state calls get()
+    // exactly there) must NOT fail the command, because the ack is already
+    // on disk once the write lands. The seam logs and returns Ok WITHOUT
+    // the refresh emit.
+    struct FailingTokenStore;
+    impl PairingTokenStore for FailingTokenStore {
+        fn get(&self) -> anyhow::Result<Option<String>> {
+            Err(anyhow::anyhow!("keyring unavailable"))
+        }
+        fn set(&self, _token: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn delete(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Start state: Connected reported but chosen=false, so the resolve
+    // path consults the token store and hits the injected failure.
+    let tmp = TempDir::new().expect("tempdir");
+    privacy::write_privacy_mode(tmp.path(), PrivacyMode::Connected, false).expect("privacy mode");
+
+    let app = make_test_app(tmp.path());
+    let events = std::sync::Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    {
+        let events = events.clone();
+        app.listen_any("privacy-mode-changed", move |e| {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(e.payload()) {
+                events.lock().unwrap().push(v);
+            }
+        });
+    }
+
+    let result = tauri_app_lib::acknowledge_ephemeral_disclosure_inner(
+        tmp.path(),
+        &FailingTokenStore,
+        app.handle(),
+    );
+
+    // Command contract fulfilled: the ack write landed, so the result is Ok.
+    assert!(
+        result.is_ok(),
+        "resolve failure must not fail the command: {result:?}"
+    );
+    let after = privacy::read_privacy_config(tmp.path()).expect("read config");
+    assert!(after.ephemeral_disclosure_acknowledged);
+    // Best-effort resolve: no refresh emit on a resolve failure.
+    let got = events.lock().unwrap().clone();
+    assert!(
+        got.is_empty(),
+        "no privacy-mode-changed on resolve failure, got {got:?}"
+    );
+}
