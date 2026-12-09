@@ -1,5 +1,9 @@
 **Date:** 2026-12-08
-**Status:** Reviewed (r7; owner rulings on OQ-2 and OQ-4 folded, 2026-12-09)
+**Status:** Implemented (r7; owner rulings on OQ-2 and OQ-4 folded,
+2026-12-09; the ready-state review ladder converged — T1.5 three rungs
++ T3 Opus effort medium + T4 Fable effort high, the last APPROVE WITH
+NITS with every before-merge finding folded or recorded in the
+Errata (14)–(21); merged 2026-12-09 as PR #477, commit 7c971a4a5f)
 **Branch:** `pr-e-synthesis-ledger-honesty` (PR #477; authored in
 scratch, archived in-tree with the implementation PR)
 **Priority:** normal
