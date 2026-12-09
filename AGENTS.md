@@ -12,12 +12,13 @@
   answer a question, STOP and ask — never invent. Cite INTENT by rule
   number or part name, never by line; rule numbers are permanent.
 - **Specs live in `specs/<name>/`** — one folder per cycle: `spec.md`,
-  `plan.md`, `LEDGER.md`. The folder is the unit of review and of cleanup.
+  `plan.md`, `LEDGER.md`. The folder is the unit of review.
 - **Lifecycle:** the spec's status line carries `Draft` → `Reviewed` →
   `Implemented`; one PR carries spec + plan + implementation and stays
   draft until implemented; `plan.md` + `LEDGER.md` are archived in-tree
   with the PR and are NOT deleted pre-merge; after merge, a follow-through
-  commit on main flips the spec status line to `Implemented` (citing the
+  commit — a direct commit on main touching spec-folder status lines only —
+  flips the spec status line to `Implemented` (citing the
   merge commit). A cleanup PR that only deletes scaffolding is never
   needed.
 - **INTENT.md is static** — not a status ledger (Kurt ruling 2026-11-04):
@@ -31,7 +32,7 @@
   and the PR body (other mentions are pointers, not authority).
 - **The roadmap is the plan's status carrier** (`docs/ROADMAP.md`): when
   a roadmap step completes, its dated done mark is written in the
-  completing PR's final pre-merge commit, per that file's "How status works"
+  completing PR's pre-merge commit, per that file's "How status works"
   rules; when a PR absorbs a spec-folder cleanup, the corrected status
   line lands in the same PR.
 
