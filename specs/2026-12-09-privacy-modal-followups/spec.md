@@ -1,5 +1,5 @@
 ---
-status: Reviewed
+status: Implemented (PR #478 merged 2026-12-09, merge commit `767decfa2b4d7acf145ba363d9f8aab171530676`)
 date: 2026-12-09
 lane: PR D — issues #463 + #464 (privacy/modal follow-ups), branch `lane/privacy-modal-followups`
 ---
