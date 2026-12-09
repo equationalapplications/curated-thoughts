@@ -682,3 +682,71 @@ fn set_privacy_mode_does_not_live_start_the_outbox_worker_when_leaving_strict() 
         },
     );
 }
+
+#[cfg(feature = "test-utils")]
+#[test]
+fn acknowledge_ephemeral_seam_persists_and_emits_privacy_mode_changed() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use tauri::Listener;
+    use tauri_app_lib::cloud_bridge::pairing::PairingTokenStore;
+    use tauri_app_lib::make_test_app;
+
+    // The keyring pairing store is GLOBAL (see the set_privacy_mode seam
+    // note) — inject a fake so the seam test never touches the keyring.
+    struct FakeTokenStore;
+    impl PairingTokenStore for FakeTokenStore {
+        fn get(&self) -> anyhow::Result<Option<String>> {
+            Ok(None)
+        }
+        fn set(&self, _token: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn delete(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Start state: Connected, chosen, ephemeral disclosure NOT acknowledged.
+    let tmp = TempDir::new().expect("tempdir");
+    privacy::write_privacy_mode(tmp.path(), PrivacyMode::Connected, true).expect("privacy mode");
+    let before = privacy::read_privacy_config(tmp.path()).expect("read config");
+    assert!(!before.ephemeral_disclosure_acknowledged);
+
+    let app = make_test_app(tmp.path());
+    let events = std::sync::Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    {
+        let events = events.clone();
+        app.listen_any("privacy-mode-changed", move |e| {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(e.payload()) {
+                events.lock().unwrap().push(v);
+            }
+        });
+    }
+
+    tauri_app_lib::acknowledge_ephemeral_disclosure_inner(
+        tmp.path(),
+        &FakeTokenStore,
+        app.handle(),
+    )
+    .expect("ack seam");
+
+    // Persisted: the ack flag is true on disk after the call.
+    let after = privacy::read_privacy_config(tmp.path()).expect("read config");
+    assert!(after.ephemeral_disclosure_acknowledged);
+
+    // Emitted: exactly one privacy-mode-changed, and its payload carries
+    // the refreshed ack flag (#463 — mounted usePrivacyMode consumers
+    // refresh only via this event).
+    let got = events.lock().unwrap().clone();
+    assert_eq!(
+        got.len(),
+        1,
+        "exactly one privacy-mode-changed on ack, got {got:?}"
+    );
+    assert_eq!(
+        got[0]["ephemeral_disclosure_acknowledged"],
+        serde_json::json!(true)
+    );
+    assert_eq!(got[0]["mode"], serde_json::json!("connected"));
+    assert_eq!(got[0]["chosen"], serde_json::json!(true));
+}

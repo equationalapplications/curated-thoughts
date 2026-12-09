@@ -1,4 +1,6 @@
+import { useRef, useState } from "react";
 import { acknowledgeMigrationDisclosure } from "../../lib/tauri";
+import { useFocusTrap } from "../../a11y/useFocusTrap";
 import { PRIVACY_MODES } from "./PrivacyModeCards";
 
 interface Props {
@@ -7,15 +9,35 @@ interface Props {
 
 export function MigrationDisclosureModal({ onAcknowledged }: Props) {
   const connected = PRIVACY_MODES.find((m) => m.id === "connected");
+  // #464 — same in-flight discipline as EphemeralDisclosureModal (#461):
+  // the footer button disables while the acknowledgement persists, so the
+  // dialog cannot double-fire or be dismissed mid-save.
+  const [acknowledging, setAcknowledging] = useState(false);
+  const [ackError, setAckError] = useState(false);
+  // #464 — trap focus inside the dialog (same hazard fixed for
+  // EphemeralDisclosureModal via #461): without the trap, focus can stay
+  // on elements behind the backdrop and Tab cycles out of the dialog while
+  // the disclosure is unanswered.
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(dialogRef, { active: true });
 
   const handleAcknowledge = async () => {
-    await acknowledgeMigrationDisclosure();
-    onAcknowledged();
+    setAcknowledging(true);
+    try {
+      await acknowledgeMigrationDisclosure();
+      onAcknowledged();
+    } catch {
+      // Stay open and say so — a silently failing ack would leave the user
+      // reading a modal that never saves.
+      setAcknowledging(false);
+      setAckError(true);
+    }
   };
 
   return (
     <div className="privacy-modal-backdrop" role="presentation">
       <div
+        ref={dialogRef}
         className="dialog-surface"
         role="dialog"
         aria-modal="true"
@@ -43,9 +65,20 @@ export function MigrationDisclosureModal({ onAcknowledged }: Props) {
             You can change this at any time in{" "}
             <strong>Settings → Privacy</strong>.
           </p>
+          {ackError && (
+            <p role="alert" className="model-error">
+              Could not save the acknowledgement. Check that CT is running, then
+              try again.
+            </p>
+          )}
         </div>
         <footer className="dialog-footer">
-          <button type="button" className="btn btn--primary" onClick={handleAcknowledge}>
+          <button
+            type="button"
+            className="btn btn--primary"
+            onClick={handleAcknowledge}
+            disabled={acknowledging}
+          >
             I understand
           </button>
         </footer>

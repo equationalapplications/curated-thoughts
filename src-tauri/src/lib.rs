@@ -5623,9 +5623,36 @@ fn acknowledge_migration_disclosure() -> Result<(), String> {
 }
 
 #[tauri::command]
-fn acknowledge_ephemeral_disclosure() -> Result<(), String> {
+fn acknowledge_ephemeral_disclosure(app: tauri::AppHandle) -> Result<(), String> {
     let brain_dir = PathBuf::from(get_brain_dir_inner());
-    privacy::acknowledge_ephemeral_disclosure(&brain_dir).map_err(|e| e.to_string())
+    acknowledge_ephemeral_disclosure_inner(
+        &brain_dir,
+        &cloud_bridge::pairing::KeyringPairingTokenStore,
+        &app,
+    )
+}
+
+/// #463: all `acknowledge_ephemeral_disclosure` logic, extracted
+/// runtime-generically so a MockRuntime seam test can drive it with an
+/// injected pairing-token store (the keyring store is GLOBAL — see the
+/// `set_privacy_mode_inner` note). After persisting the ack, emits
+/// `privacy-mode-changed` with the full resolved payload — mounted
+/// `usePrivacyMode` consumers only refresh their
+/// `ephemeral_disclosure_acknowledged` copy via mount-fetch or this event,
+/// so without the emit an already-mounted consumer (e.g. GenerationPanel)
+/// keeps its stale `ack=false` and re-prompts mid-session (fails toward
+/// MORE prompting). Mirrors `set_privacy_mode`'s emit; the payload carries
+/// every privacy flag, so the event stays correct as further ack flags land.
+pub fn acknowledge_ephemeral_disclosure_inner<R: tauri::Runtime>(
+    brain_dir: &Path,
+    token_store: &dyn cloud_bridge::pairing::PairingTokenStore,
+    app: &tauri::AppHandle<R>,
+) -> Result<(), String> {
+    privacy::acknowledge_ephemeral_disclosure(brain_dir).map_err(|e| e.to_string())?;
+    let state =
+        privacy::resolve_privacy_state(brain_dir, token_store).map_err(|e| e.to_string())?;
+    let _ = app.emit("privacy-mode-changed", &privacy_state_payload(state));
+    Ok(())
 }
 
 #[tauri::command]
