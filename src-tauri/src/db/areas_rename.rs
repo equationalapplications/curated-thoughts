@@ -242,6 +242,12 @@ pub fn areas_rename(
         );
     }
 
+    // #365 (spec §3.3): sweep the pending-proposal payloads whose top-level
+    // `area` matches the old name, inside the SAME IMMEDIATE transaction.
+    // Proposal rows are LOCAL-ONLY — no outbox replication exists for
+    // curated_proposals rows, so this pushes none.
+    sweep_pending_proposal_areas(&tx, old, new)?;
+
     // Full-row payloads (Task 7 shape) for exactly the renamed set.
     {
         let placeholders2 = in_placeholders(&ids);
@@ -341,6 +347,66 @@ pub fn areas_rename(
 /// bump's lower bound (§12.6) and the outbox enqueue timestamp (issue #452).
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+/// #365 (spec §3.3): rewrite the `area` value in every pending
+/// `curated_proposal_items` payload whose TOP-LEVEL `area` matches `old`.
+/// Runs inside the rename's IMMEDIATE transaction; resolved proposals and
+/// non-pending items are excluded by the dual status filter (proposal
+/// pending AND item pending). No outbox: proposal rows are local-only
+/// (spec §3.3 note).
+///
+/// The implementation is a surgical byte-level replacement anchored on the
+/// top-level `area` key (Opus r1 M2): serde_json's Map ordering is
+/// feature-graph-dependent (`evidence_repair.rs` documents
+/// `preserve_order` as inactive for this crate), so a parse→mutate→serialize
+/// round trip is not byte-safe. The exact escaped token is replaced once
+/// and the result re-parsed with fail-closed post-conditions: valid JSON
+/// and the top-level area reading `new` — a nested-key token hit bails the
+/// whole rename.
+fn sweep_pending_proposal_areas(tx: &Transaction, old: &str, new: &str) -> Result<()> {
+    let old_token = format!("\"area\":{}", serde_json::to_string(old)?);
+    let new_token = format!("\"area\":{}", serde_json::to_string(new)?);
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT i.rowid, i.payload FROM curated_proposal_items i
+              JOIN curated_proposals p ON p.id = i.proposal_id
+             WHERE p.status = 'pending' AND i.status = 'pending'",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for (rowid, payload) in rows {
+        // Top-level anchor: the parsed area must be the old name. A nested
+        // `"area"` token elsewhere in the payload never satisfies this and
+        // is left untouched.
+        let parsed: serde_json::Value = serde_json::from_str(&payload).with_context(|| {
+            format!("pending proposal item rowid {rowid}: payload is not valid JSON")
+        })?;
+        if parsed.get("area").and_then(|v| v.as_str()) != Some(old) {
+            continue;
+        }
+        let updated = payload.replacen(old_token.as_str(), &new_token, 1);
+        if updated == payload {
+            continue;
+        }
+        let reparsed: serde_json::Value = serde_json::from_str(&updated).with_context(|| {
+            format!("pending proposal item rowid {rowid}: swept payload is not valid JSON")
+        })?;
+        if reparsed.get("area").and_then(|v| v.as_str()) != Some(new) {
+            bail!(
+                "area sweep refused: the payload rewrite for item rowid {rowid} did not land on \
+                 the top-level area key; transaction rolled back"
+            );
+        }
+        tx.execute(
+            "UPDATE curated_proposal_items SET payload = ?1 WHERE rowid = ?2",
+            rusqlite::params![updated, rowid],
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -708,6 +774,128 @@ mod tests {
             areas_rename(&conn, &cfg, "ent-hub", "old", "new", true).unwrap_err()
         );
         assert!(err.contains("collide"), "{err}");
+    }
+
+    // ---- #365: pending-proposal payload sweep (spec §3.3) ----
+
+    /// Raw test-seed (raw SQL exception, same posture as seed_fact): a
+    /// proposal + one fact_add item whose compact payload carries a
+    /// top-level `area`.
+    fn seed_proposal_with_area_payload(
+        conn: &Connection,
+        proposal_id: &str,
+        item_id: &str,
+        item_status: &str,
+        proposal_status: &str,
+        area: &str,
+    ) -> String {
+        conn.execute(
+            "INSERT OR IGNORE INTO curated_proposals (id, kind, entity_id, model, status, created_at)
+             VALUES (?1, 'update_entity', 'ent-hub', 'test', ?2, 100)",
+            rusqlite::params![proposal_id, proposal_status],
+        )
+        .unwrap();
+        let payload = serde_json::to_string(&serde_json::json!({
+            "body": format!("pending fact for {item_id}"),
+            "tags": [],
+            "confidence": "inferred",
+            "area": area,
+        }))
+        .unwrap();
+        conn.execute(
+            "INSERT INTO curated_proposal_items (id, proposal_id, item_type, payload, status)
+             VALUES (?1, ?2, 'fact_add', ?3, ?4)",
+            rusqlite::params![item_id, proposal_id, payload, item_status],
+        )
+        .unwrap();
+        payload
+    }
+
+    fn item_payload(conn: &Connection, item_id: &str) -> String {
+        conn.query_row(
+            "SELECT payload FROM curated_proposal_items WHERE id = ?1",
+            [item_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Owner pin (spec §3.3): the rename sweeps the `area` value in every
+    /// pending-proposal pending-item payload whose area matches the old
+    /// name, INSIDE the rename transaction; resolved proposals and
+    /// non-pending items are untouched, and outbox replication is
+    /// intentionally absent (proposal rows are local-only).
+    #[test]
+    fn rename_sweeps_pending_proposal_payloads_only() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, _) = cfg_with_hub(dir.path(), AREAS_YAML);
+        seed_entity(&conn, "ent-hub");
+        seed_fact(&conn, "fact-surv", "ent-hub", Some("old"), 100);
+
+        let pending_before = seed_proposal_with_area_payload(
+            &conn,
+            "prop-pend",
+            "it-pend",
+            "pending",
+            "pending",
+            "old",
+        );
+        let accepted_before = seed_proposal_with_area_payload(
+            &conn,
+            "prop-pend",
+            "it-acc",
+            "accepted",
+            "pending",
+            "old",
+        );
+        let resolved_before = seed_proposal_with_area_payload(
+            &conn, "prop-res", "it-res", "pending", "approved", "old",
+        );
+
+        let report = areas_rename(&conn, &cfg, "ent-hub", "old", "new", true).unwrap();
+        assert!(report.executed);
+
+        // The pending item's payload carries the new name...
+        let swept = item_payload(&conn, "it-pend");
+        assert_ne!(swept, pending_before, "pending item payload must be swept");
+        let v: serde_json::Value = serde_json::from_str(&swept).unwrap();
+        assert_eq!(v["area"], serde_json::json!("new"));
+        // ...with every byte outside the matched area value unchanged.
+        let expected = pending_before.replacen(&format!("\"area\":\"old\""), "\"area\":\"new\"", 1);
+        assert_eq!(swept, expected, "byte-identity outside the area key");
+
+        // The accepted item inside a PENDING proposal: untouched.
+        assert_eq!(item_payload(&conn, "it-acc"), accepted_before);
+        // The item of a RESOLVED proposal: byte-identical.
+        assert_eq!(item_payload(&conn, "it-res"), resolved_before);
+
+        // Outbox replication is intentionally absent for proposal rows.
+        let updates = outbox_updates(&conn);
+        assert_eq!(updates.len(), 1, "only the renamed entry pushes outbox");
+        assert_eq!(updates[0].0, "fact-surv");
+    }
+
+    /// Owner pin (spec §3.3): a dry run (`execute=false`) opens no
+    /// transaction and must leave every proposal payload untouched.
+    #[test]
+    fn dry_run_leaves_proposal_payloads_untouched() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, _) = cfg_with_hub(dir.path(), AREAS_YAML);
+        seed_entity(&conn, "ent-hub");
+        seed_fact(&conn, "fact-surv", "ent-hub", Some("old"), 100);
+        let before = seed_proposal_with_area_payload(
+            &conn, "prop-dry", "it-dry", "pending", "pending", "old",
+        );
+
+        let report = areas_rename(&conn, &cfg, "ent-hub", "old", "new", false).unwrap();
+        assert!(!report.executed);
+        assert_eq!(
+            item_payload(&conn, "it-dry"),
+            before,
+            "dry run sweeps nothing"
+        );
     }
 
     /// Contract item 3 (documented choice): zero matching rows REFUSES.
