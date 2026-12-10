@@ -1,7 +1,7 @@
 # Spec — Issues #474 + #487: honest ledger state for typed ingest refusals + shared entry-row outbox payload builder
 
 **Date:** 2026-12-10
-**Status:** Draft (owner sign-off pending)
+**Status:** Reviewed (owner sign-off 2026-12-10, msg 1580590064440836228)
 **Branch:** lane/474-487-ledger-payload (worktree `/mnt/kv-work/ct-worktrees/474-487-ledger-payload`)
 **Priority:** P2 — ledger honesty (known-gap close-out) + payload-builder dedup (#451 follow-through). No production ingest, recall or injection behavior changes beyond the refusal ledger write.
 **Cite base:** every `file:line` below was read on disk / via `git show origin/main` at base `bde3618c` (2026-12-10). `wisdom_deposit.rs` means `src-tauri/src/wisdom_deposit.rs`, `connection.rs` means `src-tauri/src/db/connection.rs`, `pipeline/mod.rs` means `src-tauri/src/pipeline/mod.rs`.

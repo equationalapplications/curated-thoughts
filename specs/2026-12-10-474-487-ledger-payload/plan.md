@@ -1,13 +1,13 @@
 ---
-status: v0-contingent
+status: v1-signed-off
 date: 2026-12-10
 lane: #474 + #487 burn-down bundle (owner-approved), kanban card t_dcdfffda, CT kanban 2
-spec: specs/2026-12-10-474-487-ledger-payload/spec.md (Draft — owner sign-off pending)
+spec: specs/2026-12-10-474-487-ledger-payload/spec.md (Reviewed 2026-12-10)
 rulings: owner design pin 2026-12-10 msg 1580588140660392020 (#474 → failed + true refusal text, NO V36 migration; #487 read-only commit.rs imports OK)
-sign-off: pending
+sign-off: spec + plan v1 owner-signed-off (msg 1580590064440836228, 2026-12-10)
 ---
 
-# Plan: #474 + #487 burn-down bundle (v0, contingent on spec sign-off)
+# Plan: #474 + #487 burn-down bundle (v1, signed off)
 
 Proportional lane: two-module change (wisdom_deposit.rs; kind_retag.rs +
 tier_switch_clear.rs + new entry_outbox_payload.rs), no schema change, no

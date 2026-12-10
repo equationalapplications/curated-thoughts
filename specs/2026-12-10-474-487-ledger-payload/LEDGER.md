@@ -2,13 +2,17 @@
 status: in-flight
 date: 2026-12-10
 lane: #474 + #487 burn-down bundle (owner-approved), kanban card t_dcdfffda, CT kanban 2
-spec: specs/2026-12-10-474-487-ledger-payload/spec.md (Draft)
+spec: specs/2026-12-10-474-487-ledger-payload/spec.md (Reviewed 2026-12-10)
 ---
 
 # LEDGER — #474 + #487 burn-down lane
 
-What's in flight: spec + plan v0 drafted (2026-12-10); owner sign-off pending
-(bring-together per owner instruction, msg 1580588140660392020).
+What's in flight: IMPLEMENTATION — spec Reviewed + plan v1 signed off
+(owner msg 1580590064440836228, 2026-12-10); RED-first implementation
+starting. Owner T4 pins: clean up the stale #474 comments
+(wisdom_deposit.rs:378 region; check connection.rs comments only after
+verifying kanban 1 is not touching connection.rs); keep the mod.rs edit to
+the single module declaration.
 
 ## Checklist
 
@@ -24,8 +28,8 @@ What's in flight: spec + plan v0 drafted (2026-12-10); owner sign-off pending
       `lane/474-487-ledger-payload`.
 - [x] S1: spec.md drafted (Draft).
 - [x] S2: plan.md v0 drafted (contingent, marked as such).
-- [ ] S3: owner spec/plan sign-off → flip spec Draft → Reviewed, plan
-      v0 → v1.
+- [x] S3: owner spec/plan sign-off (msg 1580590064440836228, 2026-12-10);
+      spec Draft → Reviewed, plan v0 → v1-signed-off.
 - [ ] T1-T6: implementation per plan (not started).
 
 ## Working notes
