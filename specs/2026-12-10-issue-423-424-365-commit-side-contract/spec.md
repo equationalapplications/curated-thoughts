@@ -1,10 +1,10 @@
 # Spec — commit-side decision contract, skipped-item identity, stale-area sweep (#423 + #424 + #365)
 
 **Date:** 2026-12-10
-**Status:** Reviewed (flipped from Draft 2026-12-10 after the four owner pins were folded; Tier-3 Opus plan review runs before implementation per the Nov 19 2026 directive)
+**Status:** Reviewed (pins folded + Opus r1/r2 folds landed; delta rung r3 next per the Nov 19 2026 directive)
 **Branch:** lane/423-424-365-commit-contract
 **Priority:** P2 — trustworthiness of the rejected-proposal test set (Step 5 bundle, board card t_c6b25270). One net-negative PR closes three open issues.
-**Closes:** #423, #424, #365, #390 (owner-directed fold, msg 1580588219458912409)
+**Closes:** #423, #424, #365. **Refs #390 (items 1–3 only)** — #390 stays OPEN for parked items 4–6 (Opus r2 finding 2: a `Closes #390` would auto-close the issue and orphan items 4–6 with no replacement tracker under the lane's no-new-issues rule).
 **Cleanup:** per `AGENTS.md` §Lifecycle (owner-approved 2026-12-08, #462): `plan.md` and `LEDGER.md` are **archived in-tree with the PR and NOT deleted pre-merge**; after merge, a follow-through commit on main (spec-folder status lines only) flips the status to `Implemented`, citing the merge commit. No cleanup PR.
 
 **Inputs:** owner rulings below, `INTENT.md`, issues equationalapplications/curated-thoughts#423, #424, #365.
@@ -81,7 +81,7 @@ RED test: a pending proposal plus a rename must leave the payload carrying the n
 
 ### 3.4 #390 fold — commit.rs residual minors (owner-directed, msg 1580588219458912409)
 
-Kurt directed folding issue #390's items 1–3 into this PR after a read-only check confirmed they are mechanical (<40 LOC total, clear invariants, all inside `commit.rs`); items 4–6 stay parked on #390 (item 4 is documented/ratified keep-as-is). Verified against `origin/main` 2026-12-10:
+Kurt directed folding issue #390's items 1–3 into this PR after a read-only check confirmed they are mechanical (<40 LOC total, clear invariants, all inside `commit.rs`); items 4–6 stay parked on #390, which stays OPEN (no `Closes #390` — see header; Opus r2 finding 2; Kurt's "closes #390" template in msg 1580588219458912409 is corrected here since the fold deliberately covers only items 1–3). Verified against `origin/main` 2026-12-10:
 
 1. **Stale doc comment (item 2):** commit.rs:394 still cites removed `CommitContext::strict_edge_types`; the field is `edge_endpoint_strict` (~:2903). One-line comment fix. (Kanban 2's audit said "looks fixed on main" — re-verified: only partially fixed.)
 2. **Fail-open opt-out lookup (item 3, the one surviving site):** the edge-gate opt-out lookup arm (commit.rs ~:3008) logs "continuing with the edge ladder (fail-safe)" on a DB fault — a fault reads as no-optout, the R2.3.2a contradiction. Propagate the error instead (same posture `endpoint_fact_source_paths` already has — every lookup there uses `?`). The issue's other named functions (`single_hop_redirect`, `endpoint_has_optout`, `merge_precondition`) no longer exist on main; the fail-open class is otherwise gone.
@@ -100,7 +100,7 @@ The propagation change (#390 item 3) alters behavior only on a DB fault (fail-op
 - `src-tauri/src/db/areas_rename.rs` — the payload sweep; RED tests.
 - `src-tauri/src/proposals_api.rs` — no change expected (caller verified complete-set); touched only if the C1 sweep finds a partial-set path here.
 - `tools/src/harvest.rs` — inspection-only marking + identity pairing + legacy fallback; RED tests.
-- `docs/ROADMAP.md` — the dated done mark for the Step 5 bundle / board card `t_c6b25270` (AGENTS.md requires it in a pre-merge commit of the completing PR; Opus r1 B1).
+- `docs/ROADMAP.md` — done marks + stale-Gate corrections, written in this PR's pre-merge commits per the ROADMAP done-mark rules (~:40-49): Step 5 gains `#422 — Done — merged 2026-12-03, PR #435` (shipped without a mark) and this PR's marks for #423/#424, and its stale Gate text ("the owner picks how decisions are recorded for #423", ROADMAP ~:238) is corrected to the recorded Option 1 ruling; Step 6 gains a dated per-issue line for #365 (this PR absorbs its part; #380 stays open, Promise stays PLANNED) (Opus r2 finding 1; AGENTS.md requires these in the completing PR — Opus r1 B1).
 - `specs/2026-12-10-issue-423-424-365-commit-side-contract/` — this folder.
 
 ## 5. Test plan (RED first)
@@ -134,3 +134,4 @@ Ship gates (owner pin, 2026-12-10 — the `--lib`-only blind spot from #351 must
 
 - 2026-12-10: §3.1 originally placed the completeness check "before opening the transaction"; the owner pin moved it inside `BEGIN IMMEDIATE` (check after tx open, before any write, error without committing) so a concurrent state change cannot slip between check and write. §4 originally named `okf_ddl.rs` as the migration home; the pin's verification moved the column to a numbered V36 migration in `connection.rs` (V35 mirror pattern) plus a `schema_guard.rs` expectation update.
 - 2026-12-10 (Opus plan review r1 — REQUEST CHANGES, 2 BLOCKER / 3 MAJOR / 5 minor, $0.72 / 18 turns / $3.00 cap, verdict archived at `review/opus-plan-r1.json`): B1 — the header's Cleanup line and plan C5 followed the generic 2026-11-14 Step-8 board rule; the CT repo's own lifecycle (AGENTS.md §Lifecycle, owner-approved 2026-12-08 via #462, msg 1580332408295657663) supersedes it: plan/LEDGER archived in-tree, post-merge follow-through status flip on main, dated ROADMAP done mark pre-merge. B2 — the "repo is not a cargo workspace" claim was false (root manifest declares `[workspace]`), and `tools` has no `test-utils` feature; §5 commands corrected. M1 — the §3.1 check must re-read items through the tx. M2 — the §3.3 sweep's primary implementation is the surgical top-level-`area` replacement (serde_json Map ordering is feature-graph-dependent; `evidence_repair.rs` documents preserve_order inactive). M3 — C1 runs both lib suites and migrates implicit-reject tests. m1–m4 folded into §2/§3.2/§3.3. Owner-directed #390 fold added as §3.4.
+- 2026-12-10 (Opus plan review r2 delta — REQUEST CHANGES, 2 MAJOR / 1 minor, **$0.43 / 9 turns / $2.00 cap**, verdict archived at `review/opus-plan-r2.json`; all nine r1 findings verified FIXED): F1 — C6's ROADMAP coverage was incomplete: #365 belongs to Step 6 (Absorbs #380+#365, ROADMAP ~:250-259), not Step 5; C6 now adds the Step 6 per-issue done line for #365 (#380 open) and completes Step 5 (adds the missing `#422 — Done — merged 2026-12-03, PR #435` mark, merge verified live) and corrects the stale Step 5 Gate text (~:238). F2 — `Closes #390` would auto-close the issue and orphan parked items 4–6 under the no-new-issues rule; header corrected to `Refs #390 (items 1–3)`, #390 stays OPEN (deviation from the owner's template wording recorded here). F3 — C5 added to the src-tauri lib-suite line with the spec §3.4 waiver pointer.

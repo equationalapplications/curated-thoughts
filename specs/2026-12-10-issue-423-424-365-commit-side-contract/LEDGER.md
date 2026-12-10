@@ -12,7 +12,8 @@ Disciplines: record rung/file/probe receipts at the moment they happen; record b
 | Owner pins folded | 2026-12-10 — four pins (§3.1 in-tx check + TS caller verification; §3.2 row shape + legacy fallback + V36 home; §3.3 dual pending filter + byte-identity + outbox note; §5 integration ship gates). Spec Status → Reviewed. |
 | Owner scope constraint received | 2026-12-10 msg 1580586576898166805 — hands off `librarian/`/ontology/watcher files; `#451 + #474` bundle re-assigned to CT kanban 2. |
 | #390 fold ruling | 2026-12-10 msg 1580588219458912409 — items 1–3 folded (mechanical, <40 LOC, all `commit.rs`; verified live vs origin/main); items 4–6 stay parked. Spec §3.4. |
-| Opus plan review r1 | 2026-12-10 — REQUEST CHANGES (2 BLOCKER / 3 MAJOR / 5 minor), **$0.72 / 18 turns / $3.00 cap** (cycle ceiling $8). Verdict archived `review/opus-plan-r1.json`. All 10 findings premise-verified against the tree and folded same-session. Delta rung r2 next. |
+| Opus plan review r1 | 2026-12-10 — REQUEST CHANGES (2 BLOCKER / 3 MAJOR / 5 minor), **$0.72 / 18 turns / $3.00 cap** (cycle ceiling $8). Verdict archived `review/opus-plan-r1.json`. All 10 findings premise-verified against the tree and folded same-session. |
+| Opus plan review r2 (delta) | 2026-12-10 — REQUEST CHANGES (2 MAJOR / 1 minor), **$0.43 / 9 turns / $2.00 cap**; all nine r1 findings verified FIXED. Folds: ROADMAP Step 5/6 done-mark + stale-Gate coverage (F1), `Refs #390` instead of `Closes #390` (F2), C5 test line (F3). Verdict archived `review/opus-plan-r2.json`. Delta rung r3 next. Cycle spend: **$1.15** of $8.00. |
 | Owner plan approval | pending |
 
 ## Working notes
