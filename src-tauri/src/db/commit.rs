@@ -3715,6 +3715,43 @@ pub(crate) fn resolve_proposal_with(
 
     let tx = ImmediateTx::begin(conn)?;
 
+    // #423 (spec §3.1): require a decision per live item, read INSIDE the
+    // transaction so a concurrent state change cannot slip between check and
+    // write. The pre-tx `load_items`/`load_proposal` reads are stale by
+    // construction; this check re-reads the live item ids (and the proposal
+    // status) through `tx` and refuses BEFORE any write, naming every
+    // missing item id — an omitted item must never read as a silent
+    // rejection downstream (harvest/synthesis count omissions as rejects).
+    {
+        let live_status: String = tx.query_row(
+            "SELECT status FROM curated_proposals WHERE id = ?1",
+            [proposal_id],
+            |r| r.get(0),
+        )?;
+        if live_status != "pending" {
+            bail!("proposal {proposal_id} already resolved (concurrent or repeated decision)");
+        }
+        let live_ids: Vec<String> = {
+            let mut stmt =
+                tx.prepare("SELECT id FROM curated_proposal_items WHERE proposal_id = ?1")?;
+            let rows = stmt
+                .query_map([proposal_id], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        let missing: Vec<&str> = live_ids
+            .iter()
+            .filter(|id| !decisions_by_id.contains_key(id.as_str()))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            bail!(
+                "resolve_proposal requires a decision for every live item; missing: {}",
+                missing.join(", ")
+            );
+        }
+    }
+
     // D1 (2026-09-15-deletion-side-effects-design) + issue #299 (Tier-1.5
     // rung 4, Kurt option A): an AUTO-approve must never commit facts whose
     // source document has vanished. Any `curated_proposal_deleted_sources`
@@ -7567,6 +7604,66 @@ mod tests {
             )
             .unwrap();
         assert_eq!(accepted, "accepted");
+    }
+
+    /// #423 (spec §3.1): a decision set that omits a live item must refuse —
+    /// inside the IMMEDIATE transaction, re-reading the live item ids through
+    /// it — naming the missing id, with both items still pending and the
+    /// proposal untouched. Omitted items must never read as silent rejections
+    /// downstream.
+    #[test]
+    fn resolve_proposal_stores_no_silent_rejections() {
+        let mut conn = open_in_memory().unwrap();
+        let doc_id = seed_document(&conn, "/vault/documents/contract.pdf");
+        let chunk_id = seed_chunk(&conn, doc_id);
+        seed_entity(&conn, "ent-1", "Existing", "Summary", 100);
+        insert_test_proposal(
+            &conn,
+            "prop-subset",
+            ProposalKind::UpdateEntity,
+            Some("ent-1"),
+            vec![
+                fact_item("item-a", chunk_id, "Decided fact."),
+                fact_item("item-b", chunk_id, "Undecided fact."),
+            ],
+            doc_id,
+        );
+
+        let err = resolve_proposal(
+            &mut conn,
+            "prop-subset",
+            &[ItemDecision {
+                item_id: "item-a".into(),
+                decision: ItemDecisionKind::Reject,
+                edited_payload: None,
+            }],
+            None,
+            ResolveOptions {
+                auto_approve: false,
+                embed_profile: None,
+                ..Default::default()
+            },
+        )
+        .expect_err("a subset decision set must be refused");
+
+        assert!(
+            err.to_string().contains("item-b"),
+            "error must name the missing item id, got: {err}"
+        );
+
+        // DB unchanged: proposal still pending, BOTH items still pending.
+        let (status, pending_items): (String, i64) = conn
+            .query_row(
+                "SELECT p.status,
+                        (SELECT COUNT(*) FROM curated_proposal_items
+                          WHERE proposal_id = p.id AND status = 'pending')
+                 FROM curated_proposals p WHERE p.id = 'prop-subset'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "pending");
+        assert_eq!(pending_items, 2);
     }
 
     /// Spec §3.2 writer contract: an entry whose evidence is deposit-origin is

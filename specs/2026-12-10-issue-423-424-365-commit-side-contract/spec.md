@@ -107,12 +107,12 @@ The propagation change (#390 item 3) alters behavior only on a DB fault (fail-op
 
 Every change lands as RED test first, then the fix, run and read before the next change. Cargo runs go through `heavy-build.owner` with an absolute `CARGO_TARGET_DIR` export and the ≥30G `df` pre-flight (AGENTS.md requirement; Opus r1 B2):
 
-- `cargo --manifest-path src-tauri/Cargo.toml test --lib --features test-utils`
-- `cargo --manifest-path tools/Cargo.toml test --lib` (the repo **IS** a cargo workspace — root `Cargo.toml` members `[src-tauri, tools]`; corrected from the r1-draft claim — and `tools/Cargo.toml` defines no `test-utils` feature, so the feature flag was an error: Opus r1 B2)
+- `cargo test --manifest-path src-tauri/Cargo.toml --lib --features test-utils`
+- `cargo test --manifest-path tools/Cargo.toml --lib` (the repo **IS** a cargo workspace — root `Cargo.toml` members `[src-tauri, tools]`; corrected from the r1-draft claim — and `tools/Cargo.toml` defines no `test-utils` feature, so the feature flag was an error: Opus r1 B2)
 
 Ship gates (owner pin, 2026-12-10 — the `--lib`-only blind spot from #351 must not repeat):
 
-- Integration targets: `cargo --manifest-path src-tauri/Cargo.toml test --tests --features test-utils -- --test-threads=1`, including the `mcp_write_integration` target, run through `heavy-build.owner` (integration targets are NOT covered by `--lib` or the CI lib gates).
+- Integration targets: `cargo test --manifest-path src-tauri/Cargo.toml --tests --features test-utils -- --test-threads=1`, including the `mcp_write_integration` target, run through `heavy-build.owner` (integration targets are NOT covered by `--lib` or the CI lib gates).
 - `vitest` is NOT required: no TypeScript caller changes (the desk caller is verified complete-set, §3.1).
 - Both lib suites green, `cargo fmt --check` clean on touched files, no NEW clippy findings.
 
