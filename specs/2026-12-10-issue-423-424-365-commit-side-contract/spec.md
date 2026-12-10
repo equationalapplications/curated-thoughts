@@ -4,8 +4,8 @@
 **Status:** Reviewed (flipped from Draft 2026-12-10 after the four owner pins were folded; Tier-3 Opus plan review runs before implementation per the Nov 19 2026 directive)
 **Branch:** lane/423-424-365-commit-contract
 **Priority:** P2 — trustworthiness of the rejected-proposal test set (Step 5 bundle, board card t_c6b25270). One net-negative PR closes three open issues.
-**Closes:** #423, #424, #365
-**Cleanup:** per `AGENTS.md`, `plan.md` and `LEDGER.md` are transient scaffolding deleted in the same-PR cleanup commit; `investigation.md` (if any) stays in this folder.
+**Closes:** #423, #424, #365, #390 (owner-directed fold, msg 1580588219458912409)
+**Cleanup:** per `AGENTS.md` §Lifecycle (owner-approved 2026-12-08, #462): `plan.md` and `LEDGER.md` are **archived in-tree with the PR and NOT deleted pre-merge**; after merge, a follow-through commit on main (spec-folder status lines only) flips the status to `Implemented`, citing the merge commit. No cleanup PR.
 
 **Inputs:** owner rulings below, `INTENT.md`, issues equationalapplications/curated-thoughts#423, #424, #365.
 
@@ -44,7 +44,7 @@ Read on disk at base `bde3618c`:
 
 1. `auto_approve_proposal_with` (`src-tauri/src/librarian/synthesis.rs:1540-1546`) builds an accept-all decision over EVERY live item.
 2. `load_accept_all_decisions` and `load_reject_decisions` (`src-tauri/src/db/proposals_review.rs:522` and `:551`) build complete sets over the proposal's live items.
-3. `resolve_proposal_cmd` (`src-tauri/src/proposals_api.rs:42`) passes the desk frontend's decision list through unchanged.
+3. `resolve_proposal_cmd` (`src-tauri/src/proposals_api.rs:42`) passes the desk frontend's decision list through unchanged; the desk's approve/reject wrappers (`approve_wiki_page`/`reject_wiki_page`, `proposals_api.rs`) and the legacy review shim (`review_shim.rs`) build complete decision sets over every live item (Opus r1 census re-check + CT kanban 2's origin/main verification).
 
 The silent path therefore fires only on partial caller submits. Such submits are caller bugs; the lane fixes any it finds in this PR (owner directive, 2026-12-10).
 
@@ -52,7 +52,7 @@ The silent path therefore fires only on partial caller submits. Such submits are
 
 ### 3.1 Require a decision per live item (#423)
 
-`resolve_proposal_with` must refuse the resolve when any live item has no submitted decision. Owner pin (2026-12-10): the completeness check runs **inside the `BEGIN IMMEDIATE` transaction** — immediately after `ImmediateTx::begin` and before any write — returning the missing-ID error without committing, rather than as an unguarded pre-transaction read, so a concurrent state change cannot slip between check and write. The error must list every missing item id. No row may change.
+`resolve_proposal_with` must refuse the resolve when any live item has no submitted decision. Owner pin (2026-12-10): the completeness check runs **inside the `BEGIN IMMEDIATE` transaction** — immediately after `ImmediateTx::begin` and before any write — returning the missing-ID error without committing, rather than as an unguarded pre-transaction read, so a concurrent state change cannot slip between check and write. Opus r1 (M1) sharpens the pin: the check must re-read the live item ids (and the proposal status) **through the transaction** — comparing against the pre-tx `load_items` vector would still be a stale read. The error must list every missing item id. No row may change. (A race-window insert test — an item added between the pre-tx load and `begin` — is not drivable without a test hook; the in-tx re-read closes the window for the check itself, documented as accepted in the plan.)
 
 Caller-census re-verification (owner pin, 2026-12-10): the TypeScript desk caller of `resolve_proposal_cmd` is verified complete-set — `src/lib/tauri.ts` invokes `resolve_proposal_cmd` from exactly one site, fed by `buildDecisions` (`src/lib/reviewDecisions.ts`), which maps over EVERY `detail.items` entry with an `"accept"` default; filtered/partial UI views cannot send partial decision sets. Independently confirmed on `origin/main` by CT kanban 2 (board comment 2026-12-10 09:04: `approve_wiki_page`/`reject_wiki_page` in `proposals_api.rs` + `review_shim.rs` map over all items). No TypeScript change is required.
 
@@ -65,7 +65,7 @@ RED test: a two-item proposal resolved with one decision must fail, the error mu
 3. `CommitContext` must carry the skipped item ids (unanchored class and duplicate class), not only counts. `write_resolution_event` must populate `skipped_item_ids`.
 4. Harvest: a pack whose paired resolution event records a skip must be marked inspection-only. Item identity lets the harvest pair the flagged item to the recorded skip. Packs with no recorded skips keep current behavior. **Legacy fallback (owner pin, 2026-12-10):** pre-migration events with `skipped_item_ids IS NULL` that still carry non-zero legacy skip counts in the event summary text ("N duplicate fact(s) skipped" / "N unanchored fact(s) skipped") must ALSO be marked inspection-only — on historical rows, NULL must never read as "zero skips".
 
-RED tests: (a) a resolve with one unanchored skip writes an event whose `skipped_item_ids` names that item with its reason; (b) the harvest marks the paired pack inspection-only and pairs the flagged item to the recorded skip id; (c) a legacy event row with `skipped_item_ids IS NULL` and a non-zero skip count in the summary marks its pack inspection-only.
+RED tests: (a) a resolve with one unanchored skip writes an event whose `skipped_item_ids` names that item with its reason; (b) the harvest marks the paired pack inspection-only and pairs the flagged item to the recorded skip id; (c) a legacy event row with `skipped_item_ids IS NULL` and a non-zero skip count in the summary marks its pack inspection-only — the legacy fallback parses the exact summary strings `write_resolution_event` writes (`"N duplicate fact(s) skipped"`, `"N unanchored fact(s) skipped"`, commit.rs ~:3298-3308), pinned by test against the live format (Opus r1 m3). C2 also updates the existing "V35 is the stamp tail" assertions (connection.rs tests: the stamp-tail asserts and the ladder-text asserts) to name V36 as the new tail (Opus r1 m2).
 
 ### 3.3 Sweep stale areas at rename time (#365)
 
@@ -74,10 +74,20 @@ RED tests: (a) a resolve with one unanchored skip writes an event whose `skipped
 Owner pins (2026-12-10):
 
 - **Pending filter matches BOTH status levels**: the proposal must satisfy `curated_proposals.status = 'pending'` (joined) AND the item row must satisfy `curated_proposal_items.status = 'pending'` — both tables carry the same pending/accepted/rejected status vocabulary, and the sweep must not touch items of a proposal that is itself resolved, nor items already accepted/rejected inside a pending proposal.
-- **Payload formatting preserved**: the sweep leaves every byte of the payload JSON untouched outside the matched top-level `area` key — same fields, same key order, same serialization. A RED round-trip test pins this (the repo's serde_json builds order-preserving via indexmap; the test verifies it live rather than trusting the feature graph — if a parse→mutate→serialize round trip ever fails byte-identity, the sweep falls back to a surgical string-level replacement anchored on the top-level `area` key).
+- **Payload formatting preserved**: the sweep leaves every byte of the payload JSON untouched outside the matched top-level `area` key — same fields, same key order, same serialization. **Primary implementation (Opus r1 M2): a surgical string-level replacement anchored on the top-level `area` key** — `serde_json::Map` ordering is feature-graph-dependent (`evidence_repair.rs` documents `preserve_order` as inactive for this crate's runtime graph, while the lockfile shows an indexmap dependency via feature unification; resolver-2 feature graphs can differ between test and production builds), so a parse→mutate→serialize round trip cannot be trusted to preserve byte order in every build. A RED byte-identity test still pins the guarantee; the parse-mutate-serialize shape is retired.
 - **Outbox replication intentionally omitted (1-line note):** `curated_proposals` rows are local-only — no outbox replication exists for proposal rows anywhere in the engine (the rename path's outbox push replicates `llm_wiki_entries` rows, not proposals), so the sweep needs and takes no outbox action.
 
-RED test: a pending proposal plus a rename must leave the payload carrying the new name; a resolved proposal's payload must stay byte-identical.
+RED test: a pending proposal plus a rename must leave the payload carrying the new name; a resolved proposal's payload must stay byte-identical; a dry run (`execute=false`) must not touch any payload while still reporting the affected set (Opus r1 m4 — `areas_rename.rs` captures the affected set on both paths).
+
+### 3.4 #390 fold — commit.rs residual minors (owner-directed, msg 1580588219458912409)
+
+Kurt directed folding issue #390's items 1–3 into this PR after a read-only check confirmed they are mechanical (<40 LOC total, clear invariants, all inside `commit.rs`); items 4–6 stay parked on #390 (item 4 is documented/ratified keep-as-is). Verified against `origin/main` 2026-12-10:
+
+1. **Stale doc comment (item 2):** commit.rs:394 still cites removed `CommitContext::strict_edge_types`; the field is `edge_endpoint_strict` (~:2903). One-line comment fix. (Kanban 2's audit said "looks fixed on main" — re-verified: only partially fixed.)
+2. **Fail-open opt-out lookup (item 3, the one surviving site):** the edge-gate opt-out lookup arm (commit.rs ~:3008) logs "continuing with the edge ladder (fail-safe)" on a DB fault — a fault reads as no-optout, the R2.3.2a contradiction. Propagate the error instead (same posture `endpoint_fact_source_paths` already has — every lookup there uses `?`). The issue's other named functions (`single_hop_redirect`, `endpoint_has_optout`, `merge_precondition`) no longer exist on main; the fail-open class is otherwise gone.
+3. **Test-strength gap (item 1):** `strict_source_folder_gates_edge_via_tier_fact_vocabulary` (commit.rs ~:10540) seeds a `tier_fact` row, so the rung-2/3 folder-prefix walk is undiscriminated. Tighten: drop the `tier_fact` seed, keep only the strict `ops/` folder prefix; current code must stay green (pre-r2.3.0 code would go red).
+
+The propagation change (#390 item 3) alters behavior only on a DB fault (fail-open → error); a fault-injection RED test is not practical against a live schema without a fault hook — the posture change is covered by the tighten-test in item 3 keeping the gate path green and by review; recorded in the LEDGER.
 
 ## 4. Files touched
 
@@ -90,14 +100,15 @@ RED test: a pending proposal plus a rename must leave the payload carrying the n
 - `src-tauri/src/db/areas_rename.rs` — the payload sweep; RED tests.
 - `src-tauri/src/proposals_api.rs` — no change expected (caller verified complete-set); touched only if the C1 sweep finds a partial-set path here.
 - `tools/src/harvest.rs` — inspection-only marking + identity pairing + legacy fallback; RED tests.
+- `docs/ROADMAP.md` — the dated done mark for the Step 5 bundle / board card `t_c6b25270` (AGENTS.md requires it in a pre-merge commit of the completing PR; Opus r1 B1).
 - `specs/2026-12-10-issue-423-424-365-commit-side-contract/` — this folder.
 
 ## 5. Test plan (RED first)
 
-Every change lands as RED test first, then the fix, run and read before the next change. The repo is not a cargo workspace; every command passes `--manifest-path`:
+Every change lands as RED test first, then the fix, run and read before the next change. Cargo runs go through `heavy-build.owner` with an absolute `CARGO_TARGET_DIR` export and the ≥30G `df` pre-flight (AGENTS.md requirement; Opus r1 B2):
 
 - `cargo --manifest-path src-tauri/Cargo.toml test --lib --features test-utils`
-- `cargo --manifest-path tools/Cargo.toml test --lib --features test-utils`
+- `cargo --manifest-path tools/Cargo.toml test --lib` (the repo **IS** a cargo workspace — root `Cargo.toml` members `[src-tauri, tools]`; corrected from the r1-draft claim — and `tools/Cargo.toml` defines no `test-utils` feature, so the feature flag was an error: Opus r1 B2)
 
 Ship gates (owner pin, 2026-12-10 — the `--lib`-only blind spot from #351 must not repeat):
 
@@ -122,3 +133,4 @@ Ship gates (owner pin, 2026-12-10 — the `--lib`-only blind spot from #351 must
 (recorded during review; the spec is the durable home for measurement results)
 
 - 2026-12-10: §3.1 originally placed the completeness check "before opening the transaction"; the owner pin moved it inside `BEGIN IMMEDIATE` (check after tx open, before any write, error without committing) so a concurrent state change cannot slip between check and write. §4 originally named `okf_ddl.rs` as the migration home; the pin's verification moved the column to a numbered V36 migration in `connection.rs` (V35 mirror pattern) plus a `schema_guard.rs` expectation update.
+- 2026-12-10 (Opus plan review r1 — REQUEST CHANGES, 2 BLOCKER / 3 MAJOR / 5 minor, $0.72 / 18 turns / $3.00 cap, verdict archived at `review/opus-plan-r1.json`): B1 — the header's Cleanup line and plan C5 followed the generic 2026-11-14 Step-8 board rule; the CT repo's own lifecycle (AGENTS.md §Lifecycle, owner-approved 2026-12-08 via #462, msg 1580332408295657663) supersedes it: plan/LEDGER archived in-tree, post-merge follow-through status flip on main, dated ROADMAP done mark pre-merge. B2 — the "repo is not a cargo workspace" claim was false (root manifest declares `[workspace]`), and `tools` has no `test-utils` feature; §5 commands corrected. M1 — the §3.1 check must re-read items through the tx. M2 — the §3.3 sweep's primary implementation is the surgical top-level-`area` replacement (serde_json Map ordering is feature-graph-dependent; `evidence_repair.rs` documents preserve_order inactive). M3 — C1 runs both lib suites and migrates implicit-reject tests. m1–m4 folded into §2/§3.2/§3.3. Owner-directed #390 fold added as §3.4.
