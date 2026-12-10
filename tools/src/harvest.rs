@@ -8,7 +8,7 @@
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use rusqlite::{Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -886,6 +886,14 @@ pub fn classify_items(
 }
 
 /// The commit's resolution-event reconciliation (spec §4.3, r3-MAJOR-1).
+/// One recorded skip on the paired resolution event (#424, spec §3.2): the
+/// item id and its reason class (`"unanchored"` | `"duplicate"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedItemRef {
+    pub id: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Reconciliation {
     /// `paired` | `none_by_design` | `missing` | `ambiguous`.
@@ -894,11 +902,31 @@ pub struct Reconciliation {
     /// repeats or cannot be read).
     pub event_duplicates: Option<u32>,
     pub event_unanchored: Option<u32>,
+    /// #424: the paired event's `skipped_item_ids` column — the recorded
+    /// skip identity, `[{"id","reason"}]` objects. Empty when the column is
+    /// NULL (pre-migration rows) or carries no skips.
+    pub event_skipped_ids: Vec<SkippedItemRef>,
+    /// #424: the paired event's `skipped_item_ids` was non-NULL. Legacy rows
+    /// (pre-V36) carry NULL — their non-zero summary counts still mark the
+    /// pack inspection-only via [`Reconciliation::has_recorded_skip`]; NULL
+    /// must never read as "zero skips".
+    pub event_skips_recorded: bool,
     /// Items with `system_duplicate`.
     pub flagged_duplicates: u32,
     /// Items with `system_unanchored` or `system_unanchored_unverifiable`.
     pub flagged_unanchored: u32,
     pub reconciled: bool,
+}
+
+impl Reconciliation {
+    /// #424 (spec §3.2): the pack's paired event records a skip — with
+    /// identity (post-V36 rows) or via non-zero legacy summary counts on a
+    /// pre-migration NULL row. Such packs are inspection-only.
+    pub fn has_recorded_skip(&self) -> bool {
+        self.event_skips_recorded
+            || self.event_duplicates.is_some_and(|c| c > 0)
+            || self.event_unanchored.is_some_and(|c| c > 0)
+    }
 }
 
 /// Count phrases of the resolution summary. Pinned to the text written by
@@ -966,6 +994,20 @@ fn redirect_chain_ids(conn: &Connection, entity_id: &str) -> Result<Vec<String>>
     Ok(ids)
 }
 
+/// #424: parse the paired event's `skipped_item_ids` JSON array
+/// (`[{"id","reason"}]` objects). Malformed rows parse as empty — the pack
+/// still goes inspection-only through `event_skips_recorded`.
+fn parse_skipped_item_ids(raw: &Option<String>) -> Vec<SkippedItemRef> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<SkippedItemRef>>(raw)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| !s.id.is_empty())
+        .collect()
+}
+
 /// Pair a proposal with its resolution event and compare counts (spec
 /// §4.3). `items` must already carry their system flags.
 pub fn reconcile(
@@ -983,6 +1025,8 @@ pub fn reconcile(
         event: "none_by_design".to_string(),
         event_duplicates: None,
         event_unanchored: None,
+        event_skipped_ids: Vec::new(),
+        event_skips_recorded: false,
         flagged_duplicates: count(&[FLAG_DUPLICATE]),
         flagged_unanchored: count(&[FLAG_UNANCHORED, FLAG_UNVERIFIABLE]),
         reconciled: true,
@@ -992,7 +1036,7 @@ pub fn reconcile(
         // event. Counts as reconciled (residual risk, spec §11).
         return Ok(rec);
     };
-    let summaries: Vec<String> = match row.resolved_at {
+    let summaries: Vec<(String, Option<String>)> = match row.resolved_at {
         None => Vec::new(),
         Some(secs) => {
             // `resolved_at` (s) and the event's `created_at` (ms) come from
@@ -1008,7 +1052,7 @@ pub fn reconcile(
                 .join(",");
             let at = ids.len() + 1;
             let mut stmt = conn.prepare(&format!(
-                "SELECT summary FROM llm_wiki_events
+                "SELECT summary, skipped_item_ids FROM llm_wiki_events
                   WHERE entity_id IN ({placeholders})
                     AND event_type IN ('approved','rejected')
                     AND created_at BETWEEN ?{at} * 1000 AND ?{at} * 1000 + 999"
@@ -1017,7 +1061,9 @@ pub fn reconcile(
                 ids.into_iter().map(rusqlite::types::Value::from).collect();
             params.push(rusqlite::types::Value::from(secs));
             let found = stmt
-                .query_map(rusqlite::params_from_iter(params), |r| r.get(0))?
+                .query_map(rusqlite::params_from_iter(params), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             found
         }
@@ -1027,10 +1073,15 @@ pub fn reconcile(
             rec.event = "missing".to_string();
             rec.reconciled = false;
         }
-        [summary] => {
+        [(summary, skipped_raw)] => {
             rec.event = "paired".to_string();
             rec.event_duplicates = parse_count(summary, PHRASE_DUPLICATES);
             rec.event_unanchored = parse_count(summary, PHRASE_UNANCHORED);
+            // #424: the paired event's skip identity. `skipped_item_ids`
+            // non-NULL means recorded (post-V36 row); NULL is the legacy
+            // pre-migration shape and never reads as "zero skips".
+            rec.event_skips_recorded = skipped_raw.is_some();
+            rec.event_skipped_ids = parse_skipped_item_ids(skipped_raw);
             rec.reconciled = match (rec.event_duplicates, rec.event_unanchored) {
                 (Some(dup), Some(un)) => {
                     rec.flagged_duplicates >= dup && rec.flagged_unanchored >= un
@@ -1093,12 +1144,19 @@ pub const AGENT_TIER_REVIEW: &str = "agent_tier_review";
 
 pub const PACK_VERSION: u32 = 1;
 
-/// The first failed promotion condition, in spec order (§4.3).
+/// The first failed promotion condition, in spec order (§4.3). The #424
+/// recorded-skip rule leads: a pack whose paired event records a skip is
+/// inspection-only regardless of reconciliation.
+pub const RECORDED_SKIP_INSPECTION_ONLY: &str = "recorded_skip_inspection_only";
+
 fn not_promotable_reason(
     rec: &Reconciliation,
     sources: &[HarvestedSource],
     items: &[HarvestedItem],
 ) -> Option<&'static str> {
+    if rec.has_recorded_skip() {
+        return Some(RECORDED_SKIP_INSPECTION_ONLY);
+    }
     if !rec.reconciled {
         return Some("unreconciled_commit_rejects");
     }
@@ -1936,8 +1994,9 @@ mod tests {
     }
 
     /// Resolve through the real `resolve_proposal`. `decisions` maps an item
-    /// id to accept (`true`) or reject (`false`); an absent item counts as
-    /// rejected by the commit (`commit.rs`).
+    /// id to accept (`true`) or reject (`false`); since #423 (C1) the commit
+    /// REFUSES a decision set that omits a live item, so callers must pass
+    /// exactly one decision per item.
     fn resolve(
         conn: &mut Connection,
         id: &str,
@@ -3260,6 +3319,13 @@ mod tests {
                 event: "paired".into(),
                 event_duplicates: Some(0),
                 event_unanchored: Some(1),
+                // #424: the real commit recorded the unanchored skip's
+                // identity on the event (C2).
+                event_skips_recorded: true,
+                event_skipped_ids: vec![SkippedItemRef {
+                    id: "p_pa_u".into(),
+                    reason: "unanchored".into(),
+                }],
                 flagged_duplicates: 0,
                 flagged_unanchored: 1,
                 reconciled: true,
@@ -3448,6 +3514,96 @@ mod tests {
 
     fn reason(pack: &Pack) -> (bool, Option<&str>) {
         (pack.promotable, pack.not_promotable_reason.as_deref())
+    }
+
+    /// Fixture for the #424 inspection-only rule: one anchored accepted fact
+    /// plus one unanchored fact (evidence matches nothing), both submitted
+    /// accepted, resolved by the desktop desk. The real commit skips the
+    /// unanchored item and — since C2 — records its identity on the event.
+    fn seed_pack_with_recorded_skip(conn: &mut Connection, id: &str) {
+        let (doc, h) = seed_doc(conn, &format!("notes/{id}.md"), &["rs one", "rs two"]);
+        let ent = format!("ent_{id}");
+        seed_entity(conn, &ent);
+        seed_proposal(
+            conn,
+            PSeed {
+                id,
+                entity_id: Some(&ent),
+                sources: vec![(doc, ProposalSourceRole::Trigger)],
+                items: vec![
+                    fact(&format!("{id}_new"), "a brand new fact", &[&h[0]]),
+                    fact(&format!("{id}_na"), "an unanchored fact", &[NO_MATCH]),
+                ],
+            },
+        );
+        resolve(
+            conn,
+            id,
+            &[(&format!("{id}_new"), true), (&format!("{id}_na"), true)],
+            Some(DESKTOP_REVIEWER),
+            true,
+            false,
+        );
+        pin_resolution(conn, id, T);
+    }
+
+    /// #424 (spec §3.2): a pack whose paired resolution event records a skip
+    /// is INSPECTION-ONLY — never promotable — even when counts reconcile.
+    /// Counts alone are not provenance; the event now carries identity, and
+    /// the pack pairs the flagged item to the recorded skip.
+    #[test]
+    fn pack_with_recorded_skip_is_inspection_only_and_pairs_the_item() {
+        let (_d, _db, mut conn) = brain();
+        seed_pack_with_recorded_skip(&mut conn, "p_rskip");
+
+        // C2 receipt: the paired event records the skip WITH identity.
+        let skipped_raw: Option<String> = conn
+            .query_row(
+                "SELECT skipped_item_ids FROM llm_wiki_events
+                  WHERE event_type IN ('approved','rejected')
+                  ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let skipped_raw = skipped_raw.expect("the resolution event must record the skipped item");
+        assert!(
+            skipped_raw.contains("p_rskip_na") && skipped_raw.contains("unanchored"),
+            "the recorded skip names the flagged item with its reason class, got: {skipped_raw}"
+        );
+
+        let pack = pack_of(&conn, "p_rskip");
+        assert_eq!(
+            reason(&pack),
+            (false, Some("recorded_skip_inspection_only")),
+            "a pack whose event records a skip must be inspection-only"
+        );
+    }
+
+    /// Owner pin (spec §3.2 legacy fallback): a PRE-MIGRATION event row with
+    /// `skipped_item_ids IS NULL` that still carries non-zero legacy skip
+    /// counts in the summary must ALSO mark its pack inspection-only — NULL
+    /// must never read as "zero skips" on historical rows.
+    #[test]
+    fn legacy_null_skip_ids_with_counts_stay_inspection_only() {
+        let (_d, _db, mut conn) = brain();
+        seed_pack_with_recorded_skip(&mut conn, "p_leg");
+
+        // Simulate the pre-migration row shape: identity not yet recorded,
+        // legacy summary counts still present.
+        conn.execute(
+            "UPDATE llm_wiki_events SET skipped_item_ids = NULL
+              WHERE event_type IN ('approved','rejected')",
+            [],
+        )
+        .unwrap();
+
+        let pack = pack_of(&conn, "p_leg");
+        assert_eq!(
+            reason(&pack),
+            (false, Some("recorded_skip_inspection_only")),
+            "NULL skip ids with non-zero legacy counts must stay inspection-only"
+        );
     }
 
     #[test]
