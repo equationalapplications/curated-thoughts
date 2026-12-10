@@ -24,10 +24,8 @@ use std::collections::HashMap;
 use anyhow::{bail, Context, Result};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
-use crate::db::commit::{
-    log_agent_access_checked_with_summary, push_entries_outbox, wiki_fact_outbox_payload,
-    FactTemporal,
-};
+use crate::db::commit::{log_agent_access_checked_with_summary, push_entries_outbox, FactTemporal};
+use crate::db::entry_outbox_payload::{entry_row_outbox_payload, ENTRY_PAYLOAD_COLUMNS};
 use crate::db::outbox_format::OutboxOperation;
 use crate::db::proposals_review::os_account;
 use crate::wisdom_kind::{
@@ -284,11 +282,7 @@ pub fn kind_retag(
     // them the same way (issue #459).
     {
         let sql = format!(
-            "SELECT id, entity_id, title, body, tags, confidence, source_type, source_hash,
-                    source_ref, okf_type, okf_sources, okf_verified, okf_usage_window,
-                    created_at, updated_at, deleted_at, lifecycle_status, stale_after,
-                    generated_by, last_verified_at, last_verified_by, area,
-                    stale_after_raw, okf_extra, last_accessed_at, access_count
+            "SELECT {ENTRY_PAYLOAD_COLUMNS}
                FROM llm_wiki_entries
               WHERE id IN ({})",
             in_placeholders(&written)
@@ -302,38 +296,21 @@ pub fn kind_retag(
             let id: String = r.get(0)?;
             let entity_id: String = r.get(1)?;
             let tags_raw: String = r.get(4)?;
-            let okf_v03 = crate::db::commit::OkfV03Cols::from_row(r, 22)?;
-            // The column was JUST updated, so re-read okf_type for the
-            // payload — column and payload carry the same value by
-            // construction (commit.rs:1891-1917 parity shape).
-            let payload = wiki_fact_outbox_payload(
-                &id,
-                &entity_id,
-                &r.get::<_, String>(2)?,
-                &r.get::<_, String>(3)?,
-                &serde_json::from_str::<Vec<String>>(&tags_raw).unwrap_or_default(),
-                &r.get::<_, String>(5)?,
-                &r.get::<_, String>(6)?,
-                r.get::<_, Option<String>>(7)?.as_deref(),
-                &r.get::<_, Option<String>>(8)?.unwrap_or_default(),
-                r.get::<_, Option<String>>(9)?.as_deref(),
-                r.get::<_, Option<String>>(10)?.as_deref(),
-                r.get::<_, Option<String>>(11)?.as_deref(),
-                r.get::<_, Option<String>>(12)?.as_deref(),
-                r.get::<_, i64>(13)?,
-                r.get::<_, i64>(14)?,
-                r.get::<_, Option<i64>>(15)?,
-                r.get::<_, Option<String>>(16)?.as_deref(),
-                r.get::<_, Option<i64>>(17)?,
-                r.get::<_, Option<String>>(18)?.as_deref(),
-                r.get::<_, Option<i64>>(19)?,
-                r.get::<_, Option<String>>(20)?.as_deref(),
-                r.get::<_, Option<String>>(21)?.as_deref(),
+            // Malformed tags degrade to an empty vec here — an id-capped
+            // batch. The tier-wide switch-clear writer fails closed instead;
+            // the divergence is deliberate and documented in
+            // `entry_outbox_payload.rs` (#487 extraction, behavior preserved
+            // byte-for-byte). The column was JUST updated, so the shared
+            // builder's row read carries the new value — column and payload
+            // parity by construction (commit.rs parity shape).
+            let tags = serde_json::from_str::<Vec<String>>(&tags_raw).unwrap_or_default();
+            let payload = entry_row_outbox_payload(
+                &r,
+                &tags,
                 temporals
                     .get(&id)
                     .ok_or(rusqlite::Error::QueryReturnedNoRows)?,
-                &okf_v03,
-            );
+            )?;
             push_entries_outbox(
                 &tx,
                 &entity_id,

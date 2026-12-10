@@ -374,16 +374,25 @@ fn fallback_queued_watcher_write(conn: &rusqlite::Connection, path: &str) -> Res
 /// OQ-4 part 2 host-unavailable exit (ruling A vs ruling B). Ruling A: the
 /// parked row is rewritten to `no_ingest_host` (NULL error) through the D5.3
 /// guard, so a late lock win never parks a processed deposit at `chunked`.
-/// Ruling B: a typed ingest refusal takes NO rewrite — the row stays
-/// `chunked` with a NULL error (known gap tracked by #474). Returns the
-/// state on the row (read-back rule).
+/// Ruling B (#474, owner design pin 2026-12-10): a typed ingest refusal
+/// lands the honest terminal state `failed` carrying the true refusal text
+/// — never a `chunked` row with NULL error and no discarded reason. No new
+/// ledger state and no migration: `failed` is terminal under the D5.3
+/// guard, and re-kicks are content-version-bound, so the refusal fires once
+/// per content version (bounded cadence). Returns the state on the row
+/// (read-back rule).
 fn host_unavailable_exit(
     conn: &rusqlite::Connection,
     rel_path: &str,
-    ingest_refused: bool,
+    ingest_refusal: Option<&str>,
 ) -> Result<String> {
-    if !ingest_refused {
-        set_kick_state_if_non_terminal(conn, rel_path, "no_ingest_host", None)?;
+    match ingest_refusal {
+        None => {
+            set_kick_state_if_non_terminal(conn, rel_path, "no_ingest_host", None)?;
+        }
+        Some(reason) => {
+            set_kick_state_if_non_terminal(conn, rel_path, "failed", Some(reason))?;
+        }
     }
     read_kick_state(conn, rel_path)
 }
@@ -1115,12 +1124,12 @@ pub(crate) fn run_kick_with(
         let read_path = vault_dir.join(&rel_path).to_string_lossy().into_owned();
         // §8(c) caller contract (Task 9, belt-and-suspenders): force is false
         // here, so the funnel never refuses today — but if a future reason
-        // ever produces a typed refusal, treat it as success and still record
-        // `chunked`, NEVER as a kick failure. Downcast BEFORE the map_err.
-        // OQ-4 part 2 ruling B: the refusal flag rides to the host gate — a
-        // refused ingest's `chunked` row takes NO `no_ingest_host` rewrite
-        // (known gap tracked by #474).
-        let ingest_refused = crate::pipeline::ingest_document_virtual(
+        // ever produces a typed refusal, the true refusal text is captured
+        // verbatim and threaded to the host gate, which lands the honest
+        // terminal `failed` row (#474, owner design pin 2026-12-10). The
+        // refusal is still NOT a kick failure — the error is consumed here,
+        // never re-raised. Downcast BEFORE the map_err.
+        let ingest_refusal: Option<String> = crate::pipeline::ingest_document_virtual(
             &conn,
             &profile,
             &doc_key,
@@ -1128,10 +1137,10 @@ pub(crate) fn run_kick_with(
             false,
             Some(vault_dir.to_string_lossy().as_ref()),
         )
-        .map(|()| false)
+        .map(|()| None)
         .or_else(|e| {
             if e.downcast_ref::<crate::pipeline::IngestRefused>().is_some() {
-                Ok(true)
+                Ok(Some(format!("{e:#}")))
             } else {
                 Err(e)
             }
@@ -1162,10 +1171,11 @@ pub(crate) fn run_kick_with(
             // OQ-4 part 2 ruling A: the parked row is rewritten to
             // `no_ingest_host` (D5.3-guarded — a terminal state survives),
             // so a late lock win never parks a processed deposit at
-            // `chunked`. Ruling B: a typed ingest refusal skips the rewrite
-            // and keeps its `chunked` row (known gap #474). Returns the
-            // state on the row (read-back rule).
-            return host_unavailable_exit(&conn, &rel_path, ingest_refused);
+            // `chunked`. Ruling B (#474, owner design pin 2026-12-10): a
+            // typed ingest refusal lands `failed` carrying the true refusal
+            // text, also D5.3-guarded. Returns the state on the row
+            // (read-back rule).
+            return host_unavailable_exit(&conn, &rel_path, ingest_refusal.as_deref());
         }
         let model = crate::librarian::active_generation_model(crate::setup::recommended_model());
         let gen_result = match completer {
@@ -6313,8 +6323,12 @@ mod tests {
             "OQ-2 ruling A: no untyped watcher-lane exception text; every error ends failed"
         );
         assert!(
-            src.contains("follow-up issue #474"),
-            "the OQ-4 part 2 ruling B known gap must cite #474"
+            src.contains("a typed ingest refusal lands failed carrying the true refusal reason"),
+            "#474 (owner design pin 2026-12-10): the refusal contract text must be in the description"
+        );
+        assert!(
+            !src.contains("does not advance (documented known gap"),
+            "the pre-#474-fix known-gap wording must be GONE"
         );
         assert!(
             src.contains("rewritten to no_ingest_host at the host-unavailable exit"),
@@ -6866,19 +6880,18 @@ mod tests {
         });
     }
 
-    /// §7.4.10 (OQ-4 part 2 ruling B): a typed ingest refusal takes NO
-    /// `no_ingest_host` rewrite — the row keeps the verified `:901` shape
-    /// (`chunked` with a NULL `error`), pinning the known-gap behavior as
-    /// deliberate (#474). COMPILE-GATED (direct `host_unavailable_exit`
-    /// symbol refs — lands with the implementation, recorded in the LEDGER).
-    /// DEVIATION from the letter of §7.4.10, recorded in the LEDGER: the
-    /// real kick path cannot trigger a typed refusal today — the sole
-    /// `IngestRefused` raise site is force-gated (`pipeline/mod.rs:1041`,
+    /// §7.4.10 (OQ-4 part 2 ruling B, as amended by the owner design pin
+    /// 2026-12-10 / #474): a typed ingest refusal lands the honest terminal
+    /// state `failed` carrying the true refusal text — never a `chunked` row
+    /// with a NULL error. COMPILE-GATED (direct `host_unavailable_exit`
+    /// symbol refs). DEVIATION from the letter of §7.4.10, recorded in the
+    /// LEDGER: the real kick path cannot trigger a typed refusal today — the
+    /// sole `IngestRefused` raise site is force-gated (`pipeline/mod.rs:1041`,
     /// inside `if force_rechunk`) and the kick passes `force=false` (T0
     /// evidence) — so the ruling-B branch is pinned through the extracted
     /// exit helper instead.
     #[test]
-    fn ledger442_race_typed_refusal_row_is_not_rewritten_at_host_exit() {
+    fn ledger474_typed_refusal_lands_failed_with_true_refusal_text() {
         let dir = tempfile::TempDir::new().unwrap();
         let real = dir.path().join("vault");
         std::fs::create_dir_all(&real).unwrap();
@@ -6886,25 +6899,61 @@ mod tests {
         with_brain(&real_for_env, || async move {
             let ctx = wisdom_ctx(&real);
             let refused = "immutable-source-files/agents/refusal-pinned.md";
-            let pending = "immutable-source-files/agents/refusal-pending.md";
             {
                 let conn = ctx.conn.lock().unwrap();
-                // The verified :901 shape: `chunked` with a NULL error.
+                // The pre-fix shape: the ingest leg parked `chunked` with a
+                // NULL error.
                 set_kick_state(&conn, refused, "chunked", None).unwrap();
-                set_kick_state(&conn, pending, "pending", None).unwrap();
-                // Ruling B: ingest_refused=true — NO rewrite runs.
-                let state = host_unavailable_exit(&conn, refused, true).unwrap();
-                assert_eq!(state, "chunked", "the read-back returns the row state");
+                // Ruling B (amended): the refusal rewrites the non-terminal
+                // row to `failed` carrying the true refusal text.
+                let state = host_unavailable_exit(
+                    &conn,
+                    refused,
+                    Some("ingest refused: forced pure rechunk would orphan evidence hashes"),
+                )
+                .unwrap();
+                assert_eq!(state, "failed", "the read-back returns the row state");
                 assert_eq!(
                     ledger_row(&conn, refused),
-                    ("chunked".to_string(), None),
-                    "the refused row must keep the :901 shape (chunked, NULL error)"
+                    (
+                        "failed".to_string(),
+                        Some(
+                            "ingest refused: forced pure rechunk would orphan evidence hashes"
+                                .to_string()
+                        ),
+                    ),
+                    "the refused row must land failed + true refusal text (#474)"
                 );
-                // The same refusal against a non-terminal row takes no
-                // rewrite either: ruling B skips the exit write entirely.
-                let state = host_unavailable_exit(&conn, pending, true).unwrap();
-                assert_eq!(state, "pending");
-                assert_eq!(ledger_row(&conn, pending), ("pending".to_string(), None),);
+            }
+        });
+    }
+
+    /// #474 interaction guard: a typed refusal must never clobber a terminal
+    /// row (the D5.3 guard holds on the ruling-B arm too).
+    #[test]
+    fn ledger474_typed_refusal_never_clobbers_terminal_row() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let ingested = "immutable-source-files/agents/refusal-terminal.md";
+            {
+                let conn = ctx.conn.lock().unwrap();
+                set_kick_state(&conn, ingested, "ingested", None).unwrap();
+                let state = host_unavailable_exit(
+                    &conn,
+                    ingested,
+                    Some("ingest refused: forced pure rechunk would orphan evidence hashes"),
+                )
+                .unwrap();
+                assert_eq!(state, "ingested", "the terminal row survives");
+                assert_eq!(
+                    ledger_row(&conn, ingested),
+                    ("ingested".to_string(), None),
+                    "D5.3: the terminal state must survive the refused exit"
+                );
             }
         });
     }

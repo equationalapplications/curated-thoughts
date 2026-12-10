@@ -30,9 +30,9 @@ use anyhow::{bail, Result};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use crate::db::commit::{
-    push_entries_outbox, push_tasks_outbox, wiki_fact_outbox_payload, wiki_task_outbox_payload,
-    FactTemporal, OkfV03Cols,
+    push_entries_outbox, push_tasks_outbox, wiki_task_outbox_payload, FactTemporal, OkfV03Cols,
 };
+use crate::db::entry_outbox_payload::{entry_row_outbox_payload, ENTRY_PAYLOAD_COLUMNS};
 use crate::db::outbox_format::OutboxOperation;
 use crate::wisdom_match::KIND_VOCAB;
 
@@ -174,17 +174,15 @@ fn update_okf_null(conn: &Connection, table: &str, ids: &[String], wall_now: i64
 
 /// Step 6 (kind_retag posture): re-select the just-cleared entry rows and
 /// push one full-row outbox `Update` per row. The payload's `okf_type` is
-/// `None` — the EXPLICIT null matching the just-NULLed column (Lane 2
-/// parity; the OKF v0.3 apply contract clears on an explicit null and
-/// preserves on an omitted key, so the key MUST be present-and-null). The
-/// carry fields ride from the STORED row via [`OkfV03Cols::from_row`].
+/// the EXPLICIT null matching the just-NULLed column (Lane 2 parity; the
+/// OKF v0.3 apply contract clears on an explicit null and preserves on an
+/// omitted key, so the key MUST be present-and-null) — the shared builder
+/// reads it from the row, which the UPDATE above just NULLed. The carry
+/// fields ride from the STORED row via the shared builder's
+/// [`OkfV03Cols::from_row`] read.
 fn push_entry_updates(conn: &Connection, ids: &[String], wall_now: i64) -> Result<Vec<String>> {
     let sql = format!(
-        "SELECT id, entity_id, title, body, tags, confidence, source_type, source_hash,
-                source_ref, okf_type, okf_sources, okf_verified, okf_usage_window,
-                created_at, updated_at, deleted_at, lifecycle_status, stale_after,
-                generated_by, last_verified_at, last_verified_by, area,
-                stale_after_raw, okf_extra, last_accessed_at, access_count
+        "SELECT {ENTRY_PAYLOAD_COLUMNS}
            FROM llm_wiki_entries
           WHERE id IN ({})",
         in_placeholders(ids)
@@ -204,39 +202,18 @@ fn push_entry_updates(conn: &Connection, ids: &[String], wall_now: i64) -> Resul
         // (unwrap_or_default there): that writer is an id-capped batch; this
         // one sweeps every typed row in the tier, so silent [] on the wire
         // has tier-wide reach. A corrupt row blocks the tier's switch loudly.
-        let okf_v03 = OkfV03Cols::from_row(r, 22)?;
-        // The column was JUST NULLed, so the payload passes `None` directly:
-        // column and payload carry the same explicit-null value by
-        // construction (commit.rs parity shape).
-        let payload = wiki_fact_outbox_payload(
-            &id,
-            &entity_id,
-            &r.get::<_, String>(2)?,
-            &r.get::<_, String>(3)?,
-            &serde_json::from_str::<Vec<String>>(&tags_raw)?,
-            &r.get::<_, String>(5)?,
-            &r.get::<_, String>(6)?,
-            r.get::<_, Option<String>>(7)?.as_deref(),
-            &r.get::<_, Option<String>>(8)?.unwrap_or_default(),
-            // okf_type: explicit null (carry-contract pin, spec §4.1).
-            None,
-            r.get::<_, Option<String>>(10)?.as_deref(),
-            r.get::<_, Option<String>>(11)?.as_deref(),
-            r.get::<_, Option<String>>(12)?.as_deref(),
-            r.get::<_, i64>(13)?,
-            r.get::<_, i64>(14)?,
-            r.get::<_, Option<i64>>(15)?,
-            r.get::<_, Option<String>>(16)?.as_deref(),
-            r.get::<_, Option<i64>>(17)?,
-            r.get::<_, Option<String>>(18)?.as_deref(),
-            r.get::<_, Option<i64>>(19)?,
-            r.get::<_, Option<String>>(20)?.as_deref(),
-            r.get::<_, Option<String>>(21)?.as_deref(),
+        let tags = serde_json::from_str::<Vec<String>>(&tags_raw)?;
+        // The column was JUST NULLed, so the shared builder's row read is
+        // the explicit null: column and payload carry the same value by
+        // construction (commit.rs parity shape; carry-contract pin, spec
+        // §4.1).
+        let payload = entry_row_outbox_payload(
+            &r,
+            &tags,
             temporals
                 .get(&id)
                 .ok_or(rusqlite::Error::QueryReturnedNoRows)?,
-            &okf_v03,
-        );
+        )?;
         push_entries_outbox(
             conn,
             &entity_id,
@@ -412,6 +389,59 @@ mod tests {
             self.conn
                 .query_row("SELECT COUNT(*) FROM llm_wiki_outbox", [], |r| r.get(0))
                 .unwrap()
+        }
+    }
+
+    /// #487 helper-level pin: `entry_row_outbox_payload` reads `okf_type`
+    /// from the ROW — payload and column carry the same value whether the
+    /// row is typed (kind_retag: column just updated to the retagged value)
+    /// or NULL (switch-clear: column just NULLed → explicit null on the
+    /// wire, key present).
+    #[test]
+    fn entry_payload_helper_reads_okf_type_from_the_row() {
+        let seed = Seed::new();
+        seed.entry("e-typed", Some("decision"), 200);
+        seed.entry("e-cleared", Some("rule"), 200);
+        seed.conn
+            .execute(
+                "UPDATE llm_wiki_entries SET okf_type = NULL WHERE id = 'e-cleared'",
+                [],
+            )
+            .unwrap();
+        let temporals = FactTemporal::load_many(
+            &seed.conn,
+            &["e-typed".to_string(), "e-cleared".to_string()],
+        )
+        .unwrap();
+        let sql = format!("SELECT {ENTRY_PAYLOAD_COLUMNS} FROM llm_wiki_entries WHERE id = ?1");
+        for (id, expected) in [
+            ("e-typed", serde_json::json!("decision")),
+            ("e-cleared", serde_json::Value::Null),
+        ] {
+            let tags_raw: String = seed
+                .conn
+                .query_row(
+                    "SELECT tags FROM llm_wiki_entries WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let tags = serde_json::from_str::<Vec<String>>(&tags_raw).unwrap();
+            let payload = seed
+                .conn
+                .query_row(&sql, [id], |r| {
+                    entry_row_outbox_payload(r, &tags, temporals.get(id).unwrap())
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.to_string().into()))
+                })
+                .unwrap();
+            assert_eq!(
+                payload["okf_type"], expected,
+                "payload okf_type must equal the row column for {id}"
+            );
+            assert!(
+                payload.get("okf_type").is_some(),
+                "okf_type key must be PRESENT (explicit null for cleared rows): {payload}"
+            );
         }
     }
 

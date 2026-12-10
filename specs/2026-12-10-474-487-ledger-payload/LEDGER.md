@@ -30,7 +30,41 @@ the single module declaration.
 - [x] S2: plan.md v0 drafted (contingent, marked as such).
 - [x] S3: owner spec/plan sign-off (msg 1580590064440836228, 2026-12-10);
       spec Draft → Reviewed, plan v0 → v1-signed-off.
-- [ ] T1-T6: implementation per plan (not started).
+- [x] T1: RED baseline — the prior lane's pinning test
+      `ledger442_race_typed_refusal_row_is_not_rewritten_at_host_exit`
+      PASSES on origin/main `bde3618c` (chunked/NULL pinned as the known
+      gap), which IS the dishonest-row repro; the flipped assertions
+      contradict it by construction. End-to-end refusal is unreachable in
+      the kick path (sole raise site force-gated, `force=false`), so the
+      exit-helper seam is the sanctioned pin (per the prior lane's recorded
+      deviation, kept).
+- [x] T2: #474 implemented — `host_unavailable_exit` →
+      `ingest_refusal: Option<&str>`, refusal arm writes `failed` + true
+      text via the D5.3 guard; downcast site captures `format!("{e:#}")`;
+      stale `#474` comments in wisdom_deposit.rs rewritten (owner pin 1).
+- [x] T3: #487 implemented — new `src-tauri/src/db/entry_outbox_payload.rs`
+      (shared 25-column SELECT const + `entry_row_outbox_payload`);
+      kind_retag.rs + tier_switch_clear.rs rewired; helper-level parity
+      test added; db/mod.rs edit is the single module declaration (owner
+      pin). **Second spec-level deviation recorded:** the tags JSON parse
+      stays in the CALLERS (helper takes parsed `tags: &[String]`) — the
+      writers deliberately diverge (kind_retag `unwrap_or_default`,
+      id-capped batch; tier_switch_clear fail-closed, tier-wide sweep, T4
+      m3 fold). Behavior preserved byte-for-byte both sides.
+- [x] T4: consumer sweep — deposit_kick_state readers (queries.rs DELETE,
+      wisdom.rs status SELECTs, synthesis.rs read-backs, mcp_server.rs
+      description) all treat `failed` as the pre-existing terminal state;
+      no new consumer arm needed. Stale `#474` mentions cleaned:
+      wisdom_deposit.rs ×3 (T2), connection.rs:799 base-DDL comment
+      (comment-only edit; VERIFIED kanban 1 not touching connection.rs —
+      PR #489 files are specs-only and connection.rs is not in their
+      declared touched set), mcp_server.rs `wisdom_deposit_status`
+      description rewritten (user-facing known-gap wording was now false)
+      + its source-level pin test updated.
+- [ ] T5: gate suite under heavy-build.owner (claimed for targeted runs,
+      release after).
+- [ ] T6: PR --draft (Closes #474, closes #487. / Related #451), ready +
+      merge HELD for owner word.
 
 ## Working notes
 
