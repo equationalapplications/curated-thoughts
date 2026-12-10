@@ -83,6 +83,11 @@ local gates green before any push.
 - Peer-apply cost: every peer re-runs its backfill after a switch (LLM
   calls). Mitigation: one row-level event per changed row; apply is the
   normal Update path. Recorded in the spec; the owner accepted it with Q1.
+  IMPLEMENTATION-TIME CORRECTION (spec Errata E1, PR #485): nothing
+  triggers a peer's re-run — the engine's backfill re-typing
+  (`entryRepo.updateOkfType`) emits no events, so peers apply the clears
+  and stay untyped until their OWN local backfill runs. Owner ruling
+  pending (options A/B/C, recommendation C).
 - Rollback/event asymmetry (T4): a switch failure mid-way may leave events
   that peers apply although the local state rolled back. Decide in T4.
 - Anchor drift: main moves under the lane; re-derive every anchor by symbol

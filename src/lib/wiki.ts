@@ -4,7 +4,7 @@ import { tauriGraphAdapter } from './wikiGraphAdapter';
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { guardListen, safeUnlisten, type UnlistenFn } from "./events";
-import { tauriWikiAdapter } from "./wikiAdapter";
+import { tauriWikiAdapter, runQueued } from "./wikiAdapter";
 import { entityIdForPath } from "./wikiTiers";
 import { getClassifierStatus, getOntologySelection, type ClassifierStatus, type OntologySelection, type WikiStatusEventPayload } from "./tauri";
 import { manifestFor, modeFor, ontologyConfigFor } from "./ontology";
@@ -136,7 +136,12 @@ async function clearTierTypedData(entityId: string): Promise<void> {
   // peers never learned the clear and drifted. The vocab-skip NOT IN
   // posture lives Rust-side now; the drift-guard vitest below pins the
   // slug list, and the command's unit tests pin the payload parity.
-  await invoke("wiki_clear_tier_typed_data", { entityId });
+  // route through the adapter's operation queue — the command runs its own
+  // BEGIN IMMEDIATE transaction Rust-side; issuing it bare (direct invoke)
+  // could nest a transaction inside an open engine `withTransactionAsync`
+  // on the shared connection, and SQLite rejects nested BEGIN loudly
+  // (T4 fold M2, PR #485).
+  await runQueued(() => invoke("wiki_clear_tier_typed_data", { entityId }));
   // Q6 AS FOLDED: the entity-wide edge delete stays — frontend-side and
   // LOCAL-ONLY (owner ruling Q3: `commit.rs` "No outbox rows: edges are
   // not replicated" stays authoritative), no selective edge retention

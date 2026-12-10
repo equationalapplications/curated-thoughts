@@ -1,10 +1,11 @@
 import { vi, describe, it, expect, beforeEach } from 'vitest';
 
-const { setOntologyManifest, runOntologyBackfill, wikiAdapterRunAsync, tauriInvoke } =
+const { setOntologyManifest, runOntologyBackfill, wikiAdapterRunAsync, wikiAdapterRunQueued, tauriInvoke } =
   vi.hoisted(() => ({
     setOntologyManifest: vi.fn().mockResolvedValue(undefined),
     runOntologyBackfill: vi.fn().mockResolvedValue({ remaining: 0, typed: 0, scanned: 0 }),
     wikiAdapterRunAsync: vi.fn().mockResolvedValue({ changes: 0, lastInsertRowId: 0 }),
+    wikiAdapterRunQueued: vi.fn((op: () => Promise<unknown>) => op()),
     tauriInvoke: vi.fn((cmd: string, _args?: Record<string, unknown>): Promise<unknown> => {
       if (cmd === 'get_workspace_id') {
         return Promise.resolve('tier_working::abc123deadbeef01');
@@ -32,6 +33,7 @@ vi.mock('@tauri-apps/api/event', () => ({
 
 vi.mock('../lib/wikiAdapter', () => ({
   tauriWikiAdapter: { runAsync: wikiAdapterRunAsync },
+  runQueued: wikiAdapterRunQueued,
 }));
 
 vi.mock('../hooks/useWikiStatus', () => ({

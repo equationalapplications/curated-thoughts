@@ -78,22 +78,8 @@ pub fn clear_tier_typed_data(conn: &Connection, entity_id: &str) -> Result<Switc
     // created_at ASC, so the enqueue stamp must be the wall clock read once.
     let wall_now = now_ms();
 
-    let cleared_entries = clear_table(
-        db,
-        "entries",
-        entity_id,
-        &entry_ids,
-        wall_now,
-        push_entry_updates,
-    )?;
-    let cleared_tasks = clear_table(
-        db,
-        "tasks",
-        entity_id,
-        &task_ids,
-        wall_now,
-        push_task_updates,
-    )?;
+    let cleared_entries = clear_table(db, "entries", &entry_ids, wall_now, push_entry_updates)?;
+    let cleared_tasks = clear_table(db, "tasks", &task_ids, wall_now, push_task_updates)?;
 
     tx.commit()?;
     Ok(SwitchClearReport {
@@ -112,10 +98,9 @@ pub fn clear_tier_typed_data(conn: &Connection, entity_id: &str) -> Result<Switc
 fn clear_table(
     conn: &Connection,
     table: &str,
-    entity_id: &str,
     ids: &[String],
     wall_now: i64,
-    push: impl Fn(&Connection, &[String], &str, i64) -> Result<Vec<String>>,
+    push: impl Fn(&Connection, &[String], i64) -> Result<Vec<String>>,
 ) -> Result<Vec<String>> {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -135,7 +120,7 @@ fn clear_table(
                 chunk.len()
             );
         }
-        cleared.extend(push(conn, chunk, entity_id, wall_now)?);
+        cleared.extend(push(conn, chunk, wall_now)?);
     }
     Ok(cleared)
 }
@@ -166,11 +151,16 @@ fn update_okf_null(conn: &Connection, table: &str, ids: &[String], wall_now: i64
     // fold): MAX(local clock, stored + 1) computed PER ROW inside the
     // UPDATE, so a skewed-back clock never lowers a row's ordering token
     // while one far-future row no longer drags every other cleared row's
-    // token into the future. The payload's updated_at is read back from the
+    // token into the future. The CASE clamps at i64::MAX (T4 m4 fold):
+    // SQLite promotes MAX+1 to REAL, which would fail the i64 read-back
+    // on every later clear for that tier — kind_retag.rs:246 saturates
+    // the same way. The payload's updated_at is read back from the
     // row AFTER this statement, so column and payload still never disagree.
     let sql = format!(
         "UPDATE llm_wiki_{table}
-            SET okf_type = NULL, updated_at = MAX(?1, updated_at + 1)
+            SET okf_type = NULL, updated_at = MAX(?1, CASE
+                  WHEN updated_at >= 9223372036854775806 THEN 9223372036854775807
+                  ELSE updated_at + 1 END)
           WHERE id IN ({})",
         in_placeholders(ids)
     );
@@ -188,12 +178,7 @@ fn update_okf_null(conn: &Connection, table: &str, ids: &[String], wall_now: i64
 /// parity; the OKF v0.3 apply contract clears on an explicit null and
 /// preserves on an omitted key, so the key MUST be present-and-null). The
 /// carry fields ride from the STORED row via [`OkfV03Cols::from_row`].
-fn push_entry_updates(
-    conn: &Connection,
-    ids: &[String],
-    _entity_id: &str,
-    wall_now: i64,
-) -> Result<Vec<String>> {
+fn push_entry_updates(conn: &Connection, ids: &[String], wall_now: i64) -> Result<Vec<String>> {
     let sql = format!(
         "SELECT id, entity_id, title, body, tags, confidence, source_type, source_hash,
                 source_ref, okf_type, okf_sources, okf_verified, okf_usage_window,
@@ -212,6 +197,13 @@ fn push_entry_updates(
         let id: String = r.get(0)?;
         let entity_id: String = r.get(1)?;
         let tags_raw: String = r.get(4)?;
+        // Malformed tags JSON fails the transaction (T4 m3 fold): publishing
+        // tags: [] while the local column stays intact makes column and
+        // payload disagree and a peer apply would wipe the tags. This
+        // intentionally DIVERGES from the kind_retag.rs precedent
+        // (unwrap_or_default there): that writer is an id-capped batch; this
+        // one sweeps every typed row in the tier, so silent [] on the wire
+        // has tier-wide reach. A corrupt row blocks the tier's switch loudly.
         let okf_v03 = OkfV03Cols::from_row(r, 22)?;
         // The column was JUST NULLed, so the payload passes `None` directly:
         // column and payload carry the same explicit-null value by
@@ -221,7 +213,7 @@ fn push_entry_updates(
             &entity_id,
             &r.get::<_, String>(2)?,
             &r.get::<_, String>(3)?,
-            &serde_json::from_str::<Vec<String>>(&tags_raw).unwrap_or_default(),
+            &serde_json::from_str::<Vec<String>>(&tags_raw)?,
             &r.get::<_, String>(5)?,
             &r.get::<_, String>(6)?,
             r.get::<_, Option<String>>(7)?.as_deref(),
@@ -270,12 +262,7 @@ fn push_entry_updates(
 /// cleared task row, explicit-null `okf_type`, stored `stale_after_raw` /
 /// `okf_extra` replayed via [`OkfV03Cols::from_task_row`] (tasks carry no
 /// usage pair on the wire — the #459 contract binds `{None, 0}`).
-fn push_task_updates(
-    conn: &Connection,
-    ids: &[String],
-    _entity_id: &str,
-    wall_now: i64,
-) -> Result<Vec<String>> {
+fn push_task_updates(conn: &Connection, ids: &[String], wall_now: i64) -> Result<Vec<String>> {
     let sql = format!(
         "SELECT id, entity_id, description, status, priority, created_at, updated_at,
                 resolved_at, deleted_at, okf_type, okf_sources, okf_verified,
@@ -565,8 +552,8 @@ mod tests {
             )
             .unwrap();
         assert!(
-            created_at >= before_wall,
-            "outbox enqueue stamp is wall-clock, not the bumped token: {created_at}"
+            created_at >= before_wall && created_at < 9_000_000_000_000,
+            "outbox enqueue stamp is wall-clock, not the bumped token              (lower AND upper bound — T4 m1 fold): {created_at}"
         );
     }
 
@@ -705,8 +692,76 @@ mod tests {
     /// UPDATE NULLs rides the payload as an explicit null. Today that is
     /// `okf_type` alone — this test fails if the UPDATE set grows without
     /// the payload following (re-check posture, spec §4.1).
+    /// T4 m2 fold: the chunked path is exercised end-to-end — 600 typed
+    /// rows (crosses one CHUNK=500 boundary), every row cleared, exactly
+    /// 600 outbox Updates, no partial-clear bail.
     #[test]
-    fn every_nulled_column_rides_the_payload_as_explicit_null() {
+    fn switch_clear_crosses_the_chunk_boundary() {
+        let seed = Seed::new();
+        for i in 0..600 {
+            seed.entry(&format!("e-{i:03}"), Some("component"), 100 + i as i64);
+        }
+        let report = clear_tier_typed_data(&seed.conn, "ent-1").unwrap();
+        assert_eq!(report.cleared_entries.len(), 600);
+        let total: i64 = seed
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM llm_wiki_outbox WHERE table_name = 'entries'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            total, 600,
+            "one outbox Update per changed row across chunks"
+        );
+        let untyped: i64 = seed
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM llm_wiki_entries
+                  WHERE entity_id = 'ent-1' AND okf_type IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(untyped, 0);
+    }
+
+    /// T4 m2 fold: the PER-ROW bump — one far-future row does NOT drag a
+    /// normal row's token into the future; the normal row lands at the
+    /// wall clock while the skewed row still gets stored+1.
+    #[test]
+    fn switch_clear_per_row_bump_does_not_spread_one_skewed_token() {
+        let seed = Seed::new();
+        seed.entry("e-normal", Some("component"), 100);
+        seed.entry("e-skew", Some("component"), 9_000_000_000_000);
+        let before_wall = chrono::Utc::now().timestamp_millis();
+        clear_tier_typed_data(&seed.conn, "ent-1").unwrap();
+        let normal: i64 = seed
+            .conn
+            .query_row(
+                "SELECT updated_at FROM llm_wiki_entries WHERE id = 'e-normal'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            normal >= before_wall && normal < 9_000_000_000_000,
+            "normal row bumps to wall clock, NOT to the skewed token: {normal}"
+        );
+        let skew: i64 = seed
+            .conn
+            .query_row(
+                "SELECT updated_at FROM llm_wiki_entries WHERE id = 'e-skew'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(skew, 9_000_000_000_001, "skewed row still gets stored+1");
+    }
+
+    #[test]
+    fn switch_clear_update_nulls_exactly_okf_type() {
         // Structural pin: the UPDATE statements in this module set exactly
         // `okf_type` (plus the updated_at token); the payload builders used
         // here publish `okf_type` as explicit null. This is a LINT-STYLE

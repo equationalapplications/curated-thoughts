@@ -13,6 +13,18 @@ function enqueue<T>(op: () => Promise<T>): Promise<T> {
   return prev.then(() => op()).finally(unlock) as Promise<T>;
 }
 
+// Serialized escape hatch for dedicated Tauri commands that must not
+// interleave with an engine `withTransactionAsync` on the shared
+// connection: the command runs its own BEGIN IMMEDIATE transaction
+// Rust-side, so issuing it while a queued engine transaction is open
+// (BEGIN ... awaits ... COMMIT over IPC) would nest a transaction and
+// SQLite rejects it loudly. Routing through the SAME queue as the adapter
+// keeps every wiki write on the shared connection mutually serialized
+// (T4 fold M2, issue #451 / PR #485).
+export function runQueued<T>(op: () => Promise<T>): Promise<T> {
+  return enqueue(op);
+}
+
 // Used as the `tx` handle inside withTransactionAsync. Bypasses the queue
 // because the enclosing transaction already holds the queue lock — going
 // through enqueue() again would deadlock.

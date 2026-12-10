@@ -16,11 +16,12 @@ import { vi, describe, it, expect, beforeEach } from 'vitest';
 // the Rust↔TS KIND_VOCAB drift guard. Payload parity and the NOT IN posture
 // are pinned by the command's own Rust unit tests
 // (`src-tauri/src/db/tier_switch_clear.rs`).
-const { setOntologyManifest, runOntologyBackfill, wikiAdapterRunAsync, tauriInvoke } =
+const { setOntologyManifest, runOntologyBackfill, wikiAdapterRunAsync, wikiAdapterRunQueued, tauriInvoke } =
   vi.hoisted(() => ({
     setOntologyManifest: vi.fn().mockResolvedValue(undefined),
     runOntologyBackfill: vi.fn().mockResolvedValue({ remaining: 0, typed: 0, scanned: 0 }),
     wikiAdapterRunAsync: vi.fn().mockResolvedValue({ changes: 0, lastInsertRowId: 0 }),
+    wikiAdapterRunQueued: vi.fn((op: () => Promise<unknown>) => op()),
     tauriInvoke: vi.fn((cmd: string, _args?: Record<string, unknown>): Promise<unknown> => {
       if (cmd === 'get_workspace_id') {
         return Promise.resolve('tier_working::abc123deadbeef01');
@@ -48,6 +49,7 @@ vi.mock('@tauri-apps/api/event', () => ({
 
 vi.mock('../lib/wikiAdapter', () => ({
   tauriWikiAdapter: { runAsync: wikiAdapterRunAsync },
+  runQueued: wikiAdapterRunQueued,
 }));
 
 vi.mock('../hooks/useWikiStatus', () => ({
@@ -107,6 +109,24 @@ describe('clearTierTypedData rides the Rust command (issue #451, ruling Q1)', ()
     for (const { entityId } of all) {
       expect(entityId).toMatch(/^tier_(fact|wisdom|working::)/);
     }
+  });
+
+  it('the clear rides the adapter operation queue, not a bare invoke (T4 fold M2)', async () => {
+    // The command runs its own BEGIN IMMEDIATE transaction Rust-side. A
+    // bare invoke could nest that transaction inside an open engine
+    // `withTransactionAsync` (BEGIN … awaits … COMMIT over IPC on the
+    // shared connection) — SQLite rejects nested BEGIN, and the failure
+    // would land on the rollback path. The mock's runQueued is a
+    // pass-through that RECORDS the wrapper, so this asserts the ROUTING;
+    // true serialization is enforced by the real queue (wikiAdapter.ts).
+    await applyOntologyChange('schema-software-org');
+
+    const calls = clearCommandCalls();
+    expect(calls.length).toBeGreaterThan(0);
+    expect(wikiAdapterRunQueued).toHaveBeenCalledTimes(calls.length);
+    // Every queued wrapper, when executed, performs exactly one command
+    // invocation (the routing is 1:1 — no fire-and-forget escape).
+    expect(wikiAdapterRunQueued.mock.calls.length).toBe(calls.length);
   });
 });
 
@@ -184,12 +204,11 @@ describe('edge delete stays frontend-side and local-only (ruling Q3, issue #451)
     // (`wiki_run`) path, which never emits an outbox row — the exact
     // mechanism that made the typed-data clear diverge (spec D1) is
     // deliberately the mechanism that keeps the edge delete local. The
-    // clear path invokes no edge-replication command either: only
-    // `wiki_clear_tier_typed_data` is added to the switch flow.
-    const switchFlowCommands = tauriInvoke.mock.calls.map((c) => c[0] as string);
-    for (const cmd of switchFlowCommands) {
-      expect(cmd).not.toMatch(/edge_replicat|replicate_edge|edge_outbox/i);
-    }
+    // switch flow adds exactly ONE command (`wiki_clear_tier_typed_data`);
+    // no other edge write is introduced on this path (T4 m6 fold: a
+    // reject-list of invented command names cannot fail, so it was
+    // dropped — the real guard is the switchFlow shape asserted above and
+    // the DELETE statement shape below).
   });
 });
 

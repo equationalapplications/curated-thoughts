@@ -38,9 +38,13 @@ gate LIFTED and the implementation lane ran (see I1 below).
       command `wiki_clear_tier_typed_data` (tier_switch_clear.rs) with 9
       unit tests, T3 frontend rewired (vitest green), T4 reviewed (NO
       compensating event needed), T6 gates green. Implementation PR
-      **curated-thoughts#485** opened `--draft` (head 6323c99a, MERGEABLE);
-      `gh pr ready` + `--merge` HELD for owner word. T1.5 review ladder in
-      flight (budget ceiling $1.50, actuals disclosed per rung).
+      **curated-thoughts#485** opened `--draft` (MERGEABLE);
+      `gh pr ready` + `--merge` HELD for owner word. T4's original
+      "no compensating event needed" verdict was CORRECTED in review
+      (see the T4 section below): backfill re-typing does NOT replicate
+      — owner ruling pending (spec Errata E1). Review ladder: T1.5
+      (3 rungs) + T3 opus + T4 fable converged; folds pushed through
+      the T4-M1/M2 round.
 - [x] I2: spec folder archived in-tree WITH PR #485
       (specs/2026-12-08-ontology-manifest-switch/, Status stays Reviewed in
       the archive); post-merge `Status → Implemented (<merge_sha>)` flip is
