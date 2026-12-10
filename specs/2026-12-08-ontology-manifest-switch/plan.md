@@ -86,8 +86,10 @@ local gates green before any push.
   IMPLEMENTATION-TIME CORRECTION (spec Errata E1, PR #485): nothing
   triggers a peer's re-run — the engine's backfill re-typing
   (`entryRepo.updateOkfType`) emits no events, so peers apply the clears
-  and stay untyped until their OWN local backfill runs. Owner ruling
-  pending (options A/B/C, recommendation C).
+  and stay untyped until their OWN local backfill runs. RULED Q4 (Kurt,
+  2026-12-09 evening): (C) D2 engine lane owns re-typing emission
+  (expo-llm-wiki#535); (A) is the accepted interim posture; CT emits no
+  re-typed rows.
 - Rollback/event asymmetry (T4): a switch failure mid-way may leave events
   that peers apply although the local state rolled back. Decide in T4.
 - Anchor drift: main moves under the lane; re-derive every anchor by symbol

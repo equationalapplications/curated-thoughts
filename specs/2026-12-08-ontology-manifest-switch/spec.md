@@ -1,5 +1,6 @@
 ---
-status: Reviewed (2026-12-09 — owner rulings Q1/Q2/Q3, msg 1580248228807450656)
+status: Reviewed (2026-12-09 — owner rulings Q1/Q2/Q3 msg 1580248228807450656;
+  Q4/Q5 msg 1580411241766199329)
 date: 2026-12-09
 lane: issue #451 (ontology-manifest switch), kanban card t_dcdfffda, CT kanban 2
 base: main @ da11f93c624fe8bae0c8fb523a5d0820ff19b95a
@@ -126,23 +127,26 @@ work does not get lost. **Filed: expo-llm-wiki#535** (2026-12-09) — it
 records the ruling, the engine scope, and the 14-day gate. CT-side wiring waits for that issue's engine release; it
 is not part of the D1 implementation PR.
 
-## 5. Owner rulings (recorded 2026-12-09, msg 1580248228807450656)
+## 5. Owner rulings (recorded 2026-12-09)
 
-- **Q1 — emit.** The switch clear emits outbox parity events (§4.1).
-- **Q2 — engine.** Edge restoration runs as a separate engine lane (§4.2).
-- **Q4 — re-typing propagation routed to the engine lane (Kurt, 2026-12-09
-  evening):** (C) D2 engine lane owns re-typing emission
-  (expo-llm-wiki#535); (A) peers re-type from their own manifest on their
-  own schedule is the accepted interim posture until D2 lands; CT emits
-  no re-typed rows (§4.1).
-- **Q5 — tombstones stay IN the clear's scope (Kurt, 2026-12-09 evening):**
-  parity kept. `undeny_fact_at` (`queue.rs:1056`) resurrects tombstones
-  across replicas (`deleted_at = NULL` + outbox Update), so filtering
-  `deleted_at IS NULL` would let a resurrected row wake with stale typed
-  data after a tier switch. The command emits only for CHANGED rows, so
-  already-untyped tombstones generate no churn (§10 E3).
-- **Q3 — local-only.** Edge deletes do not replicate; `commit.rs:2560`
-  stays authoritative.
+- **Q1 — emit** (msg 1580248228807450656). The switch clear emits outbox
+  parity events (§4.1).
+- **Q2 — engine** (msg 1580248228807450656). Edge restoration runs as a
+  separate engine lane (§4.2).
+- **Q3 — local-only** (msg 1580248228807450656). Edge deletes do not
+  replicate; `commit.rs:2560` stays authoritative.
+- **Q4 — re-typing propagation routed to the engine lane** (Kurt,
+  2026-12-09 evening, msg 1580411241766199329): (C) D2 engine lane owns
+  re-typing emission (expo-llm-wiki#535); (A) peers re-type from their own
+  manifest on their own schedule is the accepted interim posture until D2
+  lands; CT emits no re-typed rows (§4.1).
+- **Q5 — tombstones stay IN the clear's scope** (Kurt, 2026-12-09 evening,
+  msg 1580411241766199329): parity kept. `undeny_fact_at`
+  (`queue.rs:1056`) resurrects tombstones across replicas (`deleted_at =
+  NULL` + outbox Update), so filtering `deleted_at IS NULL` would let a
+  resurrected row wake with stale typed data after a tier switch. The
+  command emits only for CHANGED rows, so already-untyped tombstones
+  generate no churn (§10 E3).
 
 ## 6. Files touched (D1 scope)
 
@@ -200,18 +204,22 @@ the LEDGER.
   peers the CLEAR (§4.1, ruling Q1) but not the re-typed values: after a
   successful switch a peer is untyped until its own local backfill runs.
   §4.1's "apply is the normal Update path" parity language described the
-  clear correctly but implied more than the engine delivers. Owner
-  ruling pending (options: accept as Q1 posture / CT-side post-backfill
-  emit / route to the D2 engine lane expo-llm-wiki#535). §4.1/§7 text
-  will be amended to match the ruling before `gh pr ready`.
-- **E2 — The clear and the edge delete are two transactions.** The Rust
-  command commits (and emits) before the frontend's entity-wide
-  `DELETE FROM llm_wiki_edges` runs. A DELETE failure after a committed
-  clear leaves stale local edges under re-typed rows — local-graph-only
-  (edges do not replicate, Q3). Pre-existing pattern (the old raw SQL
-  had the same two-step shape, minus the emit); documented rather than
-  restructured, since moving the delete into the command contradicts
-  §4.1's "edge delete stays frontend-side" letter.
+  clear correctly but implied more than the engine delivers. **RULED Q4
+  (Kurt, 2026-12-09 evening, Discord msg 1580411241766199329): (C)** —
+  re-typing emission is D2 engine-lane scope (expo-llm-wiki#535, ruling
+  comment recorded there); **(A)** is the accepted interim posture;
+  §4.1 amended accordingly before `gh pr ready`.
+- **E2 — The clear and the edge delete are two transactions. DISPOSITION
+  (3-3 cycle 1): the rollback-order half was FIXED in code, the
+  two-transaction shape stays DOCUMENTED-AS-ACCEPTED (not owner-ruled —
+  damage is local-graph-only).** The Rust command commits (and emits)
+  before the frontend's entity-wide edge delete runs. A delete failure
+  after a committed clear previously SKIPPED the tier in the rollback
+  (the tier registered only after `clearTierTypedData` returned) — fixed
+  (M1 fold): the tier registers before the delete, so the rollback
+  reaches it; stale local edges remain under re-typed rows
+  (local-graph-only, edges do not replicate, Q3). Pre-existing pattern
+  (the old raw SQL had the same two-step shape, minus the emit).
 - **E3 — Tombstoned rows are IN scope for the clear. RULED Q5 (Kurt,
   2026-12-09 evening): parity KEPT** — `undeny_fact_at` (`queue.rs:1056`)
   resurrects tombstones across replicas, so a `deleted_at IS NULL` filter

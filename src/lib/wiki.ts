@@ -119,7 +119,6 @@ export const KIND_VOCAB = ["rule", "decision", "lesson", "trap"] as const;
  * it clears without reclassifying (skips the backfill loop below).
  */
 async function clearTierTypedData(entityId: string): Promise<void> {
-  const p = WIKI_TABLE_PREFIX;
   // Issue #451 (spec §4.1, owner ruling Q1 "emit"): the typed-data clear
   // rides the `wiki_clear_tier_typed_data` Rust command instead of this
   // function's old raw-SQL UPDATE pair. One BEGIN IMMEDIATE transaction
@@ -141,15 +140,30 @@ async function clearTierTypedData(entityId: string): Promise<void> {
   // could nest a transaction inside an open engine `withTransactionAsync`
   // on the shared connection, and SQLite rejects nested BEGIN loudly
   // (T4 fold M2, PR #485).
+  //
+  // SPLIT (3-3 cycle-1 fold M1): this function now performs ONLY the
+  // command; the entity-wide edge delete moved to `deleteTierEdges` and is
+  // called by `applyOntologyChange` AFTER the tier is registered in
+  // `clearedTiers`. Previously the DELETE ran inside this function, so a
+  // DELETE failure threw before the caller could register the tier and the
+  // rollback skipped it entirely — while the clear (and its now-replicating
+  // events) had already committed.
   await runQueued(() => invoke("wiki_clear_tier_typed_data", { entityId }));
-  // Q6 AS FOLDED: the entity-wide edge delete stays — frontend-side and
-  // LOCAL-ONLY (owner ruling Q3: `commit.rs` "No outbox rows: edges are
-  // not replicated" stays authoritative), no selective edge retention
-  // (edge restoration is issue #451 / tracking expo-llm-wiki#535, out of
-  // lane). Edges hold only ontology-classified links — see
-  // `edgeRepo.addIgnoreDuplicate`, never other kinds of links.
+}
+
+/**
+ * The entity-wide edge delete for one tier — frontend-side and LOCAL-ONLY
+ * (owner ruling Q3: `commit.rs` "No outbox rows: edges are not replicated"
+ * stays authoritative), no selective edge retention (edge restoration is
+ * issue #451 / tracking expo-llm-wiki#535, out of lane). Edges hold only
+ * ontology-classified links — see `edgeRepo.addIgnoreDuplicate`, never
+ * other kinds of links. Called by `applyOntologyChange` AFTER the tier is
+ * registered in `clearedTiers` (3-3 cycle-1 fold M1) so a failure here
+ * still rolls the tier back.
+ */
+async function deleteTierEdges(entityId: string): Promise<void> {
   await tauriWikiAdapter.runAsync(
-    `DELETE FROM ${p}edges WHERE entity_id = ?`,
+    `DELETE FROM ${WIKI_TABLE_PREFIX}edges WHERE entity_id = ?`,
     [entityId],
   );
 }
@@ -193,7 +207,11 @@ export async function applyOntologyChange(next: OntologySelection): Promise<void
   try {
     for (const entityId of seededOntologyEntityIds()) {
       await clearTierTypedData(entityId);
+      // Registered BEFORE the edge delete (3-3 cycle-1 fold M1): a DELETE
+      // failure must roll this tier back — the clear already committed and
+      // emitted replicating events.
       clearedTiers.push(entityId);
+      await deleteTierEdges(entityId);
       await wiki.setOntologyManifest(entityId, manifest, { mode });
       // `off` does not classify facts and the engine reports `remaining === 0`
       // immediately; skip the loop to avoid the no-op round-trip.

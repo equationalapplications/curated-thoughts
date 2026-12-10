@@ -553,7 +553,8 @@ mod tests {
             .unwrap();
         assert!(
             created_at >= before_wall && created_at < 9_000_000_000_000,
-            "outbox enqueue stamp is wall-clock, not the bumped token              (lower AND upper bound — T4 m1 fold): {created_at}"
+            "outbox enqueue stamp is wall-clock, not the bumped token \
+             (lower AND upper bound — T4 m1 fold): {created_at}"
         );
     }
 
@@ -621,12 +622,14 @@ mod tests {
         assert_eq!(other, "component", "other-entity row untouched");
     }
 
-    /// T3 fold: tombstoned rows (deleted_at set) are IN scope for the clear
-    /// — no deleted_at filter, parity with the old raw SQL — so the payload
-    /// must carry `deleted_at` so a peer apply KEEPS the tombstone rather
-    /// than resurrecting the row as a live untyped fact. Pinning the wire
-    /// shape here; whether tombstones should be filtered out of the clear
-    /// entirely is an owner-ruling question (T3 finding, not pre-answered).
+    /// Tombstoned rows (deleted_at set) are IN scope for the clear (Q5:
+    /// parity kept — undeny_fact_at resurrects tombstones across replicas,
+    /// so no deleted_at filter): the payload must carry `deleted_at` so a
+    /// peer apply KEEPS the tombstone rather than resurrecting the row as
+    /// a live untyped fact. Q5 also flagged an untraced theoretical race —
+    /// a concurrent undeny on a peer losing to this fresher token under
+    /// LWW apply — recorded in spec §10 E3 pending a focused apply-path
+    /// trace.
     #[test]
     fn switch_clear_payload_carries_deleted_at_for_tombstones() {
         let seed = Seed::new();
@@ -688,10 +691,6 @@ mod tests {
         assert_eq!(seed.outbox_total(), 0);
     }
 
-    /// Carry-contract regression rail (plan T2): EVERY typed column the
-    /// UPDATE NULLs rides the payload as an explicit null. Today that is
-    /// `okf_type` alone — this test fails if the UPDATE set grows without
-    /// the payload following (re-check posture, spec §4.1).
     /// T4 m2 fold: the chunked path is exercised end-to-end — 600 typed
     /// rows (crosses one CHUNK=500 boundary), every row cleared, exactly
     /// 600 outbox Updates, no partial-clear bail.
@@ -760,6 +759,12 @@ mod tests {
         assert_eq!(skew, 9_000_000_000_001, "skewed row still gets stored+1");
     }
 
+    /// Carry-contract regression rail (plan T2): EVERY typed column the
+    /// UPDATE NULLs rides the payload as an explicit null. Today that is
+    /// `okf_type` alone — this test fails if the UPDATE set grows without
+    /// the payload following (re-check posture, spec §4.1). LINT-STYLE
+    /// RAIL (T3 note): parses the module's own source; renamed to what it
+    /// actually pins — the SET clause, not the payload (T4 m5).
     #[test]
     fn switch_clear_update_nulls_exactly_okf_type() {
         // Structural pin: the UPDATE statements in this module set exactly

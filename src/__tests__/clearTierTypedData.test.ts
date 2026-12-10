@@ -123,10 +123,10 @@ describe('clearTierTypedData rides the Rust command (issue #451, ruling Q1)', ()
 
     const calls = clearCommandCalls();
     expect(calls.length).toBeGreaterThan(0);
+    // Routing is 1:1 — every command invocation was wrapped by the queue
+    // (T4 m5 fold: the previous second assertion compared the same mock
+    // against itself and could not fail; dropped).
     expect(wikiAdapterRunQueued).toHaveBeenCalledTimes(calls.length);
-    // Every queued wrapper, when executed, performs exactly one command
-    // invocation (the routing is 1:1 — no fire-and-forget escape).
-    expect(wikiAdapterRunQueued.mock.calls.length).toBe(calls.length);
   });
 });
 
@@ -339,5 +339,59 @@ describe('mid-switch backfill failure rollback (F1, Fable T4)', () => {
     );
     // The ontology slug row was cleared by the forward pass before failing.
     expect(rows.every((r) => r.okf_type !== 'Person')).toBe(true);
+  });
+});
+
+// 3-3 CYCLE-1 FOLD M1 (issue #451 / PR #485): a failure in the tier's edge
+// DELETE — which now runs AFTER the tier is registered in `clearedTiers`
+// (the M1 split) — must still roll that tier back: the clear already
+// committed and emitted replicating events, so the tier cannot be skipped
+// by the catch block's rollback loop. This is the exact gap M1 closed; the
+// test fails the FIRST tier's DELETE and asserts the rollback reaches it.
+describe('edge-delete failure rollback (3-3 cycle-1 fold M1)', () => {
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    __resetOntologySelectionForTests();
+    await initWorkspaceId('/Users/foo/Vault');
+  });
+
+  it('a DELETE failure after the command still rolls the cleared tier back', async () => {
+    const clearedEntities: string[] = [];
+    tauriInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'get_workspace_id') {
+        return 'tier_working::abc123deadbeef01';
+      }
+      if (cmd === 'wiki_clear_tier_typed_data') {
+        clearedEntities.push(String(args?.entityId));
+        return { cleared_entries: [], cleared_tasks: [] };
+      }
+      return undefined;
+    });
+    let deletes = 0;
+    wikiAdapterRunAsync.mockImplementation(async (sql: string) => {
+      if (typeof sql === 'string' && sql.startsWith('DELETE FROM')) {
+        deletes += 1;
+        if (deletes === 1) throw new Error('edge delete failed');
+        return { changes: 0, lastInsertRowId: 0 };
+      }
+      return { changes: 0, lastInsertRowId: 0 };
+    });
+
+    await expect(applyOntologyChange('schema-software-org')).rejects.toThrow(
+      'edge delete failed',
+    );
+
+    // The first tier was cleared (command ran), its DELETE failed — and it
+    // WAS registered for rollback: the catch block re-applies the PRIOR
+    // manifest (schema-org, strict) for tier_fact and re-runs backfill.
+    expect(clearedEntities[0]).toBe('tier_fact');
+    const rollbackCalls = setOntologyManifest.mock.calls.filter(
+      (c) => c[0] === 'tier_fact' && c[2]?.mode === 'strict',
+    );
+    expect(
+      rollbackCalls.length,
+      'rollback must reach the tier whose DELETE failed',
+    ).toBeGreaterThan(0);
+    expect(runOntologyBackfill).toHaveBeenCalled();
   });
 });

@@ -42,7 +42,8 @@ gate LIFTED and the implementation lane ran (see I1 below).
       `gh pr ready` + `--merge` HELD for owner word. T4's original
       "no compensating event needed" verdict was CORRECTED in review
       (see the T4 section below): backfill re-typing does NOT replicate
-      — owner ruling pending (spec Errata E1). Review ladder: T1.5
+      — RULED Q4 (C) engine lane w/ (A) interim, spec Errata E1. Review
+      ladder: T1.5
       (3 rungs) + T3 opus + T4 fable converged; folds pushed through
       the T4-M1/M2 round (head 18c82f49). FULL T6 GATE SUITE GREEN ON THE
       COMMITTED HEAD: fmt 0, clippy src-tauri 0 (--deny warnings), clippy
@@ -80,7 +81,8 @@ hold: (1) the rollback reclassifies from the just-cleared state and
 never un-clears, so emitted clear events match post-rollback local
 state; (2) in-command failure is all-or-nothing (single BEGIN IMMEDIATE
 tx; outbox pushed inside the same tx). OPEN QUESTION surfaced to the
-owner (ruling pending): after ANY successful backfill (forward or
+owner — RULED Q4 (C) engine lane w/ (A) interim): after ANY successful
+backfill (forward or
 rollback), re-typed rows exist only locally — peers apply the clears
 and stay untyped until their own local backfill runs. Options: (A)
 accept as the Q1 posture and correct the spec text; (B) CT emits
@@ -108,6 +110,7 @@ typed-data clear (Rust command, emits) and the entity-wide edge delete
 (frontend raw SQL, local-only) are separate transactions. If the DELETE
 fails after the command commits, the rollback backfill re-types rows
 while stale edges remain — local-graph-only inconsistency (edges do not
-replicate, Q3). Fixing it would move the delete into the command,
-contradicting spec §4.1's "edge delete stays frontend-side" letter —
-folded into the pending owner-ruling round rather than changed here.
+replicate, Q3). DISPOSITION (3-3 cycle 1): the rollback-order half was
+FIXED in code (M1 fold — the tier registers in `clearedTiers` BEFORE the
+delete, so the rollback reaches it); the two-transaction shape stays
+documented-as-accepted (E2, not owner-ruled — damage is local-graph-only).
