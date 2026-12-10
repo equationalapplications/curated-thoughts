@@ -120,19 +120,22 @@ fn clear_table(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut changed_total = 0usize;
     let mut cleared = Vec::with_capacity(ids.len());
     for chunk in ids.chunks(CHUNK) {
+        // Per-chunk fail-fast (T3 fold): the count check runs per chunk, not
+        // once after all chunks — a mismatch bails before later chunks build
+        // outbox rows. Harmless either way (the tx rolls back), but the
+        // error names the failing chunk's size.
         let changed = update_okf_null(conn, table, chunk, wall_now)?;
-        changed_total += changed;
+        if changed != chunk.len() {
+            bail!(
+                "switch clear: UPDATE matched {changed} of {} typed row(s) in \
+                 one llm_wiki_{table} chunk — refusing a partial clear; \
+                 transaction rolled back",
+                chunk.len()
+            );
+        }
         cleared.extend(push(conn, chunk, entity_id, wall_now)?);
-    }
-    if changed_total != ids.len() {
-        bail!(
-            "switch clear: UPDATE matched {changed_total} of {} typed row(s) on \
-             llm_wiki_{table} — refusing a partial clear; transaction rolled back",
-            ids.len()
-        );
     }
     Ok(cleared)
 }
@@ -631,6 +634,33 @@ mod tests {
         assert_eq!(other, "component", "other-entity row untouched");
     }
 
+    /// T3 fold: tombstoned rows (deleted_at set) are IN scope for the clear
+    /// — no deleted_at filter, parity with the old raw SQL — so the payload
+    /// must carry `deleted_at` so a peer apply KEEPS the tombstone rather
+    /// than resurrecting the row as a live untyped fact. Pinning the wire
+    /// shape here; whether tombstones should be filtered out of the clear
+    /// entirely is an owner-ruling question (T3 finding, not pre-answered).
+    #[test]
+    fn switch_clear_payload_carries_deleted_at_for_tombstones() {
+        let seed = Seed::new();
+        seed.entry("e-tomb", Some("component"), 100);
+        seed.conn
+            .execute(
+                "UPDATE llm_wiki_entries SET deleted_at = 900 WHERE id = 'e-tomb'",
+                [],
+            )
+            .unwrap();
+        let report = clear_tier_typed_data(&seed.conn, "ent-1").unwrap();
+        assert_eq!(report.cleared_entries, vec!["e-tomb".to_string()]);
+        let payload = &seed.outbox_rows("entries", "e-tomb")[0].1;
+        assert_eq!(
+            payload["deleted_at"],
+            serde_json::json!(900),
+            "tombstone deleted_at rides the payload: {payload}"
+        );
+        assert_eq!(payload["okf_type"], serde_json::Value::Null);
+    }
+
     /// Spec §7 + ruling Q3: the clear command writes NO edge row and
     /// deletes none — the entity-wide edge delete stays frontend-side,
     /// local-only.
@@ -679,9 +709,11 @@ mod tests {
     fn every_nulled_column_rides_the_payload_as_explicit_null() {
         // Structural pin: the UPDATE statements in this module set exactly
         // `okf_type` (plus the updated_at token); the payload builders used
-        // here publish `okf_type` as explicit null. Parse the module source
-        // the way the frontend drift-guard parses Rust, so a grown UPDATE
-        // set without a matching payload change turns red.
+        // here publish `okf_type` as explicit null. This is a LINT-STYLE
+        // RAIL, not a behaviour test (T3 note): it parses the module's own
+        // source and is coupled to formatting — rustfmt or a refactor that
+        // moves the SQL breaks the anchor, loudly (the zero-match assert
+        // fails), not silently.
         let src = include_str!("tier_switch_clear.rs");
         let cut = src.split("#[cfg(test)]").next().unwrap();
         // The UPDATE rides a format! TEMPLATE shared by the entries and tasks
