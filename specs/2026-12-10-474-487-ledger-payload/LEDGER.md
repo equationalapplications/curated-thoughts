@@ -72,9 +72,16 @@ the single module declaration.
       `db::commit`; deliberate, recorded here per owner pin on
       non-blocking discoveries). CI-exact suite run 1: 2424 passed / 1
       failed (the Q10 guard itself). Frontend vitest run 1: exit 0.
-      Run 2 (all gates after fixes) pending.
-- [ ] T6: PR --draft (Closes #474, closes #487. / Related #451), ready +
-      merge HELD for owner word.
+      Run 2 (all gates after fixes) **ALL GREEN**: fmt clean; clippy
+      src-tauri (all-targets, test-utils) OK; clippy tools (CI shape) OK;
+      CI-exact suite **2906 passed / 0 failed** (SUITE_EXIT=0); frontend
+      vitest **715 passed / 1 skipped, 106 files**. heavy-build.owner
+      released after gates.
+- [x] T6: PR **#490** opened `--draft` on `lane/474-487-ledger-payload`
+      (`Closes #474, closes #487.` / `Related #451` in body; isDraft
+      verified true on read-back). `gh pr ready` and `--merge` HELD for
+      owner word. Post-gate cleanup: `cargo clean` on the worktree target
+      (48.2 GiB freed; /mnt/kv-work back to 67G free, above the 30G floor).
 
 ## Working notes
 
