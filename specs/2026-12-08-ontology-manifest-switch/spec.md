@@ -1,6 +1,6 @@
 ---
-status: Reviewed (2026-12-09 — owner rulings Q1/Q2/Q3 msg 1580248228807450656;
-  Q4/Q5 msg 1580411241766199329)
+status: Implemented (2026-12-10 — PR #485 merged as 38a6efd54f881cb196c11a4c2f8d735fdde420c9;
+  owner rulings Q1/Q2/Q3 msg 1580248228807450656, Q4/Q5 msg 1580411241766199329)
 date: 2026-12-09
 lane: issue #451 (ontology-manifest switch), kanban card t_dcdfffda, CT kanban 2
 base: main @ da11f93c624fe8bae0c8fb523a5d0820ff19b95a

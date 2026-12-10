@@ -1,5 +1,5 @@
 ---
-status: in-flight
+status: implemented
 date: 2026-12-09
 lane: issue #451 (ontology-manifest switch), kanban card t_dcdfffda, CT kanban 2
 spec: specs/2026-12-08-ontology-manifest-switch/spec.md (Reviewed 2026-12-09)
@@ -7,7 +7,8 @@ spec: specs/2026-12-08-ontology-manifest-switch/spec.md (Reviewed 2026-12-09)
 
 # LEDGER — ontology-manifest switch spec lane
 
-What's in flight: spec Reviewed; plan v1 + LEDGER owner-signed-off
+What's in flight: IMPLEMENTED — PR #485 merged 2026-12-10 as 38a6efd5
+(owner merge). Spec Reviewed; plan v1 + LEDGER owner-signed-off
 (2026-12-09, msg 1580249338058383571); D2 tracking issue filed
 (expo-llm-wiki#535). PR #477 MERGED 2026-12-09 (7c971a4a) — the parked
 gate LIFTED and the implementation lane ran (see I1 below).
