@@ -44,7 +44,12 @@ gate LIFTED and the implementation lane ran (see I1 below).
       (see the T4 section below): backfill re-typing does NOT replicate
       — owner ruling pending (spec Errata E1). Review ladder: T1.5
       (3 rungs) + T3 opus + T4 fable converged; folds pushed through
-      the T4-M1/M2 round.
+      the T4-M1/M2 round (head 18c82f49). FULL T6 GATE SUITE GREEN ON THE
+      COMMITTED HEAD: fmt 0, clippy src-tauri 0 (--deny warnings), clippy
+      tools 0, all-targets suite 0 (2420 lib + all integration binaries
+      incl. edge_writer_gate), frontend 714/714. Ladder CLOSED — T1.5
+      (3 rungs) + T3 opus + T4 fable, all findings adjudicated and folded;
+      spend $3.85 of ceilings $1.50+$2.50+$6.00.
 - [x] I2: spec folder archived in-tree WITH PR #485
       (specs/2026-12-08-ontology-manifest-switch/, Status stays Reviewed in
       the archive); post-merge `Status → Implemented (<merge_sha>)` flip is
