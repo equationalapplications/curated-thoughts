@@ -88,6 +88,19 @@ re-typed rows post-backfill (broadcasts manifest-A types to peers whose
 manifests are machine-local — possibly wrong); (C) route re-typing
 emission to the D2 engine lane (expo-llm-wiki#535).
 
+## OWNER RULINGS RECORDED (Kurt, 2026-12-09 evening, Discord msg 1580411241766199329)
+
+- **E1/Q4 → (C):** re-typing outbox propagation routed to the D2 engine
+  lane (expo-llm-wiki#535 — must add emission on `updateOkfType`);
+  (A) peers re-type on their own schedule is the ACCEPTED INTERIM posture;
+  CT emits no re-typed rows. Spec §4.1/§5/§9 amended.
+- **E3/Q5 → parity KEPT:** tombstones stay in the clear's scope —
+  `undeny_fact_at` (`queue.rs:1056`) resurrects tombstones across
+  replicas, so a filter would wake restored rows with stale typed data;
+  changed-rows-only emission means already-untyped tombstones create no
+  churn. No code change (current behavior IS the ruling). Spec §5/§10
+  amended.
+
 ## T1.5 rung-3 addendum (2026-12-09 evening)
 
 Two-transaction gap DOCUMENTED (rung-3 MINOR, pre-existing pattern): the

@@ -100,6 +100,20 @@ emitted payload must honor the OKF v0.3 contract from #458/#459:
   replays the row verbatim apart from the cleared type. Column and payload
   never disagree (Lane 2 parity, `commit.rs:4817-4820`).
 
+**Re-typing propagation — RULED (Q4, 2026-12-09): engine lane, interim
+asymmetry accepted.** The engine's backfill re-typing
+(`entryRepo.updateOkfType`, core-llm-wiki dist :1609-1616) emits NO outbox
+events and does not bump `updated_at`. So after a successful switch, peers
+apply the clears but do NOT receive the re-typed values: re-typed rows
+exist only locally until the peer's own backfill runs (its own machine-
+local manifest, its own schedule). Ruling: **(C)** — re-typing outbox
+propagation is routed to the D2 engine lane (expo-llm-wiki#535, which
+must add emission on `updateOkfType` to its scope); **(A)** — peers stay
+untyped until their own local backfill — is the ACCEPTED INTERIM posture
+until D2 lands. CT must NOT emit re-typed rows from the frontend or a
+CT-side command. §7's parity language describes the CLEAR side; the
+re-typing side is intentionally asymmetric until D2 ships.
+
 ### 4.2 D2 — edge restoration for kept kind rows (ruled: engine lane)
 
 The owner ruled O1: edge restoration is an engine lane in `expo-llm-wiki`
@@ -116,6 +130,17 @@ is not part of the D1 implementation PR.
 
 - **Q1 — emit.** The switch clear emits outbox parity events (§4.1).
 - **Q2 — engine.** Edge restoration runs as a separate engine lane (§4.2).
+- **Q4 — re-typing propagation routed to the engine lane (Kurt, 2026-12-09
+  evening):** (C) D2 engine lane owns re-typing emission
+  (expo-llm-wiki#535); (A) peers re-type from their own manifest on their
+  own schedule is the accepted interim posture until D2 lands; CT emits
+  no re-typed rows (§4.1).
+- **Q5 — tombstones stay IN the clear's scope (Kurt, 2026-12-09 evening):**
+  parity kept. `undeny_fact_at` (`queue.rs:1056`) resurrects tombstones
+  across replicas (`deleted_at = NULL` + outbox Update), so filtering
+  `deleted_at IS NULL` would let a resurrected row wake with stale typed
+  data after a tier switch. The command emits only for CHANGED rows, so
+  already-untyped tombstones generate no churn (§10 E3).
 - **Q3 — local-only.** Edge deletes do not replicate; `commit.rs:2560`
   stays authoritative.
 
@@ -159,6 +184,8 @@ is not part of the D1 implementation PR.
 - Bundle import apply semantics — already honor the payload's typed state.
 - The engine's typed-row edge backfill — owns its own lane (§4.2) and
   tracking issue.
+- Backfill re-typing outbox emission — RULED Q4: engine lane
+  (expo-llm-wiki#535) after D2; CT emits no re-typed rows (§4.1).
 - Any `.rs` implementation before plan sign-off (lane boundary).
 
 ## 10. Errata (implementation-time, 2026-12-09)
@@ -185,8 +212,11 @@ the LEDGER.
   had the same two-step shape, minus the emit); documented rather than
   restructured, since moving the delete into the command contradicts
   §4.1's "edge delete stays frontend-side" letter.
-- **E3 — Tombstoned rows are IN scope for the clear.** No `deleted_at`
-  filter (parity with the old SQL): tombstones emit a full-row Update
-  whose payload carries `deleted_at`, so a peer apply keeps the
-  tombstone. Whether tombstones should be excluded from the clear is
-  folded into the E1 owner-ruling round.
+- **E3 — Tombstoned rows are IN scope for the clear. RULED Q5 (Kurt,
+  2026-12-09 evening): parity KEPT** — `undeny_fact_at` (`queue.rs:1056`)
+  resurrects tombstones across replicas, so a `deleted_at IS NULL` filter
+  would let a resurrected row wake with stale typed data after a tier
+  switch. No filter added; the changed-rows-only emission means
+  already-untyped tombstones generate no churn. The tombstone payload
+  (`deleted_at` rides; test `switch_clear_payload_carries_deleted_at_for_tombstones`)
+  pins the wire shape.
