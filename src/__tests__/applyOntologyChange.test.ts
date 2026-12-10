@@ -7,6 +7,7 @@ const { setOntologyManifest, runOntologyBackfill, wikiAdapterRunAsync, wikiAdapt
     wikiAdapterRunAsync: vi.fn().mockResolvedValue({ changes: 0, lastInsertRowId: 0 }),
     wikiAdapterRunQueued: vi.fn((op: () => Promise<unknown>) => op()),
     tauriInvoke: vi.fn((cmd: string, _args?: Record<string, unknown>): Promise<unknown> => {
+      void _args; // consumed: ESLint no-unused-vars does not exempt underscore names (CodeRabbit CI fold)
       if (cmd === 'get_workspace_id') {
         return Promise.resolve('tier_working::abc123deadbeef01');
       }

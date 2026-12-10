@@ -5,7 +5,13 @@ import jsxA11y from "eslint-plugin-jsx-a11y";
 
 export default [
   {
-    ignores: ["node_modules", "dist", "build", "**/target", ".git", "pnpm-lock.yaml", ".worktree", ".worktrees"],
+    ignores: ["node_modules", "dist", "build", "**/target", ".git", "pnpm-lock.yaml", ".worktree", ".worktrees",
+      // The AGENTS-canonical shared cargo build cache (gitignored at
+      // .gitignore:47): ESLint's flat config does not read .gitignore, and
+      // generated `out/__global-api-script.js` files inside the cache fail
+      // no-unused-expressions when a lane points CARGO_TARGET_DIR here
+      // (CodeRabbit CI fold, PR #485).
+      ".cargo-shared-target", "**/.cargo-shared-target"],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,
