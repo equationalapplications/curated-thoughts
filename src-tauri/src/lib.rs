@@ -3630,6 +3630,16 @@ fn wiki_run(
 }
 
 #[tauri::command]
+fn wiki_clear_tier_typed_data(
+    entity_id: String,
+    db_state: State<DbState>,
+) -> Result<crate::db::tier_switch_clear::SwitchClearReport, String> {
+    let guard = db_state.0.lock().unwrap();
+    crate::db::tier_switch_clear::clear_tier_typed_data(&guard.0, &entity_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn wiki_get_all(
     sql: String,
     params: Vec<JsonVal>,
@@ -4609,6 +4619,7 @@ pub fn make_test_app(tmp_path: &std::path::Path) -> tauri::App<tauri::test::Mock
             proposals_api::get_proposed_content,
             entities_api::list_entities_cmd,
             entities_api::get_entity_cmd,
+            wiki_clear_tier_typed_data,
             entities_api::create_entity_cmd,
             entities_api::update_entity_summary_cmd,
             entities_api::archive_entity_cmd,
@@ -5238,6 +5249,7 @@ pub fn run() {
             wiki_run,
             wiki_get_all,
             wiki_get_first,
+            wiki_clear_tier_typed_data,
             purge_off_manifest_edges_cmd,
             embed_text,
             generate_text,
@@ -5262,6 +5274,7 @@ pub fn run() {
             proposals_api::get_proposed_content,
             entities_api::list_entities_cmd,
             entities_api::get_entity_cmd,
+            wiki_clear_tier_typed_data,
             entities_api::create_entity_cmd,
             entities_api::update_entity_summary_cmd,
             entities_api::archive_entity_cmd,

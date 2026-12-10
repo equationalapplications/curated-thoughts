@@ -56,6 +56,7 @@ const EXPECTED_FIXTURE_COUNTS: &[(&str, usize)] = &[
     // census test (report lists resolved self-loops) — read-side only.
     ("src/db/merge_duplicates.rs", 1),
     ("src/db/queries.rs", 1),
+    ("src/db/tier_switch_clear.rs", 1), // #451 switch-clear: in-memory fixture seeds one edge to prove the command never writes a row on the edges table (ruling Q3 local-only)
     ("src/db/wiki_forget.rs", 1),
     ("src/db/wisdom.rs", 3),
     ("src/lib.rs", 3),

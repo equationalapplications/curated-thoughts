@@ -119,26 +119,27 @@ export const KIND_VOCAB = ["rule", "decision", "lesson", "trap"] as const;
  */
 async function clearTierTypedData(entityId: string): Promise<void> {
   const p = WIKI_TABLE_PREFIX;
-  // Librarian kind tags (KIND_VOCAB) ARE manifest node types — under
-  // `schema-software-org` the engine's LLM backfill may write them too —
-  // so the clear skips every row holding one of those slugs, whoever wrote
-  // it (spec Q6 AS FOLDED); every other typed row still clears. Values
-  // ride as parameters — never interpolated into the SQL text.
-  const vocabPlaceholders = KIND_VOCAB.map(() => "?").join(", ");
-  await tauriWikiAdapter.runAsync(
-    `UPDATE ${p}entries SET okf_type = NULL ` +
-      `WHERE entity_id = ? AND okf_type IS NOT NULL ` +
-      `AND okf_type NOT IN (${vocabPlaceholders})`,
-    [entityId, ...KIND_VOCAB],
-  );
-  await tauriWikiAdapter.runAsync(
-    `UPDATE ${p}tasks SET okf_type = NULL ` +
-      `WHERE entity_id = ? AND okf_type IS NOT NULL ` +
-      `AND okf_type NOT IN (${vocabPlaceholders})`,
-    [entityId, ...KIND_VOCAB],
-  );
-  // Q6 AS FOLDED: the entity-wide edge delete stays — no selective edge
-  // retention (edge restoration is issue #451, out of lane).
+  // Issue #451 (spec §4.1, owner ruling Q1 "emit"): the typed-data clear
+  // rides the `wiki_clear_tier_typed_data` Rust command instead of this
+  // function's old raw-SQL UPDATE pair. One BEGIN IMMEDIATE transaction
+  // NULLs `okf_type` on every live entry/task for the tier (skipping
+  // KIND_VOCAB slugs — the Q6 fold, mirrored from `wisdom_match.rs`'s
+  // `pub const KIND_VOCAB` so both sides share one list), bumps
+  // `updated_at` skew-safe, and emits ONE full-row outbox Update per
+  // changed row whose payload carries `okf_type` as an EXPLICIT null and
+  // replays the row's stored carry fields (`last_accessed_at`,
+  // `access_count`, `stale_after_raw`, `okf_extra` — the #458/#459
+  // contract). The old raw-SQL UPDATE pair left the outbox empty (spec D1):
+  // peers never learned the clear and drifted. The vocab-skip NOT IN
+  // posture lives Rust-side now; the drift-guard vitest below pins the
+  // slug list, and the command's unit tests pin the payload parity.
+  await invoke("wiki_clear_tier_typed_data", { entityId });
+  // Q6 AS FOLDED: the entity-wide edge delete stays — frontend-side and
+  // LOCAL-ONLY (owner ruling Q3: `commit.rs` "No outbox rows: edges are
+  // not replicated" stays authoritative), no selective edge retention
+  // (edge restoration is issue #451 / tracking expo-llm-wiki#535, out of
+  // lane). Edges hold only ontology-classified links — see
+  // `edgeRepo.addIgnoreDuplicate`, never other kinds of links.
   await tauriWikiAdapter.runAsync(
     `DELETE FROM ${p}edges WHERE entity_id = ?`,
     [entityId],

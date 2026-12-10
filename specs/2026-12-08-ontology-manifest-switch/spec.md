@@ -1,0 +1,162 @@
+---
+status: Reviewed (2026-12-09 — owner rulings Q1/Q2/Q3, msg 1580248228807450656)
+date: 2026-12-09
+lane: issue #451 (ontology-manifest switch), kanban card t_dcdfffda, CT kanban 2
+base: main @ da11f93c624fe8bae0c8fb523a5d0820ff19b95a
+authority: INTENT rule 5 (machines share one set of facts); Lane 2 outbox-parity
+  rule; issue #451 thread; Lane 5 spec (specs/2026-12-06-lane5-kind-tagging) Q6 fold;
+  OKF v0.3 sync contract (PR #458 spec §3.1, PR #459 carry spec)
+---
+
+# Spec: ontology-manifest switch — outbox parity for typed-data clears, edge restoration for kept kind rows
+
+Status: Reviewed (2026-12-09). Owner ruled: emit parity events (Q1), engine
+lane for edge restoration (Q2), edge deletes stay local-only (Q3). Source:
+issue #451, found in the Lane 5 kind-tagging spec review (PR #450, cycles
+2–4, 2026-12-06).
+
+## 1. Problem
+
+A manifest switch runs `clearTierTypedData` on every seeded tier. The clear
+NULLs every non-kind `okf_type` and deletes every entity edge. It writes raw
+SQL through `wiki_run`. It emits no outbox event. Two defects survive on
+current main:
+
+- **D1 — sync divergence.** The switching machine clears typed rows in
+  silence. Peers apply no event and keep their typed rows. The machines no
+  longer hold one set of facts. This breaks INTENT rule 5.
+- **D2 — edge loss for kept kind rows.** Lane 5's Q6 fold makes kind rows
+  survive the clear. The edge delete stays entity-wide (owner-confirmed
+  reading, issue #451 comment). The backfill scans untyped facts only. So a
+  kept kind row persists edge-less across every switch, forever. Lane 5
+  deferred edge restoration to this issue, by name.
+
+A third defect rides along: the rollback path reclassifies from the cleared
+state. Deleted edges never come back, even when the rollback succeeds.
+
+## 2. Evidence (author re-read every cite at `da11f93c`)
+
+- `src/lib/wiki.ts:120-146` — `clearTierTypedData`: two parameterized UPDATEs
+  NULL `okf_type` where the slug is not in `KIND_VOCAB` (`:128-139`), then one
+  entity-wide `DELETE FROM edges` (`:140-145`). The Q6 skip comment names
+  issue #451 as the edge-restoration lane (`:140-141`).
+- `src/lib/wikiAdapter.ts:23-28` — `runAsync` calls the Tauri command
+  `wiki_run` with raw SQL. No outbox write exists on this path.
+- `src/lib/wiki.ts:191-208` — post-switch backfill loop. The comment states
+  the engine's backfill scans untyped facts only; classifier mode proposes
+  no edges.
+- `src/lib/wiki.ts:217-253` — rollback: re-run backfill from the cleared
+  state. No snapshot, no undo, no edge restore.
+- `src-tauri/src/db/commit.rs:1465-1522` — `wiki_fact_outbox_payload` carries
+  `okf_type` at `:1504`. Column and payload never disagree (Lane 2 parity).
+- `src-tauri/src/db/commit.rs:4817-4820` — the pinned parity test
+  `commit_fact_add_payload_kind_binds_okf_type_and_outbox_parity`.
+- `src-tauri/src/db/kind_retag.rs:1-15` — Lane 5 T3 precedent: per changed
+  row, one full-row outbox `Update` whose payload `okf_type` equals the
+  column, usage pair carried from the stored row.
+- `src-tauri/src/db/commit.rs:2559-2561` — "No outbox rows: edges are not
+  replicated." Edge non-replication is a recorded design choice.
+- `src-tauri/src/db/bundle_apply.rs:1505-1525` — a received bundle fact keeps
+  its `okf_type`; `:1649-1673` — an incoming payload does not overwrite a
+  locally retagged row. Peer apply honors the payload's typed state.
+- `src-tauri/src/db/bundle_apply.rs:1419-1443` — the OKF v0.3 contract in
+  test form: an explicit `null` clears on apply; an omitted key is
+  preserved-absent.
+- `src-tauri/src/lib.rs:5673-5728` — ontology selection is machine-local
+  config (`config.json` → `ontology.schema`). Nothing syncs it.
+- `src-tauri/src/db/restore_sync.rs:1-45` — the outbox reaches replicas; the
+  vault-switch capture flow preserves undrained rows verbatim.
+
+## 3. What Lane 5 already fixed
+
+Lane 5 (spec `specs/2026-12-06-lane5-kind-tagging`, Q6 as folded) made the
+clear skip `KIND_VOCAB` slugs and pinned the Rust↔TS vocab equality with a
+drift-guard vitest (`src/__tests__/clearTierTypedData.test.ts`). Kind slugs
+now survive a switch. Their edges do not. The issue body's direction 2
+(preserve kind slugs) is therefore landed; D1 and D2 remain open.
+
+## 4. Design (final per owner rulings 2026-12-09)
+
+### 4.1 D1 — outbox parity for the switch clear (ruled: emit)
+
+Move the typed-data clear out of raw frontend SQL. Add one Rust command that
+runs in the `kind_retag.rs` posture: one `BEGIN IMMEDIATE` transaction; per
+changed row, NULL `okf_type`, bump `updated_at`, and push one full-row
+outbox `Update` whose payload `okf_type` equals the column. The frontend
+command replaces the two UPDATEs in `clearTierTypedData`. The entity-wide
+edge delete stays frontend-side, local-only (ruling Q3).
+
+**Carry-contract pin (owner ruling, msg 1580248228807450656):** every
+emitted payload must honor the OKF v0.3 contract from #458/#459:
+
+- The cleared typed fields ride as an **explicit `null`** (`okf_type: null`,
+  key present). A peer apply then clears its row (contract:
+  `bundle_apply.rs:1419-1443`).
+- The payload must replay the row's **stored** `last_accessed_at`,
+  `access_count`, `stale_after_raw`, and `okf_extra`, so a peer apply never
+  wipes those fields. The carry struct from #459 provides the pair;
+  `stale_after_raw` and `okf_extra` ride from the row the same way.
+- The payload carries every other column from the stored row, so the Update
+  replays the row verbatim apart from the cleared type. Column and payload
+  never disagree (Lane 2 parity, `commit.rs:4817-4820`).
+
+### 4.2 D2 — edge restoration for kept kind rows (ruled: engine lane)
+
+The owner ruled O1: edge restoration is an engine lane in `expo-llm-wiki`
+(`@equationalapplications/core-llm-wiki`). The engine gains a typed-row edge
+backfill: `runOntologyBackfill` re-classifies edges for typed rows whose
+type exists in the active manifest. The engine lane owns the release and
+the 14-day npm maturity gate. CT wires the pass after the engine lands.
+**This lane must file a follow-up tracking issue for D2** so the engine
+work does not get lost. **Filed: expo-llm-wiki#535** (2026-12-09) — it
+records the ruling, the engine scope, and the 14-day gate. CT-side wiring waits for that issue's engine release; it
+is not part of the D1 implementation PR.
+
+## 5. Owner rulings (recorded 2026-12-09, msg 1580248228807450656)
+
+- **Q1 — emit.** The switch clear emits outbox parity events (§4.1).
+- **Q2 — engine.** Edge restoration runs as a separate engine lane (§4.2).
+- **Q3 — local-only.** Edge deletes do not replicate; `commit.rs:2560`
+  stays authoritative.
+
+## 6. Files touched (D1 scope)
+
+- `src-tauri/src/db/` — new module (a `kind_retag.rs` sibling) for the
+  switch-clear command; the carry struct from `commit.rs` provides the
+  usage pair.
+- `src-tauri/src/lib.rs` — command registration.
+- `src/lib/wiki.ts` — `clearTierTypedData` calls the new command for the
+  okf_type clears; the edge delete stays frontend-side, local-only.
+- `src/__tests__/clearTierTypedData.test.ts` — command-path and kind-skip
+  assertions; new outbox-parity Rust tests beside the `commit.rs:4817` test.
+
+## 7. Test plan
+
+- Rust: per changed row, one full-row `Update` payload; payload `okf_type`
+  is an explicit `null`; payload replays the stored `last_accessed_at`,
+  `access_count`, `stale_after_raw`, `okf_extra`; kind rows produce no event
+  and no NULL; unchanged rows produce no bump and no event; the task path
+  mirrors the fact path. All in `--features test-utils` form.
+- TS: drift-guard test stays green; switch-to-`off` still skips the backfill
+  loop; rollback still reclassifies; the edge delete still runs local-only.
+- Manual repro against a scratch brain, never `~/.brain/brain.db`.
+
+## 8. Rejected alternatives
+
+- We rejected selective edge retention in the clear (keep kind rows' edges).
+  The owner ruled this out in Lane 5: edges typed under the old manifest's
+  vocabulary could strand.
+- We rejected emitting one outbox event per tier. The outbox contract is
+  row-level; a tier-level event has no apply semantics on a peer.
+- We rejected widening the backfill to scan typed rows inside this lane.
+  The owner routed that work to a separate engine lane (ruling Q2).
+- We rejected replicating the edge delete. The owner ruled edges stay
+  local-only (ruling Q3); `commit.rs:2560` records that design.
+
+## 9. Out of scope
+
+- The `kind set` CLI path (`kind_retag.rs`) — already parity-correct.
+- Bundle import apply semantics — already honor the payload's typed state.
+- The engine's typed-row edge backfill — owns its own lane (§4.2) and
+  tracking issue.
+- Any `.rs` implementation before plan sign-off (lane boundary).
