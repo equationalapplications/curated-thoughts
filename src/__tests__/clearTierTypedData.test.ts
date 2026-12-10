@@ -245,7 +245,8 @@ describe('Rust↔TS KIND_VOCAB drift guard (spec test-plan item 15)', () => {
 // here is the TS-side contract (clear → delete → backfill → no re-clear).
 // The Rust unit tests own the command's internals; the rung-2 VERIFIED
 // gap that backfill re-typing emits NO events is an owner-ruling hold
-// point (LEDGER "OPEN QUESTION"), not covered by mocks here.
+// point (LEDGER "OPEN QUESTION" — now RULED Q4, msg 1580411241766199329;
+// see spec §10 Errata E1), not covered by mocks here.
 //
 // GREEN-BY-CONSTRUCTION DISCLOSURE: the catch block (wiki.ts) rolls back via
 // `setOntologyManifest` + backfill only and never re-clears, so this test

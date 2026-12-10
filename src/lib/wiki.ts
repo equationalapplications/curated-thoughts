@@ -107,9 +107,10 @@ export const KIND_VOCAB = ["rule", "decision", "lesson", "trap"] as const;
 /**
  * Null out `okf_type` on every entry/task row for `entityId` that is NOT
  * holding a KIND_VOCAB slug (NO deleted_at filter — tombstoned rows clear
- * too, matching the Rust command's WHERE), and drop its manifest-derived edges (the
- * `edges` table holds only ontology-classified
- * edges — see `edgeRepo.addIgnoreDuplicate`, never other kinds of links).
+ * too, matching the Rust command's WHERE). The entity-wide edge delete is
+ * NOT part of this function since the M1 split — `deleteTierEdges` owns it
+ * (the `edges` table holds only ontology-classified edges — see
+ * `edgeRepo.addIgnoreDuplicate`, never other kinds of links).
  *
  * Required because `runOntologyBackfill` is additive-only: without this,
  * switching between disjoint schemas (e.g. `schema-org` →
@@ -133,8 +134,10 @@ async function clearTierTypedData(entityId: string): Promise<void> {
   // `access_count`, `stale_after_raw`, `okf_extra` — the #458/#459
   // contract). The old raw-SQL UPDATE pair left the outbox empty (spec D1):
   // peers never learned the clear and drifted. The vocab-skip NOT IN
-  // posture lives Rust-side now; the drift-guard vitest below pins the
-  // slug list, and the command's unit tests pin the payload parity.
+  // posture lives Rust-side now; the drift-guard vitest
+  // (src/__tests__/clearTierTypedData.test.ts, 'Rust↔TS KIND_VOCAB drift
+  // guard') pins the slug list, and the command's unit tests pin the
+  // payload parity.
   // route through the adapter's operation queue — the command runs its own
   // BEGIN IMMEDIATE transaction Rust-side; issuing it bare (direct invoke)
   // could nest a transaction inside an open engine `withTransactionAsync`

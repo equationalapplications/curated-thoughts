@@ -92,5 +92,8 @@ local gates green before any push.
   re-typed rows.
 - Rollback/event asymmetry (T4): a switch failure mid-way may leave events
   that peers apply although the local state rolled back. Decide in T4.
+  DECIDED (spec §10 Errata E1/E2, PR #485): no compensating event for the
+  clear side (rollback never un-clears); the delete-failure rollback-order
+  gap was fixed in code (M1); re-typing asymmetry ruled Q4.
 - Anchor drift: main moves under the lane; re-derive every anchor by symbol
   name before implementation.

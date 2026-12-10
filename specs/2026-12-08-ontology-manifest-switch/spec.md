@@ -147,6 +147,12 @@ is not part of the D1 implementation PR.
   resurrected row wake with stale typed data after a tier switch. The
   command emits only for CHANGED rows, so already-untyped tombstones
   generate no churn (§10 E3).
+- **Q5 OPEN ITEM (flagged 3-3 cycle 1, untraced):** a CONCURRENT undeny on
+  a peer racing this fresher switch-clear token could re-tombstone a
+  resurrected row IF the peer apply is last-writer-wins on `updated_at`.
+  The apply-side LWW behavior was not traced in this lane; recorded as an
+  open item for a focused apply-path trace (not a blocker — Q5's
+  resurrection rationale dominates the filter decision either way).
 
 ## 6. Files touched (D1 scope)
 
@@ -157,7 +163,9 @@ is not part of the D1 implementation PR.
 - `src/lib/wiki.ts` — `clearTierTypedData` calls the new command for the
   okf_type clears; the edge delete stays frontend-side, local-only.
 - `src/__tests__/clearTierTypedData.test.ts` — command-path and kind-skip
-  assertions; new outbox-parity Rust tests beside the `commit.rs:4817` test.
+  assertions; new outbox-parity Rust tests in
+  `src-tauri/src/db/tier_switch_clear.rs` (the `commit.rs:4817-4820` pinned
+  parity test stays in place).
 
 ## 7. Test plan
 
@@ -228,3 +236,14 @@ the LEDGER.
   already-untyped tombstones generate no churn. The tombstone payload
   (`deleted_at` rides; test `switch_clear_payload_carries_deleted_at_for_tombstones`)
   pins the wire shape.
+- **E4 — Malformed `tags` JSON now FAILS the tier's clear (accepted
+  deviation, 3-3 cycle 2).** The command parses each entry's `tags` column
+  and propagates a parse failure (`?`), rolling the whole clear back — a
+  single corrupt row blocks ontology switching for its tier until
+  repaired. The old raw SQL never parsed tags, so the switch went through.
+  Intentionally diverges from the `kind_retag.rs` `unwrap_or_default()`
+  precedent (that writer is an id-capped batch; this one sweeps every
+  typed row in the tier, so a silent `tags: []` on the wire would wipe
+  peer tags tier-wide). No user-facing repair path yet — a corrupt-tags
+  brain needs a manual fix; flagged for follow-up if it ever surfaces in
+  the wild.
