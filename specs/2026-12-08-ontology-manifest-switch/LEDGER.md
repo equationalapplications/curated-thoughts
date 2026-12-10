@@ -33,14 +33,20 @@ What's in flight: spec Reviewed; plan v1 + LEDGER owner-signed-off
 - [x] P1: owner plan sign-off (msg 1580249338058383571, 2026-12-09).
 - [x] I0: D2 engine-lane tracking issue FILED — expo-llm-wiki#535 (OPEN,
       verified read-back 2026-12-09); number pinned in spec §4.2 and plan T5.
-- [ ] I1: implementation lane — PARKED until PR #477 MERGED on origin/main
-      (owner guardrails: zero .rs edits, no worktree, no heavy-build.owner
-      claim until then; PR opens --draft; `gh pr ready` + `--merge` held for
-      owner word; T2 verifies every cleared typed column rides explicit
-      null).
-- [ ] I2: archive spec folder in-tree with the implementation PR; post-merge
-      `Status → Implemented (<merge_sha>)` flip is orchestrator-tracked
-      follow-through.
+- [x] I1: implementation lane EXECUTED 2026-12-09 evening (gate lifted:
+      PR #477 MERGED 7c971a4a 23:07Z) — T1 scratch repro PASS, T2 Rust
+      command `wiki_clear_tier_typed_data` (tier_switch_clear.rs) with 9
+      unit tests, T3 frontend rewired (vitest green), T4 reviewed (NO
+      compensating event needed), T6 gates green. Implementation PR
+      **curated-thoughts#485** opened `--draft` (head 6323c99a, MERGEABLE);
+      `gh pr ready` + `--merge` HELD for owner word. T1.5 review ladder in
+      flight (budget ceiling $1.50, actuals disclosed per rung).
+- [x] I2: spec folder archived in-tree WITH PR #485
+      (specs/2026-12-08-ontology-manifest-switch/, Status stays Reviewed in
+      the archive); post-merge `Status → Implemented (<merge_sha>)` flip is
+      orchestrator-tracked follow-through. Flake follow-up filed:
+      curated-thoughts#486 (EphemeralDisclosureModal focus flake, 2/4
+      full-suite runs, isolation x3 green, untouched by this lane).
 
 ## Working notes
 
@@ -54,3 +60,13 @@ What's in flight: spec Reviewed; plan v1 + LEDGER owner-signed-off
   (#458/#459 contract) — spec §4.1, plan T2.
 - Engine work (Q2) needs the 14-day npm maturity gate and its own lane;
   tracking issue = plan T5.
+
+## T4 verdict (recorded per plan T4, 2026-12-09 evening)
+
+NO compensating event needed. The rollback reclassifies from the
+just-cleared state ("no snapshot/undo API for typed data") and never
+un-clears, so emitted outbox clear events always match post-rollback
+local state; the rollback backfill's re-typing emits its own events
+through the engine write path. In-command failure is all-or-nothing
+(single BEGIN IMMEDIATE tx; outbox pushed inside the same tx).
+Full mechanics: card evidence file `evidence-t4-rollback-review.md`.

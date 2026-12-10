@@ -681,9 +681,25 @@ mod tests {
         // set without a matching payload change turns red.
         let src = include_str!("tier_switch_clear.rs");
         let cut = src.split("#[cfg(test)]").next().unwrap();
-        let update_re = regex::Regex::new(r"UPDATE llm_wiki_(\w+)\s*\n?\s*SET ([^\n]+)").unwrap();
-        for cap in update_re.captures_iter(cut) {
-            let set_clause = cap[2].replace('\n', " ");
+        // The UPDATE rides a format! TEMPLATE shared by the entries and tasks
+        // arms (`UPDATE llm_wiki_{table}` in `update_okf_null`) — match the
+        // LITERAL placeholder (T1.5 rung-1 fold: `\w+` cannot match `{`, so
+        // the rail previously captured nothing and passed unconditionally).
+        // A zero-match run now FAILS, so losing the anchor turns the rail
+        // red instead of silently green.
+        let update_re =
+            regex::Regex::new(r"UPDATE llm_wiki_\{table\}\s*\n?\s*SET ([^\n]+)").unwrap();
+        let caps: Vec<_> = update_re.captures_iter(cut).collect();
+        assert!(
+            !caps.is_empty(),
+            "carry-contract rail lost its anchor: no \
+             `UPDATE llm_wiki_{{table}} … SET` statement found in the \
+             non-test source — re-derive this regex BY SYMBOL NAME (the \
+             statement template lives in `update_okf_null`) before trusting \
+             the rail again"
+        );
+        for cap in caps {
+            let set_clause = cap[1].replace('\n', " ");
             assert!(
                 set_clause.contains("okf_type = NULL"),
                 "the switch-clear UPDATE NULLs okf_type: {set_clause}"

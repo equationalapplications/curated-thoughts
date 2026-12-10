@@ -105,8 +105,9 @@ const WIKI_TABLE_PREFIX = "llm_wiki_";
 export const KIND_VOCAB = ["rule", "decision", "lesson", "trap"] as const;
 
 /**
- * Null out `okf_type` on every live entry/task for `entityId` that is NOT
- * holding a KIND_VOCAB slug, and drop its manifest-derived edges (the
+ * Null out `okf_type` on every entry/task row for `entityId` that is NOT
+ * holding a KIND_VOCAB slug (NO deleted_at filter — tombstoned rows clear
+ * too, matching the Rust command's WHERE), and drop its manifest-derived edges (the
  * `edges` table holds only ontology-classified
  * edges — see `edgeRepo.addIgnoreDuplicate`, never other kinds of links).
  *
@@ -122,7 +123,9 @@ async function clearTierTypedData(entityId: string): Promise<void> {
   // Issue #451 (spec §4.1, owner ruling Q1 "emit"): the typed-data clear
   // rides the `wiki_clear_tier_typed_data` Rust command instead of this
   // function's old raw-SQL UPDATE pair. One BEGIN IMMEDIATE transaction
-  // NULLs `okf_type` on every live entry/task for the tier (skipping
+  // NULLs `okf_type` on every entry/task row for the tier (NO deleted_at
+  // filter — parity with the old raw-SQL clear, which also swept
+  // tombstoned rows; skipping
   // KIND_VOCAB slugs — the Q6 fold, mirrored from `wisdom_match.rs`'s
   // `pub const KIND_VOCAB` so both sides share one list), bumps
   // `updated_at` skew-safe, and emits ONE full-row outbox Update per
