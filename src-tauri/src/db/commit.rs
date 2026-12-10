@@ -399,7 +399,7 @@ fn ontology_leg(conn: &Connection, entity_id: &str, lookup: &str) -> OntologyLeg
 /// row of its own, so each cascades to the SAME `tier_fact` manifest — an
 /// uncached walk of a K-partition hub re-reads and re-parses that manifest
 /// up to twice per partition (~2K `wiki_get_ontology` round-trips). The
-/// writer already memoizes this per commit (`CommitContext::strict_edge_types`,
+/// writer already memoizes this per commit (`CommitContext::edge_endpoint_strict`,
 /// whose comment calls per-item re-parsing "pure waste"); this gives readers
 /// the same treatment.
 ///
@@ -3019,10 +3019,14 @@ fn resolve_edge_endpoint_vocabulary(
                 Ok(true) => return Ok(None),
                 Ok(false) => {}
                 Err(e) => {
-                    eprintln!(
-                        "[commit] opt-out lookup failed for endpoint {id}: {e}; \
-                         continuing with the edge ladder (fail-safe)"
-                    );
+                    // #390 item 3 (R2.3.2a posture): a DB fault must NOT read
+                    // as "no opt-out" — that would disarm the gate on a
+                    // broken lookup. Propagate like the other edge-gate
+                    // lookups (`endpoint_fact_source_paths`); the commit
+                    // errors loudly instead of continuing fail-open.
+                    return Err(anyhow::anyhow!(
+                        "opt-out lookup failed for endpoint {id}: {e}"
+                    ));
                 }
             }
         }
@@ -10779,7 +10783,7 @@ mod tests {
     /// Critical 1 named: pre-fix, the gate read only the proposal entity's
     /// vocabulary and such edges were written ungated.
     #[test]
-    fn strict_source_folder_gates_edge_via_tier_fact_vocabulary() {
+    fn strict_source_folder_prefix_walk_is_discriminated_without_tier_fact() {
         let conn = open_in_memory().unwrap();
         seed_entity(&conn, "ent_plain", "Plain", "summary", 100);
         seed_entity(&conn, "ent_scoped", "Scoped", "summary", 100);
@@ -10815,14 +10819,11 @@ mod tests {
         )
         .unwrap();
 
-        // tier_fact strict with a fallback supplies the rung-2/3 vocabulary.
-        seed_manifest(
-            &conn,
-            "tier_fact",
-            "strict",
-            &["thing"],
-            &[("depends_on", "thing", "thing")],
-        );
+        // NO `tier_fact` manifest row: the rung-2/3 folder-prefix walk is
+        // discriminated on its own (#390 item 1) — the only vocabulary
+        // source available to the gate is the walked `ops/` folder itself,
+        // so any gating behavior here comes from the rung-2 walk, never
+        // from a rung-4 tier_fact fallback.
 
         let mut ingest = crate::config::IngestConfig::default();
         ingest
@@ -10841,23 +10842,31 @@ mod tests {
             &gate,
         )
         .unwrap();
-        let vocab = outcome.expect("a strict source folder on either endpoint must gate");
-        assert_eq!(
-            vocab.canonicalize("depends_on"),
-            Some("depends_on"),
-            "the gate runs under the tier_fact vocabulary (mode-vs-vocabulary rule)"
-        );
+        // #390 item 1 tightening: with NO `tier_fact` row, the ONLY strict
+        // signal is the walked `ops/` folder — so the rung-2 walk is
+        // discriminated on its own. Per the mode-vs-vocabulary rule, a
+        // rung-2/3 strict verdict with no strict `tier_fact` vocabulary
+        // DISARMS (§2.1 mirror): the gate skips rather than gating on an
+        // invented vocabulary.
         assert!(
-            vocab.canonicalize("made_up_type").is_none(),
-            "an off-manifest edge type must fail the rung-2 strict gate"
+            outcome.is_none(),
+            "a rung-2 strict folder with no tier_fact vocabulary disarms"
+        );
+
+        // The discriminator: the walk RAN — both endpoints' verdicts are
+        // memoized. (Without a strict-vocabulary source the strict-wins
+        // early return does not fire, so the target is walked too.) Pre-
+        // r2.3.0 code never walked a fact endpoint's source folders at all,
+        // so its memo stays empty (red there, green here).
+        assert_eq!(
+            ctx.edge_endpoint_strict.len(),
+            2,
+            "the folder walk resolved (and memoized) both endpoints"
         );
 
         // Memoization pin (R2.3.0 "once per proposal"): the second lookup
-        // hits the per-proposal memo and returns the same verdict. Exactly
-        // ONE entry exists — the strict SOURCE resolved first and the
-        // strict-wins early return never needed the target's ladder (with
-        // `tier_fact` strict, the target would resolve strict too; the
-        // source's vocabulary is the one that gates).
+        // hits the per-proposal memo — no second walk, still exactly ONE
+        // entry, and the memoized verdict (the disarm) is returned as-is.
         let again = resolve_edge_endpoint_vocabulary(
             &conn,
             "ent_plain",
@@ -10867,12 +10876,14 @@ mod tests {
             &gate,
         )
         .unwrap();
-        assert!(again.is_some(), "memoized resolution must stay strict");
+        assert!(
+            again.is_none(),
+            "the memoized disarm verdict is returned as-is"
+        );
         assert_eq!(
             ctx.edge_endpoint_strict.len(),
-            1,
-            "the source endpoint memoized exactly once; the strict-wins early \
-             return skips the target resolution entirely"
+            2,
+            "the second lookup hit the memo; nothing new was appended"
         );
     }
 
