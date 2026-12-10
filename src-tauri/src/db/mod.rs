@@ -39,6 +39,7 @@ pub mod schema;
 pub mod schema_guard;
 pub mod stated_ledger;
 pub mod tasks;
+pub mod tier_switch_clear;
 pub mod wiki_forget;
 pub mod wisdom;
 

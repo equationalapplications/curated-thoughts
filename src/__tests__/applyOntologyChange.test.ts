@@ -1,10 +1,19 @@
 import { vi, describe, it, expect, beforeEach } from 'vitest';
 
-const { setOntologyManifest, runOntologyBackfill, wikiAdapterRunAsync } = vi.hoisted(() => ({
-  setOntologyManifest: vi.fn().mockResolvedValue(undefined),
-  runOntologyBackfill: vi.fn().mockResolvedValue({ remaining: 0, typed: 0, scanned: 0 }),
-  wikiAdapterRunAsync: vi.fn().mockResolvedValue({ changes: 0, lastInsertRowId: 0 }),
-}));
+const { setOntologyManifest, runOntologyBackfill, wikiAdapterRunAsync, wikiAdapterRunQueued, tauriInvoke } =
+  vi.hoisted(() => ({
+    setOntologyManifest: vi.fn().mockResolvedValue(undefined),
+    runOntologyBackfill: vi.fn().mockResolvedValue({ remaining: 0, typed: 0, scanned: 0 }),
+    wikiAdapterRunAsync: vi.fn().mockResolvedValue({ changes: 0, lastInsertRowId: 0 }),
+    wikiAdapterRunQueued: vi.fn((op: () => Promise<unknown>) => op()),
+    tauriInvoke: vi.fn((cmd: string, _args?: Record<string, unknown>): Promise<unknown> => {
+      void _args; // consumed: ESLint no-unused-vars does not exempt underscore names (CodeRabbit CI fold)
+      if (cmd === 'get_workspace_id') {
+        return Promise.resolve('tier_working::abc123deadbeef01');
+      }
+      return Promise.resolve(undefined);
+    }),
+  }));
 
 vi.mock('@equationalapplications/react-llm-wiki', () => ({
   createWiki: vi.fn().mockReturnValue({
@@ -16,12 +25,7 @@ vi.mock('@equationalapplications/react-llm-wiki', () => ({
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
-  invoke: vi.fn((cmd: string) => {
-    if (cmd === 'get_workspace_id') {
-      return Promise.resolve('tier_working::abc123deadbeef01');
-    }
-    return Promise.resolve(undefined);
-  }),
+  invoke: tauriInvoke,
 }));
 
 vi.mock('@tauri-apps/api/event', () => ({
@@ -30,6 +34,7 @@ vi.mock('@tauri-apps/api/event', () => ({
 
 vi.mock('../lib/wikiAdapter', () => ({
   tauriWikiAdapter: { runAsync: wikiAdapterRunAsync },
+  runQueued: wikiAdapterRunQueued,
 }));
 
 vi.mock('../hooks/useWikiStatus', () => ({
@@ -87,26 +92,31 @@ describe('applyOntologyChange', () => {
   it('clears stale okf_type + manifest-derived edges for every tier before reseeding', async () => {
     await applyOntologyChange('schema-software-org');
 
-    // Every tier gets an entries-clear, a tasks-clear, and an edges-delete,
-    // each scoped by entity_id — runOntologyBackfill only fills okf_type IS
-    // NULL rows, so switching between disjoint schemas would otherwise
-    // leave stale classifications from the old manifest (spec D6 item 15).
-    const clearedEntries = wikiAdapterRunAsync.mock.calls.filter(
-      (c) => typeof c[0] === 'string' && c[0].includes('SET okf_type = NULL') && c[0].includes('entries'),
-    );
-    const clearedTasks = wikiAdapterRunAsync.mock.calls.filter(
-      (c) => typeof c[0] === 'string' && c[0].includes('SET okf_type = NULL') && c[0].includes('tasks'),
+    // Every tier gets a typed-data clear and an edges-delete, each scoped
+    // by entity_id — runOntologyBackfill only fills okf_type IS NULL rows,
+    // so switching between disjoint schemas would otherwise leave stale
+    // classifications from the old manifest (spec D6 item 15). The
+    // typed-data clear rides the `wiki_clear_tier_typed_data` Rust command
+    // since issue #451 (outbox parity, owner ruling Q1); the edge delete
+    // stays frontend-side and local-only (owner ruling Q3).
+    const clearedTyped = tauriInvoke.mock.calls.filter(
+      (c) => c[0] === 'wiki_clear_tier_typed_data',
     );
     const clearedEdges = wikiAdapterRunAsync.mock.calls.filter(
       (c) => typeof c[0] === 'string' && c[0].includes('DELETE FROM') && c[0].includes('edges'),
     );
-    expect(clearedEntries).toHaveLength(3);
-    expect(clearedTasks).toHaveLength(3);
+    expect(clearedTyped).toHaveLength(3);
     expect(clearedEdges).toHaveLength(3);
+    for (const [, args] of clearedTyped) {
+      expect((args as { entityId: string }).entityId).toMatch(/^tier_/);
+    }
     // Clearing must happen before the corresponding setOntologyManifest
     // call for the same tier, or the fresh backfill classification could
     // race the clear and get wiped.
-    const firstClearCallOrder = wikiAdapterRunAsync.mock.invocationCallOrder[0];
+    const firstClearIndex = tauriInvoke.mock.calls.findIndex(
+      (c) => c[0] === 'wiki_clear_tier_typed_data',
+    );
+    const firstClearCallOrder = tauriInvoke.mock.invocationCallOrder[firstClearIndex];
     const firstManifestCallOrder = setOntologyManifest.mock.invocationCallOrder[0];
     expect(firstClearCallOrder).toBeLessThan(firstManifestCallOrder);
   });

@@ -4,7 +4,7 @@ import { tauriGraphAdapter } from './wikiGraphAdapter';
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { guardListen, safeUnlisten, type UnlistenFn } from "./events";
-import { tauriWikiAdapter } from "./wikiAdapter";
+import { tauriWikiAdapter, runQueued } from "./wikiAdapter";
 import { entityIdForPath } from "./wikiTiers";
 import { getClassifierStatus, getOntologySelection, type ClassifierStatus, type OntologySelection, type WikiStatusEventPayload } from "./tauri";
 import { manifestFor, modeFor, ontologyConfigFor } from "./ontology";
@@ -105,10 +105,12 @@ const WIKI_TABLE_PREFIX = "llm_wiki_";
 export const KIND_VOCAB = ["rule", "decision", "lesson", "trap"] as const;
 
 /**
- * Null out `okf_type` on every live entry/task for `entityId` that is NOT
- * holding a KIND_VOCAB slug, and drop its manifest-derived edges (the
- * `edges` table holds only ontology-classified
- * edges — see `edgeRepo.addIgnoreDuplicate`, never other kinds of links).
+ * Null out `okf_type` on every entry/task row for `entityId` that is NOT
+ * holding a KIND_VOCAB slug (NO deleted_at filter — tombstoned rows clear
+ * too, matching the Rust command's WHERE). The entity-wide edge delete is
+ * NOT part of this function since the M1 split — `deleteTierEdges` owns it
+ * (the `edges` table holds only ontology-classified edges — see
+ * `edgeRepo.addIgnoreDuplicate`, never other kinds of links).
  *
  * Required because `runOntologyBackfill` is additive-only: without this,
  * switching between disjoint schemas (e.g. `schema-org` →
@@ -118,29 +120,53 @@ export const KIND_VOCAB = ["rule", "decision", "lesson", "trap"] as const;
  * it clears without reclassifying (skips the backfill loop below).
  */
 async function clearTierTypedData(entityId: string): Promise<void> {
-  const p = WIKI_TABLE_PREFIX;
-  // Librarian kind tags (KIND_VOCAB) ARE manifest node types — under
-  // `schema-software-org` the engine's LLM backfill may write them too —
-  // so the clear skips every row holding one of those slugs, whoever wrote
-  // it (spec Q6 AS FOLDED); every other typed row still clears. Values
-  // ride as parameters — never interpolated into the SQL text.
-  const vocabPlaceholders = KIND_VOCAB.map(() => "?").join(", ");
+  // Issue #451 (spec §4.1, owner ruling Q1 "emit"): the typed-data clear
+  // rides the `wiki_clear_tier_typed_data` Rust command instead of this
+  // function's old raw-SQL UPDATE pair. One BEGIN IMMEDIATE transaction
+  // NULLs `okf_type` on every entry/task row for the tier (NO deleted_at
+  // filter — parity with the old raw-SQL clear, which also swept
+  // tombstoned rows; skipping
+  // KIND_VOCAB slugs — the Q6 fold, mirrored from `wisdom_match.rs`'s
+  // `pub const KIND_VOCAB` so both sides share one list), bumps
+  // `updated_at` skew-safe, and emits ONE full-row outbox Update per
+  // changed row whose payload carries `okf_type` as an EXPLICIT null and
+  // replays the row's stored carry fields (`last_accessed_at`,
+  // `access_count`, `stale_after_raw`, `okf_extra` — the #458/#459
+  // contract). The old raw-SQL UPDATE pair left the outbox empty (spec D1):
+  // peers never learned the clear and drifted. The vocab-skip NOT IN
+  // posture lives Rust-side now; the drift-guard vitest
+  // (src/__tests__/clearTierTypedData.test.ts, 'Rust↔TS KIND_VOCAB drift
+  // guard') pins the slug list, and the command's unit tests pin the
+  // payload parity.
+  // route through the adapter's operation queue — the command runs its own
+  // BEGIN IMMEDIATE transaction Rust-side; issuing it bare (direct invoke)
+  // could nest a transaction inside an open engine `withTransactionAsync`
+  // on the shared connection, and SQLite rejects nested BEGIN loudly
+  // (T4 fold M2, PR #485).
+  //
+  // SPLIT (3-3 cycle-1 fold M1): this function now performs ONLY the
+  // command; the entity-wide edge delete moved to `deleteTierEdges` and is
+  // called by `applyOntologyChange` AFTER the tier is registered in
+  // `clearedTiers`. Previously the DELETE ran inside this function, so a
+  // DELETE failure threw before the caller could register the tier and the
+  // rollback skipped it entirely — while the clear (and its now-replicating
+  // events) had already committed.
+  await runQueued(() => invoke("wiki_clear_tier_typed_data", { entityId }));
+}
+
+/**
+ * The entity-wide edge delete for one tier — frontend-side and LOCAL-ONLY
+ * (owner ruling Q3: `commit.rs` "No outbox rows: edges are not replicated"
+ * stays authoritative), no selective edge retention (edge restoration is
+ * issue #451 / tracking expo-llm-wiki#535, out of lane). Edges hold only
+ * ontology-classified links — see `edgeRepo.addIgnoreDuplicate`, never
+ * other kinds of links. Called by `applyOntologyChange` AFTER the tier is
+ * registered in `clearedTiers` (3-3 cycle-1 fold M1) so a failure here
+ * still rolls the tier back.
+ */
+async function deleteTierEdges(entityId: string): Promise<void> {
   await tauriWikiAdapter.runAsync(
-    `UPDATE ${p}entries SET okf_type = NULL ` +
-      `WHERE entity_id = ? AND okf_type IS NOT NULL ` +
-      `AND okf_type NOT IN (${vocabPlaceholders})`,
-    [entityId, ...KIND_VOCAB],
-  );
-  await tauriWikiAdapter.runAsync(
-    `UPDATE ${p}tasks SET okf_type = NULL ` +
-      `WHERE entity_id = ? AND okf_type IS NOT NULL ` +
-      `AND okf_type NOT IN (${vocabPlaceholders})`,
-    [entityId, ...KIND_VOCAB],
-  );
-  // Q6 AS FOLDED: the entity-wide edge delete stays — no selective edge
-  // retention (edge restoration is issue #451, out of lane).
-  await tauriWikiAdapter.runAsync(
-    `DELETE FROM ${p}edges WHERE entity_id = ?`,
+    `DELETE FROM ${WIKI_TABLE_PREFIX}edges WHERE entity_id = ?`,
     [entityId],
   );
 }
@@ -184,7 +210,11 @@ export async function applyOntologyChange(next: OntologySelection): Promise<void
   try {
     for (const entityId of seededOntologyEntityIds()) {
       await clearTierTypedData(entityId);
+      // Registered BEFORE the edge delete (3-3 cycle-1 fold M1): a DELETE
+      // failure must roll this tier back — the clear already committed and
+      // emitted replicating events.
       clearedTiers.push(entityId);
+      await deleteTierEdges(entityId);
       await wiki.setOntologyManifest(entityId, manifest, { mode });
       // `off` does not classify facts and the engine reports `remaining === 0`
       // immediately; skip the loop to avoid the no-op round-trip.

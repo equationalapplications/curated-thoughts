@@ -1375,7 +1375,7 @@ pub(crate) fn integer_or_absent(
 ///   the order `stale_after_raw, okf_extra, last_accessed_at,
 ///   access_count`: fact snapshot emitters only.
 /// - `from_task_row(r, first)` — reads the two v0.3 columns, binds usage
-///   `{None, 0}`: the three task emitters only (the task payload carries
+///   `{None, 0}`: the task emitters (the task payload carries
 ///   no usage keys).
 /// - `from_bundle_profile(last_accessed_at, access_count)` — v0.3 `None`,
 ///   the parsed usage pair: the bundle fact import only.
