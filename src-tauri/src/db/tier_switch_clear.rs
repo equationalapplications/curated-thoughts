@@ -102,31 +102,39 @@ pub fn clear_tier_typed_data(conn: &Connection, entity_id: &str) -> Result<Switc
     })
 }
 
-/// The shared clear skeleton for one table: skew-safe bump (max wall clock
-/// vs max stored + 1 over the AFFECTED rows), one IN-list UPDATE of
-/// `okf_type = NULL` + `updated_at` with a changed-count check (partial
-/// clears abort and roll back), then the caller's outbox push loop.
+/// The shared clear skeleton for one table: chunked (SQLite bind limit,
+/// the `FactTemporal::load_many` posture — 500 ids per IN-list, ONE
+/// transaction across all chunks), a PER-ROW skew-safe bump
+/// (`MAX(?1, updated_at + 1)` — one future-dated row no longer drags every
+/// other cleared row's token into the future), with a changed-count check
+/// (partial clears abort and roll back), then the caller's outbox push
+/// loop per chunk.
 fn clear_table(
     conn: &Connection,
     table: &str,
     entity_id: &str,
     ids: &[String],
     wall_now: i64,
-    push: impl FnOnce(&Connection, &[String], &str, i64) -> Result<Vec<String>>,
+    push: impl Fn(&Connection, &[String], &str, i64) -> Result<Vec<String>>,
 ) -> Result<Vec<String>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let bump_ms = skew_safe_bump(conn, table, ids, wall_now)?;
-    let changed = update_okf_null(conn, table, ids, bump_ms)?;
-    if changed != ids.len() {
+    let mut changed_total = 0usize;
+    let mut cleared = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(CHUNK) {
+        let changed = update_okf_null(conn, table, chunk, wall_now)?;
+        changed_total += changed;
+        cleared.extend(push(conn, chunk, entity_id, wall_now)?);
+    }
+    if changed_total != ids.len() {
         bail!(
-            "switch clear: UPDATE matched {changed} of {} typed row(s) on \
+            "switch clear: UPDATE matched {changed_total} of {} typed row(s) on \
              llm_wiki_{table} — refusing a partial clear; transaction rolled back",
             ids.len()
         );
     }
-    push(conn, ids, entity_id, wall_now)
+    Ok(cleared)
 }
 
 fn select_typed_ids(conn: &Connection, table: &str, entity_id: &str) -> Result<Vec<String>> {
@@ -145,31 +153,26 @@ fn select_typed_ids(conn: &Connection, table: &str, entity_id: &str) -> Result<V
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// Skew-safe bump input (kind_retag Q5): max(local clock, max stored + 1)
-/// over the AFFECTED rows, so a skewed-back clock never lowers the ordering
-/// token.
-fn skew_safe_bump(conn: &Connection, table: &str, ids: &[String], wall_now: i64) -> Result<i64> {
-    let max_stored: i64 = conn.query_row(
-        &format!(
-            "SELECT COALESCE(MAX(updated_at), 0) FROM llm_wiki_{table}
-              WHERE id IN ({})",
-            in_placeholders(ids)
-        ),
-        rusqlite::params_from_iter(ids.iter()),
-        |r| r.get(0),
-    )?;
-    Ok(std::cmp::max(wall_now, max_stored.saturating_add(1)))
-}
+/// Chunk size for IN-listed id batches — SQLite's bind-variable limit is
+/// far higher, but 500 matches `FactTemporal::load_many`'s proven posture
+/// and keeps each statement's parameter count trivially safe.
+const CHUNK: usize = 500;
 
-fn update_okf_null(conn: &Connection, table: &str, ids: &[String], bump_ms: i64) -> Result<usize> {
+fn update_okf_null(conn: &Connection, table: &str, ids: &[String], wall_now: i64) -> Result<usize> {
+    // Per-ROW skew-safe bump (kind_retag Q5 posture, refined per the rung-2
+    // fold): MAX(local clock, stored + 1) computed PER ROW inside the
+    // UPDATE, so a skewed-back clock never lowers a row's ordering token
+    // while one far-future row no longer drags every other cleared row's
+    // token into the future. The payload's updated_at is read back from the
+    // row AFTER this statement, so column and payload still never disagree.
     let sql = format!(
         "UPDATE llm_wiki_{table}
-            SET okf_type = NULL, updated_at = ?1
+            SET okf_type = NULL, updated_at = MAX(?1, updated_at + 1)
           WHERE id IN ({})",
         in_placeholders(ids)
     );
     let mut stmt = conn.prepare(&sql)?;
-    let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(bump_ms)];
+    let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(wall_now)];
     params.extend(ids.iter().cloned().map(|id| Box::new(id) as _));
     Ok(stmt.execute(rusqlite::params_from_iter(
         params.iter().map(|b| b.as_ref()),

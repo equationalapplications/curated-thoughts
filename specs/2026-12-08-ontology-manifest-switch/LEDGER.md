@@ -63,10 +63,18 @@ What's in flight: spec Reviewed; plan v1 + LEDGER owner-signed-off
 
 ## T4 verdict (recorded per plan T4, 2026-12-09 evening)
 
-NO compensating event needed. The rollback reclassifies from the
-just-cleared state ("no snapshot/undo API for typed data") and never
-un-clears, so emitted outbox clear events always match post-rollback
-local state; the rollback backfill's re-typing emits its own events
-through the engine write path. In-command failure is all-or-nothing
-(single BEGIN IMMEDIATE tx; outbox pushed inside the same tx).
-Full mechanics: card evidence file `evidence-t4-rollback-review.md`.
+CORRECTED per T1.5 rung 2 (the original verdict rested on a false
+premise): the engine's backfill re-typing (`entryRepo.updateOkfType`,
+core-llm-wiki dist :1609-1616) is a bare UPDATE — it does NOT emit
+outbox events and does not bump updated_at. Verified facts that still
+hold: (1) the rollback reclassifies from the just-cleared state and
+never un-clears, so emitted clear events match post-rollback local
+state; (2) in-command failure is all-or-nothing (single BEGIN IMMEDIATE
+tx; outbox pushed inside the same tx). OPEN QUESTION surfaced to the
+owner (ruling pending): after ANY successful backfill (forward or
+rollback), re-typed rows exist only locally — peers apply the clears
+and stay untyped until their own local backfill runs. Options: (A)
+accept as the Q1 posture and correct the spec text; (B) CT emits
+re-typed rows post-backfill (broadcasts manifest-A types to peers whose
+manifests are machine-local — possibly wrong); (C) route re-typing
+emission to the D2 engine lane (expo-llm-wiki#535).

@@ -5274,7 +5274,6 @@ pub fn run() {
             proposals_api::get_proposed_content,
             entities_api::list_entities_cmd,
             entities_api::get_entity_cmd,
-            wiki_clear_tier_typed_data,
             entities_api::create_entity_cmd,
             entities_api::update_entity_summary_cmd,
             entities_api::archive_entity_cmd,
