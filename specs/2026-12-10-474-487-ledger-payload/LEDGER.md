@@ -61,8 +61,18 @@ the single module declaration.
       declared touched set), mcp_server.rs `wisdom_deposit_status`
       description rewritten (user-facing known-gap wording was now false)
       + its source-level pin test updated.
-- [ ] T5: gate suite under heavy-build.owner (claimed for targeted runs,
-      release after).
+- [ ] T5: gate suite under heavy-build.owner. Gate findings from run 1:
+      fmt had 2 diffs in new code (fixed, clean); clippy caught 2
+      `clippy::needless_borrow` (`&r` where `r` is already `&Row` — the
+      extraction initially re-borrowed; fixed); the Q10 verb-module
+      allow-list guard (`kind_retag.rs`
+      `verb_modules_reference_no_provider_surface`) caught the new
+      `crate::db::entry_outbox_payload` import — added to the allowed
+      dependency set (it IS the shared payload provider, same family as
+      `db::commit`; deliberate, recorded here per owner pin on
+      non-blocking discoveries). CI-exact suite run 1: 2424 passed / 1
+      failed (the Q10 guard itself). Frontend vitest run 1: exit 0.
+      Run 2 (all gates after fixes) pending.
 - [ ] T6: PR --draft (Closes #474, closes #487. / Related #451), ready +
       merge HELD for owner word.
 

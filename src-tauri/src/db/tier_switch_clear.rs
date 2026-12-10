@@ -208,7 +208,7 @@ fn push_entry_updates(conn: &Connection, ids: &[String], wall_now: i64) -> Resul
         // construction (commit.rs parity shape; carry-contract pin, spec
         // §4.1).
         let payload = entry_row_outbox_payload(
-            &r,
+            r,
             &tags,
             temporals
                 .get(&id)

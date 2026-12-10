@@ -305,7 +305,7 @@ pub fn kind_retag(
             // parity by construction (commit.rs parity shape).
             let tags = serde_json::from_str::<Vec<String>>(&tags_raw).unwrap_or_default();
             let payload = entry_row_outbox_payload(
-                &r,
+                r,
                 &tags,
                 temporals
                     .get(&id)
@@ -403,13 +403,15 @@ mod tests {
         let classify = cut(include_str!("../wisdom_kind.rs"));
         // F4 (ladder cycle 4): ALLOW-LIST over a banned-token list. Every
         // `crate::` path in the cut source must resolve inside the verb's
-        // own dependency set (db::commit / outbox_format / proposals_review,
+        // own dependency set (db::commit / db::entry_outbox_payload (the
+        // #487 shared payload builder) / outbox_format / proposals_review,
         // the doc-link db::areas_rename, wisdom_kind, wisdom_match) — any
         // other path, including the in-repo model layer (librarian::,
         // embedder::, embed_scheme, embed_sweep), fails. The provider-token
         // bans below stay as defense in depth.
         let allowed = [
             "crate::db::commit",
+            "crate::db::entry_outbox_payload",
             "crate::db::outbox_format",
             "crate::db::proposals_review",
             "crate::db::areas_rename", // doc link only
