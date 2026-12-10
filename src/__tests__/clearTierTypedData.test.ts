@@ -118,6 +118,12 @@ describe('clearTierTypedData vocab-skip behavior (T4/Q6 AS FOLDED, via the comma
   });
 
   it('switch away and back: a kept kind row still holds its okf_type, ontology slugs clear', async () => {
+    // NOTE ON COVERAGE (T1.5 rung-3 fold): this mock REIMPLEMENTS the
+    // vocab-skip mutation — the REAL skip behavior is owned by the Rust
+    // unit tests in `src-tauri/src/db/tier_switch_clear.rs` (the NOT IN
+    // predicate lives there). What this test owns on the TS side is the
+    // COMMAND CONTRACT: one `wiki_clear_tier_typed_data` invoke per tier
+    // per switch, entity id passed through, on both switch directions.
     // Simulate the Rust command as a real store: vocab-slug rows survive
     // (the KIND_VOCAB skip — the Q6 fold), non-vocab rows are nulled. The
     // same mutation logic the Rust unit tests pin runs here against the
@@ -214,6 +220,12 @@ describe('Rust↔TS KIND_VOCAB drift guard (spec test-plan item 15)', () => {
 // through the adapter — (b) leave a kept kind row holding its slug, and
 // (c) leave the edge DELETE already issued (edges-cleared outcome, per the
 // Q6 folded branch).
+//
+// COVERAGE NOTE (T1.5 rung-3 fold): the rollback-event ordering asserted
+// here is the TS-side contract (clear → delete → backfill → no re-clear).
+// The Rust unit tests own the command's internals; the rung-2 VERIFIED
+// gap that backfill re-typing emits NO events is an owner-ruling hold
+// point (LEDGER "OPEN QUESTION"), not covered by mocks here.
 //
 // GREEN-BY-CONSTRUCTION DISCLOSURE: the catch block (wiki.ts) rolls back via
 // `setOntologyManifest` + backfill only and never re-clears, so this test

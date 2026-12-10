@@ -78,3 +78,14 @@ accept as the Q1 posture and correct the spec text; (B) CT emits
 re-typed rows post-backfill (broadcasts manifest-A types to peers whose
 manifests are machine-local — possibly wrong); (C) route re-typing
 emission to the D2 engine lane (expo-llm-wiki#535).
+
+## T1.5 rung-3 addendum (2026-12-09 evening)
+
+Two-transaction gap DOCUMENTED (rung-3 MINOR, pre-existing pattern): the
+typed-data clear (Rust command, emits) and the entity-wide edge delete
+(frontend raw SQL, local-only) are separate transactions. If the DELETE
+fails after the command commits, the rollback backfill re-types rows
+while stale edges remain — local-graph-only inconsistency (edges do not
+replicate, Q3). Fixing it would move the delete into the command,
+contradicting spec §4.1's "edge delete stays frontend-side" letter —
+folded into the pending owner-ruling round rather than changed here.
