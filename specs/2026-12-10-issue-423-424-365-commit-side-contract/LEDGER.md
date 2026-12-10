@@ -16,4 +16,5 @@ Disciplines: record rung/file/probe receipts at the moment they happen; record b
 
 - Owner rulings embedded in spec §"Owner rulings this spec implements" (msg 1580562564931264593; D10 2026-12-01 decision log; #424 issue-body direction).
 - Burn-down directive (owner, 2026-12-10): no new GitHub issues from this lane; findings land here.
-- #351 conditional close: pending the `unforced_edit_that_only_removes_chunks_skips_the_embed_round_trip` test result on current main (build running at spec-authoring time; receipt to be appended).
+- #351 conditional close: RESOLVED 2026-12-10. The pin survived PR #283's rework, moved to `src-tauri/tests/pipeline.rs:326`; run on main `bde3618c` with `--features test-utils --test pipeline` → 1 passed, 0 failed. Closed with receipts (comment 7586586591). Learning kept: integration targets need `--features test-utils` and are NOT covered by `--lib`/CI lib gates (PR #395 precedent) — a green main alone proved nothing for this issue for a month.
+- #351 verification mechanics: heavy-build.owner claimed 07:33-12:50 EST for the cold lib build; released after the green run.
