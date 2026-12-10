@@ -9,8 +9,8 @@ spec: specs/2026-12-08-ontology-manifest-switch/spec.md (Reviewed 2026-12-09)
 
 What's in flight: spec Reviewed; plan v1 + LEDGER owner-signed-off
 (2026-12-09, msg 1580249338058383571); D2 tracking issue filed
-(expo-llm-wiki#535). Lane PARKED until PR #477 is MERGED on origin/main
-(zero .rs edits, no worktree, no heavy-build.owner claim until then).
+(expo-llm-wiki#535). PR #477 MERGED 2026-12-09 (7c971a4a) — the parked
+gate LIFTED and the implementation lane ran (see I1 below).
 
 ## Checklist
 

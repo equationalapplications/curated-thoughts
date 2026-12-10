@@ -117,7 +117,7 @@ describe('clearTierTypedData vocab-skip behavior (T4/Q6 AS FOLDED, via the comma
     await initWorkspaceId('/Users/foo/Vault');
   });
 
-  it('switch away and back: a kept kind row still holds its okf_type, ontology slugs clear', async () => {
+  it('command invoked per tier on both switches; the mock store applies the skip the Rust tests own', async () => {
     // NOTE ON COVERAGE (T1.5 rung-3 fold): this mock REIMPLEMENTS the
     // vocab-skip mutation — the REAL skip behavior is owned by the Rust
     // unit tests in `src-tauri/src/db/tier_switch_clear.rs` (the NOT IN

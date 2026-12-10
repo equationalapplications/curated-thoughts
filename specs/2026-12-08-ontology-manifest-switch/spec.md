@@ -160,3 +160,33 @@ is not part of the D1 implementation PR.
 - The engine's typed-row edge backfill — owns its own lane (§4.2) and
   tracking issue.
 - Any `.rs` implementation before plan sign-off (lane boundary).
+
+## 10. Errata (implementation-time, 2026-12-09)
+
+Recorded during the #451 implementation lane (PR #485) per the house
+convention that implementation-time deviations live here, not only in
+the LEDGER.
+
+- **E1 — Backfill re-typing does NOT replicate (verified).** The engine's
+  `entryRepo.updateOkfType` (core-llm-wiki dist :1609-1616) is a bare
+  UPDATE: no outbox push, no `updated_at` bump. This PR's events give
+  peers the CLEAR (§4.1, ruling Q1) but not the re-typed values: after a
+  successful switch a peer is untyped until its own local backfill runs.
+  §4.1's "apply is the normal Update path" parity language described the
+  clear correctly but implied more than the engine delivers. Owner
+  ruling pending (options: accept as Q1 posture / CT-side post-backfill
+  emit / route to the D2 engine lane expo-llm-wiki#535). §4.1/§7 text
+  will be amended to match the ruling before `gh pr ready`.
+- **E2 — The clear and the edge delete are two transactions.** The Rust
+  command commits (and emits) before the frontend's entity-wide
+  `DELETE FROM llm_wiki_edges` runs. A DELETE failure after a committed
+  clear leaves stale local edges under re-typed rows — local-graph-only
+  (edges do not replicate, Q3). Pre-existing pattern (the old raw SQL
+  had the same two-step shape, minus the emit); documented rather than
+  restructured, since moving the delete into the command contradicts
+  §4.1's "edge delete stays frontend-side" letter.
+- **E3 — Tombstoned rows are IN scope for the clear.** No `deleted_at`
+  filter (parity with the old SQL): tombstones emit a full-row Update
+  whose payload carries `deleted_at`, so a peer apply keeps the
+  tombstone. Whether tombstones should be excluded from the clear is
+  folded into the E1 owner-ruling round.
