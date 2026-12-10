@@ -166,7 +166,7 @@ CREATE TABLE llm_wiki_events (
   related_entry_id TEXT,
   created_at INTEGER NOT NULL,
   occurred_at INTEGER
-, forgotten_at INTEGER);
+, forgotten_at INTEGER, skipped_item_ids TEXT);
 
 -- object: table llm_wiki_meta
 CREATE TABLE llm_wiki_meta (

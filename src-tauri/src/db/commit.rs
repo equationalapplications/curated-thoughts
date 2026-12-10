@@ -208,6 +208,14 @@ pub(crate) struct CommitContext {
     /// anchored no surviving chunk. Counted so the resolution event can
     /// surface the drop rate even though nothing was written.
     skipped_unanchored: usize,
+    /// #424 (spec §3.2): ids of the fact_add items skipped as unanchored —
+    /// written to the resolution event's `skipped_item_ids` with reason
+    /// `"unanchored"` so the event carries identity, not just counts.
+    skipped_unanchored_ids: Vec<String>,
+    /// #424 (spec §3.2): ids of the fact_add items skipped as duplicates —
+    /// written to the resolution event's `skipped_item_ids` with reason
+    /// `"duplicate"`.
+    skipped_duplicate_ids: Vec<String>,
     /// Entry embeddings computed before the transaction opened, keyed by
     /// `LoadedItem::id`. A missing key means "no embedding available" — the
     /// entry is inserted with NULL and the sweep retries it. A key whose
@@ -1964,6 +1972,7 @@ fn commit_fact_add(
     if unanchored {
         warn_unanchored_fact_skipped(&ctx.proposal_id, &title);
         ctx.skipped_unanchored += 1;
+        ctx.skipped_unanchored_ids.push(item.id.clone());
         return Ok(FactAddOutcome::SkippedUnanchored);
     }
 
@@ -2958,6 +2967,8 @@ impl CommitContext {
             tasks_added: 0,
             facts_duplicated: 0,
             skipped_unanchored: 0,
+            skipped_unanchored_ids: Vec::new(),
+            skipped_duplicate_ids: Vec::new(),
             entry_embeddings: std::collections::HashMap::new(),
             deposit_default_tier: crate::config::DEFAULT_DEPOSIT_TIER.to_string(),
             edge_endpoint_strict: std::collections::HashMap::new(),
@@ -3336,11 +3347,27 @@ fn write_resolution_event(
         )
     };
 
+    // #424 (spec §3.2): skipped-item identity rides the event as
+    // `[{"id","reason"}]` objects — self-describing provenance for harvest
+    // and human inspection; NULL when nothing was skipped.
+    let mut skipped: Vec<serde_json::Value> = Vec::new();
+    for id in &ctx.skipped_unanchored_ids {
+        skipped.push(serde_json::json!({ "id": id, "reason": "unanchored" }));
+    }
+    for id in &ctx.skipped_duplicate_ids {
+        skipped.push(serde_json::json!({ "id": id, "reason": "duplicate" }));
+    }
+    let skipped_item_ids = if skipped.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&skipped)?)
+    };
+
     let event_id = generate_llm_id("evt_");
     conn.execute(
-        "INSERT INTO llm_wiki_events (id, entity_id, event_type, summary, related_entry_id, created_at)
-         VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
-        params![event_id, ctx.entity_id, event_type, summary, ctx.now_ms],
+        "INSERT INTO llm_wiki_events (id, entity_id, event_type, summary, related_entry_id, created_at, skipped_item_ids)
+         VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6)",
+        params![event_id, ctx.entity_id, event_type, summary, ctx.now_ms, skipped_item_ids],
     )?;
     Ok(())
 }
@@ -3860,6 +3887,8 @@ pub(crate) fn resolve_proposal_with(
         tasks_added: 0,
         facts_duplicated: 0,
         skipped_unanchored: 0,
+        skipped_unanchored_ids: Vec::new(),
+        skipped_duplicate_ids: Vec::new(),
         entry_embeddings,
         deposit_default_tier: options
             .deposit_default_tier
@@ -3915,6 +3944,7 @@ pub(crate) fn resolve_proposal_with(
                         FactAddOutcome::Applied => ItemCommitOutcome::Applied,
                         FactAddOutcome::Duplicate => {
                             ctx.facts_duplicated += 1;
+                            ctx.skipped_duplicate_ids.push(item.id.clone());
                             ItemCommitOutcome::Rejected
                         }
                         FactAddOutcome::SkippedUnanchored => {
@@ -4326,6 +4356,8 @@ mod tests {
             tasks_added: 0,
             facts_duplicated: 0,
             skipped_unanchored: 0,
+            skipped_unanchored_ids: Vec::new(),
+            skipped_duplicate_ids: Vec::new(),
             entry_embeddings: std::collections::HashMap::new(),
             reviewed_by: None,
         }
@@ -7664,6 +7696,119 @@ mod tests {
             .unwrap();
         assert_eq!(status, "pending");
         assert_eq!(pending_items, 2);
+    }
+
+    /// #424 (spec §3.2): the resolution event must carry skipped-item
+    /// IDENTITY — `skipped_item_ids` as `[{"id","reason"}]` objects — so
+    /// harvest and human inspection can pair a flagged item to its recorded
+    /// skip without re-deriving the class. Counts alone are not provenance.
+    #[test]
+    fn resolve_proposal_records_skipped_item_identity_on_the_event() {
+        let mut conn = open_in_memory().unwrap();
+        let doc_id = seed_document(&conn, "/vault/documents/identity.pdf");
+        let chunk_id = seed_chunk(&conn, doc_id);
+        let content_hash: String = conn
+            .query_row(
+                "SELECT content_hash FROM chunks WHERE id = ?1",
+                [chunk_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        seed_entity(&conn, "ent-1", "Existing", "Summary", 100);
+        insert_test_proposal(
+            &conn,
+            "prop-skipid",
+            ProposalKind::UpdateEntity,
+            Some("ent-1"),
+            vec![
+                // Anchored: real chunk id + its stored hash.
+                NewProposalItem {
+                    id: "item-a".into(),
+                    item_type: "fact_add".into(),
+                    target_id: None,
+                    payload: serde_json::json!({
+                        "body": "An anchored fact.",
+                        "tags": [],
+                        "confidence": "inferred"
+                    }),
+                    evidence: vec![StoredEvidenceChunk {
+                        chunk_id: Some(chunk_id),
+                        content_hash: content_hash.clone(),
+                        quote: "evidence".into(),
+                        start_line: Some(1),
+                        end_line: Some(2),
+                        source_kind: None,
+                    }],
+                },
+                // Unanchored: dangling chunk id + unknown hash (same fixture
+                // shape as phase2_resolve_rejects_unanchored_item_and_counts_skip).
+                NewProposalItem {
+                    id: "item-b".into(),
+                    item_type: "fact_add".into(),
+                    target_id: None,
+                    payload: serde_json::json!({
+                        "body": "A fact whose evidence anchors nothing.",
+                        "tags": [],
+                        "confidence": "inferred"
+                    }),
+                    evidence: vec![StoredEvidenceChunk {
+                        chunk_id: Some(999_999),
+                        content_hash: "nosuchhash".into(),
+                        quote: "dangling".into(),
+                        start_line: Some(1),
+                        end_line: Some(2),
+                        source_kind: None,
+                    }],
+                },
+            ],
+            doc_id,
+        );
+
+        let result = resolve_proposal(
+            &mut conn,
+            "prop-skipid",
+            &[
+                ItemDecision {
+                    item_id: "item-a".into(),
+                    decision: ItemDecisionKind::Accept,
+                    edited_payload: None,
+                },
+                ItemDecision {
+                    item_id: "item-b".into(),
+                    decision: ItemDecisionKind::Accept,
+                    edited_payload: None,
+                },
+            ],
+            None,
+            ResolveOptions {
+                auto_approve: false,
+                embed_profile: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // One accepted item + one unanchored-skipped item = the partial
+        // status (the skip counts as an item-level rejection, spec §3.2);
+        // the resolution event still writes, carrying the skip identity.
+        assert_eq!(result.proposal_status, "partial");
+        assert_eq!(result.skipped_unanchored, 1);
+
+        let skipped_raw: Option<String> = conn
+            .query_row(
+                "SELECT skipped_item_ids FROM llm_wiki_events
+                  WHERE event_type = 'approved'
+                  ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let skipped_raw = skipped_raw.expect("the resolution event must carry skipped_item_ids");
+        let skipped: serde_json::Value = serde_json::from_str(&skipped_raw).unwrap();
+        assert_eq!(
+            skipped,
+            serde_json::json!([{ "id": "item-b", "reason": "unanchored" }]),
+            "the event must name the skipped item with its reason class"
+        );
     }
 
     /// Spec §3.2 writer contract: an entry whose evidence is deposit-origin is
