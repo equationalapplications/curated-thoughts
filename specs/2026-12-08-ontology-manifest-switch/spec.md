@@ -235,7 +235,8 @@ the LEDGER.
   switch. No filter added; the changed-rows-only emission means
   already-untyped tombstones generate no churn. The tombstone payload
   (`deleted_at` rides; test `switch_clear_payload_carries_deleted_at_for_tombstones`)
-  pins the wire shape.
+  pins the wire shape. OPEN ITEM (cycle 1, tracked in §5 and the LEDGER):
+  the concurrent-undeny LWW race is untraced.
 - **E4 — Malformed `tags` JSON now FAILS the tier's clear (accepted
   deviation, 3-3 cycle 2).** The command parses each entry's `tags` column
   and propagates a parse failure (`?`), rolling the whole clear back — a

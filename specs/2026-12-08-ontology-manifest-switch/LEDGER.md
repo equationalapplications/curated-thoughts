@@ -115,7 +115,8 @@ FIXED in code (M1 fold — the tier registers in `clearedTiers` BEFORE the
 delete, so the rollback reaches it); the two-transaction shape stays
 documented-as-accepted (E2, not owner-ruled — damage is local-graph-only).
 
-## Q5 OPEN ITEM (3-3 cycle 1, untraced — spec §10 E3 records it too)
+## Q5 OPEN ITEM (3-3 cycle 1, untraced — spec §5 records it; §10 E3
+## cross-references it)
 
 A CONCURRENT undeny on a peer racing this lane's fresher switch-clear
 token could re-tombstone a resurrected row IF the peer apply is
