@@ -1079,6 +1079,53 @@ pub(crate) fn load_items(conn: &Connection, proposal_id: &str) -> Result<Vec<Loa
     Ok(items)
 }
 
+/// CodeRabbit c4139826 (Minor, Data Integrity — concurrent rename): re-read
+/// each item's `payload` + `edited_payload` through the OPEN WRITE
+/// transaction and update `items` in place, so the commit loop applies the
+/// CURRENT payload instead of the pre-tx cached read. `resolve_proposal_with`
+/// calls this right after BEGIN IMMEDIATE: a concurrent areas rename holds
+/// the write lock across its pending-payload sweep and can commit between
+/// the resolver's pre-tx read and the resolver's own transaction (desktop
+/// handlers hold the app lock; the CLI review path does not) — without the
+/// reload, the fact lands in the retired area after the rename already
+/// reported success. The rename's sweep rewrites only the top-level `area`
+/// token (the body is untouched), so the pre-tx embedding precompute still
+/// matches the reloaded body; an `edited_payload` mentioning `area` refused
+/// the rename outright (`sweep_rewrite_payload`), so a surviving edit cannot
+/// be stale in this dimension. A row that vanished between load and
+/// transaction fails closed.
+fn reload_items_payloads(
+    tx: &rusqlite::Transaction,
+    proposal_id: &str,
+    items: &mut [LoadedItem],
+) -> Result<()> {
+    let mut reload = tx.prepare(
+        "SELECT payload, edited_payload FROM curated_proposal_items
+         WHERE id = ?1 AND proposal_id = ?2",
+    )?;
+    for item in items {
+        let (payload_raw, edited_raw): (String, Option<String>) = reload
+            .query_row(rusqlite::params![item.id, proposal_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "item {} vanished or became unreadable between load and transaction: {e}",
+                    item.id
+                )
+            })?;
+        item.payload = serde_json::from_str(&payload_raw)
+            .with_context(|| format!("invalid payload JSON on item {} at reload", item.id))?;
+        item.edited_payload = edited_raw
+            .map(|s| serde_json::from_str(&s))
+            .transpose()
+            .with_context(|| {
+                format!("invalid edited_payload JSON on item {} at reload", item.id)
+            })?;
+    }
+    Ok(())
+}
+
 fn entity_display_name(conn: &Connection, entity_id: &str) -> Result<String> {
     let name: Option<String> = conn
         .query_row(
@@ -3657,7 +3704,7 @@ pub(crate) fn resolve_proposal_with(
         bail!("proposal is not pending: {}", proposal.status);
     }
 
-    let items = load_items(conn, proposal_id)?;
+    let mut items = load_items(conn, proposal_id)?;
     if items.is_empty() {
         bail!("proposal has no items");
     }
@@ -3805,6 +3852,23 @@ pub(crate) fn resolve_proposal_with(
             );
         }
     }
+
+    // CodeRabbit c4139826 (Minor, Data Integrity — concurrent rename): the
+    // completeness check re-reads only IDs, but the commit loop below writes
+    // the PRE-TX cached payload. A concurrent areas rename holds the write
+    // lock across its pending-payload sweep and can commit in the gap
+    // between this resolver's pre-tx read and BEGIN IMMEDIATE (the desktop
+    // handlers hold the app lock; the CLI review path does not) — the fact
+    // would land in the retired area after the rename already reported
+    // success. Reload every live item's payload + edited_payload THROUGH
+    // the transaction and commit from the reloaded data. The rename's sweep
+    // only rewrites the top-level `area` token (body untouched), so the
+    // pre-tx embedding precompute still matches the reloaded body; an
+    // `edited_payload` mentioning `area` refused the rename outright
+    // (`sweep_rewrite_payload`), so a surviving edit cannot be stale in
+    // this dimension. A row that vanished entirely fails closed (consistent
+    // with the completeness check's divergence posture).
+    reload_items_payloads(&tx, proposal_id, &mut items)?;
 
     // D1 (2026-09-15-deletion-side-effects-design) + issue #299 (Tier-1.5
     // rung 4, Kurt option A): an AUTO-approve must never commit facts whose
@@ -11087,6 +11151,66 @@ mod tests {
             ctx.edge_endpoint_strict.len(),
             2,
             "the second lookup hit the memo; nothing new was appended"
+        );
+    }
+
+    /// CodeRabbit c4139826: `reload_items_payloads` re-reads the payload
+    /// through the open transaction, so a concurrent rename's swept payload
+    /// (top-level area token rewritten, body untouched) wins over the
+    /// resolver's pre-tx cached read — the fact commits into the renamed
+    /// area, and the embedding premise holds (the body is byte-identical).
+    #[test]
+    fn reload_items_payloads_picks_up_swept_area_and_keeps_body() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "INSERT INTO curated_proposals (id, kind, entity_id, model, status, created_at)
+             VALUES ('prop-reload', 'update_entity', 'ent-reload', 'test', 'pending', 100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO curated_proposal_items (id, proposal_id, item_type, payload, evidence, status)
+             VALUES ('it-reload', 'prop-reload', 'fact_add', ?1, '[]', 'pending')",
+            [serde_json::json!({
+                "area": "old",
+                "title": "Reload",
+                "body": "body unchanged by the sweep"
+            })
+            .to_string()],
+        )
+        .unwrap();
+
+        let mut items = load_items(&conn, "prop-reload").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].payload["area"], "old");
+        let body_before = items[0].payload["body"].clone();
+
+        // The concurrent rename's sweep, condensed to its write: the
+        // pending payload is rewritten in place under the rename's write
+        // lock (the sweep's surgical `"area":"old"` → `"area":"new"`
+        // replacement).
+        conn.execute(
+            "UPDATE curated_proposal_items SET payload = ?1 WHERE id = 'it-reload'",
+            [serde_json::json!({
+                "area": "new",
+                "title": "Reload",
+                "body": "body unchanged by the sweep"
+            })
+            .to_string()],
+        )
+        .unwrap();
+
+        // The resolver's own write transaction opens AFTER the rename
+        // committed; the reload must pick up the swept payload.
+        let tx = conn.unchecked_transaction().unwrap();
+        reload_items_payloads(&tx, "prop-reload", &mut items).unwrap();
+        assert_eq!(
+            items[0].payload["area"], "new",
+            "the swept area wins over the pre-tx cached read"
+        );
+        assert_eq!(
+            items[0].payload["body"], body_before,
+            "the body is untouched by the sweep — the embedding precompute premise"
         );
     }
 
