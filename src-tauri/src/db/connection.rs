@@ -794,11 +794,12 @@ fn migrate(conn: &Connection, vault_root: Option<VaultRoots>, db_dir: Option<&Pa
             -- §1/D9). One row per deposit path. State meanings:
             --   pending        seeded at deposit/dispatch time; a kick will run.
             --   chunked        the kick's ingest leg finished; the librarian leg
-            --                  is still to run. A typed ingest refusal parks the
-            --                  row here with a NULL error and it does not advance
-            --                  (known gap, follow-up issue #474); any other parked
-            --                  chunked row is rewritten to no_ingest_host at the
-            --                  host-unavailable exit (OQ-4 part 2 ruling A).
+            --                  is still to run. A typed ingest refusal is
+            --                  rewritten to failed carrying the true refusal
+            --                  text at the host-unavailable exit (#474); any
+            --                  other parked chunked row is rewritten to
+            --                  no_ingest_host at the host-unavailable exit
+            --                  (OQ-4 part 2 ruling A).
             --   no_ingest_host the seed state when no usable generation host is
             --                  configured at deposit time. Nothing drives the row
             --                  automatically; the outcome writes advance it once
@@ -820,7 +821,10 @@ fn migrate(conn: &Connection, vault_root: Option<VaultRoots>, db_dir: Option<&Pa
             --                  must not re-deposit the supersession.
             --   failed         TERMINAL: the synthesis attempt errored; error
             --                  carries the reason. Every synthesis error — typed
-            --                  or untyped — lands here (OQ-2 ruling A).
+            --                  or untyped — lands here (OQ-2 ruling A). The #474
+            --                  typed ingest refusal also lands here at the
+            --                  host-unavailable exit (not a synthesis error;
+            --                  error carries the true refusal text).
             CREATE TABLE IF NOT EXISTS deposit_kick_state (
                  path       TEXT PRIMARY KEY,
                  state      TEXT NOT NULL

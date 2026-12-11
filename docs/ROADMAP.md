@@ -312,6 +312,13 @@ may start now; no production switch until about 100,000 facts.
   2026-09-03 remediation spec (the owner confirmed after the full
   explanation; the race is real but unreachable, and the honest fix
   costs Medium effort for no exposure). Closes on PR #426's merge.
+- **Known gap routed out of PR #490 by owner ruling (2026-12-11):** on the
+  usable-generation-host path a typed ingest refusal is not consulted —
+  `ingest_refusal` is dropped there, so a refused document can still end
+  `ingested` (documented in code at the wisdom_deposit.rs downcast site and
+  in the lane spec's Errata). Reachable only if a future change makes
+  refusals reachable on that path (e.g. `force=true`). No tracking issue
+  under the owner's burn-down freeze; surface it if that path ever opens.
 
 ## Owner rulings (2026-12-01)
 

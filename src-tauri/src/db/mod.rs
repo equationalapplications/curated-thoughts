@@ -15,6 +15,7 @@ pub mod drafts;
 pub mod edge_purge;
 pub mod entities;
 pub mod entity_gate;
+pub mod entry_outbox_payload;
 pub mod events;
 pub mod evidence_reanchor;
 pub mod evidence_regrade;
