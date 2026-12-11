@@ -1,7 +1,7 @@
 # Spec — commit-side decision contract, skipped-item identity, stale-area sweep (#423 + #424 + #365)
 
 **Date:** 2026-12-10
-**Status:** Reviewed (owner pins folded; Opus plan ladder converged r3 APPROVE WITH NITS; implementation C1–C6 + gates complete; Tier-1.5 code ladder r1–r5 converged modulo the open new_entity owner ruling; Opus code-review cycle 2 REQUEST CHANGES — M1 = the same ruling, m1–m7 folded)
+**Status:** Merged 2026-12-11 (PR #489, merge commit 7de472b0). Owner rulings recorded in Errata: #423 Option 1; #424 `{id,reason}` skip identity + legacy fallback + V36; #365 sweep with the entity-scoped merge-group scope per the Option (b) ruling (msg 1580973420177391717, new_entity residual documented); #390 items 1–3 folded, items 4–6 parked. Ladder receipts (Opus plan 3 cycles, Tier-1.5 5 rungs, Opus code 2 cycles + delta APPROVE, Fable T4 gate, CodeRabbit) in Errata; plan + LEDGER archived in-tree per AGENTS.md lifecycle.
 **Branch:** lane/423-424-365-commit-contract
 **Priority:** P2 — trustworthiness of the rejected-proposal test set (Step 5 bundle, board card t_c6b25270). One net-negative PR closes three open issues.
 **Closes:** #423, #424, #365, #390 (owner ruling 2026-12-10, thread msg 1580783471960395777: #390 closes with this PR; items 4–6 remain parked, documented in the PR body's closing note — supersedes the r2-F2 Refs-not-Closes disposition retained in Errata below).
