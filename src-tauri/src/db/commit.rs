@@ -3917,13 +3917,18 @@ pub(crate) fn resolve_proposal_with(
     }
 
     for item in &items {
+        // #423 Option 1 (owner msg 1580562564931264593): the completeness
+        // check above refuses any resolve whose decision set misses a live
+        // item, so this arm is structurally unreachable (Opus code-r3 m1:
+        // an implicit `status='rejected'` here would silently reject an
+        // item deleted between the pre-tx load and BEGIN — the contract is
+        // enforced by the code's shape, not by hope).
         let Some(decision) = decisions_by_id.get(item.id.as_str()) else {
-            ctx.rejected_count += 1;
-            tx.execute(
-                "UPDATE curated_proposal_items SET status = 'rejected' WHERE id = ?1",
-                [&item.id],
-            )?;
-            continue;
+            anyhow::bail!(
+                "resolve_proposal: decision set missing live item {} — the completeness \
+                 check and the item walk diverged; refusing instead of silently rejecting",
+                item.id
+            );
         };
 
         if decision.decision == ItemDecisionKind::Reject {

@@ -1,6 +1,6 @@
 # Plan — commit-side decision contract, skipped-item identity, stale-area sweep (#423 + #424 + #365)
 
-**Status:** Draft (spec Reviewed 2026-12-10; **Opus plan-review cycle CONVERGED at r3 APPROVE WITH NITS** — r1/r2/r3 folds landed; nits folded; ready for RED-first implementation)
+**Status:** Implemented (C1–C6 + gates complete; Opus plan ladder converged r3; Tier-1.5 code ladder r1–r5 converged modulo the open new_entity owner ruling; Opus code ladder cycle 3 REQUEST CHANGES — M1 = the same ruling, m1–m7 folded; merge held for owner word)
 **Branch:** lane/423-424-365-commit-contract (the spec branch IS the implementation branch)
 
 ## Commits

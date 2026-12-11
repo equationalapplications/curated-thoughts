@@ -46,10 +46,11 @@ pub struct AreasRenameReport {
     pub rows: usize,
     /// Pending proposal payloads whose area key the sweep rewrote (or, on a
     /// dry run, WOULD rewrite — Opus code-r2 m4: a pending-only rename with
-    /// `rows: 0` still records its sweep count). Note the known divergence:
-    /// a dry run counts a non-compact payload it matches but the real run
-    /// would refuse — only the execute path runs the fail-closed compactness
-    /// check.
+    /// `rows: 0` still records its sweep count). The dry run runs the same
+    /// fail-closed compactness probe as the real run
+    /// (`probe_pending_area_sweep` — Opus code-r3 m4), so a dry run refuses
+    /// exactly what the real run would refuse; the old dry-run/real
+    /// divergence is closed.
     pub swept: usize,
     /// `false` on a dry run (nothing written); `true` when committed.
     pub executed: bool,
@@ -186,7 +187,7 @@ pub fn areas_rename(
     // payloads match — an area used only by pending proposals must still
     // rename (otherwise the #365 symptom returns at approval time, after
     // the areas file already renamed).
-    if ids.is_empty() && count_sweepable_pending_payloads(db, &repo_group, old)? == 0 {
+    if ids.is_empty() && probe_pending_area_sweep(db, &repo_group, old, new)? == 0 {
         bail!(
             "rename refused: area `{old}` matches zero rows across hub {hub_id}'s \
              merge group ({} id(s)); nothing to rename",
@@ -203,7 +204,7 @@ pub fn areas_rename(
         executed: execute,
     };
     let Some(tx) = tx else {
-        report.swept = count_sweepable_pending_payloads(db, &repo_group, old)?;
+        report.swept = probe_pending_area_sweep(db, &repo_group, old, new)?;
         return Ok(report);
     };
 
@@ -372,19 +373,64 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// T1.5-r2 MINOR: read-only companion to [`sweep_pending_proposal_areas`] —
-/// counts pending-proposal pending-item payloads whose TOP-LEVEL `area`
-/// matches `old`, scoped to the SAME merge-group filter the sweep applies.
-/// Runs before any write so the zero-rows refusal can stay a refusal for
-/// genuinely untouched areas while letting pending-only areas rename.
-fn count_sweepable_pending_payloads(
+/// Shared per-payload sweep transform (Opus code-r3 m4/m5: ONE pattern for
+/// the transactional sweep, the dry-run probe, and the refusal count).
+/// Returns `Ok(None)` when the payload does not carry `old` at TOP level
+/// (corrupt rows that never mention `area` cannot affect the rename —
+/// T1.5-r4 MINOR); `Ok(Some(updated))` for a matched COMPACT payload;
+/// fail-closed `Err` on an unparseable row that mentions `area` (the
+/// message carries the rowid, same shape as the sweep's) or on a matched
+/// non-compact payload (the T1.5-r1 refusal).
+fn sweep_rewrite_payload(
+    rowid: i64,
+    payload: &str,
+    old: &str,
+    old_token: &str,
+    new_token: &str,
+) -> Result<Option<String>> {
+    if !payload.contains("\"area\"") {
+        return Ok(None);
+    }
+    let parsed: serde_json::Value = serde_json::from_str(payload).with_context(|| {
+        format!("pending proposal item rowid {rowid}: payload is not valid JSON")
+    })?;
+    if parsed.get("area").and_then(|v| v.as_str()) != Some(old) {
+        return Ok(None);
+    }
+    let updated = payload.replacen(old_token, new_token, 1);
+    if updated == payload {
+        // T1.5-r1 MINOR (fail-closed): the row carries a top-level `area` of
+        // the old name (checked above) but its bytes are not the compact
+        // form the sweep rewrites — hand-edited JSON or a future non-compact
+        // writer. A silent skip would leave the stale area in place, the
+        // exact #365 defect.
+        bail!(
+            "area sweep refused: pending proposal item rowid {rowid} carries top-level \
+             area {old:?} but its payload is not the compact serialized form the sweep \
+             rewrites (no {old_token} token found); transaction rolled back"
+        );
+    }
+    Ok(Some(updated))
+}
+
+/// Read-only sweep probe (Opus code-r3 m4): the dry-run swept count AND the
+/// zero-rows refusal check. Mirrors [`sweep_pending_proposal_areas`]'s
+/// per-payload transform — same merge-group filter, same top-level anchor,
+/// SAME fail-closed compactness bail — WITHOUT writing, so a dry run
+/// reports exactly what the real run would do (the previously documented
+/// dry-run/real divergence is closed) and a corrupt or non-compact match
+/// refuses the rename with the sweep's own message.
+fn probe_pending_area_sweep(
     conn: &Connection,
     repo_group: &[String],
     old: &str,
+    new: &str,
 ) -> Result<usize> {
+    let old_token = format!("\"area\":{}", serde_json::to_string(old)?);
+    let new_token = format!("\"area\":{}", serde_json::to_string(new)?);
     let placeholders = in_placeholders(repo_group);
     let sql = format!(
-        "SELECT i.payload FROM curated_proposal_items i
+        "SELECT i.rowid, i.payload FROM curated_proposal_items i
           JOIN curated_proposals p ON p.id = i.proposal_id
          WHERE p.status = 'pending' AND i.status = 'pending'
            AND p.entity_id IN ({placeholders})"
@@ -393,21 +439,12 @@ fn count_sweepable_pending_payloads(
     let rows = stmt
         .query_map(
             rusqlite::params_from_iter(repo_group.iter().map(String::as_str)),
-            |r| r.get::<_, String>(0),
+            |r| Ok((r.get(0)?, r.get::<_, String>(1)?)),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut count = 0usize;
-    for payload in rows {
-        // Corrupt rows that never mention `area` cannot affect the rename —
-        // skip them instead of failing every rename in the group over
-        // unrelated hand-edited junk (T1.5-r4 MINOR). Rows that DO mention
-        // `area` still go through the fail-closed parse below.
-        if !payload.contains("\"area\"") {
-            continue;
-        }
-        let parsed: serde_json::Value = serde_json::from_str(&payload)
-            .with_context(|| "rename refused: unreadable pending proposal payload")?;
-        if parsed.get("area").and_then(|a| a.as_str()) == Some(old) {
+    for (rowid, payload) in rows {
+        if sweep_rewrite_payload(rowid, &payload, old, &old_token, &new_token)?.is_some() {
             count += 1;
         }
     }
@@ -458,35 +495,10 @@ fn sweep_pending_proposal_areas(
         rows
     };
     for (rowid, payload) in rows {
-        // Corrupt rows that never mention `area` cannot affect the rename —
-        // skip them instead of failing the whole rename over unrelated
-        // hand-edited junk (T1.5-r4 MINOR). Rows that DO mention `area`
-        // still go through the fail-closed parse below.
-        if !payload.contains("\"area\"") {
+        let Some(updated) = sweep_rewrite_payload(rowid, &payload, old, &old_token, &new_token)?
+        else {
             continue;
-        }
-        // Top-level anchor: the parsed area must be the old name. A nested
-        // `"area"` token elsewhere in the payload never satisfies this and
-        // is left untouched.
-        let parsed: serde_json::Value = serde_json::from_str(&payload).with_context(|| {
-            format!("pending proposal item rowid {rowid}: payload is not valid JSON")
-        })?;
-        if parsed.get("area").and_then(|v| v.as_str()) != Some(old) {
-            continue;
-        }
-        let updated = payload.replacen(old_token.as_str(), &new_token, 1);
-        if updated == payload {
-            // T1.5-r1 MINOR (fail-closed): the row carries a top-level
-            // `area` of the old name (checked above) but its bytes are not
-            // the compact form the sweep rewrites — hand-edited JSON or a
-            // future non-compact writer. A silent `continue` would leave
-            // the stale area in place, the exact #365 defect.
-            bail!(
-                "area sweep refused: pending proposal item rowid {rowid} carries top-level \
-                 area {old:?} but its payload is not the compact serialized form the sweep \
-                 rewrites (no {old_token} token found); transaction rolled back"
-            );
-        }
+        };
         let reparsed: serde_json::Value = serde_json::from_str(&updated).with_context(|| {
             format!("pending proposal item rowid {rowid}: swept payload is not valid JSON")
         })?;

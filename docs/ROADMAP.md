@@ -232,7 +232,7 @@ spec encodes that. #413 moved to step 7 by owner directive (2026-12-03).
 
 #422 — Done — merged 2026-12-03, PR #435, spec specs/2026-12-02-issue-422-gate-fidelity/spec.md
 
-#423, #424 — Done — PR #489 (merge pending owner word, 2026-12-11), spec specs/2026-12-10-issue-423-424-365-commit-side-contract/spec.md (with the owner-directed #390 fold; #390 closes with this PR — items 4–6 remain parked, documented in the PR closing note)
+#423, #424 — Done — expected merge 2026-12-11, PR #489, spec specs/2026-12-10-issue-423-424-365-commit-side-contract/spec.md (with the owner-directed #390 fold; #390 closes with this PR — items 4–6 remain parked, documented in the PR closing note)
 
 *Why here:* PR #418 shipped a benchmark built from rejected Librarian
 proposals, and its labels are only as good as these fixes. The fixes
@@ -250,11 +250,13 @@ ruling 2026-12-02, option 1: the loaders check key phrases against the
 issues themselves (#423 and #424 both carry "Owner ruling (2026-12-01) …
 DEFERRED").
 **Absorbs:** #422, #423, #424.
-**Promise:** **PLANNED**.
+**Promise:** **PLANNED** — the step is still open only because PR #489
+awaits the owner's merge word; all three absorbed issues carry done marks
+and the step closes on that merge.
 
 ### Step 6 — Switching vaults and renaming areas leave nothing stale
 
-#365 — Done — PR #489 (merge pending owner word, 2026-12-11), spec specs/2026-12-10-issue-423-424-365-commit-side-contract/spec.md (this PR absorbs #365's part; #380 stays open). Known gap pending the owner ruling (spec Errata r3, 2026-12-11): pending `new_entity` proposals carry NULL `entity_id` and are not swept — the done-mark's scope narrows to update-proposals only if the owner rules option (b).
+#365 — Done — expected merge 2026-12-11, PR #489, spec specs/2026-12-10-issue-423-424-365-commit-side-contract/spec.md (this PR absorbs #365's part; #380 stays open). new_entity sweep gap open, spec Errata r3 (2026-12-11): pending `new_entity` proposals carry NULL `entity_id` and are not swept; the gap's scope awaits the owner ruling recorded there.
 
 *Why here:* these are integrity edges that need design choices first;
 neither is urgent.
