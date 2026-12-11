@@ -51,7 +51,7 @@ const EXPECTED_FIXTURE_COUNTS: &[(&str, usize)] = &[
     ("src/db/edge_purge.rs", 2),
     ("src/db/bundle_io.rs", 2),
     ("src/db/evidence_regrade.rs", 1),
-    ("src/db/heal.rs", 1),
+    ("src/db/reconcile.rs", 1),
     // merge_duplicates.rs: in-memory fixture for the R2.7.5 self-loop
     // census test (report lists resolved self-loops) — read-side only.
     ("src/db/merge_duplicates.rs", 1),

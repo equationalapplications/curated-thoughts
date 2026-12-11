@@ -1,15 +1,17 @@
-//! `ct heal` — write-gated heal subcommand (spec 2026-09-24 §6 + Tests;
-//! ontology heal pass per the 2026-10-03 ontology spec §2.6).
+//! `ct reconcile` / `ct ontology-repair` — write-gated reconcile subcommands
+//! (spec 2026-09-24 §6 + D14 split; ontology repair pass per the 2026-10-03
+//! ontology spec §2.6). `ct heal` remains a deprecated alias that runs the
+//! pre-split combined behavior (source sweep + ontology section).
 //!
 //! Contract:
 //! - Without `--yes`: exit 1, stderr names the target db path, no mutation,
 //!   stdout EMPTY (the read-only ontology census/drift goes to stderr).
-//! - With `--yes`: the heal core soft-deletes the seeded ungrounded row,
+//! - With `--yes`: the reconcile core soft-deletes the seeded ungrounded row,
 //!   purges its dead-partner edges, writes a `healed` event, runs the
 //!   ontology pass, and prints ONE JSON object on stdout:
 //!   {"evaluated":N,"soft_deleted":N,"edges_purged":N,
 //!   "ontology":{drift,census,retyped,queued,report_only,error,
-//!   skipped_reason}} — the source-heal counts stay top-level.
+//!   skipped_reason}} — the source-reconcile counts stay top-level.
 
 use std::process::{Command, Output};
 
@@ -24,9 +26,9 @@ use common::init_brain_db;
 /// document that does not exist in `documents`), one pre-soft-deleted dead
 /// partner row, and two edges on the ungrounded row: one to the dead partner
 /// (`edge_doomed`, purgeable per the partner-alive retention rule) and one
-/// self-edge (`edge_self`, purged too — the heal's own soft-delete makes that
+/// self-edge (`edge_self`, purged too — the reconcile's own soft-delete makes that
 /// endpoint dead within the same transaction).
-fn seed_heal_fixture(dir: &std::path::Path) {
+fn seed_reconcile_fixture(dir: &std::path::Path) {
     let conn = rusqlite::Connection::open(dir.join("brain.db")).unwrap();
     conn.execute(
         "INSERT INTO llm_wiki_entries (
@@ -61,11 +63,11 @@ fn seed_heal_fixture(dir: &std::path::Path) {
     .unwrap();
 }
 
-/// Task 10: a grounded companion keeps the batch PARTIAL — `seed_heal_fixture`
-/// alone presents a single ungrounded row as the ENTIRE heal selection
+/// Task 10: a grounded companion keeps the batch PARTIAL — `seed_reconcile_fixture`
+/// alone presents a single ungrounded row as the ENTIRE reconcile selection
 /// (L=1, |doomed|=1), and the rev-34 `|doomed| >= L` breaker refuses the
-/// whole pass before the --yes tests could ever exercise the heal/purge
-/// behavior they pin. Only the tests that assert a COMPLETED heal use this;
+/// whole pass before the --yes tests could ever exercise the reconcile/purge
+/// behavior they pin. Only the tests that assert a COMPLETED reconcile use this;
 /// the refusal-arm tests keep the bare fixture (their pin IS the refusal).
 fn seed_grounded_companion(dir: &std::path::Path) {
     let conn = rusqlite::Connection::open(dir.join("brain.db")).unwrap();
@@ -97,21 +99,21 @@ fn run_ct(dir: &std::path::Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-fn with_seeded_heal_brain<F: FnOnce(&std::path::Path)>(f: F) {
+fn with_seeded_reconcile_brain<F: FnOnce(&std::path::Path)>(f: F) {
     let brain = tempdir().unwrap();
     let dir = brain.path().to_path_buf();
     let dir_str = dir.to_str().unwrap().to_string();
     with_vars([("CURATED_BRAIN_DIR", Some(dir_str.as_str()))], move || {
         init_brain_db(&dir);
-        seed_heal_fixture(&dir);
+        seed_reconcile_fixture(&dir);
         f(&dir);
     });
 }
 
 #[test]
-fn heal_without_yes_exits_one_naming_db_and_does_not_mutate() {
-    with_seeded_heal_brain(|dir| {
-        let out = run_ct(dir, &["heal"]);
+fn reconcile_without_yes_exits_one_naming_db_and_does_not_mutate() {
+    with_seeded_reconcile_brain(|dir| {
+        let out = run_ct(dir, &["reconcile"]);
         assert_eq!(
             out.status.code(),
             Some(1),
@@ -139,7 +141,7 @@ fn heal_without_yes_exits_one_naming_db_and_does_not_mutate() {
 }
 
 #[test]
-fn heal_refusal_does_not_create_brain_db_on_a_fresh_brain() {
+fn reconcile_refusal_does_not_create_brain_db_on_a_fresh_brain() {
     // Round-2 M1 (Opus review of PR #228): the refusal's row count opened
     // brain.db with default flags, CREATING it on a fresh brain — the
     // refusal path must never write. The count falls back to "?" when the
@@ -148,7 +150,7 @@ fn heal_refusal_does_not_create_brain_db_on_a_fresh_brain() {
     let dir = brain.path().to_path_buf();
     let dir_str = dir.to_str().unwrap().to_string();
     with_vars([("CURATED_BRAIN_DIR", Some(dir_str.as_str()))], move || {
-        let out = run_ct(&dir, &["heal"]);
+        let out = run_ct(&dir, &["reconcile"]);
         assert_eq!(
             out.status.code(),
             Some(1),
@@ -167,13 +169,13 @@ fn heal_refusal_does_not_create_brain_db_on_a_fresh_brain() {
 }
 
 #[test]
-fn heal_with_yes_heals_purges_and_prints_summary_json() {
-    with_seeded_heal_brain(|dir| {
+fn reconcile_with_yes_reconciles_purges_and_prints_summary_json() {
+    with_seeded_reconcile_brain(|dir| {
         seed_grounded_companion(dir);
-        let out = run_ct(dir, &["heal", "--yes"]);
+        let out = run_ct(dir, &["reconcile", "--yes"]);
         assert!(
             out.status.success(),
-            "--yes heal failed: {} stderr={}",
+            "--yes reconcile failed: {} stderr={}",
             out.status,
             String::from_utf8_lossy(&out.stderr)
         );
@@ -187,11 +189,17 @@ fn heal_with_yes_heals_purges_and_prints_summary_json() {
         );
         assert_eq!(
             summary["soft_deleted"], 1,
-            "the ungrounded row heals: {summary}"
+            "the ungrounded row reconciles: {summary}"
         );
         assert_eq!(
             summary["edges_purged"], 2,
             "both edges purge: the dead partner AND the self-edge whose other endpoint is the healed row: {summary}"
+        );
+        // D14 split: the source-sweep output no longer carries the ontology
+        // section — that moved to `ct ontology-repair`.
+        assert!(
+            summary.get("ontology").is_none(),
+            "ct reconcile stdout must NOT carry an ontology section: {summary}"
         );
 
         let conn = rusqlite::Connection::open(dir.join("brain.db")).unwrap();
@@ -236,18 +244,18 @@ fn heal_with_yes_heals_purges_and_prints_summary_json() {
 }
 
 #[test]
-fn heal_with_yes_on_clean_brain_exits_zero_with_zero_summary() {
+fn reconcile_with_yes_on_clean_brain_exits_zero_with_zero_summary() {
     // M4 (Opus review of PR #228): the nothing-to-do case must be exit 0
-    // with a zeroed summary — a no-op heal is a SUCCESS, not an error.
+    // with a zeroed summary — a no-op reconcile is a SUCCESS, not an error.
     let brain = tempdir().unwrap();
     let dir = brain.path().to_path_buf();
     let dir_str = dir.to_str().unwrap().to_string();
     with_vars([("CURATED_BRAIN_DIR", Some(dir_str.as_str()))], move || {
         init_brain_db(&dir);
-        let out = run_ct(&dir, &["heal", "--yes"]);
+        let out = run_ct(&dir, &["reconcile", "--yes"]);
         assert!(
             out.status.success(),
-            "clean-brain heal must exit 0, got {} stderr={}",
+            "clean-brain reconcile must exit 0, got {} stderr={}",
             out.status,
             String::from_utf8_lossy(&out.stderr)
         );
@@ -261,10 +269,10 @@ fn heal_with_yes_on_clean_brain_exits_zero_with_zero_summary() {
 }
 
 #[test]
-fn heal_refusal_reports_the_live_row_count_it_would_evaluate() {
+fn reconcile_refusal_reports_the_live_row_count_it_would_evaluate() {
     // Spec §6: the refusal names the db path AND the live-row count (m1).
-    with_seeded_heal_brain(|dir| {
-        let out = run_ct(dir, &["heal"]);
+    with_seeded_reconcile_brain(|dir| {
+        let out = run_ct(dir, &["reconcile"]);
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
             err.contains("1 live librarian_inferred row"),
@@ -274,7 +282,7 @@ fn heal_refusal_reports_the_live_row_count_it_would_evaluate() {
 }
 
 // ---------------------------------------------------------------------------
-// Ontology heal pass (Task 5, spec 2026-10-03 §2.6 / R2.2.8)
+// Ontology reconcile pass (Task 5, spec 2026-10-03 §2.6 / R2.2.8)
 // ---------------------------------------------------------------------------
 
 fn seed_watermark(dir: &std::path::Path, hash: &str, stamped_at: i64) {
@@ -345,16 +353,16 @@ fn parse_stdout_object(out: &Output) -> serde_json::Value {
 /// plan-p14-m4: `--confirm-drift` WITHOUT `--yes` is a usage error and
 /// touches nothing (clap `requires` behaviour is version-dependent — pin).
 #[test]
-fn heal_confirm_drift_without_yes_is_a_usage_error() {
-    with_seeded_heal_brain(|dir| {
-        let out = run_ct(dir, &["heal", "--confirm-drift", "abc"]);
+fn reconcile_confirm_drift_without_yes_is_a_usage_error() {
+    with_seeded_reconcile_brain(|dir| {
+        let out = run_ct(dir, &["reconcile", "--confirm-drift", "abc"]);
         assert_ne!(
             out.status.code(),
             Some(0),
             "confirm-drift without --yes must be a usage error"
         );
         // This bin maps clap usage errors to exit 1 — distinguish the
-        // USAGE error from the heal refusal by its stderr text.
+        // USAGE error from the reconcile refusal by its stderr text.
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
             err.contains("required arguments") || err.contains("--yes"),
@@ -377,16 +385,23 @@ fn heal_confirm_drift_without_yes_is_a_usage_error() {
 }
 
 /// plan-p4-MAJOR-1/plan-p9-M1: unconfirmed drift blocks ONLY the ontology
-/// section — source-heal still mutates, stdout is one JSON object, exit 1.
+/// section — source-reconcile still mutates, stdout is one JSON object, exit 1.
+/// D14: this is the COMBINED behavior, so it runs through the deprecated
+/// `ct heal` alias (the split `ct reconcile` no longer runs the ontology
+/// section at all).
 #[test]
-fn heal_yes_with_unconfirmed_drift_still_source_heals_and_skips_ontology() {
-    with_seeded_heal_brain(|dir| {
+fn heal_alias_yes_with_unconfirmed_drift_still_source_reconciles_and_skips_ontology() {
+    with_seeded_reconcile_brain(|dir| {
         seed_grounded_companion(dir);
         seed_watermark(dir, "deadbeef", 7);
         let out = run_ct(dir, &["heal", "--yes"]);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("deprecated"),
+            "alias must print the deprecation notice on stderr"
+        );
         assert_eq!(out.status.code(), Some(1), "unconfirmed drift exits 1");
         let summary = parse_stdout_object(&out);
-        assert_eq!(summary["soft_deleted"], 1, "source-heal ran: {summary}");
+        assert_eq!(summary["soft_deleted"], 1, "source-reconcile ran: {summary}");
         assert_eq!(
             summary["ontology"]["skipped_reason"], "unconfirmed_drift",
             "{summary}"
@@ -404,12 +419,12 @@ fn heal_yes_with_unconfirmed_drift_still_source_heals_and_skips_ontology() {
 /// plan-p9-M2: waive with the matching hash → exit 0, waived, zero retypes,
 /// watermark unchanged, no `alias_remap_completed` marker.
 #[test]
-fn heal_yes_waive_matching_hash_skips_remap_and_keeps_watermark() {
-    with_seeded_heal_brain(|dir| {
+fn ontology_repair_yes_waive_matching_hash_skips_remap_and_keeps_watermark() {
+    with_seeded_reconcile_brain(|dir| {
         seed_watermark(dir, "deadbeef", 7);
         seed_tier_fact_manifest(dir);
         seed_entity(dir, "e1", "agent");
-        let out = run_ct(dir, &["heal", "--yes", "--waive-drift", "deadbeef"]);
+        let out = run_ct(dir, &["ontology-repair", "--yes", "--waive-drift", "deadbeef"]);
         assert_eq!(out.status.code(), Some(0), "waived drift exits 0");
         let summary = parse_stdout_object(&out);
         assert_eq!(summary["ontology"]["drift"]["waived"], true, "{summary}");
@@ -433,10 +448,10 @@ fn heal_yes_waive_matching_hash_skips_remap_and_keeps_watermark() {
 
 /// plan-p13-m4: MISMATCHED hash on either flag → exit 1 + loud stderr.
 #[test]
-fn heal_yes_waive_mismatched_hash_exits_one() {
-    with_seeded_heal_brain(|dir| {
+fn ontology_repair_yes_waive_mismatched_hash_exits_one() {
+    with_seeded_reconcile_brain(|dir| {
         seed_watermark(dir, "deadbeef", 7);
-        let out = run_ct(dir, &["heal", "--yes", "--waive-drift", "wrong"]);
+        let out = run_ct(dir, &["ontology-repair", "--yes", "--waive-drift", "wrong"]);
         assert_eq!(out.status.code(), Some(1));
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -452,14 +467,14 @@ fn heal_yes_waive_mismatched_hash_exits_one() {
 }
 
 /// `--confirm-drift <old-hash>` proceeds, retypes, and stores the NEW
-/// watermark (heal is the sole watermark writer).
+/// watermark (reconcile is the sole watermark writer).
 #[test]
-fn heal_yes_confirm_matching_hash_proceeds_and_stores_watermark() {
-    with_seeded_heal_brain(|dir| {
+fn ontology_repair_yes_confirm_matching_hash_proceeds_and_stores_watermark() {
+    with_seeded_reconcile_brain(|dir| {
         seed_watermark(dir, "deadbeef", 7);
         seed_tier_fact_manifest(dir);
         seed_entity(dir, "e1", "agent");
-        let out = run_ct(dir, &["heal", "--yes", "--confirm-drift", "deadbeef"]);
+        let out = run_ct(dir, &["ontology-repair", "--yes", "--confirm-drift", "deadbeef"]);
         assert_eq!(out.status.code(), Some(0));
         let summary = parse_stdout_object(&out);
         assert_eq!(summary["ontology"]["drift"]["confirmed"], true, "{summary}");
@@ -489,13 +504,13 @@ fn heal_yes_confirm_matching_hash_proceeds_and_stores_watermark() {
 
 /// plan-p14-m3: flags with NO drift report are ignored with a note, exit 0.
 #[test]
-fn heal_yes_drift_flags_ignored_when_no_drift_fires() {
+fn ontology_repair_yes_drift_flags_ignored_when_no_drift_fires() {
     let brain = tempdir().unwrap();
     let dir = brain.path().to_path_buf();
     let dir_str = dir.to_str().unwrap().to_string();
     with_vars([("CURATED_BRAIN_DIR", Some(dir_str.as_str()))], move || {
         init_brain_db(&dir);
-        let out = run_ct(&dir, &["heal", "--yes", "--confirm-drift", "whatever"]);
+        let out = run_ct(&dir, &["ontology-repair", "--yes", "--confirm-drift", "whatever"]);
         assert_eq!(
             out.status.code(),
             Some(0),
@@ -513,13 +528,13 @@ fn heal_yes_drift_flags_ignored_when_no_drift_fires() {
 /// (no config.json beyond `{}`, migration-seeded state) the ensure + census
 /// is a clean no-op — ontology section present, no error, exit 0.
 #[test]
-fn heal_yes_on_configless_fixture_reports_clean_ontology_section() {
+fn ontology_repair_yes_on_configless_fixture_reports_clean_ontology_section() {
     let brain = tempdir().unwrap();
     let dir = brain.path().to_path_buf();
     let dir_str = dir.to_str().unwrap().to_string();
     with_vars([("CURATED_BRAIN_DIR", Some(dir_str.as_str()))], move || {
         init_brain_db(&dir);
-        let out = run_ct(&dir, &["heal", "--yes"]);
+        let out = run_ct(&dir, &["ontology-repair", "--yes"]);
         assert_eq!(out.status.code(), Some(0));
         let summary = parse_stdout_object(&out);
         assert!(summary["ontology"].is_object(), "{summary}");
@@ -529,17 +544,17 @@ fn heal_yes_on_configless_fixture_reports_clean_ontology_section() {
     });
 }
 
-/// plan-p7-m3: degraded config — source-heal still runs; the ONTOLOGY
+/// plan-p7-m3: degraded config — source-reconcile still runs; the ONTOLOGY
 /// section is refused with `skipped_reason = "degraded_config"`, exit 1.
 #[test]
-fn heal_yes_with_degraded_config_still_source_heals_but_refuses_ontology() {
-    with_seeded_heal_brain(|dir| {
+fn heal_alias_yes_with_degraded_config_still_source_reconciles_but_refuses_ontology() {
+    with_seeded_reconcile_brain(|dir| {
         seed_grounded_companion(dir);
         std::fs::write(dir.join("config.json"), b"{not json").unwrap();
         let out = run_ct(dir, &["heal", "--yes"]);
         assert_eq!(out.status.code(), Some(1));
         let summary = parse_stdout_object(&out);
-        assert_eq!(summary["soft_deleted"], 1, "source-heal ran: {summary}");
+        assert_eq!(summary["soft_deleted"], 1, "source-reconcile ran: {summary}");
         assert_eq!(
             summary["ontology"]["skipped_reason"], "degraded_config",
             "{summary}"
@@ -549,10 +564,10 @@ fn heal_yes_with_degraded_config_still_source_heals_but_refuses_ontology() {
     });
 }
 
-/// plan-p9-M3: read-only `ct heal` (no --yes) on an OLD-SCHEMA database
+/// plan-p9-M3: read-only `ct reconcile` (no --yes) on an OLD-SCHEMA database
 /// reports "schema pending (read-only)" instead of failing; stdout empty.
 #[test]
-fn heal_refusal_on_old_schema_db_reports_schema_pending_readonly() {
+fn reconcile_refusal_on_old_schema_db_reports_schema_pending_readonly() {
     let brain = tempdir().unwrap();
     let dir = brain.path().to_path_buf();
     let dir_str = dir.to_str().unwrap().to_string();
@@ -571,7 +586,7 @@ fn heal_refusal_on_old_schema_db_reports_schema_pending_readonly() {
             )
             .unwrap();
         }
-        let out = run_ct(&dir, &["heal"]);
+        let out = run_ct(&dir, &["reconcile"]);
         assert_eq!(out.status.code(), Some(1));
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -589,7 +604,7 @@ fn heal_refusal_on_old_schema_db_reports_schema_pending_readonly() {
 /// to `role` with an `alias_retype` origin row; re-run surfaces nothing new.
 /// A drifted `character` row goes to the queue untouched.
 #[test]
-fn heal_yes_alias_remaps_pre_wave1_rows_and_queues_the_ambiguous() {
+fn ontology_repair_yes_alias_remaps_pre_wave1_rows_and_queues_the_ambiguous() {
     let brain = tempdir().unwrap();
     let dir = brain.path().to_path_buf();
     let dir_str = dir.to_str().unwrap().to_string();
@@ -598,7 +613,7 @@ fn heal_yes_alias_remaps_pre_wave1_rows_and_queues_the_ambiguous() {
         seed_tier_fact_manifest(&dir);
         seed_entity(&dir, "e_agent", "agent");
         seed_entity(&dir, "e_char", "character");
-        let out = run_ct(&dir, &["heal", "--yes"]);
+        let out = run_ct(&dir, &["ontology-repair", "--yes"]);
         assert_eq!(out.status.code(), Some(0));
         let summary = parse_stdout_object(&out);
         assert_eq!(summary["ontology"]["retyped"], 1, "{summary}");
@@ -606,7 +621,7 @@ fn heal_yes_alias_remaps_pre_wave1_rows_and_queues_the_ambiguous() {
         assert_eq!(entity_type_of(&dir, "e_agent"), "role");
         assert_eq!(entity_type_of(&dir, "e_char"), "character");
         // Idempotent re-run: nothing new surfaces.
-        let out2 = run_ct(&dir, &["heal", "--yes"]);
+        let out2 = run_ct(&dir, &["ontology-repair", "--yes"]);
         assert_eq!(out2.status.code(), Some(0));
         let summary2 = parse_stdout_object(&out2);
         assert_eq!(summary2["ontology"]["retyped"], 0, "{summary2}");
@@ -617,7 +632,7 @@ fn heal_yes_alias_remaps_pre_wave1_rows_and_queues_the_ambiguous() {
 /// plan-p7-m2 test: a PRE-WAVE-1 manifest (no `document`) + a `document`
 /// row → the ensure legalizes it BEFORE the census → zero queued.
 #[test]
-fn heal_yes_pre_wave1_manifest_document_rows_not_queued() {
+fn ontology_repair_yes_pre_wave1_manifest_document_rows_not_queued() {
     let brain = tempdir().unwrap();
     let dir = brain.path().to_path_buf();
     let dir_str = dir.to_str().unwrap().to_string();
@@ -625,7 +640,7 @@ fn heal_yes_pre_wave1_manifest_document_rows_not_queued() {
         init_brain_db(&dir);
         seed_tier_fact_manifest(&dir);
         seed_entity(&dir, "e_doc", "document");
-        let out = run_ct(&dir, &["heal", "--yes"]);
+        let out = run_ct(&dir, &["ontology-repair", "--yes"]);
         assert_eq!(out.status.code(), Some(0));
         let summary = parse_stdout_object(&out);
         assert_eq!(summary["ontology"]["queued"], 0, "{summary}");

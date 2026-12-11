@@ -1057,7 +1057,7 @@ pub fn wiki_sweep_cmd(yes: bool) -> Result<i32> {
         // comes from inside the pass on STDERR; the summary line below is
         // the sweep's own display of it.
         if let Ok(mut ro) = tauri_app_lib::retrieval::open_brain_readonly(&brain.paths.db_path) {
-            let report = tauri_app_lib::db::heal_ontology::ontology_retype_pass_preview(&mut ro);
+            let report = tauri_app_lib::db::ontology_repair::ontology_retype_pass_preview(&mut ro);
             print_ontology_pass_summary(&report, true);
         }
         return Ok(1);
@@ -1068,7 +1068,7 @@ pub fn wiki_sweep_cmd(yes: bool) -> Result<i32> {
     // migration-free by design, but the `--yes` apply arm runs the retyping
     // pass against tables the headless binary may be the FIRST thing to
     // open after a schema bump — bring the DB up to the current schema on
-    // the same connection, exactly like `ct heal` / `ct wiki
+    // the same connection, exactly like `ct reconcile` / `ct wiki
     // merge-duplicates` / `ct ontology set --yes` do. Ungated and
     // idempotent (CREATE ... IF NOT EXISTS), so a no-op on a current brain.
     // The refusal arm above stays read-only ("schema pending (read-only)"
@@ -1079,18 +1079,18 @@ pub fn wiki_sweep_cmd(yes: bool) -> Result<i32> {
     // §2.10 node-type extension, apply arm: the RETYPING-ONLY pass
     // (`ontology_retype_pass`, controller ruling R10) — alias retypes with
     // the same vocabulary + alias table and the same degraded/drift
-    // refusals, but NONE of heal's bookkeeping: no §2.4.4 ensure, no
-    // watermark stamp (heal stays the sole watermark writer), no
+    // refusals, but NONE of reconcile's bookkeeping: no §2.4.4 ensure, no
+    // watermark stamp (reconcile stays the sole watermark writer), no
     // alias_remap_completed marker. The edge half already ran above; a
     // refusal here prints, never masks it.
-    let report = tauri_app_lib::db::heal_ontology::ontology_retype_pass(&mut conn);
+    let report = tauri_app_lib::db::ontology_repair::ontology_retype_pass(&mut conn);
     print_ontology_pass_summary(&report, false);
-    // Same exit contract as `ct heal`: a faulted pass (e.g. a census DB
+    // Same exit contract as `ct reconcile`: a faulted pass (e.g. a census DB
     // error) OR a refused one (unconfirmed drift / degraded config — the
     // retypes never applied) reports failure to the calling script instead
     // of a silent 0, so `ct wiki sweep --yes && …` chains stop. The
     // edge-purge line above already printed; a non-zero exit does not mask
-    // it. Drift is cleared only by `ct heal --yes --confirm-drift` (§2.2.8).
+    // it. Drift is cleared only by `ct reconcile --yes --confirm-drift` (§2.2.8).
     let refused = matches!(
         report.skipped_reason.as_deref(),
         Some("unconfirmed_drift") | Some("degraded_config")
@@ -1104,10 +1104,10 @@ pub fn wiki_sweep_cmd(yes: bool) -> Result<i32> {
 
 /// One-line human display of the ontology pass result for `ct wiki sweep`
 /// (§2.10 census display; Task 8 owns the display only — the flags/exit
-/// contract stays `ct heal`'s). Human text on STDERR; the sweep's stdout
+/// contract stays `ct reconcile`'s). Human text on STDERR; the sweep's stdout
 /// stays the edge-purge line.
 fn print_ontology_pass_summary(
-    report: &tauri_app_lib::db::heal_ontology::OntologyHealReport,
+    report: &tauri_app_lib::db::ontology_repair::OntologyRepairReport,
     read_only: bool,
 ) {
     let scope = if read_only { " (read-only)" } else { "" };

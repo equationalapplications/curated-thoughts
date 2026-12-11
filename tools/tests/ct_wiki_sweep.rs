@@ -1,7 +1,7 @@
 //! `ct wiki sweep` §2.10 node-type extension — census DISPLAY only.
 //!
 //! The sweep gains a node-type drift pass over the SAME resolved vocabulary
-//! and alias table the heal pass uses (report-only without `--yes`, applying
+//! and alias table the reconcile pass uses (report-only without `--yes`, applying
 //! with it). The edge purge contract is unchanged: refusal without `--yes`,
 //! one `purged N` stdout line with it; the node-type pass summary is human
 //! text on STDERR in both arms.
@@ -72,17 +72,17 @@ fn sweep_with_yes_purges_edges_then_reports_node_type_pass() {
 
 /// Controller ruling R10 (Task 8 fix round 1): the sweep's `--yes` apply arm
 /// is the RETYPING-ONLY pass — it applies an alias retype (agent→role) but
-/// must write NONE of heal's bookkeeping: no `ontology_config_watermark`
-/// stamp (heal is the sole watermark writer, R2.2.8) and no
+/// must write NONE of reconcile's bookkeeping: no `ontology_config_watermark`
+/// stamp (reconcile is the sole watermark writer, R2.2.8) and no
 /// `alias_remap_completed` marker (the R2.7.1 merge precondition must not be
 /// claimable by a sweep).
 #[test]
-fn sweep_yes_applies_retype_but_writes_no_heal_bookkeeping() {
+fn sweep_yes_applies_retype_but_writes_no_reconcile_bookkeeping() {
     with_brain(|dir| {
         // tier_fact manifest declares `role` (the alias target) AND a
         // fallback: the retyping-only pass skips the §2.4.4 ensure, so a
         // strict row WITHOUT a fallback resolves StrictNoVocab and retypes
-        // nothing (rows queue until `ct heal --yes` runs the ensure) — this
+        // nothing (rows queue until `ct reconcile --yes` runs the ensure) — this
         // fixture pins the post-ensure state.
         let conn = rusqlite::Connection::open(dir.join("brain.db")).unwrap();
         let manifest = r#"{"node_types":[{"type":"action"},{"type":"role"},{"type":"service"}],"edge_types":[],"fallback_node_type":"role"}"#;
@@ -101,7 +101,7 @@ fn sweep_yes_applies_retype_but_writes_no_heal_bookkeeping() {
         // A resolvable source fact: source-less entities climb the host
         // default (rung 3), which SKIPs on a configless fixture — the
         // remap pass needs a resolved path to reach the strict tier_fact
-        // row via rung 4 (same shape as the ct_heal fixtures).
+        // row via rung 4 (same shape as the ct_reconcile fixtures).
         conn.execute(
             "INSERT INTO llm_wiki_entries (
                 id, entity_id, title, body, tags, confidence, source_type,
@@ -133,7 +133,7 @@ fn sweep_yes_applies_retype_but_writes_no_heal_bookkeeping() {
             )
             .unwrap();
         assert_eq!(t, "role", "agent→role alias retype");
-        // ...but heal's bookkeeping did NOT.
+        // ...but reconcile's bookkeeping did NOT.
         let bookkeeping: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM llm_wiki_meta \
@@ -149,7 +149,7 @@ fn sweep_yes_applies_retype_but_writes_no_heal_bookkeeping() {
     });
 }
 
-/// Same exit contract as `ct heal`: a node-type pass REFUSED for an
+/// Same exit contract as `ct reconcile`: a node-type pass REFUSED for an
 /// unconfirmed config drift exits 1 (the edge purge still ran and printed),
 /// so `ct wiki sweep --yes && …` chains stop instead of proceeding under a
 /// config the gate refused to interpret.

@@ -45,7 +45,7 @@ pub struct SetCommand<'a> {
 }
 
 /// The ONE shaper of every `ct ontology set` command a gate refusal, an
-/// okf/bundle abort or a heal report prints (review finding: four
+/// okf/bundle abort or a reconcile report prints (review finding: four
 /// hand-rolled templates could drift from the clap flags in `ct.rs`,
 /// whose tests parse this output). The entity id is shell-quoted: ids
 /// arrive from bundles unvalidated, and the command is meant to be pasted.
@@ -98,7 +98,7 @@ pub struct EntityModeOutcome {
 /// Resolve a caller-supplied entity id to the entity a write must land on:
 /// through any merge redirect to its survivor (R2.7.5 r13-MAJOR-1 — every
 /// id-keyed mutator resolves first, else a stale loser id writes a row no
-/// gate or heal scan ever reads), and refuse an id that names no entity
+/// gate or reconcile scan ever reads), and refuse an id that names no entity
 /// (a typo would otherwise write an inert row and report success).
 pub fn resolve_target_entity(conn: &Connection, entity_id: &str) -> Result<String> {
     let resolved = crate::db::entities::resolve_entity_id(conn, entity_id)?;

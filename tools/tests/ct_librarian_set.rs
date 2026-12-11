@@ -427,7 +427,7 @@ fn plan_only_schema_leaves_brain_db_unchanged() {
 /// TOP-LEVEL `ontology.schema` (NOT `ingest.ontology_default`), is a config
 /// write (no manifest row), prints the NO-manifest-rows warning, changes
 /// `ontology_config_watermark_hash` when `ontology_default` is absent, and
-/// a stale watermark makes the next `ct heal` fire the drift report.
+/// a stale watermark makes the next `ct reconcile` fire the drift report.
 #[test]
 fn schema_writes_ontology_schema_watermark_and_drift() {
     with_brain(|dir| {
@@ -476,7 +476,7 @@ fn schema_writes_ontology_schema_watermark_and_drift() {
         );
 
         // Drift report fires on the next pass: stamp the pre-change hash as
-        // the recorded watermark, then run `ct heal` (report arm).
+        // the recorded watermark, then run `ct reconcile` (report arm).
         {
             let conn = rusqlite::Connection::open(dir.join("brain.db")).unwrap();
             conn.execute(
@@ -486,7 +486,7 @@ fn schema_writes_ontology_schema_watermark_and_drift() {
             )
             .unwrap();
         }
-        let out = run_ct(dir, &["heal"]);
+        let out = run_ct(dir, &["reconcile"]);
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
             err.contains("ontology drift"),

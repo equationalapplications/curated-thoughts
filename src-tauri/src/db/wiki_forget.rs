@@ -1,7 +1,7 @@
 //! `run_wiki_forget` cascade helper.
 //!
 //! `forget_entries_by_source_refs` mirrors the pattern established in
-//! `commit_fact_archive`, `archive_fact`, `heal_lost_librarian_inferred`, and
+//! `commit_fact_archive`, `archive_fact`, `reconcile_lost_librarian_inferred`, and
 //! `prune_old_librarian_inferred`: it collects doomed entry ids BEFORE deleting
 //! them, then purges their edges inside the same transaction so a crash between
 //! the two can never mint an orphan.

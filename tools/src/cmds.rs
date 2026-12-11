@@ -105,7 +105,7 @@ pub fn ingest_run(trust_new_links: bool) -> Result<()> {
     let (vault_root, files, surfacing) =
         crate::walk_list::build_ingest_file_list(&paths_b, trust_new_links)?;
 
-    // Heal offline moves before ingesting. A file that was `git mv`'d while
+    // Reconcile offline moves before ingesting. A file that was `git mv`'d while
     // the app was closed otherwise leaves its old row -- and every chunk
     // hanging off it -- pointing at a path that no longer exists, so
     // provenance in search results cites a dead file (issue #159).
@@ -136,7 +136,7 @@ pub fn ingest_run(trust_new_links: bool) -> Result<()> {
             }
         }
         Err(e) => {
-            // Reconciliation is a healing pass, not a precondition for
+            // Reconciliation is a reconciling pass, not a precondition for
             // ingesting. Report and continue.
             eprintln!("warn: reconciliation failed: {e}");
         }
@@ -253,46 +253,52 @@ pub fn ingest_run(trust_new_links: bool) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Heal
+// Reconcile
 // ---------------------------------------------------------------------------
 
-/// `ct heal` body (spec 2026-09-24 §6 + ontology spec §2.6): run the
-/// invalid-source heal core over the brain DB through the SAME
-/// `db::heal::heal_invalid_sources_conn` the GUI scheduler uses, then the
-/// ontology heal pass (Task 5), then print ONE JSON object on stdout — a
-/// flattened `HealSummary` plus the `ontology` section. Human-readable
-/// drift/census text goes to STDERR from inside the pass; a stray
-/// `println!` here would break every `ct heal --yes | jq` script.
+/// `ct reconcile` body (spec 2026-09-24 §6 + D14): run the invalid-source
+/// reconcile core over the brain DB through the SAME
+/// `db::reconcile::reconcile_invalid_sources_conn` the GUI scheduler uses, then print
+/// ONE JSON object on stdout — the flattened `ReconcileSummary`
+/// (`evaluated`/`soft_deleted`/`edges_purged`, keys byte-compatible with the
+/// former combined `ct reconcile` output). The ontology repair section lives on
+/// its own subcommand (`ct ontology-repair`, D14 split); `ct reconcile` remains a
+/// deprecated alias that runs BOTH sections for script compatibility.
+/// Human-readable drift/census text goes to STDERR from inside the pass; a
+/// stray `println!` here would break every `ct reconcile --yes | jq` script.
 /// The write gate lives in the caller (bin/ct.rs), mirroring `Ingest`.
 ///
-/// Returns the process exit code: 0 on success (including a waived drift
-/// report), 1 when the ontology section was refused/skipped for a reason
-/// the operator must act on (unconfirmed drift, degraded config, census
-/// fault). Source-heal errors still propagate as `Err`.
+/// Returns the process exit code: 0 on success. Source-sweep errors
+/// propagate as `Err`.
 ///
 /// Concurrency: `open_rw` sets a 5s busy timeout, matching every other
 /// concurrent-writer participant (desktop per-event connections, watchdog).
 ///
 /// Task 10 (spec §10): with `reset_breaker` the function runs ONLY the
 /// breaker reset — deletes the epoch timestamp, the shared spent counter and
-/// both `breaker_L_*` keys in ONE IMMEDIATE transaction — prints the reason to
-/// stderr, and returns WITHOUT running the heal or the ontology pass (an
-/// operator resetting the breaker is resolving a trip, not asking for a
-/// deletion pass).
-pub fn heal_run(
+/// both `breaker_L_*` keys in ONE IMMEDIATE transaction — prints the reason
+/// to stderr, and returns WITHOUT running the reconcile (an operator
+/// resetting the breaker is resolving a trip, not asking for a deletion
+/// pass).
+///
+/// The drift flags stay parse-identical (D14 keeps `ct reconcile` taking the
+/// same flags the combined command took) but the drift gate scopes to the
+/// ONTOLOGY repair section only — accepted here and unused by the sweep,
+/// which never consulted it.
+pub fn reconcile_run(
     confirm_drift: Option<String>,
     waive_drift: Option<String>,
     reset_breaker: bool,
     allow_bulk: bool,
 ) -> Result<i32> {
-    use tauri_app_lib::db::heal_ontology::DriftFlag;
+    use tauri_app_lib::db::ontology_repair::DriftFlag;
 
     if reset_breaker {
         let brain = crate::write::resolve()?;
         let conn = crate::write::open_rw(&brain)?;
         tauri_app_lib::db::breaker::breaker_reset(&conn)?;
         eprintln!(
-            "breaker reset: cleared the epoch timestamp, the shared spent counter and both breaker_L_* keys in {} — the next heal/regrade pass starts a fresh epoch",
+            "breaker reset: cleared the epoch timestamp, the shared spent counter and both breaker_L_* keys in {} — the next reconcile/regrade pass starts a fresh epoch",
             brain.paths.db_path.display()
         );
         return Ok(0);
@@ -304,19 +310,8 @@ pub fn heal_run(
         (None, None) => DriftFlag::None,
         (Some(_), Some(_)) => bail!("--confirm-drift and --waive-drift are mutually exclusive"),
     };
-    let brain = crate::write::resolve()?;
-    let mut conn = crate::write::open_rw(&brain)?;
-    // `/fix-pr` PRRT_kwDOSVmXas6lvgUV: `open_rw` is migration-free by design
-    // (it is the cheap-per-event connection the watcher uses), but `heal_run`
-    // is a one-shot CLI entry point that runs SELECTs against tables the
-    // headless binary may be the FIRST thing to open after a schema bump.
-    // Bring the DB up to the current schema on the same connection — the
-    // migrate is ungated (CREATE TABLE IF NOT EXISTS / CREATE INDEX IF NOT
-    // EXISTS) so it's a no-op on an already-current brain and idempotent
-    // across repeated invocations. Mirrors the watcher probe's
-    // `migrate_open_db` pattern (cmds.rs ~line 1190, same review finding
-    // applied there for the V23 repair).
-    tauri_app_lib::db::connection::migrate_open_db(&conn, brain.paths.db_path.parent())?;
+    let _ = flag; // drift gate scopes to the ontology repair section (D14)
+    let mut conn = open_rw_migrated()?;
     // The `vault` parameter is unused by the core today, but pass the
     // CONFIGURED VAULT ROOT (not the brain dir) so a future grounding check
     // that reads it sees the same directory the GUI scheduler passes
@@ -330,18 +325,108 @@ pub fn heal_run(
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| retrieval::resolve_brain_paths().brain_dir)
     };
-    let summary = tauri_app_lib::db::heal::heal_invalid_sources_conn_opts(
+    let summary = tauri_app_lib::db::reconcile::reconcile_invalid_sources_conn_opts(
         &mut conn,
         vault,
-        tauri_app_lib::db::heal::HealOpts { allow_bulk },
+        tauri_app_lib::db::reconcile::ReconcileOpts { allow_bulk },
     )?;
-    // Ontology pass COMPOSES after the source-heal (plan-p1-M3): the drift
+    println!("{}", serde_json::to_string(&summary)?);
+    Ok(0)
+}
+
+/// `ct ontology-repair` body (D14 split): run the ontology repair pass ALONE
+/// — census + drift gate + ontology writes, exactly the section the former
+/// combined `ct reconcile` ran after the source sweep. Prints ONE JSON object on
+/// stdout — `{"ontology": <OntologyRepairReport>}`, the same `ontology`
+/// section shape (and key) the combined output used. Human-readable
+/// drift/census text goes to STDERR from inside the pass. The write gate
+/// lives in the caller (bin/ct.rs).
+///
+/// Returns the process exit code: 0 on success (including a waived drift
+/// report), 1 when the section was refused/skipped for a reason the
+/// operator must act on (unconfirmed drift, degraded config, census fault).
+pub fn ontology_repair_run(confirm_drift: Option<String>, waive_drift: Option<String>) -> Result<i32> {
+    use tauri_app_lib::db::ontology_repair::DriftFlag;
+
+    let flag = match (confirm_drift, waive_drift) {
+        (Some(h), None) => DriftFlag::Confirm(h),
+        (None, Some(h)) => DriftFlag::Waive(h),
+        (None, None) => DriftFlag::None,
+        (Some(_), Some(_)) => bail!("--confirm-drift and --waive-drift are mutually exclusive"),
+    };
+    let mut conn = open_rw_migrated()?;
+    // The pass catches its own faults into `ontology.error` (plan-p8-m1) so
+    // the single JSON object below ALWAYS prints.
+    let ontology = tauri_app_lib::db::ontology_repair::ontology_repair_pass(&mut conn, flag, true);
+    let out = OntologyRepairOutput {
+        ontology: ontology.clone(),
+    };
+    println!("{}", serde_json::to_string(&out)?);
+    let exit = if ontology.error.is_some()
+        || matches!(
+            ontology.skipped_reason.as_deref(),
+            Some("unconfirmed_drift") | Some("degraded_config")
+        ) {
+        1
+    } else {
+        0
+    };
+    Ok(exit)
+}
+
+/// DEPRECATED `ct reconcile` alias body (D14): the pre-split combined behavior —
+/// source sweep, then the ontology repair pass, then ONE JSON object on
+/// stdout with the exact former `ct reconcile` shape (flattened `ReconcileSummary` +
+/// `ontology` section, keys byte-compatible). The deprecation notice itself
+/// is printed by the caller (bin/ct.rs) BEFORE the write gate so it reaches
+/// stderr even on the refusal path.
+pub fn reconcile_alias_run(
+    confirm_drift: Option<String>,
+    waive_drift: Option<String>,
+    reset_breaker: bool,
+    allow_bulk: bool,
+) -> Result<i32> {
+    use tauri_app_lib::db::ontology_repair::DriftFlag;
+
+    if reset_breaker {
+        let brain = crate::write::resolve()?;
+        let conn = crate::write::open_rw(&brain)?;
+        tauri_app_lib::db::breaker::breaker_reset(&conn)?;
+        eprintln!(
+            "breaker reset: cleared the epoch timestamp, the shared spent counter and both breaker_L_* keys in {} — the next reconcile/regrade pass starts a fresh epoch",
+            brain.paths.db_path.display()
+        );
+        return Ok(0);
+    }
+
+    let flag = match (confirm_drift, waive_drift) {
+        (Some(h), None) => DriftFlag::Confirm(h),
+        (None, Some(h)) => DriftFlag::Waive(h),
+        (None, None) => DriftFlag::None,
+        (Some(_), Some(_)) => bail!("--confirm-drift and --waive-drift are mutually exclusive"),
+    };
+    let mut conn = open_rw_migrated()?;
+    let vault = {
+        let cfg =
+            tauri_app_lib::vault::VaultConfig::new(retrieval::resolve_brain_paths().config_path);
+        cfg.get_vault_path()
+            .ok()
+            .flatten()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| retrieval::resolve_brain_paths().brain_dir)
+    };
+    let summary = tauri_app_lib::db::reconcile::reconcile_invalid_sources_conn_opts(
+        &mut conn,
+        vault,
+        tauri_app_lib::db::reconcile::ReconcileOpts { allow_bulk },
+    )?;
+    // Ontology pass COMPOSES after the source-reconcile (plan-p1-M3): the drift
     // gate and the degraded-config refusal scope to the ONTOLOGY section
-    // only, so source-heal mutations above stand either way. The pass
+    // only, so source-reconcile mutations above stand either way. The pass
     // catches its own faults into `ontology.error` (plan-p8-m1) so the
     // single JSON object below ALWAYS prints.
-    let ontology = tauri_app_lib::db::heal_ontology::ontology_heal_pass(&mut conn, flag, true);
-    let out = CtHealOutput {
+    let ontology = tauri_app_lib::db::ontology_repair::ontology_repair_pass(&mut conn, flag, true);
+    let out = CtReconcileOutput {
         summary,
         ontology: ontology.clone(),
     };
@@ -358,16 +443,48 @@ pub fn heal_run(
     Ok(exit)
 }
 
-/// The `ct heal --yes` stdout shape (plan-p8-MAJOR-1): `HealSummary` stays
-/// `Copy` with three `usize` fields (the GUI/scheduler path returns it
-/// directly), so the CLI flattens it here — `evaluated`/`soft_deleted`/
-/// `edges_purged` remain top-level and the ontology section rides along
-/// as `ontology`.
+/// Shared by `ct reconcile`, `ct ontology-repair` and the deprecated `ct
+/// reconcile` alias: resolve the brain, open it read-write and bring it up to the
+/// current schema.
+///
+/// `/fix-pr` PRRT_kwDOSVmXas6lvgUV: `open_rw` is migration-free by design
+/// (it is the cheap-per-event connection the watcher uses), but the
+/// reconcile entry points are one-shot CLI entry points that run SELECTs
+/// against tables the headless binary may be the FIRST thing to open after a
+/// schema bump. Bring the DB up to the current schema on the same connection
+/// — the migrate is ungated (CREATE TABLE IF NOT EXISTS / CREATE INDEX IF
+/// NOT EXISTS) so it's a no-op on an already-current brain and idempotent
+/// across repeated invocations. Mirrors the watcher probe's
+/// `migrate_open_db` pattern (cmds.rs ~line 1190, same review finding
+/// applied there for the V23 repair).
+fn open_rw_migrated() -> Result<rusqlite::Connection> {
+    let brain = crate::write::resolve()?;
+    let conn = crate::write::open_rw(&brain)?;
+    tauri_app_lib::db::connection::migrate_open_db(&conn, brain.paths.db_path.parent())?;
+    Ok(conn)
+}
+
+/// The `ct reconcile --yes` stdout shape (D14): the flattened `ReconcileSummary`
+/// itself — `evaluated`/`soft_deleted`/`edges_purged` stay top-level keys,
+/// byte-compatible with the former combined output's summary section.
+/// (`ReconcileSummary` stays `Copy` with three `usize` fields — the GUI/scheduler
+/// path returns it directly.)
+///
+/// `CtReconcileOutput` is the DEPRECATED `ct reconcile` alias stdout shape
+/// (plan-p8-MAJOR-1): the flattened summary plus the `ontology` section,
+/// exactly the pre-split combined object.
 #[derive(serde::Serialize)]
-pub struct CtHealOutput {
+pub struct CtReconcileOutput {
     #[serde(flatten)]
-    pub summary: tauri_app_lib::db::heal::HealSummary,
-    pub ontology: tauri_app_lib::db::heal_ontology::OntologyHealReport,
+    pub summary: tauri_app_lib::db::reconcile::ReconcileSummary,
+    pub ontology: tauri_app_lib::db::ontology_repair::OntologyRepairReport,
+}
+
+/// The `ct ontology-repair` stdout shape (D14 split): the same `ontology`
+/// section the combined output carried, under the same key.
+#[derive(serde::Serialize)]
+pub struct OntologyRepairOutput {
+    pub ontology: tauri_app_lib::db::ontology_repair::OntologyRepairReport,
 }
 
 // ---------------------------------------------------------------------------
@@ -405,7 +522,7 @@ pub struct OntologySetOutput {
 /// through `db::ontology_set` (D8 opt-out row / r13-MAJOR-2 strict-row
 /// reversal / the `--fallback` §2.4.4 key write).
 ///
-/// Degraded-config refusal (r3-M3): the SAME detection the heal pass uses —
+/// Degraded-config refusal (r3-M3): the SAME detection the reconcile pass uses —
 /// a config whose ontology keys were dropped at load refuses the whole
 /// command (writing into a half-loaded config could persist the loss).
 ///
@@ -451,12 +568,12 @@ pub fn ontology_set_run(
             paths.db_path.display()
         );
     }
-    // Degraded-config refusal (r3-M3), detected exactly as the heal pass
+    // Degraded-config refusal (r3-M3), detected exactly as the reconcile pass
     // detects it (same policy loader, same degraded-state predicate) — PLUS
     // the tie half of the documented refuse predicate
     // (`ontology_degraded_or_tied`): a `folder_ontology` map with two keys
     // normalizing to the same prefix is ambiguous, and writing a THIRD key
-    // through it would persist a config the heal pass refuses to interpret.
+    // through it would persist a config the reconcile pass refuses to interpret.
     let policy = tauri_app_lib::config::ingest_policy_for_db(paths.db_path.to_str());
     let ties = tauri_app_lib::config::ontology_ties(&policy.tiers);
     if policy.ontology_degraded_state().is_degraded() || !ties.is_empty() {
@@ -480,7 +597,7 @@ pub fn ontology_set_run(
 
     let brain = crate::write::resolve()?;
     let mut conn = crate::write::open_rw(&brain)?;
-    // Same migration-free-open caveat as heal_run: this is a one-shot CLI
+    // Same migration-free-open caveat as reconcile_run: this is a one-shot CLI
     // entry point that may be the first thing to open a bumped schema.
     tauri_app_lib::db::connection::migrate_open_db(&conn, brain.paths.db_path.parent())?;
 
@@ -606,7 +723,7 @@ fn validated_folder_key(prefix: &str, flag: &str) -> Result<String> {
 /// `Some(key)` → the `ingest.folder_ontology` map (spec §2.11). `key` is
 /// already normalized ([`validated_folder_key`]); any existing key that
 /// normalizes to the same prefix is REPLACED, never left beside it — two
-/// such keys are a tie the heal pass refuses to interpret.
+/// such keys are a tie the reconcile pass refuses to interpret.
 ///
 /// It performs NO I/O: both [`ontology_set_run`] (via
 /// [`write_config_mode`]) and `librarian_set_run --schema` call this, then
@@ -1163,20 +1280,20 @@ pub fn librarian_set_run(
 /// `ct wiki merge-duplicates` body (spec R2.7.1: REPORT first, destructive
 /// pass behind `--yes`). The one-time merge command over the Task 6 library
 /// pass — the same `--confirm-drift`/`--waive-drift` FINAL-RULE flags as
-/// `ct heal`; the merge NEVER writes the watermark (heal is the sole
+/// `ct reconcile`; the merge NEVER writes the watermark (reconcile is the sole
 /// writer). Prints ONE JSON report object on stdout; human-readable notes
 /// come from inside the library pass on STDERR.
 ///
 /// Exit code: 0 on a clean destructive pass, 1 when the pass was refused
 /// (`alias_remap_not_run`, unconfirmed drift, mismatched hash) or faulted —
 /// the report arm (no `--yes`) also exits 1 after printing the read-only
-/// report, mirroring `ct heal`'s refusal contract.
+/// report, mirroring `ct reconcile`'s refusal contract.
 pub fn merge_duplicates_run(
     confirm_drift: Option<String>,
     waive_drift: Option<String>,
     yes: bool,
 ) -> Result<i32> {
-    use tauri_app_lib::db::heal_ontology::DriftFlag;
+    use tauri_app_lib::db::ontology_repair::DriftFlag;
 
     let flag = match (confirm_drift, waive_drift) {
         (Some(h), None) => DriftFlag::Confirm(h),
@@ -1192,7 +1309,7 @@ pub fn merge_duplicates_run(
         );
     }
     // The report arm (no `--yes`) writes NOTHING — not even a migration —
-    // so it opens read-only like `ct heal` / `ct wiki sweep`'s refusal arms
+    // so it opens read-only like `ct reconcile` / `ct wiki sweep`'s refusal arms
     // (an old schema reports "schema pending (read-only)"). Only the apply
     // arm opens read-write and brings the schema current.
     let mut conn = if yes {
@@ -1210,7 +1327,7 @@ pub fn merge_duplicates_run(
     if !yes {
         eprintln!(
             "refusing: `ct wiki merge-duplicates` without --yes is the read-only \
-             report above; pass --yes (after `ct heal --yes` has run the alias \
+             report above; pass --yes (after `ct reconcile --yes` has run the alias \
              remap, and with --confirm-drift/--waive-drift if drift is echoed) \
              to apply"
         );

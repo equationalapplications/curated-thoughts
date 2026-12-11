@@ -1,4 +1,4 @@
-//! One-time migration: heal a brain.db whose wiki graph was severed by the
+//! One-time migration: reconcile a brain.db whose wiki graph was severed by the
 //! Aug 2026 librarian regeneration. See the design spec, Part C.
 
 use anyhow::Result;

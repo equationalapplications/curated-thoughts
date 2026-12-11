@@ -1,4 +1,4 @@
-//! Heals a brain.db whose wiki graph was severed: purges edges with no live
+//! Reconciles a brain.db whose wiki graph was severed: purges edges with no live
 //! endpoint, then backfills entry embeddings. Both steps are idempotent and
 //! resumable. See `docs/superpowers/specs/2026-08-31-wiki-graph-reanchor-entry-embeddings-design.md`.
 //!
@@ -19,7 +19,7 @@ use tauri_app_lib::retrieval;
 
 fn print_help() {
     eprintln!(
-        "graph_reanchor — heal the wiki knowledge graph (edge purge + embedding backfill)\n\n\
+        "graph_reanchor — reconcile the wiki knowledge graph (edge purge + embedding backfill)\n\n\
          USAGE:\n    graph_reanchor [--yes]\n\n\
          FLAGS:\n\
          \x20   --yes     Apply changes. Without it, runs read-only and prints the plan.\n\

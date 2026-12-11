@@ -17,7 +17,7 @@ use crate::db::entity_gate::ImmediateTx;
 
 pub const OKF_MIGRATED_META_KEY: &str = "okf_migrated_at";
 /// `llm_wiki_meta` key carrying the most-recent abort's cause. Cleared on
-/// a successful run (spec §2.5 r6-M2: the heal report surfaces it; a
+/// a successful run (spec §2.5 r6-M2: the reconcile report surfaces it; a
 /// successful retry must overwrite the stale failure note).
 pub const OKF_MIGRATION_DIAG_KEY: &str = "okf_migration_diagnostic";
 
@@ -328,9 +328,9 @@ fn mark_okf_migrated(conn: &Connection, now: i64) -> Result<()> {
     Ok(())
 }
 
-/// Record the most-recent abort's cause so a later heal pass can surface it
+/// Record the most-recent abort's cause so a later reconcile pass can surface it
 /// (spec §2.5 r6-M2: "the only production caller discards the error ...
-/// change the caller to log loudly and record a diagnostic (heal report
+/// change the caller to log loudly and record a diagnostic (reconcile report
 /// surfaces it)"). The row lives in `llm_wiki_meta` (the same table the
 /// `okf_migrated_at` and `ontology_config_watermark` keys live in) and is
 /// read back by [`read_okf_migration_diagnostic`]. Cleared on a successful
@@ -360,7 +360,7 @@ pub fn read_okf_migration_diagnostic(conn: &Connection) -> Result<Option<String>
 }
 
 /// Clear the diagnostic row so a successful retry doesn't surface a stale
-/// failure in the next heal pass. Called inside the same transaction as
+/// failure in the next reconcile pass. Called inside the same transaction as
 /// `mark_okf_migrated` so the two writes commit or roll back together.
 fn clear_okf_migration_diagnostic(conn: &Connection) -> Result<()> {
     conn.execute(
@@ -405,7 +405,7 @@ pub fn run_okf_migration(conn: &mut Connection, vault_root: &Path) -> Result<()>
         purge_wiki_tier_documents(&tx)?;
         mark_okf_migrated(&tx, now)?;
         // Spec §2.5 r6-M2: clear any prior abort note so a successful
-        // retry doesn't surface a stale failure in the next heal pass.
+        // retry doesn't surface a stale failure in the next reconcile pass.
         clear_okf_migration_diagnostic(&tx)?;
         Ok(())
     })();
@@ -413,7 +413,7 @@ pub fn run_okf_migration(conn: &mut Connection, vault_root: &Path) -> Result<()>
         Ok(()) => tx.commit(),
         Err(e) => {
             let _ = tx.rollback();
-            // Spec §2.5 r6-M2: record the abort's cause so heal can surface
+            // Spec §2.5 r6-M2: record the abort's cause so reconcile can surface
             // it on the next run. Best-effort: a closed transaction left the
             // connection in a recoverable state; a failed write here would
             // just deny the user the diagnostic, not their data.

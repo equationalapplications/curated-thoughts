@@ -371,7 +371,7 @@ pub fn insert_relationship(
     Ok(())
 }
 
-/// Delete relationships where chunk_id appears as from_id or to_id (orphan cleanup for runHeal).
+/// Delete relationships where chunk_id appears as from_id or to_id (orphan cleanup for runReconcile).
 pub fn delete_relationships_for_chunk(conn: &Connection, chunk_id: i64) -> Result<()> {
     conn.execute(
         "DELETE FROM curated_relationships WHERE from_id = ?1 OR to_id = ?1",

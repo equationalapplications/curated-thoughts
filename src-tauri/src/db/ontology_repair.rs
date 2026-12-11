@@ -1,15 +1,15 @@
-//! Ontology heal pass (plan Task 5, spec r21 §2.6 + §2.2.8 + the §2.3
-//! heal side).
+//! Ontology reconcile pass (plan Task 5, spec r21 §2.6 + §2.2.8 + the §2.3
+//! reconcile side).
 //!
-//! Runs ONLY from `ct heal` (`cmds.rs::heal_run`) AFTER the existing
-//! source-heal (`db::heal::heal_invalid_sources_conn`) — the GUI path
-//! (`run_wiki_heal`) and the scheduler path (`heal_invalid_sources`) are
+//! Runs ONLY from `ct reconcile` (`cmds.rs::reconcile_run`) AFTER the existing
+//! source-reconcile (`db::reconcile::reconcile_invalid_sources_conn`) — the GUI path
+//! (`run_wiki_reconcile`) and the scheduler path (`reconcile_invalid_sources`) are
 //! deliberately untouched (plan-p4-MAJOR-3).
 //!
 //! Order of operations per run:
 //!   1. drift watermark compare (R2.2.8) — echo old+new hash to STDERR;
 //!   2. degraded/tied config refusal — scoped to the ONTOLOGY section only
-//!      (plan-p7-m3): source-heal above has already run;
+//!      (plan-p7-m3): source-reconcile above has already run;
 //!   3. FINAL RULE drift gate — unconfirmed drift blocks ONLY the ontology
 //!      destructive actions (retypes/remaps; plan-p4-MAJOR-1), waive ends
 //!      the reporting state without retypes or watermark storage;
@@ -18,17 +18,17 @@
 //!   5. incidental-off census (R2.9.3);
 //!   6. remap pass (R2.6.2 signed alias table, per-row IMMEDIATE retypes
 //!      with an `alias_retype` origin row in the SAME transaction);
-//!   7. `alias_remap_completed` marker + watermark storage — heal is the
+//!   7. `alias_remap_completed` marker + watermark storage — reconcile is the
 //!      SOLE watermark writer (R2.2.8 writer rule).
 //!
 //! STDOUT CONTRACT: this module never prints to stdout — human-readable
-//! drift/census/queue text goes to STDERR so `ct heal --yes | jq` sees
-//! exactly one JSON object (built by `tools/src/cmds.rs::CtHealOutput`).
+//! drift/census/queue text goes to STDERR so `ct reconcile --yes | jq` sees
+//! exactly one JSON object (built by `tools/src/cmds.rs::CtReconcileOutput`).
 //!
 //! FAULT HANDLING (plan-p8-m1): a census DB fault propagates out of the
-//! remap scan (R2.3.2a "Any DB fault → propagate / stop heal") but is
-//! CAUGHT by [`ontology_heal_pass`] into `error` so the single JSON object
-//! is always printed and `heal_run` can still exit non-zero.
+//! remap scan (R2.3.2a "Any DB fault → propagate / stop reconcile") but is
+//! CAUGHT by [`ontology_repair_pass`] into `error` so the single JSON object
+//! is always printed and `reconcile_run` can still exit non-zero.
 
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -41,13 +41,13 @@ use crate::db::entity_gate::{
 use crate::db::schema::OriginReason;
 
 /// `llm_wiki_meta` key holding the authoritative drift watermark
-/// (`{"hash": .., "stamped_at": ..}`); heal is its only writer.
+/// (`{"hash": .., "stamped_at": ..}`); reconcile is its only writer.
 pub const WATERMARK_KEY: &str = "ontology_config_watermark";
-/// Best-effort initial stamp written at the first gate/heal RESOLUTION
+/// Best-effort initial stamp written at the first gate/reconcile RESOLUTION
 /// (r13-MAJOR-3); consulted as the old hash when no authoritative row
 /// exists yet.
 pub const INITIAL_WATERMARK_KEY: &str = "initial_drift_watermark";
-/// Set at the END of a successful `heal --yes` remap pass (spec §2.7.1);
+/// Set at the END of a successful `reconcile --yes` remap pass (spec §2.7.1);
 /// `ct wiki merge-duplicates` refuses until it is present. Deleted by
 /// `clear_vault_tables` (plan Task 0).
 pub const ALIAS_REMAP_MARKER_KEY: &str = "alias_remap_completed";
@@ -84,11 +84,11 @@ pub struct DriftReport {
     pub waived: bool,
 }
 
-/// The ontology section of the heal output (spec R2.6.3: retypes are
-/// "logged in the heal summary" — the flattened CLI output IS that
+/// The ontology section of the reconcile output (spec R2.6.3: retypes are
+/// "logged in the reconcile summary" — the flattened CLI output IS that
 /// summary).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
-pub struct OntologyHealReport {
+pub struct OntologyRepairReport {
     pub drift: Option<DriftReport>,
     pub census: CensusReport,
     /// Alias retypes applied this run (dry run: that WOULD apply).
@@ -103,7 +103,7 @@ pub struct OntologyHealReport {
     /// `"unconfirmed_drift"` | `"drift_waived"` | `"degraded_config"`.
     pub skipped_reason: Option<String>,
     /// Most-recent `okf_migration` abort cause (spec §2.5 r6-M2: the
-    /// open-time caller used to discard the error; heal surfaces it).
+    /// open-time caller used to discard the error; reconcile surfaces it).
     /// `None` when the migration has never aborted, or after a successful
     /// retry cleared it.
     pub okf_migration_diagnostic: Option<String>,
@@ -114,16 +114,16 @@ pub struct OntologyHealReport {
     pub unusable_manifests: Vec<String>,
 }
 
-/// Run the ontology heal pass. `apply == false` is the read-only
+/// Run the ontology reconcile pass. `apply == false` is the read-only
 /// (non-`--yes`) census: everything computed, NOTHING written (the ensure
 /// is computed in memory and reported as "ensure pending (read-only)",
-/// no watermark stamp). Errors are caught into [`OntologyHealReport::error`].
-pub fn ontology_heal_pass(
+/// no watermark stamp). Errors are caught into [`OntologyRepairReport::error`].
+pub fn ontology_repair_pass(
     conn: &mut Connection,
     flag: DriftFlag,
     apply: bool,
-) -> OntologyHealReport {
-    let mut report = OntologyHealReport::default();
+) -> OntologyRepairReport {
+    let mut report = OntologyRepairReport::default();
     if let Err(e) = run(conn, flag, apply, &mut report) {
         report.error = Some(format!("{e:#}"));
     }
@@ -132,10 +132,10 @@ pub fn ontology_heal_pass(
 
 /// Retyping-ONLY ontology pass (review round on Task 8, controller ruling
 /// R10): the §2.10 `ct wiki sweep --yes` surface. Applies the alias remap
-/// with the SAME resolution/degraded/drift refusals as the heal pass but
-/// performs NONE of heal's bookkeeping — no §2.4.4 ensure, no watermark
-/// stamp (heal stays the SOLE watermark writer, R2.2.8), no
-/// `alias_remap_completed` marker (the marker vouches for a heal remap
+/// with the SAME resolution/degraded/drift refusals as the reconcile pass but
+/// performs NONE of reconcile's bookkeeping — no §2.4.4 ensure, no watermark
+/// stamp (reconcile stays the SOLE watermark writer, R2.2.8), no
+/// `alias_remap_completed` marker (the marker vouches for a reconcile remap
 /// pass; a sweep must not claim one, else `ct wiki merge-duplicates`'s
 /// R2.7.1 precondition would be satisfied by a sweep).
 ///
@@ -143,10 +143,10 @@ pub fn ontology_heal_pass(
 /// manifest rows AS THEY ARE. On a pre-wave-1 manifest the ensure has not
 /// yet declared `document`/`process`, so alias targets onto those types are
 /// undeclared and those rows conservatively QUEUE (r2-M1) until
-/// `ct heal --yes` runs the ensure — the sweep reports them queued rather
+/// `ct reconcile --yes` runs the ensure — the sweep reports them queued rather
 /// than writing the manifest extension itself.
-pub fn ontology_retype_pass(conn: &mut Connection) -> OntologyHealReport {
-    let mut report = OntologyHealReport::default();
+pub fn ontology_retype_pass(conn: &mut Connection) -> OntologyRepairReport {
+    let mut report = OntologyRepairReport::default();
     if let Err(e) = run_inner(
         conn,
         DriftFlag::None,
@@ -161,12 +161,12 @@ pub fn ontology_retype_pass(conn: &mut Connection) -> OntologyHealReport {
 
 /// Read-only preview of [`ontology_retype_pass`] — `ct wiki sweep`'s
 /// refusal arm. Same `PassScope::RetypeOnly` as the apply (review
-/// finding: the preview used to run the HEAL scope and promise "N
+/// finding: the preview used to run the RECONCILE scope and promise "N
 /// manifest(s) would be extended/ensured" — an ensure the sweep's `--yes`
 /// deliberately never performs), so the counts it prints are the counts
 /// the apply would produce. Nothing is written.
-pub fn ontology_retype_pass_preview(conn: &mut Connection) -> OntologyHealReport {
-    let mut report = OntologyHealReport::default();
+pub fn ontology_retype_pass_preview(conn: &mut Connection) -> OntologyRepairReport {
+    let mut report = OntologyRepairReport::default();
     if let Err(e) = run_inner(
         conn,
         DriftFlag::None,
@@ -183,22 +183,22 @@ fn run(
     conn: &mut Connection,
     flag: DriftFlag,
     apply: bool,
-    report: &mut OntologyHealReport,
+    report: &mut OntologyRepairReport,
 ) -> Result<()> {
-    run_inner(conn, flag, apply, PassScope::Heal, report)
+    run_inner(conn, flag, apply, PassScope::Reconcile, report)
 }
 
 /// Which surface is running the pass. Explicit (not a bool) because the
-/// heal-only writes are a CLOSED list a new step must opt into: anything
+/// reconcile-only writes are a CLOSED list a new step must opt into: anything
 /// that satisfies or vacates `alias_remap_completed` must never run from a
 /// sweep, or `ct wiki merge-duplicates`'s R2.7.1 precondition could be met
-/// by a brain where no real heal remap ran.
+/// by a brain where no real reconcile remap ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PassScope {
-    /// `ct heal`: the full pass — §2.4.4 ensure, remap, then the
-    /// `alias_remap_completed` marker + watermark (heal is the sole
+    /// `ct reconcile`: the full pass — §2.4.4 ensure, remap, then the
+    /// `alias_remap_completed` marker + watermark (reconcile is the sole
     /// watermark writer, R2.2.8).
-    Heal,
+    Reconcile,
     /// `ct wiki sweep --yes` ([`ontology_retype_pass`]): the remap only. The
     /// degraded/ties and drift refusals stay — a sweep cannot clear a drift
     /// gate (DriftFlag::None there by construction).
@@ -210,14 +210,14 @@ fn run_inner(
     flag: DriftFlag,
     apply: bool,
     scope: PassScope,
-    report: &mut OntologyHealReport,
+    report: &mut OntologyRepairReport,
 ) -> Result<()> {
     if !table_exists(conn, "llm_wiki_meta")? || !table_exists(conn, "entity_type_origin")? {
         // Old-schema database on a read-only path (plan-p9-M3): report,
-        // never fail — `ct heal --yes` is the path that migrates.
+        // never fail — `ct reconcile --yes` is the path that migrates.
         eprintln!(
-            "ontology heal: schema pending (read-only) — new-table census unavailable; \
-             run `ct heal --yes` once to migrate"
+            "ontology reconcile: schema pending (read-only) — new-table census unavailable; \
+             run `ct reconcile --yes` once to migrate"
         );
         return Ok(());
     }
@@ -244,8 +244,8 @@ fn run_inner(
         eprintln!(
             "ontology drift: config hash changed since the last recorded state \
              (old {old} stamped_at {ts} vs live {new}); \
-             confirm with `ct heal --yes --confirm-drift {old}` or \
-             acknowledge with `ct heal --yes --waive-drift {old}`",
+             confirm with `ct reconcile --yes --confirm-drift {old}` or \
+             acknowledge with `ct reconcile --yes --waive-drift {old}`",
             old = d.old_hash,
             ts = d.old_stamped_at,
             new = d.new_hash,
@@ -253,11 +253,11 @@ fn run_inner(
     }
 
     // 2. Degraded/tied config — the DESTRUCTIVE ONTOLOGY actions are
-    //    refused (plan-p7-m3); source-heal above already ran.
+    //    refused (plan-p7-m3); source-reconcile above already ran.
     if degraded.is_degraded() || !ties.is_empty() {
         eprintln!(
-            "ontology heal: ingest config is degraded or tied — destructive ontology \
-             actions REFUSED (the source heal above was not blocked); fix config.json \
+            "ontology reconcile: ingest config is degraded or tied — destructive ontology \
+             actions REFUSED (the source reconcile above was not blocked); fix config.json \
              and re-run"
         );
         report.skipped_reason = Some("degraded_config".into());
@@ -266,14 +266,14 @@ fn run_inner(
 
     // 3. Manifest ensure (§2.4.4, plan-p7-m2) — BEFORE the drift gate
     //    deliberately: the gate's SKIP message and `ct ontology set`'s
-    //    warning both prescribe `ct heal --yes` as the recovery for a
+    //    warning both prescribe `ct reconcile --yes` as the recovery for a
     //    missing `tier_fact` row, so an apply run must perform the ensure
     //    even under unconfirmed drift (drift blocks retypes/remaps only,
     //    R2.2.8 — never the ensure that unblocks the gate). The
     //    retyping-only surface (`PassScope::RetypeOnly`) skips it — see
     //    [`ontology_retype_pass`].
     let mut drift_unconfirmed_apply = false;
-    if apply && scope == PassScope::Heal {
+    if apply && scope == PassScope::Reconcile {
         match crate::db::entity_gate::ensure_all_manifest_vocabularies(conn) {
             Ok(s) => {
                 if s.extended
@@ -313,11 +313,11 @@ fn run_inner(
     //    run under unconfirmed drift likewise still runs the census (the
     //    operator sees the state the drift hides) but skips the remap pass
     //    and the watermark below.
-    match check_drift_flag(&mut report.drift, &flag, "ontology heal") {
+    match check_drift_flag(&mut report.drift, &flag, "ontology reconcile") {
         DriftCheck::Unconfirmed => {
             report.skipped_reason = Some("unconfirmed_drift".into());
             eprintln!(
-                "ontology heal: unconfirmed drift report — ontology retypes/remaps \
+                "ontology reconcile: unconfirmed drift report — ontology retypes/remaps \
                  skipped this run"
             );
             drift_unconfirmed_apply = apply;
@@ -327,7 +327,7 @@ fn run_inner(
             // storage; the waive event lives in this output only.
             report.skipped_reason = Some("drift_waived".into());
             eprintln!(
-                "ontology heal: drift waived — no retypes, remaps, or watermark \
+                "ontology reconcile: drift waived — no retypes, remaps, or watermark \
                  storage this run"
             );
             return Ok(());
@@ -346,16 +346,16 @@ fn run_inner(
     if !apply {
         // Read-only census: ensure computed IN MEMORY (R2.4.4 r12-m4), no
         // watermark stamp, no writes; counts are "would" counts. The
-        // ensure report is HEAL-scope only — the retype-only apply never
+        // ensure report is RECONCILE-scope only — the retype-only apply never
         // performs it, so its preview must not promise it.
-        let (pending, foreign, unusable) = if scope == PassScope::Heal {
+        let (pending, foreign, unusable) = if scope == PassScope::Reconcile {
             ensure_pending_readonly(conn)?
         } else {
             (0, 0, Vec::new())
         };
         if pending > 0 || foreign > 0 || !unusable.is_empty() {
             eprintln!(
-                "ontology heal: ensure pending (read-only): {pending} manifest(s) would \
+                "ontology reconcile: ensure pending (read-only): {pending} manifest(s) would \
                  be extended/ensured, {foreign} foreign manifest(s) lack a preferred \
                  fallback, {} manifest(s) carry a vocabulary that cannot gate (every \
                  new-entity mint on them is held)",
@@ -366,7 +366,7 @@ fn run_inner(
         // finding: one generic `--fallback` prescription dead-ended on an
         // empty declared set and targeted `tier_fact` for entity rows).
         for (entity_id, reason) in &unusable {
-            eprintln!("ontology heal: manifest `{entity_id}` cannot gate: {reason}");
+            eprintln!("ontology reconcile: manifest `{entity_id}` cannot gate: {reason}");
         }
         report.unusable_manifests = unusable.into_iter().map(|(id, _)| id).collect();
         report.census = census(conn)?;
@@ -390,7 +390,7 @@ fn run_inner(
         // report's counts stay zero because nothing was retyped.
         let would = remap_pass(conn, &ctx, true)?;
         eprintln!(
-            "ontology heal: confirming drift would retype {} entit(ies), queue {}, \
+            "ontology reconcile: confirming drift would retype {} entit(ies), queue {}, \
              report-only {}",
             would.retyped, would.queued, would.report_only
         );
@@ -402,10 +402,10 @@ fn run_inner(
     report.report_only = counts.report_only;
 
     // 6. Marker at the END of a successful remap pass (§2.7.1), then the
-    //    watermark — heal is the sole watermark writer (R2.2.8). Waive
+    //    watermark — reconcile is the sole watermark writer (R2.2.8). Waive
     //    returned above, so reaching here means confirmed-or-no-drift. The
     //    retyping-only surface (`PassScope::RetypeOnly`) writes NEITHER — a
-    //    sweep must not change what the next `ct heal` drift report compares
+    //    sweep must not change what the next `ct reconcile` drift report compares
     //    against, nor claim the remap marker.
     if scope == PassScope::RetypeOnly {
         return Ok(());
@@ -556,21 +556,21 @@ fn remap_pass(
         if any_unresolved && (map_has_off || ledger_source_dir.is_some()) {
             counts.report_only += 1;
             eprintln!(
-                "ontology heal: {id} ({entity_type}) report-only — a source no longer \
+                "ontology reconcile: {id} ({entity_type}) report-only — a source no longer \
                  resolves on an off-scoped brain (R2.3.2/R2.3.5)"
             );
             continue;
         }
 
         // Item 2a (r4-m4): an UNREADABLE entity manifest row is
-        // report-or-hold for heal — the ladder would fall through to
+        // report-or-hold for reconcile — the ladder would fall through to
         // rungs 2-4 and possibly Gate via tier_fact, but retyping an
         // entity whose own scoped manifest we cannot parse is exactly the
         // silent mutation the rule forbids. Report loudly and queue.
         if crate::wiki_graph::wiki_get_ontology(conn, &id).is_err() {
             counts.queued += 1;
             eprintln!(
-                "ontology heal: {id} ({entity_type}) has an UNREADABLE entity manifest \
+                "ontology reconcile: {id} ({entity_type}) has an UNREADABLE entity manifest \
                  row — report-or-hold (r4-m4); queued, not retyped"
             );
             continue;
@@ -586,7 +586,7 @@ fn remap_pass(
             // Otherwise the ladder below resolves the source-less entity
             // exactly as the mint gate does (R2.3.4): rung 1 first (its own
             // opt-out / strict row), then the pathless rung 3 — an off or
-            // held host default never reaches GATE, so nothing heals.
+            // held host default never reaches GATE, so nothing reconciles.
         }
 
         let decision = resolve_node_gate_decision(conn, &id, &paths, ctx.clone());
@@ -615,7 +615,7 @@ fn remap_pass(
             ) {
                 counts.queued += 1;
                 eprintln!(
-                    "ontology heal: {id} ({entity_type}) surfaced via origin ledger \
+                    "ontology reconcile: {id} ({entity_type}) surfaced via origin ledger \
                      reason={reason} — queued for ruling"
                 );
                 continue;
@@ -625,7 +625,7 @@ fn remap_pass(
         if any_off_source {
             counts.queued += 1;
             eprintln!(
-                "ontology heal: {id} ({entity_type}) has an off-directory source — \
+                "ontology reconcile: {id} ({entity_type}) has an off-directory source — \
                  report-or-queue, never auto-retyped (R2.3.6)"
             );
             continue;
@@ -669,8 +669,8 @@ fn remap_pass(
                     // (concurrent retype/archive). Nothing was written; say
                     // so rather than let a previewed retype vanish silently.
                     eprintln!(
-                        "ontology heal: {id} changed concurrently (was '{entity_type}') — \
-                         alias retype skipped; re-run heal to re-evaluate it"
+                        "ontology reconcile: {id} changed concurrently (was '{entity_type}') — \
+                         alias retype skipped; re-run reconcile to re-evaluate it"
                     );
                 }
                 tx.commit()?;
@@ -678,7 +678,7 @@ fn remap_pass(
             None => {
                 counts.queued += 1;
                 eprintln!(
-                    "ontology heal: {id} drifted type '{entity_type}' has no applicable \
+                    "ontology reconcile: {id} drifted type '{entity_type}' has no applicable \
                      signed alias — queued for a Kurt ruling (R2.6.3)"
                 );
             }
@@ -707,7 +707,7 @@ fn census(conn: &Connection) -> Result<CensusReport> {
     )?;
     if off > 0 {
         eprintln!(
-            "ontology heal census (R2.9.3): {off} entity manifest row(s) carry \
+            "ontology reconcile census (R2.9.3): {off} entity manifest row(s) carry \
              mode='off' — reported, not migrated; only deliberate \
              ct_entity_optouts rows skip the gate"
         );
@@ -722,7 +722,7 @@ fn census(conn: &Connection) -> Result<CensusReport> {
     };
     if unmarked {
         eprintln!(
-            "ontology heal census: the tier_fact manifest row is absent, not \
+            "ontology reconcile census: the tier_fact manifest row is absent, not \
              strict, or unreadable — the gate SKIPs or holds (§2.3.1); only a \
              deliberate opt-out differs"
         );
@@ -773,7 +773,7 @@ fn ensure_pending_readonly(conn: &Connection) -> Result<(usize, usize, UnusableR
     Ok((would_write, foreign_no_choice, unusable))
 }
 
-/// R2.2.8 drift compare, shared by every destructive surface (heal, merge):
+/// R2.2.8 drift compare, shared by every destructive surface (reconcile, merge):
 /// the live config hash vs. the recorded watermark. First run (no row) → no
 /// report (r7-m4). The live hash is computed one way for every surface.
 pub(crate) fn drift_report(
@@ -852,7 +852,7 @@ pub(crate) fn check_drift_flag(
 
 /// The old watermark: the authoritative row when present, else the
 /// best-effort initial stamp (r13-MAJOR-3) so gate-era config changes are
-/// still visible to the first `heal --yes`. Value shapes: JSON
+/// still visible to the first `reconcile --yes`. Value shapes: JSON
 /// `{"hash":..,"stamped_at":..}` or a bare hash string.
 pub(crate) fn read_watermark(conn: &Connection) -> Result<Option<(String, i64)>> {
     if let Some(v) = conn
@@ -919,10 +919,10 @@ mod tests {
         ingest: &IngestConfig,
         flag: DriftFlag,
         apply: bool,
-    ) -> OntologyHealReport {
+    ) -> OntologyRepairReport {
         let degraded = crate::config::OntologyDegradedState::default();
         let c = ctx(ingest, &degraded);
-        let mut report = OntologyHealReport::default();
+        let mut report = OntologyRepairReport::default();
         if let Err(e) = run_ctx(conn, &c, flag, apply, &mut report) {
             report.error = Some(format!("{e:#}"));
         }
@@ -936,7 +936,7 @@ mod tests {
         ctx: &GateResolutionContext<'_>,
         flag: DriftFlag,
         apply: bool,
-        report: &mut OntologyHealReport,
+        report: &mut OntologyRepairReport,
     ) -> Result<()> {
         // Mirror `run` after the policy load, with the supplied ctx.
         // (Tests call this directly; production goes through `run`.)
@@ -1050,7 +1050,7 @@ mod tests {
     }
 
     /// Ruling R10 (Task 8 fix round 1): [`ontology_retype_pass`] applies the
-    /// alias retype but writes NONE of heal's bookkeeping — no
+    /// alias retype but writes NONE of reconcile's bookkeeping — no
     /// `ontology_config_watermark`, no `alias_remap_completed` marker, no
     /// manifest ensure (the tier row here is already ensure-complete; a
     /// pre-wave-1 row would leave alias targets undeclared and queued).
@@ -1104,12 +1104,12 @@ mod tests {
         assert_eq!(r2.queued, 0, "{r2:?}");
     }
 
-    /// Heal resolves a SOURCE-LESS entity exactly as the mint gate does:
+    /// Reconcile resolves a SOURCE-LESS entity exactly as the mint gate does:
     /// rung 1 (its own strict manifest row) before the pathless rung 3. A
     /// host-wide `ontology_default: off` therefore does not shield an
     /// entity the user made strict with `ct ontology set --entity`.
     #[test]
-    fn sourceless_entity_with_own_strict_row_heals_despite_host_off() {
+    fn sourceless_entity_with_own_strict_row_reconciles_despite_host_off() {
         let mut conn = open_in_memory().unwrap();
         seed_tier_fact_manifest(&conn, &[], Some("concept"));
         seed_entity(&conn, "e1", "agent");
@@ -1265,9 +1265,9 @@ mod tests {
 
     /// §2.3 rung 2 "off = SKIP": an entity whose EVERY source sits under an
     /// off folder is ungated — a strict tier_fact never overrides it, so
-    /// heal neither retypes nor queues it.
+    /// reconcile neither retypes nor queues it.
     #[test]
-    fn all_off_sourced_entity_is_ungated_for_heal() {
+    fn all_off_sourced_entity_is_ungated_for_reconcile() {
         let mut conn = open_in_memory().unwrap();
         seed_tier_fact_manifest(&conn, &[], Some("concept"));
         seed_entity(&conn, "e1", "agent");
@@ -1371,19 +1371,19 @@ mod tests {
         let mut conn = open_in_memory().unwrap();
         // The production `run` (policy from disk; in-memory conn → default
         // policy with no config file).
-        let r = ontology_heal_pass(&mut conn, DriftFlag::None, true);
+        let r = ontology_repair_pass(&mut conn, DriftFlag::None, true);
         assert!(r.drift.is_none(), "{r:?}");
         assert_eq!(r.error, None, "{r:?}");
         assert!(meta(&conn, ALIAS_REMAP_MARKER_KEY).is_some());
         assert!(meta(&conn, WATERMARK_KEY).is_some());
     }
 
-    /// Review finding (heal surface): an unusable strict row is reported
-    /// BY NAME through the real heal pass — read-only and `--yes` agree —
+    /// Review finding (reconcile surface): an unusable strict row is reported
+    /// BY NAME through the real reconcile pass — read-only and `--yes` agree —
     /// even when a pre-r26 memo marked its bytes `Complete`. Non-strict
     /// rows with the same shape hold nothing and are not reported.
     #[test]
-    fn heal_names_unusable_strict_rows_despite_a_legacy_memo() {
+    fn reconcile_names_unusable_strict_rows_despite_a_legacy_memo() {
         let mut conn = open_in_memory().unwrap();
         let unusable = json!({
             "node_types": [{"type": "person"}],
@@ -1406,10 +1406,10 @@ mod tests {
             )
             .unwrap();
         }
-        let preview = ontology_heal_pass(&mut conn, DriftFlag::None, false);
+        let preview = ontology_repair_pass(&mut conn, DriftFlag::None, false);
         assert_eq!(preview.error, None, "{preview:?}");
         assert_eq!(preview.unusable_manifests, vec!["tier_fact".to_string()]);
-        let applied = ontology_heal_pass(&mut conn, DriftFlag::None, true);
+        let applied = ontology_repair_pass(&mut conn, DriftFlag::None, true);
         assert_eq!(applied.error, None, "{applied:?}");
         assert_eq!(applied.unusable_manifests, vec!["tier_fact".to_string()]);
         // Reported, never rewritten.
@@ -1434,7 +1434,7 @@ mod tests {
         .unwrap();
         seed_tier_fact_manifest(&conn, &[], Some("concept"));
         seed_entity(&conn, "e1", "agent");
-        let r = ontology_heal_pass(&mut conn, DriftFlag::None, true);
+        let r = ontology_repair_pass(&mut conn, DriftFlag::None, true);
         assert_eq!(r.skipped_reason.as_deref(), Some("unconfirmed_drift"));
         let d = r.drift.as_ref().unwrap();
         assert_eq!(d.old_hash, "deadbeef");
@@ -1463,7 +1463,7 @@ mod tests {
         .unwrap();
         seed_tier_fact_manifest(&conn, &[], Some("concept"));
         seed_entity(&conn, "e1", "agent");
-        let r = ontology_heal_pass(&mut conn, DriftFlag::None, false);
+        let r = ontology_repair_pass(&mut conn, DriftFlag::None, false);
         assert_eq!(r.skipped_reason.as_deref(), Some("unconfirmed_drift"));
         assert_eq!(
             r.retyped, 1,
@@ -1478,7 +1478,7 @@ mod tests {
     }
 
     /// The gate's §2.4.5 Held message and `ct ontology set`'s warning both
-    /// prescribe `ct heal --yes` as the recovery — so an apply run under
+    /// prescribe `ct reconcile --yes` as the recovery — so an apply run under
     /// unconfirmed drift must still run the §2.4.4 ensure even though it
     /// skips the retypes/remaps and the watermark. Otherwise the two gates
     /// point at each other in a loop (review finding): here a strict
@@ -1495,7 +1495,7 @@ mod tests {
         // Strict but UNUSABLE: no fallback_node_type (§2.4.5 → Held).
         seed_tier_fact_manifest(&conn, &[], None);
         seed_entity(&conn, "e1", "agent");
-        let r = ontology_heal_pass(&mut conn, DriftFlag::None, true);
+        let r = ontology_repair_pass(&mut conn, DriftFlag::None, true);
         assert_eq!(r.skipped_reason.as_deref(), Some("unconfirmed_drift"));
         let row = crate::wiki_graph::wiki_get_ontology(&conn, "tier_fact")
             .expect("tier_fact row must survive the ensure");
@@ -1519,7 +1519,7 @@ mod tests {
 
     /// Census fail-closed: an UNREADABLE `tier_fact` row must census as
     /// unmarked (mirroring the gate's Err → Unreadable → Held), never as
-    /// healthy — otherwise heal prints a clean census on exactly the state
+    /// healthy — otherwise reconcile prints a clean census on exactly the state
     /// where the gate refuses every mint (review finding).
     #[test]
     fn census_reports_unreadable_tier_fact_as_unmarked() {
@@ -1550,7 +1550,7 @@ mod tests {
         .unwrap();
         seed_tier_fact_manifest(&conn, &[], Some("concept"));
         seed_entity(&conn, "e1", "agent");
-        let r = ontology_heal_pass(&mut conn, DriftFlag::Waive("deadbeef".into()), true);
+        let r = ontology_repair_pass(&mut conn, DriftFlag::Waive("deadbeef".into()), true);
         assert_eq!(r.skipped_reason.as_deref(), Some("drift_waived"));
         assert!(r.drift.as_ref().unwrap().waived);
         assert_eq!(r.retyped, 0);
@@ -1571,7 +1571,7 @@ mod tests {
             params![r#"{"hash":"deadbeef","stamped_at":7}"#],
         )
         .unwrap();
-        let r = ontology_heal_pass(&mut conn, DriftFlag::Confirm("wrong".into()), true);
+        let r = ontology_repair_pass(&mut conn, DriftFlag::Confirm("wrong".into()), true);
         assert_eq!(r.skipped_reason.as_deref(), Some("unconfirmed_drift"));
         assert_eq!(
             meta(&conn, WATERMARK_KEY).as_deref(),
@@ -1590,7 +1590,7 @@ mod tests {
         .unwrap();
         seed_tier_fact_manifest(&conn, &[], Some("concept"));
         seed_entity(&conn, "e1", "agent");
-        let r = ontology_heal_pass(&mut conn, DriftFlag::Confirm("deadbeef".into()), true);
+        let r = ontology_repair_pass(&mut conn, DriftFlag::Confirm("deadbeef".into()), true);
         assert!(r.drift.as_ref().unwrap().confirmed);
         assert_eq!(r.skipped_reason, None);
         assert_eq!(r.retyped, 1, "{r:?}");
@@ -1603,24 +1603,24 @@ mod tests {
     /// The initial gate-time stamp serves as the old hash when no
     /// authoritative row exists (r13-MAJOR-3 rationale).
     #[test]
-    fn initial_stamp_is_the_old_hash_before_the_first_heal() {
+    fn initial_stamp_is_the_old_hash_before_the_first_reconcile() {
         let mut conn = open_in_memory().unwrap();
         conn.execute(
             "INSERT INTO llm_wiki_meta (key, value) VALUES ('initial_drift_watermark', 'oldgate')",
             [],
         )
         .unwrap();
-        let r = ontology_heal_pass(&mut conn, DriftFlag::None, true);
+        let r = ontology_repair_pass(&mut conn, DriftFlag::None, true);
         assert_eq!(
             r.skipped_reason.as_deref(),
             Some("unconfirmed_drift"),
-            "gate-era config change must be visible to the first heal: {r:?}"
+            "gate-era config change must be visible to the first reconcile: {r:?}"
         );
         assert_eq!(r.drift.as_ref().unwrap().old_hash, "oldgate");
     }
 
     // ------------------------------------------------------------------
-    // Fix round 1 — the brief's §6 enumerated heal-half scenarios
+    // Fix round 1 — the brief's §6 enumerated reconcile-half scenarios
     // ------------------------------------------------------------------
 
     /// Grounded source helper: a document at `path` with a chunk whose
@@ -1702,7 +1702,7 @@ mod tests {
     }
 
     /// §6 item 8: `folder_ontology` non-empty + effective root None +
-    /// `heal --yes` → zero retypes (the unplaceable path cannot be matched,
+    /// `reconcile --yes` → zero retypes (the unplaceable path cannot be matched,
     /// so no folder mode may decide — Hold via the map's off entry).
     #[test]
     fn nonempty_map_with_no_root_zero_retypes() {
@@ -1755,7 +1755,7 @@ mod tests {
     /// still changes it (no stale-policy miss). (Order-independence is
     /// pinned directly in config/mod.rs
     /// `watermark_hash_is_insertion_order_independent` and the raw-marker /
-    /// tie-degraded rows; this pins the heal-side consumption.)
+    /// tie-degraded rows; this pins the reconcile-side consumption.)
     #[test]
     fn live_hash_order_independent_and_same_length_edits_invalidate() {
         let build = |ops_first: bool| {
@@ -1842,7 +1842,7 @@ mod tests {
         assert_eq!(r.report_only, 1, "{r:?}");
     }
 
-    /// R2.3.2a fault row, heal side: a DB fault mid-census propagates out
+    /// R2.3.2a fault row, reconcile side: a DB fault mid-census propagates out
     /// of the scan and lands in `error` (plan-p8-m1) — never "no source".
     #[test]
     fn census_db_fault_is_captured_into_error() {
@@ -1941,7 +1941,7 @@ mod tests {
     /// §6 item 6 (Task 9 brief, r4-m1): a restore-branch vault switch swaps
     /// the brain's `llm_wiki_meta` rows wholesale — the watermark that
     /// surfaces after the restore is the BACKUP's old watermark, not the
-    /// outgoing vault's. Heal MUST echo that old hash and refuse `--yes`
+    /// outgoing vault's. Reconcile MUST echo that old hash and refuse `--yes`
     /// until the operator explicitly confirms the echoed pair.
     ///
     /// No "confirming config read" exists (r4-m1): the only authoritative
@@ -1967,7 +1967,7 @@ mod tests {
         seed_entity(&conn, "e1", "agent");
 
         // `--yes` without the confirm flag: refuses, watermark untouched.
-        let r = ontology_heal_pass(&mut conn, DriftFlag::None, true);
+        let r = ontology_repair_pass(&mut conn, DriftFlag::None, true);
         let drift = r
             .drift
             .as_ref()
@@ -1993,7 +1993,7 @@ mod tests {
 
         // A MISMATCHED confirm flag: refuses with the same echoed hash —
         // the gate keeps insisting on the echoed pair, not on operator intent.
-        let r = ontology_heal_pass(&mut conn, DriftFlag::Confirm("wrong_hash".into()), true);
+        let r = ontology_repair_pass(&mut conn, DriftFlag::Confirm("wrong_hash".into()), true);
         assert_eq!(
             r.skipped_reason.as_deref(),
             Some("unconfirmed_drift"),
@@ -2004,7 +2004,7 @@ mod tests {
 
         // The CORRECT confirm flag — the echoed old hash itself — clears
         // the gate and stamps the new live hash.
-        let r = ontology_heal_pass(
+        let r = ontology_repair_pass(
             &mut conn,
             DriftFlag::Confirm(backup_watermark_hash.into()),
             true,
@@ -2018,12 +2018,12 @@ mod tests {
         assert_eq!(entity_type(&conn, "e1"), "role");
     }
 
-    /// §6 item 6 (Task 9 brief): the heal report surfaces the
+    /// §6 item 6 (Task 9 brief): the reconcile report surfaces the
     /// `okf_migration_diagnostic` written at AppDb-open time (spec §2.5
     /// r6-M2). This is the operator's signal that the open was wedged —
     /// without the surfacing, the loud log would be the only hint.
     #[test]
-    fn heal_report_surfaces_a_previously_recorded_okf_migration_diagnostic() {
+    fn reconcile_report_surfaces_a_previously_recorded_okf_migration_diagnostic() {
         let mut conn = open_in_memory().unwrap();
         let planted = "okf_migration aborted: strict ontology gate held a wiki-page mint \
                       (entity entity::abcd, path \"wiki/page.md\"): manifest is strict with \
@@ -2035,11 +2035,11 @@ mod tests {
         .unwrap();
         seed_tier_fact_manifest(&conn, &[], Some("concept"));
 
-        let r = ontology_heal_pass(&mut conn, DriftFlag::None, true);
+        let r = ontology_repair_pass(&mut conn, DriftFlag::None, true);
         assert_eq!(
             r.okf_migration_diagnostic.as_deref(),
             Some(planted),
-            "heal must surface the open-time abort's cause verbatim: {r:?}"
+            "reconcile must surface the open-time abort's cause verbatim: {r:?}"
         );
     }
 }

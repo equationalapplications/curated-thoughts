@@ -10,13 +10,13 @@
 //! Order of operations per run:
 //!   1. precondition (R2.7.1/r17-m3): the `alias_remap_completed` MARKER in
 //!      `llm_wiki_meta` must be present before the destructive pass — a
-//!      marker, not a live-row predicate, so report-only heal rows never
+//!      marker, not a live-row predicate, so report-only reconcile rows never
 //!      block merging forever. Missing marker → apply refused with
 //!      `alias_remap_not_run` (the report arm still computes groups).
 //!   2. drift watermark compare (R2.2.8 FINAL RULE): an unconfirmed drift
 //!      report blocks the destructive pass unless `--confirm-drift`/
 //!      `--waive-drift` carries the echoed old hash. Merge NEVER writes the
-//!      watermark — heal is the sole writer (R2.2.8 writer rule).
+//!      watermark — reconcile is the sole writer (R2.2.8 writer rule).
 //!   3. grouping (R2.7.2): live, non-redirected entities grouped by
 //!      punctuation-normalized name; archived rows (`deleted_at IS NOT
 //!      NULL`) are never candidates (R2.7.5 r21).
@@ -29,7 +29,7 @@
 //!      with path compression (r2-m6) and a cycle guard that reports,
 //!      never loops.
 //!
-//! STDOUT CONTRACT: like `heal_ontology`, this module never prints to
+//! STDOUT CONTRACT: like `ontology_repair`, this module never prints to
 //! stdout — human-readable notes go to STDERR so the Task 8 CLI can print
 //! exactly one JSON object.
 
@@ -40,7 +40,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::db::entity_gate::ImmediateTx;
-use crate::db::heal_ontology::{DriftFlag, DriftReport, ALIAS_REMAP_MARKER_KEY};
+use crate::db::ontology_repair::{DriftFlag, DriftReport, ALIAS_REMAP_MARKER_KEY};
 
 /// Why a group was not auto-merged (review-queue disposition).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -118,12 +118,12 @@ pub enum MergePrecondition {
 }
 
 /// Consult the `alias_remap_completed` MARKER (r17-m3: marker presence
-/// only — never a live-row predicate, so report-only heal rows cannot
+/// only — never a live-row predicate, so report-only reconcile rows cannot
 /// block merging forever). The marker is deleted by `clear_vault_tables`.
 ///
 /// A read FAULT propagates (R2.3.2a) instead of reading as "no marker":
 /// mapping it to `RemapNotRun` refused the pass under the wrong reason
-/// and pointed the operator at a heal that had already run.
+/// and pointed the operator at a reconcile that had already run.
 pub fn merge_precondition(conn: &Connection) -> Result<MergePrecondition> {
     let present: Option<String> = conn
         .query_row(
@@ -161,20 +161,20 @@ fn run(
     report: &mut MergeDuplicatesReport,
 ) -> Result<()> {
     // Old-schema database on a read-only path: report, never fail — the
-    // same posture as `ontology_heal_pass` (plan-p9-M3).
-    let has = |name: &str| crate::db::heal_ontology::table_exists(conn, name);
+    // same posture as `ontology_repair_pass` (plan-p9-M3).
+    let has = |name: &str| crate::db::ontology_repair::table_exists(conn, name);
     if !has("llm_wiki_meta")? || !has("entity_redirects")? || !has("curated_entities")? {
         eprintln!(
-            "merge-duplicates: schema pending (read-only) — run `ct heal --yes` once \
+            "merge-duplicates: schema pending (read-only) — run `ct reconcile --yes` once \
              to migrate"
         );
         return Ok(());
     }
 
-    // 1. Drift compare (R2.2.8). The live hash is computed exactly as heal
+    // 1. Drift compare (R2.2.8). The live hash is computed exactly as reconcile
     //    computes it; first run (no row) → no report (r7-m4).
     let policy = crate::config::ingest_policy_for_db(conn.path());
-    report.drift = crate::db::heal_ontology::drift_report(conn, &policy)?;
+    report.drift = crate::db::ontology_repair::drift_report(conn, &policy)?;
     if let Some(d) = &report.drift {
         eprintln!(
             "merge-duplicates: ontology drift pending (old {old} stamped_at {ts} vs \
@@ -218,13 +218,13 @@ fn run(
         report.skipped_reason = Some("alias_remap_not_run".into());
         eprintln!(
             "merge-duplicates: the signed-alias remap has not run for this vault — \
-             run `ct heal --yes` once first (R2.7.1), else pre-remap groups queue as \
+             run `ct reconcile --yes` once first (R2.7.1), else pre-remap groups queue as \
              false type conflicts"
         );
         return Ok(());
     }
     // Degraded/tied ontology config: refuse the destructive pass, the same
-    // posture heal and `ct ontology set` take (plan-p7-m3) — a merge picks
+    // posture reconcile and `ct ontology set` take (plan-p7-m3) — a merge picks
     // surviving entity types and archives losers, and must not do so under
     // a config the rest of the system refuses to interpret. Not every
     // degraded state moves the drift hash, so the drift gate alone does
@@ -241,9 +241,9 @@ fn run(
     }
     // Both flags clear the FINAL-RULE block for MERGES (R2.2.8): drift
     // concerns the ontology config, not name grouping. The watermark is
-    // NEVER written here — heal is the sole writer.
-    if crate::db::heal_ontology::check_drift_flag(&mut report.drift, &flag, "merge-duplicates")
-        == crate::db::heal_ontology::DriftCheck::Unconfirmed
+    // NEVER written here — reconcile is the sole writer.
+    if crate::db::ontology_repair::check_drift_flag(&mut report.drift, &flag, "merge-duplicates")
+        == crate::db::ontology_repair::DriftCheck::Unconfirmed
     {
         report.skipped_reason = Some("unconfirmed_drift".into());
         eprintln!(
@@ -691,7 +691,7 @@ fn write_group_redirects(
 mod tests {
     use super::*;
     use crate::db::connection::open_in_memory;
-    use crate::db::heal_ontology::{INITIAL_WATERMARK_KEY, WATERMARK_KEY};
+    use crate::db::ontology_repair::{INITIAL_WATERMARK_KEY, WATERMARK_KEY};
 
     fn seed(conn: &Connection, id: &str, name: &str, entity_type: &str, summary: &str) {
         conn.execute(
@@ -1145,7 +1145,7 @@ mod tests {
     /// Unconfirmed drift blocks the destructive pass (FINAL RULE: merges
     /// are a destructive `--yes` action); a mismatched flag hash does not
     /// clear it; a matching Confirm or Waive does; and merge NEVER writes
-    /// the watermark (heal is the sole writer).
+    /// the watermark (reconcile is the sole writer).
     #[test]
     fn drift_gate_blocks_and_never_writes_the_watermark() {
         let mut conn = open_in_memory().unwrap();

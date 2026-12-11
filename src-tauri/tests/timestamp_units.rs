@@ -1,5 +1,5 @@
 //! Integration tests that lock the `deleted_at` timestamp-unit contract for
-//! the heal path (Bug C). Pinned by the spec section 4 — the off-by-one-zero
+//! the reconcile path (Bug C). Pinned by the spec section 4 — the off-by-one-zero
 //! regression caught in spec review is regression-locked by U1/U2.
 //!
 //! These tests run as a separate `cargo test --test timestamp_units` target
@@ -178,7 +178,7 @@ fn u8_v12_targeted_at_seconds_only() {
     // Bug C: a row whose deleted_at was the only known bad unit.
     insert_entries_row(
         &conn,
-        "buggy-heal-writer",
+        "buggy-reconcile-writer",
         "librarian_inferred",
         Some("documents/gone.md"),
         Some(1_787_658_855), // observed on live DB per spec §C
@@ -203,7 +203,7 @@ fn u8_v12_targeted_at_seconds_only() {
         .unwrap();
 
     assert_eq!(
-        read_deleted_at(&conn, "buggy-heal-writer"),
+        read_deleted_at(&conn, "buggy-reconcile-writer"),
         Some(1_787_658_855 * 1000),
         "Bug C row must be promoted"
     );
@@ -278,7 +278,7 @@ fn u10_v12_leaves_null_deleted_at_alone() {
     assert_eq!(read_deleted_at(&conn, "live"), None);
 }
 
-/// U11 — Mixed-unit healing: a column that already has both units (one
+/// U11 — Mixed-unit reconciling: a column that already has both units (one
 /// healthy ms row, one buggy seconds row) is fully normalised by V12.
 #[test]
 fn u11_v12_normalises_mixed_unit_column() {

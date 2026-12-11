@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import {
-  runWikiHeal,
+  runWikiReconcile,
   runWikiPrune,
   runWikiReembed,
   forgetWikiSource,
@@ -16,11 +16,11 @@ export function MaintenanceDashboard() {
   const [lastError, setLastError] = useState<string | null>(null);
   const [forgetPath, setForgetPath] = useState('');
 
-  async function runCommand(command: 'heal' | 'prune' | 'reembed' | 'forget') {
+  async function runCommand(command: 'reconcile' | 'prune' | 'reembed' | 'forget') {
     setLastError(null);
     try {
-      if (command === 'heal') {
-        await runWikiHeal();
+      if (command === 'reconcile') {
+        await runWikiReconcile();
       } else if (command === 'prune') {
         await runWikiPrune();
       } else if (command === 'forget') {
@@ -80,14 +80,14 @@ export function MaintenanceDashboard() {
       <div className="action-list">
         <div className="action-row">
           <div className="action-row__text">
-            <span className="action-row__title">Heal Database</span>
+            <span className="action-row__title">Reconcile Database</span>
             <p className="action-row__desc">
               Removes ghost notes whose source file was deleted outside the app.
             </p>
           </div>
           <div className="action-row__control">
-            <button type="button" disabled={isSystemBusy} onClick={() => runCommand('heal')}>
-              Heal
+            <button type="button" disabled={isSystemBusy} onClick={() => runCommand('reconcile')}>
+              Reconcile
             </button>
           </div>
         </div>

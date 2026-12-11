@@ -43,7 +43,7 @@ describe('useWikiStatus', () => {
       ingestStage: null,
       ingestSubject: null,
       librarian: false,
-      healing: false,
+      reconciling: false,
       pruning: false,
       forgetting: false,
       diagnosticErrors: 0,
@@ -64,7 +64,7 @@ describe('useWikiStatus', () => {
           ingestStage: 'Embedding',
           ingestSubject: '/note.md',
           librarian: false,
-          healing: false,
+          reconciling: false,
           pruning: false,
           forgetting: false,
         },
@@ -75,7 +75,7 @@ describe('useWikiStatus', () => {
       ingestStage: 'Embedding',
       ingestSubject: '/note.md',
       librarian: false,
-      healing: false,
+      reconciling: false,
       pruning: false,
       forgetting: false,
       diagnosticErrors: 0,
@@ -87,14 +87,14 @@ describe('useWikiStatus', () => {
     });
   });
 
-  it('updates when wiki-status-change fires with heal true', async () => {
+  it('updates when wiki-status-change fires with reconcile true', async () => {
     const { result } = renderHook(() => useWikiStatus());
     await act(async () => {
       capturedCallback?.({
         payload: {
           ingest: 'idle',
           librarian: false,
-          healing: true,
+          reconciling: true,
           pruning: false,
           forgetting: false,
         },
@@ -105,15 +105,15 @@ describe('useWikiStatus', () => {
       ingestStage: null,
       ingestSubject: null,
       librarian: false,
-      healing: true,
+      reconciling: true,
       pruning: false,
       forgetting: false,
       diagnosticErrors: 0,
       diagnosticWarnings: 0,
       watcherHealth: 'working',
       busy: true,
-      activeJob: 'healing',
-      activeJobLabel: 'Healing',
+      activeJob: 'reconciling',
+      activeJobLabel: 'Reconciling',
     });
   });
 
@@ -124,21 +124,21 @@ describe('useWikiStatus', () => {
         payload: {
           ingest: 'idle',
           librarian: true,
-          healing: false,
+          reconciling: false,
           pruning: false,
           forgetting: false,
         },
       });
     });
-    const { ingest, librarian, healing, pruning, forgetting } = result.current;
-    expect(ingest !== 'idle' || librarian || healing || pruning || forgetting).toBe(true);
+    const { ingest, librarian, reconciling, pruning, forgetting } = result.current;
+    expect(ingest !== 'idle' || librarian || reconciling || pruning || forgetting).toBe(true);
   });
 
   it('merges partial payload preserving prior state', async () => {
     const { result } = renderHook(() => useWikiStatus());
     await act(async () => {
       capturedCallback?.({
-        payload: { ingest: 'working', librarian: false, healing: false, pruning: false, forgetting: false },
+        payload: { ingest: 'working', librarian: false, reconciling: false, pruning: false, forgetting: false },
       });
     });
     await act(async () => {
@@ -154,7 +154,7 @@ describe('useWikiStatus', () => {
     await act(async () => {
       capturedCallback?.({ payload: { heal: true, prune: false } });
     });
-    expect(result.current.healing).toBe(true);
+    expect(result.current.reconciling).toBe(true);
     expect(result.current.pruning).toBe(false);
     expect(result.current.busy).toBe(true);
   });
@@ -199,7 +199,7 @@ describe('useWikiStatus', () => {
         ingestStage: null,
         ingestSubject: null,
         librarian: false,
-        healing: false,
+        reconciling: false,
         pruning: false,
         forgetting: false,
         diagnosticErrors: 0,
@@ -219,7 +219,7 @@ describe('useWikiStatus', () => {
         ingestStage: null,
         ingestSubject: null,
         librarian: false,
-        healing: false,
+        reconciling: false,
         pruning: false,
         forgetting: false,
         diagnosticErrors: 0,
@@ -322,7 +322,7 @@ describe('useWikiStatus', () => {
           ingestStage: 'Embedding',
           ingestSubject: '/note.md',
           librarian: false,
-          healing: false,
+          reconciling: false,
           pruning: false,
           forgetting: false,
           diagnosticErrors: 4,
@@ -340,7 +340,7 @@ describe('useWikiStatus', () => {
         ingestStage: null,
         ingestSubject: null,
         librarian: false,
-        healing: false,
+        reconciling: false,
         pruning: false,
         forgetting: false,
         diagnosticErrors: 0,
@@ -360,7 +360,7 @@ describe('useWikiStatus', () => {
         ingestStage: null,
         ingestSubject: null,
         librarian: true,
-        healing: false,
+        reconciling: false,
         pruning: false,
         forgetting: false,
         diagnosticErrors: 7,

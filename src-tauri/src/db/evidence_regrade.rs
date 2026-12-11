@@ -166,7 +166,7 @@ pub fn purge_doomed_rows_opts(
     }
 
     // IMMEDIATE (rev 4, Opus r2 m2): the pre-delete count and budget read
-    // serialize against concurrent heal writers inside the same lock.
+    // serialize against concurrent reconcile writers inside the same lock.
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
 
     // Task 10 (spec §10): the breaker is a single pre-delete check on
@@ -194,7 +194,7 @@ pub fn purge_doomed_rows_opts(
                 // the refusal path too. `breaker_check` persists
                 // `breaker_tripped` (and the epoch bookkeeping) through the
                 // caller's transaction; rolling it back here erased the
-                // trip marker for every OTHER writer — heal.rs commits its
+                // trip marker for every OTHER writer — reconcile.rs commits its
                 // check txn, regrade must not differ. Committing is safe:
                 // nothing was deleted in this transaction.
                 tx.commit()?;
@@ -947,7 +947,7 @@ mod tests {
         let conn = open_in_memory().unwrap();
         seed_doomed_batch(&conn, 5); // |doomed|=5 < L=6 and < budget 10 ⇒ size-legal...
                                      // ...so exercise the refusal via the SHARED budget: another writer
-                                     // (heal) tripped the breaker first. Even a legal-size batch must
+                                     // (reconcile) tripped the breaker first. Even a legal-size batch must
                                      // refuse whole — one shared counter, two thresholds.
         crate::db::breaker::breaker_spend(&conn, 10).unwrap();
 
@@ -1004,11 +1004,11 @@ mod tests {
 
     /// pr283-review finding 6: the refusal path must COMMIT the check
     /// transaction so `breaker_tripped` persists — otherwise every OTHER
-    /// writer (heal.rs commits its check txn) misses the trip and runs on a
+    /// writer (reconcile.rs commits its check txn) misses the trip and runs on a
     /// fresh budget. After a regrade refusal the marker must be set and the
-    /// next heal pass (no `--allow-bulk`) must refuse too.
+    /// next reconcile pass (no `--allow-bulk`) must refuse too.
     #[test]
-    fn regrade_refusal_persists_breaker_trip_and_heal_refuses() {
+    fn regrade_refusal_persists_breaker_trip_and_reconcile_refuses() {
         let conn = open_in_memory().unwrap();
         seed_doomed_batch(&conn, 5);
         // Another writer spends the shared budget out first, so regrade's
@@ -1031,12 +1031,12 @@ mod tests {
             "a regrade refusal must PERSIST breaker_tripped (the check txn commits)"
         );
 
-        // The persisted marker must refuse the next heal pass too. Heal
+        // The persisted marker must refuse the next reconcile pass too. Reconcile
         // fixture: ONE ungrounded librarian_inferred row + 201 grounded
-        // companions. heal's own threshold from L=202 is 11 > spent 10, so
+        // companions. reconcile's own threshold from L=202 is 11 > spent 10, so
         // the budget rule does NOT refuse — ONLY the persisted trip marker
         // does (this isolates finding 6: pre-fix the rolled-back marker let
-        // the heal proceed).
+        // the reconcile proceed).
         conn.execute(
             "INSERT INTO documents (path, hash, tier, status)
              VALUES ('documents/a.md', 'h', 'user_doc', 'indexed')",
@@ -1046,7 +1046,7 @@ mod tests {
         conn.execute(
             "INSERT INTO llm_wiki_entries
                (id, entity_id, title, body, source_type, source_ref, created_at, updated_at, embedding_blob)
-             VALUES ('heal_lost', 'e1', 'T', 'B', 'librarian_inferred', 'documents/vanished.md', 0, 0, x'00')",
+             VALUES ('reconcile_lost', 'e1', 'T', 'B', 'librarian_inferred', 'documents/vanished.md', 0, 0, x'00')",
             [],
         )
         .unwrap();
@@ -1055,17 +1055,17 @@ mod tests {
                 "INSERT INTO llm_wiki_entries
                    (id, entity_id, title, body, source_type, source_ref, created_at, updated_at, embedding_blob)
                  VALUES (?1, 'e1', 'T', 'B', 'librarian_inferred', 'documents/a.md', 0, 0, x'00')",
-                [&format!("heal_live_{i}")],
+                [&format!("reconcile_live_{i}")],
             )
             .unwrap();
         }
-        let mut heal_conn = conn;
+        let mut reconcile_conn = conn;
         let summary =
-            crate::db::heal::heal_invalid_sources_conn(&mut heal_conn, PathBuf::from("/vault"))
+            crate::db::reconcile::reconcile_invalid_sources_conn(&mut reconcile_conn, PathBuf::from("/vault"))
                 .unwrap();
         assert_eq!(
             summary.soft_deleted, 0,
-            "a tripped breaker (persisted by regrade's refusal) must refuse the heal pass"
+            "a tripped breaker (persisted by regrade's refusal) must refuse the reconcile pass"
         );
     }
 
