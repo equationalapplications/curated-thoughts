@@ -821,7 +821,10 @@ fn migrate(conn: &Connection, vault_root: Option<VaultRoots>, db_dir: Option<&Pa
             --                  must not re-deposit the supersession.
             --   failed         TERMINAL: the synthesis attempt errored; error
             --                  carries the reason. Every synthesis error — typed
-            --                  or untyped — lands here (OQ-2 ruling A).
+            --                  or untyped — lands here (OQ-2 ruling A). The #474
+            --                  typed ingest refusal also lands here at the
+            --                  host-unavailable exit (not a synthesis error;
+            --                  error carries the true refusal text).
             CREATE TABLE IF NOT EXISTS deposit_kick_state (
                  path       TEXT PRIMARY KEY,
                  state      TEXT NOT NULL

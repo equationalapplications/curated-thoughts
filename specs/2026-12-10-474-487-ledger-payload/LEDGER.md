@@ -93,8 +93,11 @@ the single module declaration.
   smaller surface. Recorded here per the no-new-issues rule.
 - Owner design pin: NO V36 migration — PR E already shipped the V35
   `'skipped'` widening; `failed` + true refusal text is terminal under the
-  D5.3 guard and content-version-bounded re-kicks keep the cadence bounded
-  (OQ-4 part 2 interaction guards inherited).
+  D5.3 guard, and the cadence is bounded because nothing re-kicks
+  automatically (deposits are append-only; the only `pending` reset is the
+  app's capture-time `register_app_kick` plain write on a newly captured
+  file) — corrected per T1.5 rung 3 (OQ-4 part 2 interaction guards
+  inherited).
 - Boundary: zero edits to commit.rs / areas_rename.rs / okf_ddl.rs /
   proposals_api.rs / tools/src/harvest.rs; read-only imports from commit.rs.
 - No cargo run yet → no heavy-build.owner claim yet; claim at T5 (and any
@@ -189,8 +192,10 @@ premise-verified against the code before disposition:
   comment; the actual reset is app-side `register_app_kick`
   (:761-762) with no content-version check. All three reworded to the real
   mechanism: nothing re-kicks automatically (deposits are append-only —
-  `deposit_exists` bail), `pending` resets only via an explicit re-kick's
-  plain write, so the refusal fires at most once per deliberate re-kick.
+  `deposit_exists` bail), `pending` resets only via the app's capture-time
+  `register_app_kick` plain write on a newly captured file (no caller
+  re-kicks an existing deposit path), so the refusal fires at most once per
+  capture.
   The rung's failure scenario (identical-bytes re-deposit re-firing) is
   actually blocked by the append-only guard — noted, wording only.
 - Rung-3 acknowledged (no new finding): F1 usable-host gap (agrees with
@@ -202,3 +207,57 @@ premise-verified against the code before disposition:
   vault run dir (`cr1-*.log`, `r3-*.log`).
 - **T1.5 ladder closed: 3/3 APPROVE WITH NITS, $0.3298 total.** Proceeding
   to T3 (opus, cap $3.00, announced in-thread 2026-12-10 evening).
+
+## Tier-3 Opus review (2026-12-10 night)
+
+- `opus-review` opus-5-5 (read-only), cap $3.00: **APPROVE WITH NITS**,
+  $0.5506 / 4 turns. Zero BLOCKER, zero MAJOR (verified holds: #487
+  extraction byte-exact + the tier_switch_clear None→row-read is behavior-
+  identical because the NULL UPDATE precedes the push; caller-side tag
+  policies preserved; #474 flow legal transitions only; connection.rs edit
+  comment-only outside the CREATE TABLE batch). Receipt (vault):
+  `records/runs/2026-12-10-ct-474-487-pr490/t3-opus.md` (JSON envelope;
+  result text extracted to the receipt).
+- T3 nits — all six FOLDED:
+  1. spec §3 test 4 still carried the stale content-version wording →
+     reworded (explicit re-kick, nothing re-kicks automatically).
+  2. LEDGER working note "content-version-bounded re-kicks" → reworded to
+     the corrected mechanism (marked "corrected per T1.5 rung 3").
+  3. spec §3 test 1 claimed a "structural assertion" that did not exist →
+     ADDED the source-level pin `ledger474_refusal_downcast_threads_to_exit`
+     (downcast → `format!("{e:#}")` → `ingest_refusal.as_deref()`), spec
+     updated to cite it.
+  4. connection.rs `failed`-state DDL comment → now notes the #474 typed
+     ingest refusal also lands there (comment-only, outside the CREATE
+     TABLE batch).
+  5. wisdom_deposit.rs :377-379 garbled double negative → reworded.
+  6. mcp description → added "(the refusal arm is not reachable via the
+     kick path today — the kick passes force=false…)" so agents are not
+     sent looking for an unreachable state.
+- T3 item 7 = the known gap F1: owner acknowledgement required at the
+  merge ask (already queued there with the helper-level test-seam
+  ratification).
+- T3 fold gates, first pass (claim `ct-474-487-pr490-t3-folds`): fmt, clippy
+  ×2 and ledger474 targeted (4 tests incl. the new pin) EXIT=0
+  (`t3-fmt.log`, `t3-clippy-*.log`, `t3-ledger474-tests.log`). The CI-exact
+  suite was **killed twice by systemd-oomd** before it could finish:
+  2026-12-11 00:52:01 (worker scope at 54.32% user-slice pressure, Pgscan
+  26.9M) and 01:09:25 (55.26%) — journal receipts; both killed runs executed
+  in the hermes-worker scope WITHOUT the heavy-build wrapper, which is what
+  allowed the kill to reach the chain (procedure violation, corrected below).
+- **Deviation recorded (test selection/semantics unchanged):** the suite
+  rerun adopted the proven low-memory shape — `CARGO_INCREMENTAL=0`,
+  `-j 2`, `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0` — per the
+  heavy-build resource procedure's Rust gate recipe (debuginfo is the
+  decisive lever). The third interruption was not an OOM: the session reset
+  (06:17 UTC) killed the unwrapped retry mid-compile at reqwest; its
+  partial log is `t3-ci-exact-suite-retry2.log`.
+- **Resumed run (2026-12-11 05:25 EST, CT kanban 2 successor session):**
+  full chain re-run behind `heavy-build` (wrapper scope
+  `heavy-build-522883.scope`), 51.9G of stale pre-deviation debuginfo target
+  variants pruned first (kv-work 17G → 65G free, above the 30G floor).
+  **ALL SIX STEPS EXIT=0** (05:23–05:56, no OOM under the low-memory shape):
+  fmt; clippy tools + src-tauri; ledger474 targeted **4/0** (incl. the new
+  downcast pin); tools suite **567/0**; CI-exact suite **2908/0**
+  (`--features test-utils,mcp-server --test-threads=1`, 65 test binaries).
+  Receipts: vault run dir (`gate-*.log`, one per step).

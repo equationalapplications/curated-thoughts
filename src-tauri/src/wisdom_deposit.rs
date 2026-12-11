@@ -376,7 +376,7 @@ fn fallback_queued_watcher_write(conn: &rusqlite::Connection, path: &str) -> Res
 /// guard, so a late lock win never parks a processed deposit at `chunked`.
 /// Ruling B (#474, owner design pin 2026-12-10): a typed ingest refusal
 /// lands the honest terminal state `failed` carrying the true refusal text
-/// — never a `chunked` row with NULL error and no discarded reason. No new
+/// — never a `chunked` row whose NULL error discards the reason. No new
 /// ledger state and no migration: `failed` is terminal under the D5.3
 /// guard, and the cadence is bounded because nothing re-kicks
 /// automatically — deposits are append-only (an existing path is refused
@@ -6966,6 +6966,28 @@ mod tests {
                 );
             }
         });
+    }
+
+    /// #474 T3-opus item 3: pin the downcast → format!("{e:#}") →
+    /// ingest_refusal.as_deref() threading. If this regressed to None, the
+    /// refusal would silently come back as `no_ingest_host` + NULL error and
+    /// every behavioral test would stay green (source-level pin, same
+    /// pattern as the MCP-description pin).
+    #[test]
+    fn ledger474_refusal_downcast_threads_to_exit() {
+        let src = include_str!("wisdom_deposit.rs");
+        assert!(
+            src.contains("downcast_ref::<crate::pipeline::IngestRefused>()"),
+            "the IngestRefused downcast must exist at the kick ingest site"
+        );
+        assert!(
+            src.contains("Ok(Some(format!(\"{e:#}\")))"),
+            "the refusal reason must be captured with the full error chain text"
+        );
+        assert!(
+            src.contains("host_unavailable_exit(&conn, &rel_path, ingest_refusal.as_deref())"),
+            "the captured refusal must thread into the host-unavailable exit"
+        );
     }
 
     /// #474 interaction guard: a typed refusal must never clobber a terminal
