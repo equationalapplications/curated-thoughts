@@ -1,3 +1,18 @@
+## [3.37.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.36.0...v3.37.0) (2026-12-11)
+
+### Features
+
+* [#474](https://github.com/equationalapplications/curated-thoughts/issues/474) typed-ingest refusal lands failed+reason at host exit; [#487](https://github.com/equationalapplications/curated-thoughts/issues/487) shared entry-row outbox payload builder ([790d103](https://github.com/equationalapplications/curated-thoughts/commit/790d10391deb93c1d6b3a190cc3bbc8e4a6bbb97))
+
+### Bug Fixes
+
+* 3-3 cycle-2 folds (mcp cite, plan test credit, LEDGER status, column-count pin) + E0425 collision repair (register_app_kick path from parallel session's 467fc758); full gate chain ALL GREEN 2909/0 ([1bab028](https://github.com/equationalapplications/curated-thoughts/commit/1bab028e5ab49d6c178c62038c6d2d021f4b4ebe))
+* 3-3 cycle-3 folds — pending-state assert, offset-name pin asserts, mcp paren, records line-cite drift, spec gate-count pointer; Tier-3 phase CONVERGED (3 cycles APPROVE); gates ALL GREEN 2909/0 ([4f0d4ff](https://github.com/equationalapplications/curated-thoughts/commit/4f0d4ff27fe7d50535fd5b32e5ca936140852942))
+* clippy needless_borrow at helper call sites; add entry_outbox_payload to Q10 verb allow-list; LEDGER T5 receipts ([8947f8c](https://github.com/equationalapplications/curated-thoughts/commit/8947f8c084ea1058f2156e6452c3cdf1005f7d24))
+* CodeRabbit R3 — pin the downcast wiring over the production slice only ([b34cacc](https://github.com/equationalapplications/curated-thoughts/commit/b34cacca1e377cd9c8f8faf9e3aed21b85df2616)), closes [R2#3](https://github.com/equationalapplications/R2/issues/3)
+* fold T3 Opus nits — downcast pin test, refusal-arm description, DDL comment; LEDGER receipts incl. OOM-kill recovery (low-memory rerun ALL GREEN 2908/0) ([fc9d300](https://github.com/equationalapplications/curated-thoughts/commit/fc9d300432b9c06a8046a5017a74af9e5cc6f0e5))
+* qualify [#474](https://github.com/equationalapplications/curated-thoughts/issues/474) refusal contract to the no-host arm + add bounded-retry test; correct 26-column count (T1.5 rung-2 folds) ([d2b7661](https://github.com/equationalapplications/curated-thoughts/commit/d2b7661c52bc668e835cbefb06421aac87c7e249))
+
 ## [3.36.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.35.5...v3.36.0) (2026-12-09)
 
 ### Features
