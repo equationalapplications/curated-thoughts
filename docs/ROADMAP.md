@@ -232,7 +232,7 @@ spec encodes that. #413 moved to step 7 by owner directive (2026-12-03).
 
 #422 — Done — merged 2026-12-03, PR #435, spec specs/2026-12-02-issue-422-gate-fidelity/spec.md
 
-#423, #424 — Done — merged 2026-12-10, PR #489, spec specs/2026-12-10-issue-423-424-365-commit-side-contract/spec.md (with the owner-directed #390 items 1–3 fold; #390 stays open for items 4–6)
+#423, #424 — Done — merged 2026-12-10, PR #489, spec specs/2026-12-10-issue-423-424-365-commit-side-contract/spec.md (with the owner-directed #390 fold; #390 closes with this PR — items 4–6 remain parked, documented in the PR closing note)
 
 *Why here:* PR #418 shipped a benchmark built from rejected Librarian
 proposals, and its labels are only as good as these fixes. The fixes

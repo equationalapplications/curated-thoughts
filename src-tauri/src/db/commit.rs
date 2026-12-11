@@ -9834,6 +9834,93 @@ mod tests {
         );
     }
 
+    /// T1.5-r1 MINOR: the duplicate skip-identity path — `skipped_item_ids`
+    /// must carry `{"id","reason":"duplicate"}` objects, mirroring the
+    /// unanchored-path identity test. Counts alone are not provenance
+    /// (spec §3.2); both skip classes record identity.
+    #[test]
+    fn resolve_proposal_records_duplicate_skip_identity_on_the_event() {
+        let mut conn = open_in_memory().unwrap();
+        let doc_id = seed_document(&conn, "/vault/documents/a.pdf");
+        let chunk_id = seed_chunk(&conn, doc_id);
+        seed_entity(&conn, "ent-1", "Existing", "Summary", 100);
+
+        // Seed an existing fact so the second proposal's items dedupe
+        // (same fixture shape as fact_add_all_duplicates_includes_count_in_rejected_event).
+        insert_test_proposal(
+            &conn,
+            "prop-dup-id",
+            ProposalKind::UpdateEntity,
+            Some("ent-1"),
+            vec![fact_item(
+                "fact-original",
+                chunk_id,
+                "Rust is a systems language.",
+            )],
+            doc_id,
+        );
+        resolve_fact(&mut conn, "prop-dup-id", "fact-original");
+
+        let doc2 = seed_document(&conn, "/vault/documents/b.pdf");
+        let chunk2 = seed_chunk(&conn, doc2);
+        insert_test_proposal(
+            &conn,
+            "prop-dup-id-2",
+            ProposalKind::UpdateEntity,
+            Some("ent-1"),
+            vec![
+                fact_item("fact-d1", chunk2, "Rust is a systems language."),
+                fact_item("fact-d2", chunk2, "Rust is a systems language."),
+            ],
+            doc2,
+        );
+
+        let result = resolve_proposal(
+            &mut conn,
+            "prop-dup-id-2",
+            &[
+                ItemDecision {
+                    item_id: "fact-d1".into(),
+                    decision: ItemDecisionKind::Accept,
+                    edited_payload: None,
+                },
+                ItemDecision {
+                    item_id: "fact-d2".into(),
+                    decision: ItemDecisionKind::Accept,
+                    edited_payload: None,
+                },
+            ],
+            None,
+            ResolveOptions {
+                auto_approve: false,
+                embed_profile: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.proposal_status, "rejected");
+        assert_eq!(result.committed.len(), 0);
+
+        let skipped_raw: Option<String> = conn
+            .query_row(
+                "SELECT skipped_item_ids FROM llm_wiki_events
+                  WHERE event_type = 'rejected'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let skipped_raw = skipped_raw.expect("the rejected event must carry skipped_item_ids");
+        let skipped: serde_json::Value = serde_json::from_str(&skipped_raw).unwrap();
+        assert_eq!(
+            skipped,
+            serde_json::json!([
+                { "id": "fact-d1", "reason": "duplicate" },
+                { "id": "fact-d2", "reason": "duplicate" }
+            ]),
+            "the event must name every duplicate-skipped item with its reason class"
+        );
+    }
+
     #[test]
     fn fact_add_stores_an_embedding_when_a_profile_is_configured() {
         temp_env::with_vars([("CURATED_EMBED_STUB", Some("constant8"))], || {

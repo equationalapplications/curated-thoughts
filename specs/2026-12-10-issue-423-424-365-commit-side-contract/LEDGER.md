@@ -17,6 +17,16 @@ Disciplines: record rung/file/probe receipts at the moment they happen; record b
 | Opus plan review r3 (delta) | 2026-12-10 — **APPROVE WITH NITS** (2 nits), **$0.39 / 6 turns / $2.00 cap**. Cycle **CONVERGED** — spend **$1.54** of $8.00. Nits folded: RED-waiver for C5 recorded in the spec Errata (CONTRIBUTING §Standing exceptions placement) + PR-body restatement; ROADMAP mark format gains spec links. Verdict archived `review/opus-plan-r3.json`. |
 | Owner plan approval | pending |
 
+## Gate log (continued — implementation + ladder phase, 2026-12-10 evening)
+
+| Gate | Result |
+|---|---|
+| Implementation C1–C6 | see receipts in Working notes below |
+| Tier-1.5 code ladder r1 (Haiku depth-high, `pr-review --pr 489`) | 2026-12-10 22:08 — REQUEST CHANGES (1 MAJOR / 3 MINOR), **$0.035 / 27 turns**, verdict archived `~/.local/state/fable-review/pr489/t15-r1-haiku-high.json`. MAJOR REAL (pairing gap — `event_skipped_ids` never consumed; spec §3.2 item 4 / RED test (b)) → fixed via `Reconciliation::pair_flagged_items` + `PairedSkip`, RED-verified (stub-empty → RED → GREEN). MINOR 1 REAL (sweep silently skipped non-compact payloads) → fail-closed `bail!` + test. MINOR 2 REAL (duplicate skip-identity path untested) → test added, passed immediately (coverage gap). MINOR 3 FP-by-repo-rule (ROADMAP done-mark rule ~:45-47 sanctions pre-merge expected-date marks; Promise PLANNED is §4-sanctioned). Full disposition in spec Errata. |
+| CI rust-ubuntu clippy fail (pushed head `f03d9b84`) | 2026-12-10 — `clippy::useless_format` at areas_rename.rs:865 (C4 test line; the prior local clippy pass had not covered `--all-targets` test targets). Fixed in the same fold commit; CI-exact composition (`clippy --all-targets --features test-utils -- -D warnings` + tools `--all-targets`) re-run locally: clean. Both fmt gates clean after `cargo fmt` (diff confined to the fold's files). |
+| Post-fold lib suites (formatted tree) | src-tauri lib **2426 passed / 0 failed / 2 ignored**; tools lib **150 passed / 0 failed**. |
+| #390 close ruling | 2026-12-10 (owner remote-write directive, thread msg 1580783471960395777): #390 closes with this PR; items 4–6 parked, documented in the PR body closing note. Supersedes r2-F2; spec header/§3.4, plan C5, ROADMAP Step 5 mark all updated (consistency sweep done). |
+
 ## Working notes
 
 - Owner rulings embedded in spec §"Owner rulings this spec implements" (msg 1580562564931264593; D10 2026-12-01 decision log; #424 issue-body direction).

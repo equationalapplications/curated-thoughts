@@ -894,6 +894,19 @@ pub struct SkippedItemRef {
     pub reason: String,
 }
 
+/// One recorded-skip-to-item pairing (spec §3.2 item 4, RED test b).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PairedSkip {
+    /// The recorded skip's item id.
+    pub item_id: String,
+    /// The recorded reason class (`"unanchored"` | `"duplicate"`).
+    pub reason: String,
+    /// The flagged item's system flag the pairing matched — `Some` only when
+    /// the item carrying the recorded id is flagged consistently with the
+    /// recorded reason; `None` when it is absent or inconsistent.
+    pub matched_flag: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Reconciliation {
     /// `paired` | `none_by_design` | `missing` | `ambiguous`.
@@ -926,6 +939,39 @@ impl Reconciliation {
         self.event_skips_recorded
             || self.event_duplicates.is_some_and(|c| c > 0)
             || self.event_unanchored.is_some_and(|c| c > 0)
+    }
+
+    /// #424 (spec §3.2 item 4, RED test b): pair each recorded skip to the
+    /// flagged item it names. Identity is the pairing key: a recorded skip
+    /// pairs to the `HarvestedItem` carrying the same id; `matched_flag` is
+    /// `Some` only when that item's system flag is consistent with the
+    /// recorded reason class. A recorded id with no consistently flagged
+    /// item stays `matched_flag: None` — an inspection signal for the human
+    /// reviewing the pack, never a silent drop.
+    pub fn pair_flagged_items(&self, items: &[HarvestedItem]) -> Vec<PairedSkip> {
+        self.event_skipped_ids
+            .iter()
+            .map(|skip| {
+                let matched_flag = items
+                    .iter()
+                    .find(|item| item.id == skip.id)
+                    .and_then(|item| item.system_flag.as_deref())
+                    .filter(|flag| match skip.reason.as_str() {
+                        "duplicate" => *flag == FLAG_DUPLICATE,
+                        // The unanchored class spans both unanchored and
+                        // unverifiable flags, mirroring `reconcile`'s
+                        // `flagged_unanchored` count.
+                        "unanchored" => *flag == FLAG_UNANCHORED || *flag == FLAG_UNVERIFIABLE,
+                        _ => false,
+                    })
+                    .map(|flag| flag.to_string());
+                PairedSkip {
+                    item_id: skip.id.clone(),
+                    reason: skip.reason.clone(),
+                    matched_flag,
+                }
+            })
+            .collect()
     }
 }
 
@@ -3577,6 +3623,20 @@ mod tests {
             reason(&pack),
             (false, Some("recorded_skip_inspection_only")),
             "a pack whose event records a skip must be inspection-only"
+        );
+
+        // Spec §3.2 item 4 (RED test b): the harvest PAIRS the flagged item
+        // to the recorded skip by identity, not just by count or by a
+        // substring check on the raw event JSON.
+        let pairs = pack.reconciliation.pair_flagged_items(&pack.items);
+        assert_eq!(
+            pairs,
+            vec![PairedSkip {
+                item_id: "p_rskip_na".to_string(),
+                reason: "unanchored".to_string(),
+                matched_flag: Some(FLAG_UNANCHORED.to_string()),
+            }],
+            "the recorded skip must pair to the flagged item by id with its reason class"
         );
     }
 

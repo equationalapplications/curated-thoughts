@@ -390,7 +390,16 @@ fn sweep_pending_proposal_areas(tx: &Transaction, old: &str, new: &str) -> Resul
         }
         let updated = payload.replacen(old_token.as_str(), &new_token, 1);
         if updated == payload {
-            continue;
+            // T1.5-r1 MINOR (fail-closed): the row carries a top-level
+            // `area` of the old name (checked above) but its bytes are not
+            // the compact form the sweep rewrites — hand-edited JSON or a
+            // future non-compact writer. A silent `continue` would leave
+            // the stale area in place, the exact #365 defect.
+            bail!(
+                "area sweep refused: pending proposal item rowid {rowid} carries top-level \
+                 area {old:?} but its payload is not the compact serialized form the sweep \
+                 rewrites (no {old_token} token found); transaction rolled back"
+            );
         }
         let reparsed: serde_json::Value = serde_json::from_str(&updated).with_context(|| {
             format!("pending proposal item rowid {rowid}: swept payload is not valid JSON")
@@ -862,7 +871,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&swept).unwrap();
         assert_eq!(v["area"], serde_json::json!("new"));
         // ...with every byte outside the matched area value unchanged.
-        let expected = pending_before.replacen(&format!("\"area\":\"old\""), "\"area\":\"new\"", 1);
+        let expected = pending_before.replacen("\"area\":\"old\"", "\"area\":\"new\"", 1);
         assert_eq!(swept, expected, "byte-identity outside the area key");
 
         // The accepted item inside a PENDING proposal: untouched.
@@ -910,6 +919,45 @@ mod tests {
             areas_rename(&conn, &cfg, "ent-hub", "old", "new", true).unwrap_err()
         );
         assert!(err.contains("zero rows"), "{err}");
+    }
+
+    /// T1.5-r1 MINOR (fail-closed): a pending payload whose top-level area
+    /// is the old name but whose bytes are NOT the compact form the sweep
+    /// rewrites (hand-edited JSON or a future non-compact writer) must
+    /// REFUSE the rename — a silent no-op would leave the stale area in
+    /// place, the exact #365 defect.
+    #[test]
+    fn rename_refuses_non_compact_pending_payload() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, _) = cfg_with_hub(dir.path(), AREAS_YAML);
+        seed_entity(&conn, "ent-hub");
+        seed_fact(&conn, "fact-surv", "ent-hub", Some("old"), 100);
+        let before =
+            seed_proposal_with_area_payload(&conn, "prop-sp", "it-sp", "pending", "pending", "old");
+        // Hand-edited spaced form: the top-level area is still `old`, but
+        // the compact `"area":"old"` token the sweep rewrites is absent.
+        let spaced = before.replacen("\"area\":\"old\"", "\"area\": \"old\"", 1);
+        assert_ne!(
+            spaced, before,
+            "fixture must actually de-compact the payload"
+        );
+        conn.execute(
+            "UPDATE curated_proposal_items SET payload = ?1 WHERE id = 'it-sp'",
+            [&spaced],
+        )
+        .unwrap();
+
+        let err = format!(
+            "{}",
+            areas_rename(&conn, &cfg, "ent-hub", "old", "new", true).unwrap_err()
+        );
+        assert!(err.contains("compact"), "{err}");
+        assert_eq!(
+            item_payload(&conn, "it-sp"),
+            spaced,
+            "the refusal rolls the transaction back: payload untouched"
+        );
     }
 
     /// Gauntlet fix 5: a skewed-back local clock must never LOWER the
