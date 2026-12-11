@@ -1,6 +1,6 @@
 # Plan — commit-side decision contract, skipped-item identity, stale-area sweep (#423 + #424 + #365)
 
-**Status:** Implemented (C1–C6 + gates complete; Opus plan ladder converged r3; Tier-1.5 code ladder r1–r5 converged modulo the open new_entity owner ruling; Opus code ladder cycle 3 REQUEST CHANGES — M1 = the same ruling, m1–m7 folded; merge held for owner word)
+**Status:** implementation complete; owner ruling `new_entity` sweep = Option (b) recorded (msg 1580973420177391717); merge held for owner word
 **Branch:** lane/423-424-365-commit-contract (the spec branch IS the implementation branch)
 
 ## Commits

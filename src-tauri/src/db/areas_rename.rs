@@ -381,9 +381,10 @@ fn now_ms() -> i64 {
 /// rewrite provably lands on the top-level key; fail-closed `Err` on an
 /// unparseable row that mentions `area`, on a matched non-compact payload
 /// (the T1.5-r1 refusal), on a rewrite that missed the top-level key, or
-/// on a pending item carrying an `edited_payload` that mentions `area`
-/// (Fable T4 r1 m1: the commit prefers the edit via `effective_payload`,
-/// so sweeping only the stored payload would commit the stale name).
+/// on a pending item whose `edited_payload` carries the OLD area at top
+/// level (Fable T4 r1 m1, narrowed per Opus delta m1: only a top-level
+/// `area == old` edit can commit a stale name; unparseable edits stay
+/// fail-closed).
 /// Every error carries the rowid; dry runs and the real run refuse the
 /// SAME rows (Fable T4 r1 m2).
 fn sweep_rewrite_payload(
@@ -403,13 +404,28 @@ fn sweep_rewrite_payload(
     // (the only production writer sets `edited_payload` together with
     // status='accepted'), enforced anyway.
     if let Some(edited) = edited {
-        if edited.contains("\"area\"") {
-            bail!(
+        // Fable T4 r1 m1 (fail-closed): the commit's `effective_payload`
+        // prefers a stored `edited_payload` over `payload`, so a pending
+        // item whose edit carries the OLD area at top level would commit
+        // the stale name after a rename — the exact #365 symptom. Refuse
+        // only when the edit's TOP-LEVEL area matches `old` (Opus delta
+        // m1: an edit with a different area, or `area` nested inside a
+        // string value, cannot commit a stale name and must not block the
+        // rename). An UNPARSEABLE edit stays fail-closed.
+        match serde_json::from_str::<serde_json::Value>(edited) {
+            Ok(v) if v.get("area").and_then(|a| a.as_str()) == Some(old) => {
+                bail!(
+                    "area sweep refused: pending proposal item rowid {rowid} carries an \
+                     edited_payload with top-level area {old:?}; the sweep rewrites only \
+                     the stored payload and the commit prefers the edit — resolve or clear \
+                     the edit before renaming"
+                );
+            }
+            Ok(_) => {}
+            Err(_) => bail!(
                 "area sweep refused: pending proposal item rowid {rowid} carries an \
-                 edited_payload with an area key in it; the sweep rewrites only the stored \
-                 payload and the commit prefers the edit — resolve or clear the edit \
-                 before renaming"
-            );
+                 UNPARSEABLE edited_payload; resolve or clear the edit before renaming"
+            ),
         }
     }
     if !payload.contains("\"area\"") {
