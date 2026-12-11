@@ -1,11 +1,19 @@
 ---
-status: in-flight
+status: merged (PR #490, merge commit 7aae4f5, 2026-12-11)
 date: 2026-12-10
 lane: #474 + #487 burn-down bundle (owner-approved), kanban card t_dcdfffda, CT kanban 2
 spec: specs/2026-12-10-474-487-ledger-payload/spec.md (Reviewed 2026-12-10)
 ---
 
 # LEDGER — #474 + #487 burn-down lane
+
+MERGED (2026-12-11): PR #490 landed as merge commit `7aae4f5` on `origin/main`
+(merge-commit method per EA merge policy; owner executed the merge turn after
+the unattended-approval gate held the write, thread msg 1580991448441167904).
+Issues #474 + #487 auto-closed on merge; #451 stays OPEN (Related ref, D2 on
+expo-llm-wiki#535). Post-merge closeout: spec Status → Implemented, this
+ledger's status flipped, lane worktree + local branch removed, card
+t_dcdfffda updated with the merge SHA.
 
 What's in flight: implementation complete, awaiting merge (2026-12-11) — spec Reviewed + plan v1 signed off
 (owner msg 1580590064440836228, 2026-12-10); implementation complete, CI
