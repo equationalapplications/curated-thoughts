@@ -216,7 +216,7 @@ pub(crate) enum SourceResolution {
 
 /// Shared source-resolution core (spec L756-764, L795-815, plan-p11-MAJOR-1).
 ///
-/// Both the write-time gate (Task 3) and the heal census (Task 5) consume
+/// Both the write-time gate (Task 3) and the reconcile census (Task 5) consume
 /// THIS function. [`source_docs_from_ref`] remains a second DISPLAY wrapper
 /// that degrades on error (spec L792).
 ///
@@ -234,7 +234,7 @@ pub(crate) fn resolve_source_core(
 /// The single evidence walk behind [`resolve_source_core`] and the display
 /// wrapper: the classification PLUS every path that did resolve. An
 /// unresolved entry classifies the whole ref `HadEvidenceUnresolved` (the
-/// gate/heal contract) but does not stop the walk, so the display can still
+/// gate/reconcile contract) but does not stop the walk, so the display can still
 /// show the sibling entries that resolved (one stale hash after a re-chunk
 /// must not blank a fact's whole provenance list).
 fn resolve_source_walk(
@@ -322,7 +322,7 @@ pub(crate) fn source_docs_from_ref(
     source_ref: Option<&str>,
 ) -> Vec<(String, Option<String>)> {
     // Display keeps every path that DID resolve, even when a sibling entry
-    // is stale (the core still classifies the ref unresolved for gate/heal).
+    // is stale (the core still classifies the ref unresolved for gate/reconcile).
     resolve_source_walk(conn, entry_id, source_ref)
         .map(|(_, paths)| paths)
         .unwrap_or_default()
@@ -1029,7 +1029,7 @@ mod tests {
     fn source_docs_from_ref_handles_evidence_without_chunk_id() {
         // Spec R2.3.2a / r10-MINOR-4: ANY evidence entry that lacks
         // content_hash is an unresolved entry — the core classifies the
-        // WHOLE ref `HadEvidenceUnresolved` (report-only for gate/heal; a
+        // WHOLE ref `HadEvidenceUnresolved` (report-only for gate/reconcile; a
         // sibling cannot vouch for an unverifiable entry). The DISPLAY
         // wrapper still shows the sibling that resolved: one legacy or
         // stale entry must not blank the fact's provenance list.
@@ -1171,7 +1171,7 @@ mod tests {
         // Spec §2.5 GUI bullet / r2-M2a: on a SKIP (no manifest row → no
         // vocabulary to violate) today's behavior stands — the caller's
         // label lands verbatim. The `gate_skipped` ledger row (below) is
-        // what surfaces the entity to heal if a later strict flip leaves
+        // what surfaces the entity to reconcile if a later strict flip leaves
         // the label undeclared.
         assert_eq!(detail.entity_type, "project");
         assert_eq!(detail.summary, "Summary prose.");

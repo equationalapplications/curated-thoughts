@@ -14,7 +14,7 @@ export interface WikiStatus extends WikiStatusPayload {
     | 'idle'
     | 'ingesting'
     | 'librarian'
-    | 'healing'
+    | 'reconciling'
     | 'pruning'
     | 'forgetting'
     | 'multiple';
@@ -25,7 +25,7 @@ const jobLabels: Record<WikiStatus['activeJob'], string | null> = {
   idle: null,
   ingesting: 'Ingesting',
   librarian: 'Refreshing knowledge',
-  healing: 'Healing',
+  reconciling: 'Reconciling',
   pruning: 'Pruning',
   forgetting: 'Forgetting',
   multiple: 'Multiple jobs',
@@ -53,7 +53,7 @@ function getActiveJob(payload: WikiStatusPayload): WikiStatus['activeJob'] {
   const active = [
     isIngestActive(payload.ingest) ? 'ingesting' : null,
     payload.librarian ? 'librarian' : null,
-    payload.healing ? 'healing' : null,
+    payload.reconciling ? 'reconciling' : null,
     payload.pruning ? 'pruning' : null,
     payload.forgetting ? 'forgetting' : null,
   ].filter(Boolean) as Array<WikiStatus['activeJob']>;
@@ -69,7 +69,7 @@ export function useWikiStatus(): WikiStatus {
     ingestStage: null,
     ingestSubject: null,
     librarian: false,
-    healing: false,
+    reconciling: false,
     pruning: false,
     forgetting: false,
     diagnosticErrors: 0,
@@ -96,7 +96,7 @@ export function useWikiStatus(): WikiStatus {
       payload: WikiStatusEventPayload,
     ): Partial<WikiStatusPayload> => ({
       ...payload,
-      healing: payload.healing ?? payload.heal,
+      reconciling: payload.reconciling ?? payload.heal,
       pruning: payload.pruning ?? payload.prune,
     });
 
@@ -108,7 +108,7 @@ export function useWikiStatus(): WikiStatus {
         busy:
           ingestBusy ||
           next.librarian ||
-          next.healing ||
+          next.reconciling ||
           next.pruning ||
           next.forgetting,
         activeJob,
@@ -133,7 +133,7 @@ export function useWikiStatus(): WikiStatus {
           ingestStage: snapshot.ingestStage ?? null,
           ingestSubject: snapshot.ingestSubject ?? null,
           librarian: snapshot.librarian,
-          healing: snapshot.healing,
+          reconciling: snapshot.reconciling,
           pruning: snapshot.pruning,
           forgetting: snapshot.forgetting,
           diagnosticErrors: snapshot.diagnosticErrors ?? 0,
@@ -173,7 +173,7 @@ export function useWikiStatus(): WikiStatus {
           ingestStage,
           ingestSubject,
           librarian: normalized.librarian ?? prev.librarian,
-          healing: normalized.healing ?? prev.healing,
+          reconciling: normalized.reconciling ?? prev.reconciling,
           pruning: normalized.pruning ?? prev.pruning,
           forgetting: normalized.forgetting ?? prev.forgetting,
           diagnosticErrors: normalized.diagnosticErrors ?? prev.diagnosticErrors ?? 0,
@@ -187,7 +187,7 @@ export function useWikiStatus(): WikiStatus {
           busy:
             ingestBusy ||
             payload.librarian ||
-            payload.healing ||
+            payload.reconciling ||
             payload.pruning ||
             payload.forgetting,
           activeJob,

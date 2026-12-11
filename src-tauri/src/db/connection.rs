@@ -517,17 +517,17 @@ fn migrate(conn: &Connection, vault_root: Option<VaultRoots>, db_dir: Option<&Pa
         // manual recovery command `ct evidence regrade`.
         //
         // UNLIKE V18, a skipped destructive phase does NOT stamp (review
-        // finding on PR #201): heal runs `source_ref_is_still_grounded`
+        // finding on PR #201): reconcile runs `source_ref_is_still_grounded`
         // strictly again (the Phase-2 carve-out revert), so if V20 stamped
-        // while doomed rows were still live, the same session's heal would
+        // while doomed rows were still live, the same session's reconcile would
         // soft-delete those rows BEFORE `ct evidence regrade` could export
         // them — regrade only selects `deleted_at IS NULL` stock, so the
         // documented recovery would report zeros, and the 7-day prune would
         // hard-delete the never-exported rows. Leaving the stamp unwritten
         // keeps `MAX(version) < 20` a durable "recovery pending" marker that
-        // heal defers to (see `source_ref_is_still_grounded`), makes every
+        // reconcile defers to (see `source_ref_is_still_grounded`), makes every
         // open retry the (idempotent) re-grade, and gates V21 below until
-        // the brain settles — an exceptional, loudly-WARNed, self-healing
+        // the brain settles — an exceptional, loudly-WARNed, self-reconciling
         // state rather than an availability outage.
         let mut v20_settled = true;
         let now_ms = crate::db::commit::ms_now();
@@ -584,7 +584,7 @@ fn migrate(conn: &Connection, vault_root: Option<VaultRoots>, db_dir: Option<&Pa
         // phase leaves the brain at 19 while this block would still run —
         // stamping 21 and permanently masking the unwritten 20 (every later
         // open reads MAX(version) >= 21 and never retries the re-grade, and
-        // heal's version gate stops deferring). V21 is therefore deferred
+        // reconcile's version gate stops deferring). V21 is therefore deferred
         // until V20 settles; it lands on the first open after recovery.
         let v20_recovery_pending = {
             let stamped: i64 = conn.query_row(
@@ -841,7 +841,7 @@ fn migrate(conn: &Connection, vault_root: Option<VaultRoots>, db_dir: Option<&Pa
     }
 
     // V26 — ontology node-type gate wave-1 tables
-    // (spec docs/superpowers/specs/2026-10-03-ontology-node-type-gate-and-heal-design.md
+    // (spec docs/superpowers/specs/2026-10-03-ontology-node-type-gate-and-reconcile-design.md
     // §2.9.1/§3): `entity_type_origin` (type-origin ledger),
     // `entity_redirects` (merge loser→survivor), `ct_entity_optouts`
     // (entity-level opt-out marker).
@@ -1323,14 +1323,14 @@ fn apply_v28_two_stage_columns(conn: &Connection) -> Result<()> {
 ///
 /// WHY A SECOND COLUMN: the `unanchored` flag's contract across every writer
 /// is `unanchored == !evidence_has_live_chunk(..)` (evidence_repair.rs,
-/// bundle_apply.rs — "or it re-arms the heal-purge bait"). The heal reads the
+/// bundle_apply.rs — "or it re-arms the reconcile-purge bait"). The reconcile reads the
 /// flag in exactly one place (source_ref_is_still_grounded: a flagged row is
 /// kept ONLY while the V20 re-grade is pending); regrade's purge scan reads it
 /// unconditionally. Encoding "adjudication pending" by clearing the flag on
 /// still-ungrounded rows therefore broke the invariant, exposed ambiguous rows
-/// on pre-V20 brains, and protected nothing from the heal. The hold column
+/// on pre-V20 brains, and protected nothing from the reconcile. The hold column
 /// carries the adjudication state instead, and both destructive consumers
-/// (regrade's purge scans, heal's keep-rule) consult it.
+/// (regrade's purge scans, reconcile's keep-rule) consult it.
 ///
 /// V29 column-add phase (called EARLY, right after the V18 block and before
 /// the V20 block whose re-grade scan names `adjudication_hold`). Steady state
@@ -3319,19 +3319,19 @@ fn log_ensure_failure(e: &anyhow::Error) {
 /// failure used to be discarded by the production `let _ = run_okf_migration(...)`
 /// call in `AppDb::open_with_config`; now the cause is logged to stderr AND
 /// written into the `okf_migration_diagnostic` `llm_wiki_meta` row so the
-/// next heal pass can surface it. The line carries the spec-referenced
+/// next reconcile pass can surface it. The line carries the spec-referenced
 /// phrases a grep-friendly tool can pick up.
 fn log_okf_migration_failure(e: &anyhow::Error) {
     #[cfg(feature = "mcp-server")]
     tracing::error!(
         error = %e,
-        "okf_migration aborted at open — see `ct heal` for the diagnostic; \
+        "okf_migration aborted at open — see `ct reconcile` for the diagnostic; \
          retry once the cause named in the error is fixed (spec §2.5 r6-M2)"
     );
     #[cfg(not(feature = "mcp-server"))]
     eprintln!(
         "[curated-thoughts] ERROR: okf_migration aborted at open: {e:#}\n  \
-         next heal run will surface the diagnostic under `ontology.okf_migration_diagnostic`;\n  \
+         next reconcile run will surface the diagnostic under `ontology.okf_migration_diagnostic`;\n  \
          retry succeeds once the cause named above is fixed (spec §2.5 r6-M2)"
     );
 }
@@ -3386,7 +3386,7 @@ fn rebuild_pre_r21_origin_ledger(conn: &Connection) -> Result<()> {
 /// Issue #162: every evidence blob written on one brain between 2026-08-29
 /// and 2026-09-01 was stored with JSON punctuation stripped. Nothing caught
 /// it at write time — `source_ref_is_still_grounded` treats an unparseable
-/// ref as "still grounded" by design (PR #99), so heal silently no-oped, and
+/// ref as "still grounded" by design (PR #99), so reconcile silently no-oped, and
 /// `tier_backfill`'s `json_valid` guard silently skipped the rows.
 ///
 /// The leading-`{` test keeps legitimate plain-path refs out of the count;
@@ -3415,14 +3415,14 @@ pub(crate) fn warn_on_malformed_source_refs(conn: &Connection) -> usize {
             tracing::warn!(
                 malformed_source_refs = n,
                 "found entries whose source_ref looks like JSON but will not parse; \
-                 evidence provenance is unrecoverable for these rows and heal will \
+                 evidence provenance is unrecoverable for these rows and reconcile will \
                  silently skip them (see issue #162)"
             );
             #[cfg(not(feature = "mcp-server"))]
             eprintln!(
                 "[curated-thoughts] WARNING: {n} source_ref value(s) look like JSON \
                  but will not parse; evidence provenance is unrecoverable for these \
-                 rows and heal will silently skip them (see issue #162)"
+                 rows and reconcile will silently skip them (see issue #162)"
             );
             n as usize
         }
@@ -4559,7 +4559,7 @@ mod tests {
     /// promoted to ms on the first run, and a second run on the same data is
     /// a no-op. Pin the boundary against the 11-zeros off-by-one bug from
     /// spec review: rows that already pass `SEC_VS_MS_THRESHOLD` (i.e. were
-    /// written in ms by the post-fix heal writers, or by `commit.rs:733` /
+    /// written in ms by the post-fix reconcile writers, or by `commit.rs:733` /
     /// `facts.rs:232`) must NOT be multiplied.
     #[test]
     fn migration_v12_promotes_seconds_and_is_idempotent() {
@@ -5681,11 +5681,11 @@ mod tests {
     /// (WARN + skip destructive phase, AppDb::open still succeeds) — and the
     /// doomed row survives for the manual `ct evidence regrade`.
     ///
-    /// Unlike V18, the stamp does NOT land on a skip (PR #201 review): heal
+    /// Unlike V18, the stamp does NOT land on a skip (PR #201 review): reconcile
     /// grounds strictly again post-revert, so a stamp here would let the same
-    /// session's heal soft-delete the doomed rows before the manual regrade
+    /// session's reconcile soft-delete the doomed rows before the manual regrade
     /// could export them (regrade only sees `deleted_at IS NULL` stock). The
-    /// unwritten 20 is the durable "recovery pending" marker heal defers to,
+    /// unwritten 20 is the durable "recovery pending" marker reconcile defers to,
     /// and V21 is deferred behind it.
     #[test]
     fn v20_file_backed_regrade_survives_an_unwritable_export_dir() {
@@ -5784,7 +5784,7 @@ mod tests {
         );
 
         // And the stamp does NOT land — the unwritten 20 is the durable
-        // "recovery pending" marker: heal defers the doomed row, every open
+        // "recovery pending" marker: reconcile defers the doomed row, every open
         // retries the idempotent re-grade, and V21 stays deferred behind it.
         let version: i64 = conn
             .query_row(
@@ -5810,7 +5810,7 @@ mod tests {
             .unwrap();
         assert_eq!(has_reviewed_by, 0, "V21 must wait for the V20 recovery");
 
-        // Heal defers the still-flagged row while recovery is pending — this
+        // Reconcile defers the still-flagged row while recovery is pending — this
         // is the exact soft-delete that defeated export-before-purge when the
         // skip path stamped anyway (PR #201 review finding 1).
         let token: String = conn
@@ -5822,7 +5822,7 @@ mod tests {
             .unwrap();
         assert!(
             crate::db::commit::source_ref_is_still_grounded(&conn, &token),
-            "heal must treat a flagged row as grounded while the V20 recovery is pending"
+            "reconcile must treat a flagged row as grounded while the V20 recovery is pending"
         );
 
         // Recovery unblocks the ladder: unblock the export dir, re-run the

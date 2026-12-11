@@ -708,7 +708,7 @@ pub fn proposal_id_from_evidence_json(evidence_json: &str) -> Option<String> {
 ///
 /// SQLite errors propagate: callers on destructive paths (the V18 repair)
 /// must halt on a DB fault rather than read it as "no live chunk", and the
-/// heal path in `source_ref_is_still_grounded` downgrades the error to its
+/// reconcile path in `source_ref_is_still_grounded` downgrades the error to its
 /// own fail-safe policy.
 pub fn evidence_has_live_chunk(conn: &Connection, evidence_json: &str) -> rusqlite::Result<bool> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(evidence_json) else {
@@ -755,7 +755,7 @@ pub(crate) fn now_timestamps() -> (i64, i64) {
 }
 
 /// Millisecond-precision "now" used by the two `llm_wiki_entries.deleted_at`
-/// heal writers (`lib.rs:400` and `lib.rs:1414`) so they match the convention
+/// reconcile writers (`lib.rs:400` and `lib.rs:1414`) so they match the convention
 /// every other writer in the schema uses for this column. Returns `0` if the
 /// system clock is somehow before the Unix epoch (would only happen on a
 /// pathological test harness).
@@ -771,7 +771,7 @@ pub fn ms_now() -> i64 {
 /// producer contract) or the JSON `{"proposal_id":..., "evidence":[...]}`
 /// shape produced by `evidence_json_with_hashes` since commit c30f141.
 ///
-/// Empty / null / parse-error → returns `true` (no-op). The heal policy is
+/// Empty / null / parse-error → returns `true` (no-op). The reconcile policy is
 /// "soft-delete if the reference is *demonstrably* stale", and a row that
 /// can't be parsed isn't demonstrably stale — it's a legacy path or a future
 /// producer we don't know about yet. Logging is the right response, not
@@ -784,7 +784,7 @@ pub fn ms_now() -> i64 {
 /// `migrate()` deliberately leaves version 20 unstamped when the re-grade
 /// skips its destructive phase (blocked export dir, brain-incomplete), so
 /// `MAX(version) < 20` doubles as the durable "recovery pending" marker the
-/// heal path defers to. A failing lookup is treated as pending — a broken
+/// reconcile path defers to. A failing lookup is treated as pending — a broken
 /// read is not a demonstrably-stale reference (the same defensive policy as
 /// every other DB-error branch in `source_ref_is_still_grounded`).
 fn v20_regrade_pending(conn: &Connection) -> bool {
@@ -848,10 +848,10 @@ pub fn source_ref_is_still_grounded(conn: &Connection, source_ref: &str) -> bool
             // ground strictly again, exactly as §2.3 specifies — EXCEPT rows
             // under adjudication hold (PR #336 T3 M1): `ct evidence re-anchor`
             // marks ambiguous/hash_mismatch-class rows that must not take ANY
-            // destructive path (regrade's purge OR this heal's soft-delete)
+            // destructive path (regrade's purge OR this reconcile's soft-delete)
             // until a person adjudicates them.
             Some((json, unanchored, hold)) => {
-                // CodeRabbit #336 thread 4539690136: the hold blocks the heal
+                // CodeRabbit #336 thread 4539690136: the hold blocks the reconcile
                 // INDEPENDENTLY of the flag — regrade's hold-blind re-grounding
                 // clear plus the scan/re-anchor race can leave hold = 1 with
                 // unanchored = 0 (D7 pins it). The V20 exception stays
@@ -864,7 +864,7 @@ pub fn source_ref_is_still_grounded(conn: &Connection, source_ref: &str) -> bool
                     Ok(live) => live,
                     // Same defensive policy as every other DB-error branch in
                     // this function: a failing lookup is not a demonstrably-stale
-                    // reference, so the heal path treats it as still-grounded.
+                    // reference, so the reconcile path treats it as still-grounded.
                     Err(err) => {
                         warn_source_ref_db_error(trimmed, "librarian_evidence", &err);
                         true
@@ -881,7 +881,7 @@ pub fn source_ref_is_still_grounded(conn: &Connection, source_ref: &str) -> bool
     // corrupted schema, lock contention), we treat the reference as
     // *still-grounded* — same policy as the parse-error branch below. A DB
     // failure is not the same thing as a demonstrably-stale reference; the
-    // heal policy is "soft-delete iff the reference is *demonstrably*
+    // reconcile policy is "soft-delete iff the reference is *demonstrably*
     // stale", and silently soft-deleting on a broken DB would amplify
     // outages. `unwrap_or(None)` previously collapsed the two cases
     // (NoRows vs Err) and could over-delete during DB faults. The operator
@@ -945,7 +945,7 @@ pub fn source_ref_is_still_grounded(conn: &Connection, source_ref: &str) -> bool
 #[cfg(feature = "mcp-server")]
 fn warn_source_ref_parse_error(source_ref: &str, err: &serde_json::Error) {
     tracing::warn!(
-        target: "ct::heal",
+        target: "ct::reconcile",
         source_ref = %source_ref,
         error = %err,
         "source_ref is JSON-looking but unparseable; treating as still-grounded (defensive)"
@@ -955,14 +955,14 @@ fn warn_source_ref_parse_error(source_ref: &str, err: &serde_json::Error) {
 #[cfg(not(feature = "mcp-server"))]
 fn warn_source_ref_parse_error(source_ref: &str, err: &serde_json::Error) {
     eprintln!(
-        "[ct::heal WARN] source_ref is JSON-looking but unparseable; treating as still-grounded: source_ref={source_ref:?} error={err}"
+        "[ct::reconcile WARN] source_ref is JSON-looking but unparseable; treating as still-grounded: source_ref={source_ref:?} error={err}"
     );
 }
 
 #[cfg(feature = "mcp-server")]
 fn warn_source_ref_missing_evidence(source_ref: &str, reason: &str) {
     tracing::warn!(
-        target: "ct::heal",
+        target: "ct::reconcile",
         source_ref = %source_ref,
         reason = %reason,
         "librarian token has no evidence row; treating as still-grounded (defensive)"
@@ -972,19 +972,19 @@ fn warn_source_ref_missing_evidence(source_ref: &str, reason: &str) {
 #[cfg(not(feature = "mcp-server"))]
 fn warn_source_ref_missing_evidence(source_ref: &str, reason: &str) {
     eprintln!(
-        "[ct::heal WARN] librarian token has no evidence row; treating as still-grounded: \
+        "[ct::reconcile WARN] librarian token has no evidence row; treating as still-grounded: \
          source_ref={source_ref:?} reason={reason}"
     );
 }
 
-/// Logs a heal-path DB lookup failure so operators can see when the
+/// Logs a reconcile-path DB lookup failure so operators can see when the
 /// grounding check ran into an error (vs. a definitive NoRows). Same
 /// defensive "still-grounded" policy as the parse-error branch — we
 /// refuse to soft-delete when the lookup itself didn't succeed.
 #[cfg(feature = "mcp-server")]
 fn warn_source_ref_db_error(source_ref: &str, lookup: &str, err: &rusqlite::Error) {
     tracing::warn!(
-        target: "ct::heal",
+        target: "ct::reconcile",
         source_ref = %source_ref,
         lookup = %lookup,
         error = %err,
@@ -995,7 +995,7 @@ fn warn_source_ref_db_error(source_ref: &str, lookup: &str, err: &rusqlite::Erro
 #[cfg(not(feature = "mcp-server"))]
 fn warn_source_ref_db_error(source_ref: &str, lookup: &str, err: &rusqlite::Error) {
     eprintln!(
-        "[ct::heal WARN] source_ref DB lookup failed; treating as still-grounded: source_ref={source_ref:?} lookup={lookup:?} error={err}"
+        "[ct::reconcile WARN] source_ref DB lookup failed; treating as still-grounded: source_ref={source_ref:?} lookup={lookup:?} error={err}"
     );
 }
 
@@ -3126,7 +3126,7 @@ fn endpoint_edge_vocabulary_for(
 ///     per §2.1's warn-and-disarm; `ontology_leg` owns the warning). An
 ///     unmarked row climbs; an UNREADABLE row falls through WITHOUT a
 ///     warning — §2.3 rung 1(c) keeps today's edge behavior (only nodes
-///     and heal get report-or-hold).
+///     and reconcile get report-or-hold).
 ///   * rungs 2–3 — the endpoint's source directories. The vocabulary comes
 ///     from `tier_fact` (the mode-vs-vocabulary rule). Strict-wins across
 ///     paths; an `off` path loses to any strict path, but when EVERY
@@ -3162,7 +3162,7 @@ fn resolve_endpoint_ladder(
 
     // Rungs 2–3 — the endpoint's source directories. For an EXISTING
     // entity these are its live facts' resolved document paths (the same
-    // shared core, `resolve_source_core`, the heal pass walks). The
+    // shared core, `resolve_source_core`, the reconcile pass walks). The
     // proposal's OWN entity is mid-commit — its facts may not have landed
     // yet — so when it has no resolvable fact sources its rung-2 inputs
     // are the proposal's TRIGGER document paths, the same paths the mint
@@ -3263,7 +3263,7 @@ fn endpoint_owner_entity(conn: &Connection, endpoint_id: &str) -> Result<Option<
 /// here turned a transient fault (e.g. SQLITE_BUSY) into empty rung-2
 /// source paths and silently disarmed the strict edge gate. An unresolvable
 /// SOURCE still contributes no path — that is a data state, not a fault (the
-/// R2.3.2 report-only rule scopes to heal; for a write-time edge gate an
+/// R2.3.2 report-only rule scopes to reconcile; for a write-time edge gate an
 /// unresolvable source can only ever REMOVE a checkable strict folder — the
 /// direction that drops a visible `dropped_edges` item, never a silent
 /// mutation).
@@ -4123,7 +4123,7 @@ pub(crate) fn resolve_proposal_with(
             // Review finding: the gate ledger row written inside this
             // resolution (`gate_skipped` / `degraded` / `unlabeled_landing`)
             // must die with the entity — otherwise `entity_type_origin`
-            // keeps a row for an entity that no longer exists and heal /
+            // keeps a row for an entity that no longer exists and reconcile /
             // census count ghosts.
             tx.execute("DELETE FROM entity_type_origin WHERE entity_id = ?1", [eid])?;
             tx.execute(
@@ -10446,7 +10446,7 @@ mod tests {
     }
 
     /// A `GateResolutionContext` over a locally owned `IngestConfig` — the
-    /// same injection shape the heal-ontology tests use, so the per-endpoint
+    /// same injection shape the reconcile-ontology tests use, so the per-endpoint
     /// edge ladder can be exercised without touching the filesystem policy
     /// cache.
     fn edge_gate_ctx<'a>(
@@ -11546,7 +11546,7 @@ mod source_ref_grounded_tests {
     }
 
     /// D4 — Empty evidence array → still-grounded. The MANUAL_SOURCE_REF
-    /// sentinel has `evidence:[]`; those rows are user_stated and the heal
+    /// sentinel has `evidence:[]`; those rows are user_stated and the reconcile
     /// must never delete them based on the source_ref shape.
     #[test]
     fn json_with_empty_evidence_returns_true() {
@@ -11558,12 +11558,12 @@ mod source_ref_grounded_tests {
     }
 
     /// D6 — Adjudication hold keep-rule (PR #336 T3 M1): a flagged, fully
-    /// ungrounded row under `adjudication_hold = 1` is KEPT from the heal's
+    /// ungrounded row under `adjudication_hold = 1` is KEPT from the reconcile's
     /// soft-delete even on a settled (V20-stamped) brain — the hold is the
     /// durable "no destructive path until adjudicated" marker, unlike the
     /// V20 pending gate which expires once regrade settles.
     #[test]
-    fn adjudication_hold_keeps_ungrounded_row_from_heal() {
+    fn adjudication_hold_keeps_ungrounded_row_from_reconcile() {
         let conn = open_in_memory().unwrap();
         // Settle the brain so `v20_regrade_pending` is false — the hold must
         // carry the keep-rule ON ITS OWN.
@@ -11596,13 +11596,13 @@ mod source_ref_grounded_tests {
         )
         .unwrap();
 
-        // Held + flagged + fully ungrounded → the heal must NOT soft-delete.
+        // Held + flagged + fully ungrounded → the reconcile must NOT soft-delete.
         assert!(
             source_ref_is_still_grounded(&conn, &token),
-            "held row must be kept from the heal's soft-delete on a settled brain"
+            "held row must be kept from the reconcile's soft-delete on a settled brain"
         );
 
-        // Control: the same row WITHOUT the hold falls (heal owns it).
+        // Control: the same row WITHOUT the hold falls (reconcile owns it).
         conn.execute(
             "UPDATE librarian_evidence SET adjudication_hold = 0 WHERE entry_id = 'fact_hold'",
             [],
@@ -11610,19 +11610,19 @@ mod source_ref_grounded_tests {
         .unwrap();
         assert!(
             !source_ref_is_still_grounded(&conn, &token),
-            "the same row without the hold must fall to the heal (grounding decides)"
+            "the same row without the hold must fall to the reconcile (grounding decides)"
         );
     }
 
-    /// D7 — CodeRabbit #336 thread 4539690136: hold blocks the heal
+    /// D7 — CodeRabbit #336 thread 4539690136: hold blocks the reconcile
     /// INDEPENDENTLY of the flag. Regrade's re-grounding clear is hold-blind
     /// (`SET unanchored = 0`), and the scan/re-anchor swap race can leave a
     /// row at `hold = 1, unanchored = 0`. Grounding may then lapse (chunk
     /// resplit) before the next re-anchor pass clears the stale hold — the
-    /// heal must still not soft-delete it. The V20 exception stays
+    /// reconcile must still not soft-delete it. The V20 exception stays
     /// conditional on the flag (an UNheld unflagged row grounds strictly).
     #[test]
-    fn hold_keeps_unflagged_row_from_heal_independently_of_flag() {
+    fn hold_keeps_unflagged_row_from_reconcile_independently_of_flag() {
         let conn = open_in_memory().unwrap();
         // Settle the brain so `v20_regrade_pending` is false — the hold must
         // carry the keep-rule ON ITS OWN, flag or no flag.
@@ -11657,10 +11657,10 @@ mod source_ref_grounded_tests {
         )
         .unwrap();
 
-        // Held + unflagged + fully ungrounded → the heal must NOT soft-delete.
+        // Held + unflagged + fully ungrounded → the reconcile must NOT soft-delete.
         assert!(
             source_ref_is_still_grounded(&conn, &token),
-            "held-but-unflagged row must be kept from the heal's soft-delete"
+            "held-but-unflagged row must be kept from the reconcile's soft-delete"
         );
 
         // Control: same row WITHOUT the hold falls (grounding decides).
@@ -11672,7 +11672,7 @@ mod source_ref_grounded_tests {
         .unwrap();
         assert!(
             !source_ref_is_still_grounded(&conn, &token),
-            "the same unheld unflagged row must fall to the heal (grounding decides)"
+            "the same unheld unflagged row must fall to the reconcile (grounding decides)"
         );
     }
 
@@ -11749,7 +11749,7 @@ mod source_ref_grounded_tests {
     }
 
     /// A token row whose evidence row exists and anchors no live chunk is
-    /// demonstrably stale — the heal soft-deletes it.
+    /// demonstrably stale — the reconcile soft-deletes it.
     #[test]
     fn token_row_with_dangling_evidence_is_not_grounded() {
         let conn = open_in_memory().unwrap();
@@ -11777,7 +11777,7 @@ mod source_ref_grounded_tests {
 
     /// Phase-2 revert (spec §2.3): grounding for token rows is strictly
     /// evidence-based. A flagged row whose evidence anchors no live chunk is
-    /// NOT grounded — heal soft-deletes it, prune finishes it.
+    /// NOT grounded — reconcile soft-deletes it, prune finishes it.
     #[test]
     fn phase2_unanchored_rows_with_no_live_chunk_are_not_grounded() {
         let conn = open_in_memory().unwrap();
@@ -11804,7 +11804,7 @@ mod source_ref_grounded_tests {
     }
 
     /// Flagged-but-actually-anchored rows ARE grounded (the re-grade clears
-    /// them, but heal must also be correct on the flagged value itself).
+    /// them, but reconcile must also be correct on the flagged value itself).
     #[test]
     fn phase2_flagged_but_anchored_rows_are_grounded() {
         let conn = open_in_memory().unwrap();

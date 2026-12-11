@@ -99,8 +99,58 @@ enum Cmd {
         json: bool,
     },
     /// Soft-delete wiki entries whose source references are demonstrably
-    /// ungrounded (write; requires --yes).
-    Heal {
+    /// ungrounded (write; requires --yes). The REAL reconcile command (D14);
+    /// `ct reconcile` remains as a deprecated non-breaking alias.
+    Reconcile {
+        /// Confirm the write.
+        #[arg(long)]
+        yes: bool,
+        /// Confirm the drift report's echoed old hash and proceed with
+        /// retypes/remaps + watermark storage (requires --yes). The drift
+        /// gate scopes to the ONTOLOGY repair section, which lives on its
+        /// own subcommand (`ct ontology-repair`) since the D14 split; the
+        /// flag stays parse-identical here for script compatibility.
+        #[arg(long, requires = "yes", conflicts_with = "waive_drift")]
+        confirm_drift: Option<String>,
+        /// Acknowledge the drift report and proceed WITHOUT retypes,
+        /// remaps, or watermark storage (requires --yes). See
+        /// --confirm-drift: the drift gate scopes to `ct ontology-repair`.
+        #[arg(long, requires = "yes")]
+        waive_drift: Option<String>,
+        /// Task 10 (spec §10): delete the breaker epoch timestamp, the shared
+        /// spent counter and both `breaker_L_*` keys (one IMMEDIATE
+        /// transaction) and exit WITHOUT running the reconcile — the operator
+        /// surface for a tripped breaker (requires --yes).
+        #[arg(long, requires = "yes", conflicts_with = "allow_bulk")]
+        reset_breaker: bool,
+        /// Task 10 (spec §10): skip the bulk-deletion breaker for THIS one
+        /// run — the only sanctioned way to run a full-population pass after
+        /// investigating (requires --yes).
+        #[arg(long, requires = "yes")]
+        allow_bulk: bool,
+    },
+    /// Run the ontology repair pass ALONE (D14 split): census + drift gate +
+    /// ontology writes, exactly the section the former combined `ct reconcile`
+    /// ran after the source sweep (write; requires --yes).
+    OntologyRepair {
+        /// Confirm the write.
+        #[arg(long)]
+        yes: bool,
+        /// Confirm the drift report's echoed old hash and proceed with
+        /// retypes/remaps + watermark storage (requires --yes).
+        #[arg(long, requires = "yes", conflicts_with = "waive_drift")]
+        confirm_drift: Option<String>,
+        /// Acknowledge the drift report and proceed WITHOUT retypes,
+        /// remaps, or watermark storage (requires --yes).
+        #[arg(long, requires = "yes")]
+        waive_drift: Option<String>,
+    },
+    /// DEPRECATED alias for `ct reconcile` (D14): prints a deprecation
+    /// notice on stderr, then runs the pre-split combined behavior (source
+    /// sweep + ontology repair section, the exact former `ct reconcile` output)
+    /// so existing scripts keep working.
+    #[command(name = "heal")]
+    ReconcileAlias {
         /// Confirm the write.
         #[arg(long)]
         yes: bool,
@@ -114,7 +164,7 @@ enum Cmd {
         waive_drift: Option<String>,
         /// Task 10 (spec §10): delete the breaker epoch timestamp, the shared
         /// spent counter and both `breaker_L_*` keys (one IMMEDIATE
-        /// transaction) and exit WITHOUT running the heal — the operator
+        /// transaction) and exit WITHOUT running the reconcile — the operator
         /// surface for a tripped breaker (requires --yes).
         #[arg(long, requires = "yes", conflicts_with = "allow_bulk")]
         reset_breaker: bool,
@@ -225,7 +275,7 @@ enum WikiCmd {
     /// ontology manifest (spec §4 trigger (c)). Refuses without `--yes` so a
     /// mistyped intent never silently deletes live rows. Also carries the
     /// §2.10 node-type extension: a node-type drift pass over the same
-    /// resolved vocabulary + alias table `ct heal` uses (report-only; with
+    /// resolved vocabulary + alias table `ct reconcile` uses (report-only; with
     /// `--yes` the pass applies).
     Sweep {
         /// Confirm the write.
@@ -234,9 +284,9 @@ enum WikiCmd {
     },
     /// ONE-TIME duplicate merge sweep (spec §2.7): group live entities by
     /// punctuation-normalized name, demote losers behind `merged_into`
-    /// redirects. Report-only without `--yes`; refuses until `ct heal --yes`
+    /// redirects. Report-only without `--yes`; refuses until `ct reconcile --yes`
     /// has run the signed-alias remap. Same `--confirm-drift`/`--waive-drift`
-    /// FINAL-RULE flags as `ct heal`; the merge never writes the watermark.
+    /// FINAL-RULE flags as `ct reconcile`; the merge never writes the watermark.
     MergeDuplicates {
         /// Confirm the destructive merge.
         #[arg(long)]
@@ -341,7 +391,7 @@ enum EvidenceCmd {
     /// quote's tail breaking ties — unresolved ties stay flagged, never
     /// guessed. The content_hash/chunk_id are rewritten and, if the row
     /// grounds, its `unanchored` flag cleared — pulling entries back from
-    /// the nightly heal's soft-delete path. Flag dispositions follow the
+    /// the nightly reconcile's soft-delete path. Flag dispositions follow the
     /// adjudication class: unresolved-only rows are flagged `unanchored = 1`
     /// for the regrade flow; ambiguous/drift rows are kept CLEAR of regrade's
     /// purge scan. Rows are only UPDATED, never deleted, but it is still a
@@ -1368,7 +1418,7 @@ fn run(cmd: Cmd, matches: &clap::ArgMatches) -> Result<i32> {
                 curated_thoughts_tools::reindex::verify_scratch(dry_run)
             }
         },
-        Cmd::Heal {
+        Cmd::Reconcile {
             yes,
             confirm_drift,
             waive_drift,
@@ -1376,66 +1426,39 @@ fn run(cmd: Cmd, matches: &clap::ArgMatches) -> Result<i32> {
             allow_bulk,
         } => {
             if !yes {
-                // Path-only resolution so a fresh brain (no brain.db yet)
-                // can still print the refusal with the planned db path
-                // (same gate shape as `Ingest`, ct.rs:303-318). Spec §6
-                // also asks for the live-row count the pass WOULD
-                // evaluate; a count failure falls back to "?" rather than
-                // masking the refusal itself. The open MUST be read-only
-                // (round-2 M1): a default `Connection::open` would CREATE
-                // brain.db on a fresh brain, making the refusal path a
-                // write. Note: on a WAL-mode brain.db whose `-shm` sidecar
-                // is missing or unwritable, the read-only open itself can
-                // fail — the count then shows "?" on a populated brain,
-                // which is the documented fallback, not a bug (round-3 m4).
-                let db_path = tauri_app_lib::retrieval::resolve_brain_paths().db_path;
-                let live = tauri_app_lib::retrieval::open_brain_readonly(&db_path)
-                    .ok()
-                    .and_then(|conn| {
-                        conn.query_row(
-                            "SELECT COUNT(*) FROM llm_wiki_entries \
-                             WHERE deleted_at IS NULL \
-                               AND source_ref IS NOT NULL \
-                               AND source_type = 'librarian_inferred'",
-                            [],
-                            |r| r.get::<_, i64>(0),
-                        )
-                        .ok()
-                    })
-                    .map(|n| n.to_string())
-                    .unwrap_or_else(|| "?".to_string());
-                eprintln!(
-                    "refusing: `ct heal` would evaluate {live} live librarian_inferred row(s) and soft-delete the ungrounded ones in {} (a write). Pass --yes to proceed.",
-                    db_path.display()
-                );
-                // Read-only ontology census + drift section (plan-p3-M1):
-                // the SAME computation as the --yes pass but strictly
-                // read-only — the manifest ensure is computed in memory and
-                // reported as "ensure pending (read-only)" (R2.4.4 r12-m4),
-                // NO watermark stamp, NO brain.db creation. All census and
-                // drift text goes to STDERR; stdout stays empty so scripts
-                // reading stdout keep working (plan-p10-m8). On an
-                // old-schema database the census reports "schema pending
-                // (read-only)" instead of failing (plan-p9-M3).
-                if let Ok(mut ro) = tauri_app_lib::retrieval::open_brain_readonly(&db_path) {
-                    let report = tauri_app_lib::db::heal_ontology::ontology_heal_pass(
-                        &mut ro,
-                        tauri_app_lib::db::heal_ontology::DriftFlag::None,
-                        false,
-                    );
-                    // Final-review folded minor: the refusal arm used to
-                    // discard the report (`let _ =`), swallowing a census
-                    // fault the operator needs to see before --yes.
-                    if let Some(err) = &report.error {
-                        eprintln!("ontology census: error: {err}");
-                    }
-                }
-                return Ok(1);
+                reconcile_refuse()
+            } else {
+                // plan-p6-m1: the --yes arm returns the sweep's own exit code.
+                cli_common::reconcile_run(confirm_drift, waive_drift, reset_breaker, allow_bulk)
             }
-            // plan-p6-m1: the --yes arm returns the heal's own exit code —
-            // an unconfirmed drift report or a refused ontology section is
-            // exit 1 even though the source-heal above it succeeded.
-            cli_common::heal_run(confirm_drift, waive_drift, reset_breaker, allow_bulk)
+        }
+        Cmd::OntologyRepair {
+            yes,
+            confirm_drift,
+            waive_drift,
+        } => {
+            if !yes {
+                ontology_repair_refuse()
+            } else {
+                cli_common::ontology_repair_run(confirm_drift, waive_drift)
+            }
+        }
+        Cmd::ReconcileAlias {
+            yes,
+            confirm_drift,
+            waive_drift,
+            reset_breaker,
+            allow_bulk,
+        } => {
+            // D14 deprecation notice: the alias keeps the pre-split combined
+            // behavior so scripts keep working, but points operators at the
+            // real commands.
+            eprintln!("ct heal is deprecated; use ct reconcile — behavior identical");
+            if !yes {
+                reconcile_refuse()
+            } else {
+                cli_common::reconcile_alias_run(confirm_drift, waive_drift, reset_breaker, allow_bulk)
+            }
         }
         Cmd::Trust { link, list, revoke } => trust_cmd(link, list, revoke),
         Cmd::Watch {
@@ -1706,6 +1729,85 @@ fn librarian_run_cmd(yes: bool, force: bool) -> Result<i32> {
     Ok(0)
 }
 
+/// The `ct reconcile` / `ct reconcile` (alias) no-`--yes` refusal (write gate).
+/// Path-only resolution so a fresh brain (no brain.db yet) can still print
+/// the refusal with the planned db path (same gate shape as `Ingest`,
+/// ct.rs:303-318). Spec §6 also asks for the live-row count the pass WOULD
+/// evaluate; a count failure falls back to "?" rather than masking the
+/// refusal itself. The open MUST be read-only (round-2 M1): a default
+/// `Connection::open` would CREATE brain.db on a fresh brain, making the
+/// refusal path a write. Note: on a WAL-mode brain.db whose `-shm` sidecar
+/// is missing or unwritable, the read-only open itself can fail — the count
+/// then shows "?" on a populated brain, which is the documented fallback,
+/// not a bug (round-3 m4).
+fn reconcile_refuse() -> Result<i32> {
+    let db_path = tauri_app_lib::retrieval::resolve_brain_paths().db_path;
+    let live = tauri_app_lib::retrieval::open_brain_readonly(&db_path)
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM llm_wiki_entries \
+                 WHERE deleted_at IS NULL \
+                   AND source_ref IS NOT NULL \
+                   AND source_type = 'librarian_inferred'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+        })
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "?".to_string());
+    eprintln!(
+        "refusing: `ct reconcile` would evaluate {live} live librarian_inferred row(s) and soft-delete the ungrounded ones in {} (a write). Pass --yes to proceed.",
+        db_path.display()
+    );
+    // Read-only ontology census + drift section (plan-p3-M1): the SAME
+    // computation as the --yes pass but strictly read-only — the manifest
+    // ensure is computed in memory and reported as "ensure pending
+    // (read-only)" (R2.4.4 r12-m4), NO watermark stamp, NO brain.db
+    // creation. All census and drift text goes to STDERR; stdout stays
+    // empty so scripts reading stdout keep working (plan-p10-m8). On an
+    // old-schema database the census reports "schema pending (read-only)"
+    // instead of failing (plan-p9-M3).
+    if let Ok(mut ro) = tauri_app_lib::retrieval::open_brain_readonly(&db_path) {
+        let report = tauri_app_lib::db::ontology_repair::ontology_repair_pass(
+            &mut ro,
+            tauri_app_lib::db::ontology_repair::DriftFlag::None,
+            false,
+        );
+        // Final-review folded minor: the refusal arm used to discard the
+        // report (`let _ =`), swallowing a census fault the operator needs
+        // to see before --yes.
+        if let Some(err) = &report.error {
+            eprintln!("ontology census: error: {err}");
+        }
+    }
+    Ok(1)
+}
+
+/// The `ct ontology-repair` no-`--yes` refusal (D14 split): the ontology
+/// pass writes (manifest ensure + watermark), so it keeps its own --yes
+/// gate; the read-only census below gives the operator the same stderr
+/// signal the combined refusal used to print.
+fn ontology_repair_refuse() -> Result<i32> {
+    let db_path = tauri_app_lib::retrieval::resolve_brain_paths().db_path;
+    eprintln!(
+        "refusing: `ct ontology-repair` performs ontology writes (manifest ensure + watermark) in {} (a write). Pass --yes to proceed.",
+        db_path.display()
+    );
+    if let Ok(mut ro) = tauri_app_lib::retrieval::open_brain_readonly(&db_path) {
+        let report = tauri_app_lib::db::ontology_repair::ontology_repair_pass(
+            &mut ro,
+            tauri_app_lib::db::ontology_repair::DriftFlag::None,
+            false,
+        );
+        if let Some(err) = &report.error {
+            eprintln!("ontology census: error: {err}");
+        }
+    }
+    Ok(1)
+}
+
 /// `ct trust` — the CLI half of the trust-on-first-use flow (spec D3a).
 ///
 /// - `ct trust <link>`        — classify the link, persist if Pending.
@@ -1905,7 +2007,7 @@ mod tests {
     }
 
     /// Every `ct ontology set` fix command the gate, okf/bundle aborts and
-    /// heal print comes from `set_command`; it must parse against THIS
+    /// reconcile print comes from `set_command`; it must parse against THIS
     /// clap definition (review finding: freehand templates could drift
     /// from the flags and print commands that fail at the parser).
     #[test]
@@ -1954,17 +2056,17 @@ mod tests {
         }
     }
 
-    /// Task 10 (spec §10): `ct heal --reset-breaker` and `--allow-bulk` parse
+    /// Task 10 (spec §10): `ct reconcile --reset-breaker` and `--allow-bulk` parse
     /// against THIS clap definition, so the printed refusal/reset guidance
     /// (and every script copying it) cannot drift from the real flags.
     /// `--allow-bulk` requires `--yes` — it is a one-run skip for an operator
     /// who has already confirmed the write, never a standalone bypass.
     #[test]
-    fn heal_breaker_flags_parse() {
+    fn reconcile_breaker_flags_parse() {
         // reset-breaker requires --yes.
-        let parsed = Ct::try_parse_from(["ct", "heal", "--yes", "--reset-breaker"])
-            .expect("heal --yes --reset-breaker must parse");
-        let Cmd::Heal {
+        let parsed = Ct::try_parse_from(["ct", "reconcile", "--yes", "--reset-breaker"])
+            .expect("reconcile --yes --reset-breaker must parse");
+        let Cmd::Reconcile {
             yes,
             reset_breaker,
             allow_bulk,
@@ -1979,14 +2081,14 @@ mod tests {
 
         // Without --yes the reset flag refuses to parse (the human gate holds).
         assert!(
-            Ct::try_parse_from(["ct", "heal", "--reset-breaker"]).is_err(),
+            Ct::try_parse_from(["ct", "reconcile", "--reset-breaker"]).is_err(),
             "--reset-breaker must require --yes"
         );
 
         // allow-bulk requires --yes and is distinct from the reset.
-        let parsed = Ct::try_parse_from(["ct", "heal", "--yes", "--allow-bulk"])
-            .expect("heal --yes --allow-bulk must parse");
-        let Cmd::Heal {
+        let parsed = Ct::try_parse_from(["ct", "reconcile", "--yes", "--allow-bulk"])
+            .expect("reconcile --yes --allow-bulk must parse");
+        let Cmd::Reconcile {
             yes,
             reset_breaker,
             allow_bulk,
@@ -1998,7 +2100,67 @@ mod tests {
         assert!(yes);
         assert!(!reset_breaker);
         assert!(allow_bulk);
-        assert!(Ct::try_parse_from(["ct", "heal", "--allow-bulk"]).is_err());
+        assert!(Ct::try_parse_from(["ct", "reconcile", "--allow-bulk"]).is_err());
+
+        // D14: `ct ontology-repair` parses with its own --yes gate and the
+        // drift flags that scope to the ontology section.
+        let parsed = Ct::try_parse_from([
+            "ct",
+            "ontology-repair",
+            "--yes",
+            "--confirm-drift",
+            "old-hash",
+        ])
+        .expect("ontology-repair --yes --confirm-drift must parse");
+        let Cmd::OntologyRepair {
+            yes,
+            confirm_drift,
+            waive_drift,
+        } = parsed.cmd
+        else {
+            panic!("parsed as another command");
+        };
+        assert!(yes);
+        assert_eq!(confirm_drift.as_deref(), Some("old-hash"));
+        assert!(waive_drift.is_none());
+        assert!(Ct::try_parse_from(["ct", "ontology-repair", "--confirm-drift", "h"]).is_err());
+        assert!(Ct::try_parse_from([
+            "ct",
+            "ontology-repair",
+            "--yes",
+            "--confirm-drift",
+            "h",
+            "--waive-drift",
+            "h"
+        ])
+        .is_err());
+
+        // D14: `ct heal` remains a deprecated non-breaking alias — it parses
+        // to the alias variant and accepts the exact pre-split flag set.
+        let parsed = Ct::try_parse_from([
+            "ct",
+            "heal",
+            "--yes",
+            "--allow-bulk",
+            "--waive-drift",
+            "old-hash",
+        ])
+        .expect("ct heal alias must parse");
+        let Cmd::ReconcileAlias {
+            yes,
+            confirm_drift,
+            waive_drift,
+            reset_breaker,
+            allow_bulk,
+        } = parsed.cmd
+        else {
+            panic!("parsed as another command");
+        };
+        assert!(yes);
+        assert!(allow_bulk);
+        assert!(!reset_breaker);
+        assert!(confirm_drift.is_none());
+        assert_eq!(waive_drift.as_deref(), Some("old-hash"));
 
         // regrade gains --allow-bulk (the breaker-skip on its destructive batch).
         let parsed = Ct::try_parse_from(["ct", "evidence", "regrade", "--yes", "--allow-bulk"])

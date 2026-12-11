@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useSetupStatus } from "./hooks/useSetupStatus";
 import { AppShell } from "./components/shell/AppShell";
-import { initWorkspaceId, startAutoHeal, startAutoMaintenance } from "./lib/wiki";
+import { initWorkspaceId, startAutoReconcile, startAutoMaintenance } from "./lib/wiki";
 
 export function App() {
   const { loading, needsSetup, vaultPath } = useSetupStatus();
@@ -44,11 +44,11 @@ export function App() {
         });
     }
 
-    const cleanupHeal = startAutoHeal();
+    const cleanupReconcile = startAutoReconcile();
     const cleanupMaintenance = startAutoMaintenance();
-    // startAutoHeal registers Tauri event listeners and returns an unsubscribe function.
+    // startAutoReconcile registers Tauri event listeners and returns an unsubscribe function.
     return () => {
-      cleanupHeal();
+      cleanupReconcile();
       cleanupMaintenance();
     };
   }, []);

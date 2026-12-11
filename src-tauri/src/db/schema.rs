@@ -214,11 +214,11 @@ UPDATE documents
 INSERT OR IGNORE INTO schema_version (version) VALUES (11);
 ";
 
-/// Heal-writer timestamp-unit migration. Two writers in `lib.rs` were writing
+/// Reconcile-writer timestamp-unit migration. Two writers in `lib.rs` were writing
 /// `deleted_at = unixepoch()` (seconds) while every other `llm_wiki_entries`
 /// writer used milliseconds (`commit.rs:733`, `facts.rs:232`, etc.). This
 /// migration multiplies any seconds-valued `deleted_at` by 1000 so the column
-/// is uniformly milliseconds after the heal writers are fixed.
+/// is uniformly milliseconds after the reconcile writers are fixed.
 ///
 /// Boundary: `deleted_at < SEC_VS_MS_THRESHOLD` (1_000_000_000_000 = 2001-09-09
 /// in ms). Every real-world row, present or future, is well past that in ms
@@ -227,7 +227,7 @@ INSERT OR IGNORE INTO schema_version (version) VALUES (11);
 /// all candidates above the threshold.
 pub const MIGRATION_V12: &str = "
 -- Promote seconds-valued soft-deletes to milliseconds so the timestamp-unit
--- audit (curated-thoughts-runwikiheal-bug-2026-08-26 §C) sees a single
+-- audit (curated-thoughts-runwikireconcile-bug-2026-08-26 §C) sees a single
 -- convention across the column.
 UPDATE llm_wiki_entries
    SET deleted_at = deleted_at * 1000
@@ -485,14 +485,14 @@ CREATE INDEX IF NOT EXISTS idx_curated_proposal_deleted_sources_hash
 ";
 
 /// V26 — ontology node-type gate wave-1 tables (spec
-/// `2026-10-03-ontology-node-type-gate-and-heal-design.md` §2.9.1/§3).
+/// `2026-10-03-ontology-node-type-gate-and-reconcile-design.md` §2.9.1/§3).
 ///
 /// Three CT-owned tables, one per wave-1 concern:
 ///
 /// * `entity_type_origin` — the degrade/import ORIGIN LEDGER (R2.4.6,
 ///   plan-p6-m5 chose the ledger-table option over a column). Every degrade
 ///   and every bundle-imported fallback landing records the entity's
-///   original label here so heal can surface origin-tagged rows and a
+///   original label here so reconcile can surface origin-tagged rows and a
 ///   stale-hash off entity never silently climbs to a strict rung and gets
 ///   retyped (the D8 case). `source_directory` sits beside the original
 ///   label because R2.3.5's off-sourced mint record needs the directory:
@@ -555,7 +555,7 @@ CREATE INDEX IF NOT EXISTS idx_entity_redirects_merged_into
     ON entity_redirects(merged_into);
 
 -- The shared source-resolution core (`resolve_source_core`) looks chunks up
--- by content_hash alone, per evidence entry, from the heal scan and from
+-- by content_hash alone, per evidence entry, from the reconcile scan and from
 -- the edge gate inside the commit write lock; `idx_chunks_doc_hash` leads
 -- with doc_id and cannot serve it.
 CREATE INDEX IF NOT EXISTS idx_chunks_content_hash ON chunks(content_hash);
@@ -619,7 +619,7 @@ pub enum OriginReason {
     /// `'concept'` literal when it had none), or the mint's mode came from
     /// an `off` `folder_ontology` entry.
     GateSkipped,
-    /// Heal applied a signed alias. A reversibility record, never drift.
+    /// Reconcile applied a signed alias. A reversibility record, never drift.
     AliasRetype,
     /// An approved queue item retyped the entity. A reversibility record,
     /// never drift.

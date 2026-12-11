@@ -3,7 +3,7 @@
 //! Root cause this repairs: `compute_chunk_hash` binds an anchor to chunk
 //! text + doc path + enumeration position, so ANY edit that shifts chunk
 //! boundaries orphans a previously-live hash even when the quoted text still
-//! survives verbatim inside a current chunk. The nightly heal would then
+//! survives verbatim inside a current chunk. The nightly reconcile would then
 //! soft-delete the entry — the correct last resort, but wasteful when the
 //! quote is recoverable.
 //!
@@ -24,7 +24,7 @@
 //!   SUFFIX narrows them (prefix+suffix agreement is the strong case); still
 //!   several (or the suffix matches none of them) → ambiguous (left flagged;
 //!   guessing would fabricate provenance);
-//! - zero chunks → unresolved (left flagged; the heal owns it);
+//! - zero chunks → unresolved (left flagged; the reconcile owns it);
 //! - matched chunk's stored hash ≠ recomputed hash → chunker drift; skip.
 //!
 //! When EVERY item of an entry resolves (its dead ones re-anchored, its live
@@ -54,7 +54,7 @@
 //!   - ungrounded rows with ANY ambiguous/hash_mismatch dead item (mixed
 //!     classes included — the recoverable item must survive): hold 1, flag 1.
 //!     The hold is consulted by regrade's purge scans (step-1 AND the
-//!     in-transaction recount) and by the heal's keep-rule
+//!     in-transaction recount) and by the reconcile's keep-rule
 //!     (`source_ref_is_still_grounded`), so a held row takes NO destructive
 //!     path until a better matcher or Kurt's adjudication disposes of it.
 //!
@@ -264,7 +264,7 @@ pub fn re_anchor(
     //   any ambiguous/hash_mismatch dead item → hold 1 (mixed unresolved +
     //   ambiguous rows HOLD — the recoverable item must survive); unresolved
     //   only → hold 0, the concrete regrade hand-off. regrade's purge scans
-    //   and the heal's keep-rule both consult the hold, so a held row takes
+    //   and the reconcile's keep-rule both consult the hold, so a held row takes
     //   NO destructive path until adjudicated.
     let mut adjudication_writes: Vec<(String, String, i64, i64, i64, i64, bool)> = Vec::new();
     for (entry_id, evidence_json, unanchored_flag, held) in live_rows {
@@ -1206,7 +1206,7 @@ mod tests {
         assert_eq!(report.entries_still_unanchored, 1);
         // Truthful flag + adjudication hold (T3 M1): the flag stays 1 (the
         // unanchored == !grounded invariant) and the HOLD is what keeps the
-        // row out of regrade's purge scan and the heal's soft-delete.
+        // row out of regrade's purge scan and the reconcile's soft-delete.
         assert_eq!(stored_unanchored(&conn, "fact_amb"), 1);
         assert_eq!(stored_hold(&conn, "fact_amb"), 1);
         assert!(stored_json(&conn, "fact_amb")
@@ -1532,7 +1532,7 @@ mod tests {
         );
         assert_eq!(report.items_reanchored, 0);
         // Truthful flag + hold (T3 M1): ambiguous rows are HELD — flag stays
-        // 1, the hold is what regrade/heal consult.
+        // 1, the hold is what regrade/reconcile consult.
         assert_eq!(stored_unanchored(&conn, "fact_tier2_tie"), 1);
         assert_eq!(stored_hold(&conn, "fact_tier2_tie"), 1);
     }

@@ -207,7 +207,7 @@ fn entity_cluster(
 /// `is_ascii_hexdigit`, so a human-edited bundle carrying `librarian-<32
 /// uppercase hex>` was stored verbatim while every reader (grounding, source
 /// docs, census) classified it as a legacy document path — provenance resolved
-/// to nothing and the next heal sweep soft-deleted the healthy imported fact.
+/// to nothing and the next reconcile sweep soft-deleted the healthy imported fact.
 fn is_librarian_token_shaped(source_ref: &str) -> bool {
     crate::db::commit::is_librarian_source_ref_token(source_ref)
 }
@@ -588,7 +588,7 @@ pub fn apply_import(
                     Some(proposal_id) => {
                         // Compute the real Phase-1 flag: a bundle-applied row whose
                         // blob has no live chunk anchor must be unanchored=1, or it
-                        // re-arms the heal-purge bait. Spec §2.4.
+                        // re-arms the reconcile-purge bait. Spec §2.4.
                         // Adjudication hold (PR #336 T4 delta m5 — ACCEPTED
                         // SEMANTICS, same as the evidence_repair writer): the
                         // INSERT OR REPLACE below rebuilds the row wholesale,

@@ -60,7 +60,7 @@ use crate::inference::{
 use crate::vault::safe_path::AGENTS_DEPOSIT_DIR;
 use chunker::should_ingest_extension;
 use cloud_bridge::pairing::PairingTokenStore;
-use db::heal::HealSummary;
+use db::reconcile::ReconcileSummary;
 use db::queue::enqueue_vault_event;
 use db::AppDb;
 use outbox::{
@@ -124,7 +124,7 @@ type PipelineHolderInner = Option<pipeline::PipelineHandle>;
 
 struct PipelineHolder(Mutex<PipelineHolderInner>);
 struct WatcherStarted(Mutex<Option<(PathBuf, WatcherHandle)>>);
-struct HealScheduler(Mutex<Option<(Sender<()>, std::thread::JoinHandle<()>)>>);
+struct ReconcileScheduler(Mutex<Option<(Sender<()>, std::thread::JoinHandle<()>)>>);
 struct WikiStatusState(Mutex<WikiStatusFlags>);
 /// Periodic watcher self-check monitor (spec 2026-09-24 §2): cancel flag +
 /// join handle, owned by `start_file_watcher_inner` the same way the
@@ -399,7 +399,7 @@ impl WatcherHealth {
 struct WikiStatusFlags {
     ingest: IngestStatus,
     librarian: bool,
-    healing: bool,
+    reconciling: bool,
     pruning: bool,
     forgetting: bool,
     diagnostics: wiki_diagnostics::DiagnosticCounts,
@@ -414,7 +414,7 @@ fn emit_wiki_status(app: &AppHandle, current: &WikiStatusFlags) {
             "ingestStage": current.ingest.stage,
             "ingestSubject": current.ingest.subject,
             "librarian": current.librarian,
-            "healing": current.healing,
+            "reconciling": current.reconciling,
             "pruning": current.pruning,
             "forgetting": current.forgetting,
             "diagnosticErrors": current.diagnostics.errors,
@@ -690,10 +690,10 @@ fn normalize_path_argument_to_vault_relative(
     }
 }
 
-fn heal_invalid_sources(
+fn reconcile_invalid_sources(
     db_state: &DbState,
     vault_state: &VaultConfigState,
-) -> Result<HealSummary, String> {
+) -> Result<ReconcileSummary, String> {
     let vault = vault_state
         .0
         .lock()
@@ -710,10 +710,10 @@ fn heal_invalid_sources(
 
     let mut guard = db_state.0.lock().unwrap();
     let conn = &mut guard.0;
-    crate::db::heal::heal_invalid_sources_conn(conn, vault_root).map_err(|e| e.to_string())
+    crate::db::reconcile::reconcile_invalid_sources_conn(conn, vault_root).map_err(|e| e.to_string())
 }
 
-fn spawn_heal_scheduler(app: AppHandle) -> (Sender<()>, std::thread::JoinHandle<()>) {
+fn spawn_reconcile_scheduler(app: AppHandle) -> (Sender<()>, std::thread::JoinHandle<()>) {
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let handle = std::thread::spawn(move || {
         let db_state = app.state::<DbState>();
@@ -739,25 +739,25 @@ fn spawn_heal_scheduler(app: AppHandle) -> (Sender<()>, std::thread::JoinHandle<
             }
 
             update_wiki_status_from_app(&app, |flags| {
-                flags.healing = true;
+                flags.reconciling = true;
             });
             // Final fresh-eyes review, m5: the summary and errors are no
-            // longer silently discarded — a failed heal pass is exactly the
+            // longer silently discarded — a failed reconcile pass is exactly the
             // kind of silent no-op the Sep 10-13 incident was made of.
-            match heal_invalid_sources(&db_state, &vault_state) {
+            match reconcile_invalid_sources(&db_state, &vault_state) {
                 Ok(summary) if summary.soft_deleted > 0 => {
                     eprintln!(
-                        "[heal] scheduler: evaluated {} live row(s), soft-deleted {}, purged {} edge(s)",
+                        "[reconcile] scheduler: evaluated {} live row(s), soft-deleted {}, purged {} edge(s)",
                         summary.evaluated, summary.soft_deleted, summary.edges_purged
                     );
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    eprintln!("[heal] scheduler: heal pass failed: {e}");
+                    eprintln!("[reconcile] scheduler: reconcile pass failed: {e}");
                 }
             }
             update_wiki_status_from_app(&app, |flags| {
-                flags.healing = false;
+                flags.reconciling = false;
             });
         }
     });
@@ -1303,7 +1303,7 @@ fn purge_excluded_rows(
 
     // One checked transaction around the loop: every delete records
     // pending-proposal provenance first (issue #211 spec D5). All-or-nothing
-    // is safe because this heal retries on the next launch.
+    // is safe because this reconcile retries on the next launch.
     let tx = conn.transaction()?;
     let mut deleted = 0usize;
     for path in paths {
@@ -1395,7 +1395,7 @@ mod watcher_monitor_verdict_tests {
 mod excluded_row_purge_tests {
     use super::purge_excluded_rows;
 
-    /// Spec item 3b: the desktop must self-heal with no `ct ingest` run.
+    /// Spec item 3b: the desktop must self-reconcile with no `ct ingest` run.
     ///
     /// The top-level `<vault>/.brain/errors.log` row is the assertion that
     /// pins the corrected root: a purge scoped to `raw_docs`
@@ -1472,7 +1472,7 @@ mod excluded_row_purge_tests {
         );
     }
 
-    /// Spec test 12: the heal records pending-proposal provenance and keeps
+    /// Spec test 12: the reconcile records pending-proposal provenance and keeps
     /// its count.
     #[test]
     fn desktop_purge_records_deleted_sources() {
@@ -1542,7 +1542,7 @@ fn start_file_watcher_inner(
     _db_state: State<'_, DbState>,
     vault_state: State<'_, VaultConfigState>,
     watcher_started: State<'_, WatcherStarted>,
-    heal_scheduler: State<'_, HealScheduler>,
+    reconcile_scheduler: State<'_, ReconcileScheduler>,
     monitor: State<'_, WatcherMonitor>,
     status_state: State<'_, WikiStatusState>,
 ) -> Result<(), String> {
@@ -1587,11 +1587,11 @@ fn start_file_watcher_inner(
     // the lock, nothing runs, nothing says so). The closure keeps those
     // exits on ONE path instead of four scattered `?` returns.
     let outcome = (|| -> Result<(), String> {
-        let old_heal_scheduler = {
-            let mut scheduler_guard = heal_scheduler.0.lock().unwrap();
+        let old_reconcile_scheduler = {
+            let mut scheduler_guard = reconcile_scheduler.0.lock().unwrap();
             scheduler_guard.take()
         };
-        if let Some((sender, handle)) = old_heal_scheduler {
+        if let Some((sender, handle)) = old_reconcile_scheduler {
             drop(sender);
             let _ = handle.join();
         }
@@ -1768,7 +1768,7 @@ fn start_file_watcher_inner(
             // single corrupt DB row would silently disable vault reconcile
             // (CodeRabbit review on PR #96).
             if let Some(conn) = conn_opt.as_mut() {
-                // Self-heal: drop rows the pipeline can never ingest. Runs
+                // Self-reconcile: drop rows the pipeline can never ingest. Runs
                 // BEFORE the existence-based purge below because those files
                 // still exist on disk -- `.brain/errors.log` is actively
                 // appended -- so the existence check would never catch them
@@ -1879,9 +1879,9 @@ fn start_file_watcher_inner(
         //
         // ...[truncated]
 
-        let (heal_tx, heal_thread) = spawn_heal_scheduler(app.clone());
-        let mut scheduler_guard = heal_scheduler.0.lock().unwrap();
-        *scheduler_guard = Some((heal_tx.clone(), heal_thread));
+        let (reconcile_tx, reconcile_thread) = spawn_reconcile_scheduler(app.clone());
+        let mut scheduler_guard = reconcile_scheduler.0.lock().unwrap();
+        *scheduler_guard = Some((reconcile_tx.clone(), reconcile_thread));
 
         // Resolve the brain DB path for the per-event ephemeral WAL-mode
         // connection (line 910 below). The vault lock was already acquired
@@ -1963,7 +1963,7 @@ fn start_file_watcher_inner(
                     Ok(notify::EventKind::Modify(notify::event::ModifyKind::Any))
                 }
                 VaultEvent::Deleted(_) => {
-                    let _ = heal_tx.send(());
+                    let _ = reconcile_tx.send(());
                     Ok(notify::EventKind::Remove(notify::event::RemoveKind::Any))
                 }
             };
@@ -2090,7 +2090,7 @@ fn recover_after_failed_switch_vault(
     pipeline: State<'_, PipelineHolder>,
     vault_state: State<'_, VaultConfigState>,
     watcher_started: State<'_, WatcherStarted>,
-    heal_scheduler: State<'_, HealScheduler>,
+    reconcile_scheduler: State<'_, ReconcileScheduler>,
     monitor: State<'_, WatcherMonitor>,
     status_state: State<'_, WikiStatusState>,
     _outbox_state: State<'_, OutboxWorkerState>,
@@ -2128,7 +2128,7 @@ fn recover_after_failed_switch_vault(
         db_state.clone(),
         vault_state.clone(),
         watcher_started.clone(),
-        heal_scheduler.clone(),
+        reconcile_scheduler.clone(),
         monitor.clone(),
         status_state.clone(),
     ) {
@@ -2196,7 +2196,7 @@ async fn switch_vault(
     vault_state: State<'_, VaultConfigState>,
     pipeline: State<'_, PipelineHolder>,
     watcher_started: State<'_, WatcherStarted>,
-    heal_scheduler: State<'_, HealScheduler>,
+    reconcile_scheduler: State<'_, ReconcileScheduler>,
     monitor: State<'_, WatcherMonitor>,
     status_state: State<'_, WikiStatusState>,
     outbox_state: State<'_, OutboxWorkerState>,
@@ -2449,7 +2449,7 @@ async fn switch_vault(
                     // Run 2 does NOT retry the table legs (spec S5: Run 2 is
                     // the confirmations leg) and the stamp gate blocks a
                     // re-run, so this failure is permanent until the operator
-                    // re-switches or heals (`ct heal`). Persist it to the
+                    // re-switches or reconciles (`ct reconcile`). Persist it to the
                     // vault's errors.log rather than only stderr. No
                     // diagnostics flag: none fits, and the success path below
                     // resets diagnostics anyway.
@@ -2458,7 +2458,7 @@ async fn switch_vault(
                         Some(&canonical_new_root),
                         &format!(
                             "[ct::switch] stated-ledger rederive after sweep failed: {e:#}; \
-                             denials/attribution for this vault are empty — re-switch or run `ct heal`"
+                             denials/attribution for this vault are empty — re-switch or run `ct reconcile`"
                         ),
                     );
                 }
@@ -2538,7 +2538,7 @@ async fn switch_vault(
             pipeline.clone(),
             vault_state.clone(),
             watcher_started.clone(),
-            heal_scheduler.clone(),
+            reconcile_scheduler.clone(),
             monitor.clone(),
             status_state.clone(),
             outbox_state.clone(),
@@ -2569,7 +2569,7 @@ async fn switch_vault(
             db_state.clone(),
             vault_state.clone(),
             watcher_started.clone(),
-            heal_scheduler.clone(),
+            reconcile_scheduler.clone(),
             monitor.clone(),
             status_state.clone(),
         ) {
@@ -2647,7 +2647,7 @@ fn start_file_watcher(
     db_state: State<DbState>,
     vault_state: State<VaultConfigState>,
     watcher_started: State<WatcherStarted>,
-    heal_scheduler: State<HealScheduler>,
+    reconcile_scheduler: State<ReconcileScheduler>,
     monitor: State<WatcherMonitor>,
     status_state: State<WikiStatusState>,
 ) -> Result<(), String> {
@@ -2657,7 +2657,7 @@ fn start_file_watcher(
         db_state.clone(),
         vault_state.clone(),
         watcher_started.clone(),
-        heal_scheduler.clone(),
+        reconcile_scheduler.clone(),
         monitor.clone(),
         status_state.clone(),
     )
@@ -2763,7 +2763,7 @@ fn queue_full_reindex(
 
 // ── Maintenance commands ──────────────────────────────────────────────────────
 
-fn heal_lost_librarian_inferred(
+fn reconcile_lost_librarian_inferred(
     conn: &rusqlite::Connection,
     _vault_root: &Path,
 ) -> Result<usize, String> {
@@ -2771,11 +2771,11 @@ fn heal_lost_librarian_inferred(
     // (`source_ref_is_still_grounded`) which handles both legacy path and
     // JSON shapes, so the on-disk `vault_root` no longer participates in
     // the existence check. Kept in the signature so existing call sites
-    // continue to compile unchanged. Follow-up note: this sibling heal
-    // pass is deliberately untouched by the heal-core extraction
-    // (`db::heal::heal_invalid_sources_conn`) — `run_wiki_heal` (the GUI
-    // "Heal Database" button) calls THIS pass only; `heal_invalid_sources`
-    // runs from the scheduler thread and headless `ct heal` covers the
+    // continue to compile unchanged. Follow-up note: this sibling reconcile
+    // pass is deliberately untouched by the reconcile-core extraction
+    // (`db::reconcile::reconcile_invalid_sources_conn`) — `run_wiki_reconcile` (the GUI
+    // "Reconcile Database" button) calls THIS pass only; `reconcile_invalid_sources`
+    // runs from the scheduler thread and headless `ct reconcile` covers the
     // invalid-source pass (final fresh-eyes review, m3).
     let entries: Vec<(i64, String, String)> = {
         let mut stmt = conn
@@ -2805,8 +2805,8 @@ fn heal_lost_librarian_inferred(
     // the salami-slice the breaker exists to stop. On refusal: NOTHING is
     // soft-deleted, NOTHING is spent, and the line names the threshold hit.
     if !entries.is_empty() {
-        let own_l = crate::db::breaker::heal_denominator(conn).map_err(|e| e.to_string())?;
-        let threshold = crate::db::breaker::heal_threshold(conn).map_err(|e| e.to_string())?;
+        let own_l = crate::db::breaker::reconcile_denominator(conn).map_err(|e| e.to_string())?;
+        let threshold = crate::db::breaker::reconcile_threshold(conn).map_err(|e| e.to_string())?;
         let mut doomed = 0usize;
         for (_, source_ref, _) in &entries {
             if !crate::db::commit::source_ref_is_still_grounded(conn, source_ref) {
@@ -2826,7 +2826,7 @@ fn heal_lost_librarian_inferred(
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         if let crate::db::breaker::BreakerVerdict::Refuse { reason } = verdict {
-            eprintln!("refusing heal (GUI button): {reason}");
+            eprintln!("refusing reconcile (GUI button): {reason}");
             return Ok(0);
         }
     }
@@ -2838,7 +2838,7 @@ fn heal_lost_librarian_inferred(
         // the read-then-write window or hit an upgrade SQLITE_BUSY. The tx is
         // now `Transaction::new_unchecked` + `TransactionBehavior::Immediate`
         // (keeping the `&Connection` signature), `source_ref_is_still_grounded`
-        // runs INSIDE the txn (as `heal.rs` already does), and the UPDATE is
+        // runs INSIDE the txn (as `reconcile.rs` already does), and the UPDATE is
         // conditional on `deleted_at IS NULL AND source_ref = ?` so an
         // already-soft-deleted (or re-reffed) row is skipped without
         // re-stamping or double-counting.
@@ -2859,7 +2859,7 @@ fn heal_lost_librarian_inferred(
             if changed == 0 {
                 // Row was already soft-deleted (or its source_ref changed)
                 // between the SELECT and this txn — nothing to cascade,
-                // nothing to count (mirrors `heal.rs`).
+                // nothing to count (mirrors `reconcile.rs`).
                 tx.commit().map_err(|e| e.to_string())?;
                 continue;
             }
@@ -3158,7 +3158,7 @@ fn run_wiki_prune_steps(
 /// The sweep is the recovery path for entries whose write-time embed did not
 /// run or failed (Part B's `precompute_entry_embeddings` returns an empty map
 /// on provider error). It is triggered from two places (design spec §3):
-/// once at startup and from `run_wiki_heal`. Its `embedding_blob IS NULL`
+/// once at startup and from `run_wiki_reconcile`. Its `embedding_blob IS NULL`
 /// predicate makes a no-op run nearly free, so over-triggering is cheap and
 /// under-triggering loses embeddings.
 ///
@@ -3173,7 +3173,7 @@ pub(crate) fn run_embedding_sweep(db_state: &DbState) -> Result<embed_sweep::Swe
 
     // Critical: do NOT hold `db_state.0` across `embed_batch` (the blocking
     // network round-trip) — every Tauri DB command queues behind this mutex,
-    // and a long embed would starve proposal approval, the heal path, and
+    // and a long embed would starve proposal approval, the reconcile path, and
     // user-initiated reads. The invariant is: lock only for the SELECT and
     // UPDATE halves of a batch, drop it before the network call.
     let mut report = embed_sweep::SweepReport::default();
@@ -3256,7 +3256,7 @@ fn requeue_unembedded_documents(
 }
 
 #[tauri::command]
-async fn run_wiki_heal(
+async fn run_wiki_reconcile(
     app: AppHandle,
     db_state: State<'_, DbState>,
     vault_state: State<'_, VaultConfigState>,
@@ -3264,7 +3264,7 @@ async fn run_wiki_heal(
     status_state: State<'_, WikiStatusState>,
 ) -> Result<(), String> {
     update_wiki_status(&app, &status_state, |flags| {
-        flags.healing = true;
+        flags.reconciling = true;
     });
 
     let result = (|| -> Result<(), String> {
@@ -3279,11 +3279,11 @@ async fn run_wiki_heal(
 
         {
             let guard = db_state.0.lock().unwrap();
-            heal_lost_librarian_inferred(&guard.0, &vault_root)?;
+            reconcile_lost_librarian_inferred(&guard.0, &vault_root)?;
         } // guard dropped here — run_embedding_sweep takes its own lock
 
         if let Err(e) = run_embedding_sweep(&db_state) {
-            eprintln!("wiki heal: embedding sweep skipped: {e}");
+            eprintln!("wiki reconcile: embedding sweep skipped: {e}");
         }
 
         // #393 W4.7: documents ingested while embeddings were gated recover
@@ -3291,14 +3291,14 @@ async fn run_wiki_heal(
         let tx = pipeline.0.lock().unwrap().as_ref().map(|p| p.tx.clone());
         if let Some(tx) = tx {
             if let Err(e) = requeue_unembedded_documents(&db_state, &tx) {
-                eprintln!("wiki heal: document re-embed re-queue skipped: {e}");
+                eprintln!("wiki reconcile: document re-embed re-queue skipped: {e}");
             }
         }
         Ok(())
     })();
 
     update_wiki_status(&app, &status_state, |flags| {
-        flags.healing = false;
+        flags.reconciling = false;
     });
 
     result
@@ -3351,7 +3351,7 @@ struct WikiStatusSnapshot {
     ingest_stage: Option<String>,
     ingest_subject: Option<String>,
     librarian: bool,
-    healing: bool,
+    reconciling: bool,
     pruning: bool,
     forgetting: bool,
     diagnostic_errors: u32,
@@ -3367,7 +3367,7 @@ fn get_wiki_status(status_state: State<'_, WikiStatusState>) -> WikiStatusSnapsh
         ingest_stage: flags.ingest.stage.clone(),
         ingest_subject: flags.ingest.subject.clone(),
         librarian: flags.librarian,
-        healing: flags.healing,
+        reconciling: flags.reconciling,
         pruning: flags.pruning,
         forgetting: flags.forgetting,
         diagnostic_errors: flags.diagnostics.errors,
@@ -4838,7 +4838,7 @@ pub fn run() {
     // ships. The actual data migration is dispatched in the setup
     // closure (below) once the AppHandle is available; this block only
     // captures the flag for that closure to pick up. On error from the
-    // check, default to "needs migration" so the gate self-heals.
+    // check, default to "needs migration" so the gate self-reconciles.
     let needs_migration = !crate::db::migration::chunks_have_content_hash(&db.0).unwrap_or(false);
     let initial_vault_root = config.get_vault_path().ok().flatten().map(|p| {
         let pb = PathBuf::from(&p);
@@ -5231,7 +5231,7 @@ pub fn run() {
         .manage(InferenceState(Mutex::new(GenerationProvider::Unconfigured)))
         .manage(WatcherStarted(Mutex::new(None)))
         .manage(WatcherMonitor(Mutex::new(None)))
-        .manage(HealScheduler(Mutex::new(None)))
+        .manage(ReconcileScheduler(Mutex::new(None)))
         .manage(WatchdogSupervisor(Mutex::new(None)))
         .manage(PendingConfigMalformed(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
@@ -5312,7 +5312,7 @@ pub fn run() {
             get_vault_layout,
             save_wiki_page,
             delete_vault_file,
-            run_wiki_heal,
+            run_wiki_reconcile,
             run_wiki_prune,
             run_wiki_forget,
             run_wiki_reembed,
@@ -5955,8 +5955,8 @@ mod normalize_path_tests {
 }
 
 #[cfg(test)]
-mod heal_invalid_sources_tests {
-    use super::{heal_invalid_sources, DbState, VaultConfigState};
+mod reconcile_invalid_sources_tests {
+    use super::{reconcile_invalid_sources, DbState, VaultConfigState};
     use crate::db::AppDb;
     use crate::vault::VaultConfig;
     use rusqlite::params;
@@ -6040,7 +6040,7 @@ mod heal_invalid_sources_tests {
                     assert!(before.is_none());
                 }
 
-                heal_invalid_sources(&db_state, &vault_state).unwrap();
+                reconcile_invalid_sources(&db_state, &vault_state).unwrap();
 
                 let after: Option<i64> = db_state
                     .0
@@ -6194,7 +6194,7 @@ mod workspace_id_tests {
 #[cfg(test)]
 mod maintenance_command_tests {
     use super::{
-        heal_invalid_sources, heal_lost_librarian_inferred, prune_old_librarian_inferred,
+        reconcile_invalid_sources, reconcile_lost_librarian_inferred, prune_old_librarian_inferred,
         run_embedding_sweep, run_wiki_prune_steps, trim_pending_overflow,
         trim_vector_removal_backlog, BacklogOutcome, DbState, VaultConfigState,
         MAX_PENDING_LEDGER_ROWS, TRIM_CHUNK_ROWS, WARN_PENDING_LEDGER_ROWS,
@@ -6732,8 +6732,8 @@ mod maintenance_command_tests {
         );
     }
 
-    // ── Spec section 6: heal_unit_contracts (E1-E5) ──────────────────────────
-    // The original `heal_soft_deletes_missing_librarian_inferred_entries_only`
+    // ── Spec section 6: reconcile_unit_contracts (E1-E5) ──────────────────────────
+    // The original `reconcile_soft_deletes_missing_librarian_inferred_entries_only`
     // test (Bug A pre-fix) is replaced here. Its three-row setup (existing,
     // missing, immutable) is preserved across E1 + E2 + E3, with the new
     // contract: every assertion must reflect the JSON `source_ref` shape and
@@ -6743,7 +6743,7 @@ mod maintenance_command_tests {
     /// soft-delete). Refactor of the existing test's "existing inferred
     /// row stays alive" assertion under the new JSON contract.
     #[test]
-    fn e1_heal_lost_librarian_inferred_preserves_json_source_refs_with_alive_chunk() {
+    fn e1_reconcile_lost_librarian_inferred_preserves_json_source_refs_with_alive_chunk() {
         let conn = open_in_memory().unwrap();
 
         // Seed a document + chunk so `source_ref_is_still_grounded` finds
@@ -6771,7 +6771,7 @@ mod maintenance_command_tests {
         insert_wiki_entry(&conn, "json-live", "librarian_inferred", &live_json, None);
 
         let tmp = tempfile::TempDir::new().unwrap();
-        let updated = heal_lost_librarian_inferred(&conn, tmp.path()).unwrap();
+        let updated = reconcile_lost_librarian_inferred(&conn, tmp.path()).unwrap();
         assert_eq!(
             updated, 0,
             "JSON-shaped source_ref with a live chunk must be preserved"
@@ -6794,7 +6794,7 @@ mod maintenance_command_tests {
     /// Refactor of the existing test's "missing inferred row gets deleted"
     /// assertion under the new JSON contract.
     #[test]
-    fn e2_heal_lost_librarian_inferred_soft_deletes_json_source_refs_with_all_dead_chunks() {
+    fn e2_reconcile_lost_librarian_inferred_soft_deletes_json_source_refs_with_all_dead_chunks() {
         let conn = open_in_memory().unwrap();
 
         conn.execute(
@@ -6838,7 +6838,7 @@ mod maintenance_command_tests {
             .unwrap();
 
         let tmp = tempfile::TempDir::new().unwrap();
-        let updated = heal_lost_librarian_inferred(&conn, tmp.path()).unwrap();
+        let updated = reconcile_lost_librarian_inferred(&conn, tmp.path()).unwrap();
         assert_eq!(
             updated, 1,
             "JSON source_ref whose chunk is gone must be soft-deleted"
@@ -6857,13 +6857,13 @@ mod maintenance_command_tests {
         );
     }
 
-    /// E3 — `heal_invalid_sources` is scoped to `librarian_inferred`. The
+    /// E3 — `reconcile_invalid_sources` is scoped to `librarian_inferred`. The
     /// watcher fires this on every `VaultEvent::Deleted`; without the
     /// source_type filter it would wipe `user_stated` rows (whose source_ref
     /// is the `MANUAL_SOURCE_REF` JSON sentinel — which `safe_vault_path`
     /// would also reject) and `immutable_document` rows.
     #[test]
-    fn e3_heal_invalid_sources_is_scoped_to_librarian_inferred() {
+    fn e3_reconcile_invalid_sources_is_scoped_to_librarian_inferred() {
         let brain_tmp = tempfile::TempDir::new().unwrap();
         let brain = brain_tmp.path().to_string_lossy().into_owned();
         // Redirect the brain dir: this test resolved the LIVE ~/.brain
@@ -6884,7 +6884,7 @@ mod maintenance_command_tests {
                 // Build a DbState backed by a file DB and seed three rows: one
                 // librarian_inferred (must be soft-deleted), one user_stated
                 // (must NOT be touched), one immutable_document (must NOT be
-                // touched). The heal function takes &DbState directly so we seed
+                // touched). The reconcile function takes &DbState directly so we seed
                 // against the AppDb's connection rather than an in-memory one.
                 let db_path = tmp.path().join("test.db");
                 let db =
@@ -6948,7 +6948,7 @@ mod maintenance_command_tests {
                 let db_state = DbState(std::sync::Mutex::new(db));
                 let vault_state = VaultConfigState(std::sync::Mutex::new(cfg));
 
-                heal_invalid_sources(&db_state, &vault_state).expect("heal_invalid_sources");
+                reconcile_invalid_sources(&db_state, &vault_state).expect("reconcile_invalid_sources");
 
                 let deleted_at_lost: Option<i64> = db_state
                     .0
@@ -6963,7 +6963,7 @@ mod maintenance_command_tests {
                     .unwrap();
                 assert!(
                 deleted_at_lost.is_some(),
-                "lost-inferred (librarian_inferred) must be soft-deleted by heal_invalid_sources"
+                "lost-inferred (librarian_inferred) must be soft-deleted by reconcile_invalid_sources"
             );
                 for id in ["user-stated", "immutable"] {
                     let deleted_at: Option<i64> = db_state
@@ -6979,19 +6979,19 @@ mod maintenance_command_tests {
                         .unwrap();
                     assert!(
                         deleted_at.is_none(),
-                        "{id} (non-librarian_inferred) must NOT be touched by heal_invalid_sources"
+                        "{id} (non-librarian_inferred) must NOT be touched by reconcile_invalid_sources"
                     );
                 }
             },
         );
     }
 
-    /// E4 — Both heal writers write `deleted_at` in milliseconds (post-fix).
+    /// E4 — Both reconcile writers write `deleted_at` in milliseconds (post-fix).
     /// Direct regression test for Bug C: assert the value is at least
     /// `SEC_VS_MS_THRESHOLD` (any ms timestamp after 2001-09-09), so a
     /// regressed seconds-valued writer (≈1.7e9) would fail loudly.
     #[test]
-    fn e4_heal_writers_set_deleted_at_in_milliseconds() {
+    fn e4_reconcile_writers_set_deleted_at_in_milliseconds() {
         let brain_tmp = tempfile::TempDir::new().unwrap();
         let brain = brain_tmp.path().to_string_lossy().into_owned();
         // Redirect the brain dir: this test resolved the LIVE ~/.brain
@@ -7007,7 +7007,7 @@ mod maintenance_command_tests {
             || {
                 use crate::db::schema::SEC_VS_MS_THRESHOLD;
 
-                // (a) heal_lost_librarian_inferred
+                // (a) reconcile_lost_librarian_inferred
                 let conn = open_in_memory().unwrap();
                 insert_wiki_entry(
                     &conn,
@@ -7034,7 +7034,7 @@ mod maintenance_command_tests {
                     None,
                 );
                 let tmp = tempfile::TempDir::new().unwrap();
-                heal_lost_librarian_inferred(&conn, tmp.path()).unwrap();
+                reconcile_lost_librarian_inferred(&conn, tmp.path()).unwrap();
                 let deleted_at_lost: i64 = conn
                     .query_row(
                         "SELECT deleted_at FROM llm_wiki_entries WHERE id = 'target-lost'",
@@ -7044,10 +7044,10 @@ mod maintenance_command_tests {
                     .unwrap();
                 assert!(
                     deleted_at_lost >= SEC_VS_MS_THRESHOLD,
-                    "heal_lost_librarian_inferred wrote seconds (deleted_at={deleted_at_lost})"
+                    "reconcile_lost_librarian_inferred wrote seconds (deleted_at={deleted_at_lost})"
                 );
 
-                // (b) heal_invalid_sources
+                // (b) reconcile_invalid_sources
                 let db_path = tmp.path().join("e4.db");
                 let db =
                     crate::db::AppDb::open_with_config(&db_path, tmp.path().join("e4-config.json"))
@@ -7086,7 +7086,7 @@ mod maintenance_command_tests {
                     .expect("set vault");
                 let db_state = DbState(std::sync::Mutex::new(db));
                 let vault_state = VaultConfigState(std::sync::Mutex::new(cfg));
-                heal_invalid_sources(&db_state, &vault_state).expect("heal_invalid_sources");
+                reconcile_invalid_sources(&db_state, &vault_state).expect("reconcile_invalid_sources");
                 let deleted_at_invalid: Option<i64> = db_state
                     .0
                     .lock()
@@ -7100,7 +7100,7 @@ mod maintenance_command_tests {
                     .expect("query target-invalid");
                 assert!(
                 deleted_at_invalid.is_some_and(|v| v >= SEC_VS_MS_THRESHOLD),
-                "heal_invalid_sources wrote seconds or NULL (deleted_at={deleted_at_invalid:?})"
+                "reconcile_invalid_sources wrote seconds or NULL (deleted_at={deleted_at_invalid:?})"
             );
             },
         );
@@ -7379,14 +7379,14 @@ mod maintenance_command_tests {
     }
 
     #[test]
-    fn heal_lost_librarian_inferred_purges_edges_of_soft_deleted_entries() {
+    fn reconcile_lost_librarian_inferred_purges_edges_of_soft_deleted_entries() {
         let conn = open_in_memory().unwrap();
         // An entry whose source_ref points at a document that does not exist
         // in the `documents` table is "lost" and gets soft-deleted by the
-        // heal pass. Use a legacy path shape (not the JSON `{"doc_path":...}`
+        // reconcile pass. Use a legacy path shape (not the JSON `{"doc_path":...}`
         // shape) because `source_ref_is_still_grounded` treats a JSON shape
         // without an `evidence` field as already-grounded; the legacy path
-        // branch is what the heal's "demonstrably stale" policy actually
+        // branch is what the reconcile's "demonstrably stale" policy actually
         // catches in this fixture.
         insert_wiki_entry_ms(
             &conn,
@@ -7404,7 +7404,7 @@ mod maintenance_command_tests {
         );
         // Task 10: `documents/a.md` must EXIST in the fixture for live-b to
         // be genuinely grounded (previously only live-a referenced it, and
-        // live-a was soft-deleted below). live-b keeps the heal's selection
+        // live-a was soft-deleted below). live-b keeps the reconcile's selection
         // from being a single-row population, which the rev-34 breaker
         // refuses outright (|doomed| >= L).
         conn.execute(
@@ -7424,9 +7424,9 @@ mod maintenance_command_tests {
         // R1 (remediation): the new heterogeneous contract only purges edges
         // whose partner is also dead in every endpoint table. Soft-delete
         // live-a so the cascade treats edge_doomed as purgeable, and so live-a
-        // is excluded from the heal's own SELECT (which filters
+        // is excluded from the reconcile's own SELECT (which filters
         // `deleted_at IS NULL`) — without the exclusion, live-a would also
-        // be considered ungrounded and the heal would report `healed = 2`.
+        // be considered ungrounded and the reconcile would report `healed = 2`.
         conn.execute(
             "UPDATE llm_wiki_entries SET deleted_at = 100 WHERE id = 'live-a'",
             [],
@@ -7440,7 +7440,7 @@ mod maintenance_command_tests {
         )
         .unwrap();
 
-        let healed = heal_lost_librarian_inferred(&conn, std::path::Path::new("/vault")).unwrap();
+        let healed = reconcile_lost_librarian_inferred(&conn, std::path::Path::new("/vault")).unwrap();
         assert_eq!(healed, 1, "the ungrounded entry should be soft-deleted");
 
         let dangling: i64 = conn
@@ -7456,11 +7456,11 @@ mod maintenance_command_tests {
 
     // ── Task 10 (spec §10 + §8(b)): the GUI button writer's breaker + fix ────
 
-    /// Task 10 (spec §10, rev-34): the GUI "Heal Database" writer REFUSES a
+    /// Task 10 (spec §10, rev-34): the GUI "Reconcile Database" writer REFUSES a
     /// batch that would remove the ENTIRE selected population — nothing is
     /// soft-deleted and the shared counter stays unspent.
     #[test]
-    fn heal_lost_librarian_inferred_refuses_full_population_batch() {
+    fn reconcile_lost_librarian_inferred_refuses_full_population_batch() {
         let conn = open_in_memory().unwrap();
         insert_wiki_entry(
             &conn,
@@ -7486,7 +7486,7 @@ mod maintenance_command_tests {
         // L=3, |doomed|=3 ⇒ refuse (Small-L rule; 3 ≤ threshold 10).
 
         let tmp = tempfile::TempDir::new().unwrap();
-        let updated = heal_lost_librarian_inferred(&conn, tmp.path()).unwrap();
+        let updated = reconcile_lost_librarian_inferred(&conn, tmp.path()).unwrap();
         assert_eq!(
             updated, 0,
             "a full-population batch must soft-delete NOTHING on the button path"
@@ -7521,7 +7521,7 @@ mod maintenance_command_tests {
     /// soft-deleted (or whose ref changed) between the SELECT and the txn is
     /// NOT re-stamped and NOT counted.
     #[test]
-    fn heal_lost_librarian_inferred_skips_already_deleted_rows_without_double_counting() {
+    fn reconcile_lost_librarian_inferred_skips_already_deleted_rows_without_double_counting() {
         let conn = open_in_memory().unwrap();
         insert_wiki_entry(
             &conn,
@@ -7539,7 +7539,7 @@ mod maintenance_command_tests {
         .unwrap();
 
         let tmp = tempfile::TempDir::new().unwrap();
-        let updated = heal_lost_librarian_inferred(&conn, tmp.path()).unwrap();
+        let updated = reconcile_lost_librarian_inferred(&conn, tmp.path()).unwrap();
         assert_eq!(
             updated, 0,
             "an already-soft-deleted row must not be re-stamped or counted"
@@ -7560,7 +7560,7 @@ mod maintenance_command_tests {
     /// Task 10 (spec §10): a partial batch on the button path proceeds and
     /// spends the SAME shared counter the other writers use.
     #[test]
-    fn heal_lost_librarian_inferred_spends_shared_budget_on_partial_batch() {
+    fn reconcile_lost_librarian_inferred_spends_shared_budget_on_partial_batch() {
         let conn = open_in_memory().unwrap();
         conn.execute(
             "INSERT INTO documents (path, hash, tier, status)
@@ -7578,7 +7578,7 @@ mod maintenance_command_tests {
         );
 
         let tmp = tempfile::TempDir::new().unwrap();
-        let updated = heal_lost_librarian_inferred(&conn, tmp.path()).unwrap();
+        let updated = reconcile_lost_librarian_inferred(&conn, tmp.path()).unwrap();
         assert_eq!(updated, 1, "partial batch proceeds");
         let spent: i64 = conn
             .query_row(
@@ -7589,13 +7589,13 @@ mod maintenance_command_tests {
             .unwrap();
         assert_eq!(
             spent, 1,
-            "the button path spends the same shared counter as heal/regrade"
+            "the button path spends the same shared counter as reconcile/regrade"
         );
     }
 
     // ── Spec section 7: embedding sweep trigger ──────────────────────────────
     // The sweep is the sole recovery path for a write-time embed that failed.
-    // `run_embedding_sweep` is wired at startup and on `run_wiki_heal`; this
+    // `run_embedding_sweep` is wired at startup and on `run_wiki_reconcile`; this
     // test pins the contract — given two live NULL-blob entries, it returns
     // `SweepReport { filled: 2, remaining_null: 0 }` and writes 32-byte blobs
     // (8 dims from the `constant8` stub).

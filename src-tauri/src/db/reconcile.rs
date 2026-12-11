@@ -1,17 +1,17 @@
-//! Heal core (spec 2026-09-24 §5): soft-delete live `librarian_inferred`
+//! Reconcile core (spec 2026-09-24 §5): soft-delete live `librarian_inferred`
 //! wiki entries whose `source_ref` is demonstrably ungrounded, purge their
 //! edges, and write `healed` events.
 //!
-//! Connection-only by design: the GUI heal scheduler and the headless
-//! `ct heal` CLI must drive the exact same write path, so nothing here may
+//! Connection-only by design: the GUI reconcile scheduler and the headless
+//! `ct reconcile` CLI must drive the exact same write path, so nothing here may
 //! touch Tauri state, `AppDb`, or the vault config. `vault` rides along in
 //! the signature for call-site parity (the existence check is purely
 //! DB-driven via `source_ref_is_still_grounded`); it is intentionally
 //! unused.
 //!
-//! Callers today: `heal_invalid_sources` (lib.rs, the scheduler thread) and
-//! `ct heal` (tools/src/cmds.rs). The GUI "Heal Database" button
-//! (`run_wiki_heal`) still calls `heal_lost_librarian_inferred`, NOT this
+//! Callers today: `reconcile_invalid_sources` (lib.rs, the scheduler thread) and
+//! `ct reconcile` (tools/src/cmds.rs). The GUI "Reconcile Database" button
+//! (`run_wiki_reconcile`) still calls `reconcile_lost_librarian_inferred`, NOT this
 //! core — consolidating that button onto this path is deliberate follow-up
 //! work, not an oversight (m8, Opus review of PR #228).
 
@@ -21,17 +21,17 @@ use anyhow::Result;
 use rusqlite::Connection;
 use serde::Serialize;
 
-/// Per-run options for [`heal_invalid_sources_conn`].
+/// Per-run options for [`reconcile_invalid_sources_conn`].
 #[derive(Debug, Clone, Copy, Default)]
-pub struct HealOpts {
+pub struct ReconcileOpts {
     /// Skip the bulk-deletion breaker for THIS one run (the pinned
     /// `--allow-bulk` escape, spec §10). Nothing else changes.
     pub allow_bulk: bool,
 }
 
-/// Counts from one heal pass over live `librarian_inferred` entries.
+/// Counts from one reconcile pass over live `librarian_inferred` entries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub struct HealSummary {
+pub struct ReconcileSummary {
     /// Live `librarian_inferred` rows examined.
     pub evaluated: usize,
     /// Rows soft-deleted (source_ref demonstrably ungrounded).
@@ -40,10 +40,10 @@ pub struct HealSummary {
     pub edges_purged: usize,
 }
 
-/// Heal every live `librarian_inferred` entry on `conn`.
+/// Reconcile every live `librarian_inferred` entry on `conn`.
 ///
 /// Selection and grounding policy are unchanged from the original
-/// `heal_invalid_sources` (lib.rs, the original GUI-scheduler pass): only
+/// `reconcile_invalid_sources` (lib.rs, the original GUI-scheduler pass): only
 /// rows with
 /// `deleted_at IS NULL AND source_ref IS NOT NULL AND source_type =
 /// 'librarian_inferred'` are evaluated; a row is soft-deleted only when
@@ -57,17 +57,17 @@ pub struct HealSummary {
 /// are UNGROUNDED, computed per row inside the same IMMEDIATE transaction
 /// that soft-deletes it; the pre-loop check pins the batch decision (a refusal
 /// deletes NOTHING) while the spend increments ride the per-row transactions.
-pub fn heal_invalid_sources_conn(conn: &mut Connection, _vault: PathBuf) -> Result<HealSummary> {
-    heal_invalid_sources_conn_opts(conn, _vault, HealOpts::default())
+pub fn reconcile_invalid_sources_conn(conn: &mut Connection, _vault: PathBuf) -> Result<ReconcileSummary> {
+    reconcile_invalid_sources_conn_opts(conn, _vault, ReconcileOpts::default())
 }
 
-/// [`heal_invalid_sources_conn`] with explicit [`HealOpts`] (the `ct heal`
+/// [`reconcile_invalid_sources_conn`] with explicit [`ReconcileOpts`] (the `ct reconcile`
 /// `--allow-bulk` path).
-pub fn heal_invalid_sources_conn_opts(
+pub fn reconcile_invalid_sources_conn_opts(
     conn: &mut Connection,
     _vault: PathBuf,
-    opts: HealOpts,
-) -> Result<HealSummary> {
+    opts: ReconcileOpts,
+) -> Result<ReconcileSummary> {
     let entries: Vec<(i64, String, String, String)> = {
         let mut stmt = conn.prepare(
             "SELECT e.rowid, e.source_ref, e.entity_id, e.id
@@ -90,8 +90,8 @@ pub fn heal_invalid_sources_conn_opts(
     // refusal the pass soft-deletes NOTHING (all-or-nothing) and spends
     // nothing; the stderr line names the threshold that was hit.
     if !opts.allow_bulk {
-        let l = crate::db::breaker::heal_denominator(conn)?;
-        let threshold = crate::db::breaker::heal_threshold(conn)?;
+        let l = crate::db::breaker::reconcile_denominator(conn)?;
+        let threshold = crate::db::breaker::reconcile_threshold(conn)?;
         let mut doomed = 0usize;
         for (_, source_ref, _, _) in &entries {
             if !crate::db::commit::source_ref_is_still_grounded(conn, source_ref) {
@@ -109,17 +109,17 @@ pub fn heal_invalid_sources_conn_opts(
         )?;
         tx.commit()?;
         if let crate::db::breaker::BreakerVerdict::Refuse { reason } = verdict {
-            eprintln!("refusing heal pass: {reason}");
-            return Ok(HealSummary {
+            eprintln!("refusing reconcile pass: {reason}");
+            return Ok(ReconcileSummary {
                 evaluated: entries.len(),
-                ..HealSummary::default()
+                ..ReconcileSummary::default()
             });
         }
     }
 
-    let mut summary = HealSummary {
+    let mut summary = ReconcileSummary {
         evaluated: entries.len(),
-        ..HealSummary::default()
+        ..ReconcileSummary::default()
     };
     let mut healed_by_entity: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
@@ -129,7 +129,7 @@ pub fn heal_invalid_sources_conn_opts(
         // transaction. The Immediate mode acquires the RESERVED lock up-front
         // so a concurrent writer (e.g. an `ingest` deleting the underlying
         // document) can't race the read-then-write window, and a concurrent
-        // heal (GUI scheduler thread + headless `ct heal`) can't both decide
+        // reconcile (GUI scheduler thread + headless `ct reconcile`) can't both decide
         // to soft-delete the same row. The UPDATE is conditional on the row
         // still being live AND still carrying the same source_ref we just
         // read, so a row that was already soft-deleted (or whose source_ref
@@ -156,10 +156,10 @@ pub fn heal_invalid_sources_conn_opts(
                 continue;
             }
             // Capture the cascade count so the summary reports what the
-            // heal actually purged (spec §5 — previously discarded).
+            // reconcile actually purged (spec §5 — previously discarded).
             summary.edges_purged += crate::db::edge_purge::purge_edges_for_entry(&tx, &entry_id)?;
             // Task 10 (spec §10): the soft-delete spends the SHARED counter
-            // INSIDE this per-row IMMEDIATE transaction — scheduler, `ct heal`
+            // INSIDE this per-row IMMEDIATE transaction — scheduler, `ct reconcile`
             // and the GUI button share one budget across processes.
             crate::db::breaker::breaker_spend(&tx, changed as i64)?;
             tx.commit()?;
@@ -228,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn heals_ungrounded_row_purges_edges_and_counts_everything() {
+    fn reconciles_ungrounded_row_purges_edges_and_counts_everything() {
         let mut conn = open_in_memory().unwrap();
         // Ungrounded: legacy path shape pointing at a document that does
         // not exist in `documents` (demonstrably stale).
@@ -239,30 +239,30 @@ mod tests {
         // Task 10: a grounded companion keeps the batch PARTIAL — a lone
         // ungrounded row would be the ENTIRE selection (L=1) and the rev-34
         // breaker refuses it before the edge-purge assertions could ever be
-        // exercised. The companion matches the heal selection, so it counts
+        // exercised. The companion matches the reconcile selection, so it counts
         // toward L but is grounded and stays live.
         insert_entry(&conn, "companion", "documents/a.md");
         insert_edge(&conn, "edge_lost", "lost", "live");
         insert_edge(&conn, "edge_live", "live", "lost");
 
         // Pre-soft-delete the partner row (same fixture shape as the
-        // `heal_lost_librarian_inferred_purges_edges_of_soft_deleted_entries`
+        // `reconcile_lost_librarian_inferred_purges_edges_of_soft_deleted_entries`
         // remediation test): `purge_edges_for_entry` keeps an edge while any
         // partner endpoint is still alive, so an edge whose partner is live
-        // survives the heal by design — only edges with dead partners purge.
+        // survives the reconcile by design — only edges with dead partners purge.
         conn.execute(
             "UPDATE llm_wiki_entries SET deleted_at = 100 WHERE id = 'live'",
             [],
         )
         .unwrap();
 
-        let summary = heal_invalid_sources_conn(&mut conn, PathBuf::from("/vault")).unwrap();
+        let summary = reconcile_invalid_sources_conn(&mut conn, PathBuf::from("/vault")).unwrap();
         assert_eq!(
             summary.evaluated, 2,
             "only live rows are evaluated (the pre-soft-deleted partner is excluded; \
              the Task-10 grounded companion is live and therefore evaluated)"
         );
-        assert_eq!(summary.soft_deleted, 1, "only the ungrounded row heals");
+        assert_eq!(summary.soft_deleted, 1, "only the ungrounded row reconciles");
         assert_eq!(
             summary.edges_purged, 2,
             "both edges of the healed entry purge once their partners are dead"
@@ -298,7 +298,7 @@ mod tests {
         insert_entry(&conn, "live", "documents/a.md");
         insert_edge(&conn, "edge_live", "live", "live");
 
-        let summary = heal_invalid_sources_conn(&mut conn, PathBuf::from("/vault")).unwrap();
+        let summary = reconcile_invalid_sources_conn(&mut conn, PathBuf::from("/vault")).unwrap();
         assert_eq!(summary.evaluated, 1);
         assert_eq!(summary.soft_deleted, 0, "grounded row must stay live");
         assert_eq!(summary.edges_purged, 0);
@@ -315,8 +315,8 @@ mod tests {
     #[test]
     fn empty_brain_yields_zero_summary_and_writes_no_events() {
         let mut conn = open_in_memory().unwrap();
-        let summary = heal_invalid_sources_conn(&mut conn, PathBuf::from("/vault")).unwrap();
-        assert_eq!(summary, HealSummary::default());
+        let summary = reconcile_invalid_sources_conn(&mut conn, PathBuf::from("/vault")).unwrap();
+        assert_eq!(summary, ReconcileSummary::default());
         let events: i64 = conn
             .query_row("SELECT COUNT(*) FROM llm_wiki_events", [], |r| r.get(0))
             .unwrap();
@@ -329,17 +329,17 @@ mod tests {
         insert_entry(&conn, "lost", "documents/vanished.md");
         // Task 10: a grounded companion keeps the batch PARTIAL — a lone
         // ungrounded row would be the ENTIRE selection (L=1) and the rev-34
-        // breaker refuses it. Because a proceeding batch can never heal its
+        // breaker refuses it. Because a proceeding batch can never reconcile its
         // whole selection, pass 2 always still selects the live grounded
         // companion (evaluated == 1); the soft-deleted row is what must
         // disappear from the count.
         grounded_document(&conn, "documents/a.md");
         insert_entry(&conn, "companion", "documents/a.md");
-        let first = heal_invalid_sources_conn(&mut conn, PathBuf::from("/vault")).unwrap();
+        let first = reconcile_invalid_sources_conn(&mut conn, PathBuf::from("/vault")).unwrap();
         assert_eq!(first.soft_deleted, 1);
         // Second pass: the healed row is soft-deleted, so the selection
         // (`deleted_at IS NULL`) skips it.
-        let second = heal_invalid_sources_conn(&mut conn, PathBuf::from("/vault")).unwrap();
+        let second = reconcile_invalid_sources_conn(&mut conn, PathBuf::from("/vault")).unwrap();
         assert_eq!(
             second.evaluated, 1,
             "soft-deleted rows are not re-evaluated (only the live grounded companion is selected)"
@@ -360,11 +360,11 @@ mod tests {
 
     /// Task 10 (spec §10): a batch that would remove the ENTIRE selected
     /// population is refused outright (rev-34 `|doomed| >= L` rule), the
-    /// breaker stays unspent, and the row survives. `ct heal` and the
+    /// breaker stays unspent, and the row survives. `ct reconcile` and the
     /// scheduler both route through this writer, so this is the refusal arm
     /// for BOTH of those surfaces.
     #[test]
-    fn heal_invalid_sources_conn_refuses_when_doomed_equals_selection() {
+    fn reconcile_invalid_sources_conn_refuses_when_doomed_equals_selection() {
         let mut conn = open_in_memory().unwrap();
         // 3 live librarian_inferred rows, ALL of them ungrounded: L=3,
         // |doomed|=3 ⇒ refuse even though 3 ≤ threshold 10 (Small-L rule).
@@ -372,7 +372,7 @@ mod tests {
         insert_entry(&conn, "lost1", "documents/vanished1.md");
         insert_entry(&conn, "lost2", "documents/vanished2.md");
 
-        let summary = heal_invalid_sources_conn(&mut conn, PathBuf::from("/vault")).unwrap();
+        let summary = reconcile_invalid_sources_conn(&mut conn, PathBuf::from("/vault")).unwrap();
         assert_eq!(
             summary.soft_deleted, 0,
             "a full-population batch must soft-delete NOTHING"
@@ -395,21 +395,21 @@ mod tests {
     /// Fix round (task-reviewer IMPORTANT 3): `--allow-bulk` is a real
     /// BEHAVIORAL bypass — the exact fixture shape that refuses without the
     /// flag (full-population, rev-34 `|doomed| >= L` rule) must PROCEED with
-    /// `HealOpts { allow_bulk: true }`: rows healed, no refusal line.
+    /// `ReconcileOpts { allow_bulk: true }`: rows healed, no refusal line.
     #[test]
     fn allow_bulk_proceeds_on_a_full_population_fixture_that_refuses_without_it() {
         let mut conn = open_in_memory().unwrap();
         // The refused shape: 3 live librarian_inferred rows, ALL ungrounded
-        // (same as `heal_invalid_sources_conn_refuses_when_doomed_equals_selection`).
+        // (same as `reconcile_invalid_sources_conn_refuses_when_doomed_equals_selection`).
         insert_entry(&conn, "lost0", "documents/vanished0.md");
         insert_entry(&conn, "lost1", "documents/vanished1.md");
         insert_entry(&conn, "lost2", "documents/vanished2.md");
 
         // Negative control on the SAME shape: without the flag it refuses.
-        let refused = heal_invalid_sources_conn_opts(
+        let refused = reconcile_invalid_sources_conn_opts(
             &mut conn,
             PathBuf::from("/vault"),
-            HealOpts { allow_bulk: false },
+            ReconcileOpts { allow_bulk: false },
         )
         .unwrap();
         assert_eq!(
@@ -417,10 +417,10 @@ mod tests {
             "control: this fixture must refuse without the flag"
         );
 
-        let summary = heal_invalid_sources_conn_opts(
+        let summary = reconcile_invalid_sources_conn_opts(
             &mut conn,
             PathBuf::from("/vault"),
-            HealOpts { allow_bulk: true },
+            ReconcileOpts { allow_bulk: true },
         )
         .unwrap();
         assert_eq!(
@@ -441,7 +441,7 @@ mod tests {
         assert_eq!(
             breaker_spent(&conn),
             3,
-            "the bypassed run still spends the shared budget for what it heals"
+            "the bypassed run still spends the shared budget for what it reconciles"
         );
     }
 
@@ -449,7 +449,7 @@ mod tests {
     /// every successful soft-delete spends the SHARED `breaker_spent` counter
     /// inside its per-row IMMEDIATE transaction.
     #[test]
-    fn heal_invalid_sources_conn_spends_shared_budget_per_soft_deleted_row() {
+    fn reconcile_invalid_sources_conn_spends_shared_budget_per_soft_deleted_row() {
         let mut conn = open_in_memory().unwrap();
         // Grounded partner keeps the selection live so the batch is partial.
         grounded_document(&conn, "documents/a.md");
@@ -457,7 +457,7 @@ mod tests {
         insert_entry(&conn, "lost", "documents/vanished.md");
         // L=2 → threshold max(⌈0.1⌉, 10) = 10; |doomed|=1 < L ⇒ budget-governed.
 
-        let summary = heal_invalid_sources_conn(&mut conn, PathBuf::from("/vault")).unwrap();
+        let summary = reconcile_invalid_sources_conn(&mut conn, PathBuf::from("/vault")).unwrap();
         assert_eq!(summary.soft_deleted, 1, "partial batch proceeds");
         assert_eq!(
             breaker_spent(&conn),

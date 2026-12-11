@@ -141,7 +141,7 @@ pub(crate) fn read_existing_token(content: &str) -> Result<String, TokenReadErro
         }
         return Err(TokenReadError::NoToken);
     }
-    // Tolerant fallback (issue #231 healing path) over the SAME buffer the
+    // Tolerant fallback (issue #231 reconciling path) over the SAME buffer the
     // strict parse saw.
     let mut hits: Vec<&str> = Vec::new();
     for line in inner.lines() {
@@ -2393,7 +2393,7 @@ mod tests {
 
     /// Legacy broken fixture (pre-fix bytes, unquoted colon title) written
     /// DIRECTLY to disk becomes editable via the tolerant token read — and,
-    /// per the Task 6 lesson, heals (it is NOT a repair-scan hit).
+    /// per the Task 6 lesson, reconciles (it is NOT a repair-scan hit).
     #[test]
     fn legacy_unquoted_colon_note_becomes_editable() {
         let (_g, root) = vault();
@@ -2411,7 +2411,7 @@ mod tests {
             NO_SHRINK,
             NO_KEY_DROP,
         )
-        .expect("legacy broken fixture must heal on its next edit");
+        .expect("legacy broken fixture must reconcile on its next edit");
         assert!(result.success);
         // Healed: the title is now quoted on disk and the strict parse works.
         let on_disk = fs::read_to_string(root.join("wiki/legacy.md")).unwrap();
@@ -2424,7 +2424,7 @@ mod tests {
         assert_ne!(
             parsed.updated_at.as_deref(),
             Some("2026-09-25T01:00:00Z"),
-            "token must rotate on the healing edit"
+            "token must rotate on the reconciling edit"
         );
         // Healed note is editable again and NOT reported by the repair scan.
         let hits = crate::okf::repair_scan::scan_unparsable_notes(&root);
@@ -2520,7 +2520,7 @@ mod tests {
 
     /// Differential: wherever the STRICT parser reads a token from a rendered
     /// adversarial doc, the tolerant fallback returns the SAME token; wherever
-    /// strict fails, tolerant must still heal (these renders are all fixable).
+    /// strict fails, tolerant must still reconcile (these renders are all fixable).
     #[test]
     fn differential_tolerant_matches_strict_on_clean_notes() {
         for title in ADVERSARIAL_TITLES {
@@ -2544,7 +2544,7 @@ mod tests {
                 ),
                 None => assert!(
                     tolerant.is_ok(),
-                    "{title:?}: strict failed but the tolerant fallback must heal"
+                    "{title:?}: strict failed but the tolerant fallback must reconcile"
                 ),
             }
         }

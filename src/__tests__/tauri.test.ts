@@ -11,7 +11,7 @@ vi.mock('@tauri-apps/api/event', () => ({
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
-  runWikiHeal,
+  runWikiReconcile,
   runWikiPrune,
   runWikiReembed,
   forgetWikiSource,
@@ -36,11 +36,11 @@ describe('tauri API helpers', () => {
     expect(listen).toHaveBeenCalledWith('wiki-status-change', callback);
   });
 
-  it('runs heal, prune, and reembed commands', async () => {
+  it('runs reconcile, prune, and reembed commands', async () => {
     vi.mocked(invoke).mockResolvedValue(undefined);
 
-    await runWikiHeal();
-    expect(invoke).toHaveBeenCalledWith('run_wiki_heal');
+    await runWikiReconcile();
+    expect(invoke).toHaveBeenCalledWith('run_wiki_reconcile');
 
     await runWikiPrune();
     expect(invoke).toHaveBeenCalledWith('run_wiki_prune');
