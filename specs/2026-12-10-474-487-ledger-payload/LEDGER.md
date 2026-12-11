@@ -176,3 +176,29 @@ premise-verified against the code before disposition:
   with the append-only behavior stated explicitly. (Thread marked outdated
   because the fold commit changed the surrounding sentence; the fixed text
   is on the new head.)
+
+## Tier-1.5 rung 3 + close of ladder (2026-12-10 night)
+
+- Rung 3 — `pr-review` haiku-5-5 `--review-depth max`, cap $0.45 announced
+  in-thread: **APPROVE WITH NITS**, $0.0191 / 12 turns. Receipt (vault):
+  `records/runs/2026-12-10-ct-474-487-pr490/t15-r3-haiku-max.md`.
+- R3-M1 ("content-version-bound" rationale) — **VERIFIED REAL, FOLDED**:
+  the doc comment at :377-383, spec §2.1, and the new test's comments
+  claimed a content-version-bound reset "through the plain write at
+  wisdom_deposit.rs:753" — but :753 sits inside the `KICK_SERIAL` doc
+  comment; the actual reset is app-side `register_app_kick`
+  (:761-762) with no content-version check. All three reworded to the real
+  mechanism: nothing re-kicks automatically (deposits are append-only —
+  `deposit_exists` bail), `pending` resets only via an explicit re-kick's
+  plain write, so the refusal fires at most once per deliberate re-kick.
+  The rung's failure scenario (identical-bytes re-deposit re-firing) is
+  actually blocked by the append-only guard — noted, wording only.
+- Rung-3 acknowledged (no new finding): F1 usable-host gap (agrees with
+  OUT-OF-SCOPE) and the helper-level test-1 deviation (asks for explicit
+  ratification at the merge ask — will surface to the owner).
+- Rung-3 fold gates (heavy-build.owner claim, ALL EXIT=0): fmt clean;
+  clippy src-tauri + tools clean; ledger474 targeted green; CI-exact suite
+  `--features test-utils,mcp-server --test-threads=1` green. Receipts:
+  vault run dir (`cr1-*.log`, `r3-*.log`).
+- **T1.5 ladder closed: 3/3 APPROVE WITH NITS, $0.3298 total.** Proceeding
+  to T3 (opus, cap $3.00, announced in-thread 2026-12-10 evening).

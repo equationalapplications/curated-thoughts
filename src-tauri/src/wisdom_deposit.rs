@@ -378,8 +378,10 @@ fn fallback_queued_watcher_write(conn: &rusqlite::Connection, path: &str) -> Res
 /// lands the honest terminal state `failed` carrying the true refusal text
 /// — never a `chunked` row with NULL error and no discarded reason. No new
 /// ledger state and no migration: `failed` is terminal under the D5.3
-/// guard, and re-kicks are content-version-bound, so the refusal fires once
-/// per content version (bounded cadence). Returns the state on the row
+/// guard, and the cadence is bounded because nothing re-kicks
+/// automatically — deposits are append-only (an existing path is refused
+/// as `deposit_exists`) and every re-kick is an explicit agent/app action
+/// that resets `pending` through a plain write first. Returns the state on the row
 /// (read-back rule).
 fn host_unavailable_exit(
     conn: &rusqlite::Connection,
@@ -6931,10 +6933,10 @@ mod tests {
     }
 
     /// #474 spec §3 test 4 (helper-level, same sanctioned seam as the
-    /// pinning test): a re-kick of the same content version resets the row
-    /// to `pending` via the plain register-kick write, and the refusal
-    /// re-lands `failed` + text — bounded cadence, no state loop (the reset
-    /// only happens through an explicit re-kick, never automatically).
+    /// pinning test): an explicit re-kick resets the row to `pending` via
+    /// the plain register-kick write (nothing re-kicks automatically —
+    /// deposits are append-only, so re-kicks are agent/app-driven), and the
+    /// refusal re-lands `failed` + text — bounded cadence, no state loop.
     #[test]
     fn ledger474_bounded_retry_refusal_relands_failed_with_text() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -6950,10 +6952,10 @@ mod tests {
                 set_kick_state(&conn, refused, "chunked", None).unwrap();
                 let state = host_unavailable_exit(&conn, refused, Some(reason)).unwrap();
                 assert_eq!(state, "failed", "first kick lands failed");
-                // Second kick of the SAME content version: the register-kick
-                // plain write resets the row to `pending` (T5 sweep: outcome
-                // writes never clobber terminal states, so the reset is the
-                // only path back), and the refusal re-lands `failed` + text.
+                // Explicit re-kick: the register-kick plain write resets the
+                // row to `pending` (T5 sweep: outcome writes never clobber
+                // terminal states, so the reset is the only path back), and
+                // the refusal re-lands `failed` + text.
                 set_kick_state(&conn, refused, "pending", None).unwrap();
                 let state = host_unavailable_exit(&conn, refused, Some(reason)).unwrap();
                 assert_eq!(state, "failed", "re-kick re-lands failed with the text");
