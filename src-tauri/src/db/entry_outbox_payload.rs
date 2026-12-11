@@ -79,3 +79,18 @@ pub(crate) fn entry_row_outbox_payload(
         &okf_v03,
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ENTRY_PAYLOAD_COLUMNS;
+
+    /// #487: the payload shape is positional — exactly 26 columns, in this
+    /// order. This count pin catches drift between `ENTRY_PAYLOAD_COLUMNS`
+    /// and the positional reads in [`super::entry_row_outbox_payload`]
+    /// (offsets 0/1/4/9/22+ are load-bearing) without relying only on the
+    /// caller-parity tests (Opus code-r2 cycle-2 MINOR 6).
+    #[test]
+    fn entry_payload_columns_count_is_26() {
+        assert_eq!(ENTRY_PAYLOAD_COLUMNS.split(',').count(), 26);
+    }
+}

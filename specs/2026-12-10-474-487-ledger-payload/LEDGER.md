@@ -7,7 +7,7 @@ spec: specs/2026-12-10-474-487-ledger-payload/spec.md (Reviewed 2026-12-10)
 
 # LEDGER — #474 + #487 burn-down lane
 
-What's in flight: SHIPPED (2026-12-11) — spec Reviewed + plan v1 signed off
+What's in flight: implementation complete, awaiting merge (2026-12-11) — spec Reviewed + plan v1 signed off
 (owner msg 1580590064440836228, 2026-12-10); implementation complete, CI
 green on `b34cacca`, Opus code-r2 APPROVE WITH NITS (five doc folds landed).
 Owner T4 pins: clean up the stale #474 comments
@@ -305,3 +305,52 @@ premise-verified against the code before disposition:
   downcast pin); tools suite **567/0**; CI-exact suite **2908/0**
   (`--features test-utils,mcp-server --test-threads=1`, 65 test binaries).
   Receipts: vault run dir (`gate-*.log`, one per step).
+
+## Opus 3-3 cycle 2 (2026-12-11 morning, CT kanban 2 session)
+
+- Second Opus code-rung on the accumulated range (opus-5-5, effort medium,
+  fence + cycle-1 verdict + CodeRabbit dispositions as context,
+  **$0.5736 / 3 turns**): **APPROVE WITH NITS — 0 BLOCKER, 0 MAJOR,
+  7 MINOR.** Fence held (no fenced item re-raised). Receipt: vault run dir
+  (`t3-cycle2.log` / `t3-cycle2.json`). Coordination note: a parallel
+  resume of this lane ran its own code-r2 round whose five doc folds landed
+  in `b34cacca`; this cycle-2 rung reviewed that head fresh and surfaced
+  seven NEW minors — both rounds' dispositions are recorded here, and the
+  duplicate rung spend ($0.57) is disclosed to the owner.
+- Folds (each premise verified in-tree before folding):
+  1. mcp description "(#474)" cite → "— by design, per the #474 owner
+     design pin)" (PR body carries Closes #474; the cite would rot post-merge).
+  2. Downcast-site comment now documents the usable-host F1 gap in code
+     (`ingest_refusal` dropped there today; e.g. force=true would reach it).
+  3. plan.md T1 note credits the BEHAVIORAL pin
+     (`ledger474_typed_refusal_lands_failed_with_true_refusal_text`); the
+     downcast test named as wiring-only.
+  4. LEDGER header "SHIPPED" → "implementation complete, awaiting merge"
+     (frontmatter `in-flight` stays until merge).
+  5. bounded-retry test doc comment reworded to what it actually pins
+     (refusal over a `pending` row; no full second kick through `chunked`).
+  6. NEW `entry_payload_columns_count_is_26` unit test pins the positional
+     26-column payload shape independent of the caller-parity tests.
+  7. ROADMAP check: zero mentions of #474/#487/#451 — no done-mark owed;
+     verified, no change.
+- Owner T4 pins (recorded by the parallel resume) verified: the
+  wisdom_deposit.rs:378-region doc comments read clean and current at this
+  head (every #474 mention carries a dated owner pin); kanban 1's branch
+  `lane/423-424-365-commit-contract` DOES actively modify connection.rs
+  (V36 migration, +138/−17) → this lane makes NO further connection.rs
+  edits (merge-order watch item); db/mod.rs remains the single module
+  declaration.
+- **Collision repair (09:16–09:56):** the parallel session's `467fc758`
+  (Fable T4 r1 folds, 09:06:36) landed mid-fold — it carried two of this
+  session's in-progress wisdom_deposit hunks (the F1 note + the test doc
+  reword) into its commit, and introduced an **E0425**
+  (`crate::db::wisdom::register_app_kick`; the function lives in
+  `crate::wisdom_deposit`). This session's cycle-2 fold gate caught it
+  (clippy exit 101). Path fixed to the same-module call (compile-verified
+  36s), and the FULL gate chain re-run on the repaired head: **ALL SEVEN
+  STEPS EXIT=0** (09:26–09:56, heavy-build-640147.scope) — fmt, clippy ×2,
+  ledger474 **4/0**, payloadpin **1/0** (new), tools suite **567/0**,
+  CI-exact suite **2909/0**. One combined commit carries the path fix +
+  cycle-2 minors 1/3/4/6. Lane protocol note: one writer at a time — the
+  Fable T4 phase continues on this repaired head from the LEDGER's
+  recorded state.

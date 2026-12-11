@@ -25,7 +25,9 @@ the normal test binary; claim before any full-suite/heavy cargo run.
 > IMPLEMENTATION NOTE (added post-run, Opus code-r2 NIT): the kick-path
 > refusal could not be reached through the kick seam — see the ledger's T1
 > entry for the recorded deviation and where the dishonest-row behavior is
-> actually pinned (`ledger474_refusal_downcast_threads_to_exit`).
+> actually pinned (`ledger474_typed_refusal_lands_failed_with_true_refusal_text`;
+> `ledger474_refusal_downcast_threads_to_exit` pins the downcast-to-exit
+> wiring only).
 
 ## T2 — #474 implementation (RED → GREEN)
 

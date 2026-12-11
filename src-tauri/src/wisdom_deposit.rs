@@ -1132,6 +1132,12 @@ pub(crate) fn run_kick_with(
         // terminal `failed` row (#474, owner design pin 2026-12-10). The
         // refusal is still NOT a kick failure — the error is consumed here,
         // never re-raised. Downcast BEFORE the map_err.
+        //
+        // NOTE (known gap F1, lane LEDGER): on the usable-host path the
+        // typed refusal is NOT consulted today — `ingest_refusal` is
+        // silently dropped there, so a refused document can still end
+        // `ingested`. Documented here so a future change that makes
+        // refusals reachable on that path (e.g. force=true) cannot miss it.
         let ingest_refusal: Option<String> = crate::pipeline::ingest_document_virtual(
             &conn,
             &profile,
@@ -6937,9 +6943,12 @@ mod tests {
     /// pinning test): the reset to `pending` happens through the
     /// capture-time `register_app_kick` plain write on a NEWLY captured
     /// file — nothing re-kicks an existing deposit automatically (deposits
-    /// are append-only) — and the refusal re-lands `failed` + text:
-    /// bounded cadence, no state loop. The test drives the reset directly
-    /// via `set_kick_state` at the same sanctioned seam.
+    /// are append-only) — and a refusal over a `pending` row re-lands
+    /// `failed` + text: bounded cadence, no state loop. The test drives
+    /// both the reset and the refusal directly (via `set_kick_state` /
+    /// `host_unavailable_exit`) at the same sanctioned seam; it does not
+    /// exercise a full second kick through `chunked`, so it pins the
+    /// state-machine outcome, not a supported retry of an existing file.
     #[test]
     fn ledger474_bounded_retry_refusal_relands_failed_with_text() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -6958,8 +6967,12 @@ mod tests {
                 // Capture-time reset: `register_app_kick` is the ONLY path
                 // back to `pending` (T4 consumer sweep: outcome writes never
                 // clobber terminal states), and the refusal re-lands
-                // `failed` + text.
-                set_kick_state(&conn, refused, "pending", None).unwrap();
+                // `failed` + text. The reset drives the named seam directly:
+                // `register_app_kick` IS the `pending` write (Fable T4 r1
+                // NIT — exercise the function the doc names). Path fix
+                // (E0425, caught by the cycle-2 fold gate): the function
+                // lives in THIS module, not crate::db::wisdom.
+                register_app_kick(&conn, refused).unwrap();
                 let state = host_unavailable_exit(&conn, refused, Some(reason)).unwrap();
                 assert_eq!(state, "failed", "re-kick re-lands failed with the text");
                 assert_eq!(
@@ -6982,10 +6995,14 @@ mod tests {
     #[test]
     fn ledger474_refusal_downcast_threads_to_exit() {
         let src = include_str!("wisdom_deposit.rs");
+        // Fail-closed on a missing marker (Fable T4 r1 M1): `split(..).next()`
+        // is always Some, so a CRLF checkout or a tests-module rename would
+        // silently review the WHOLE file and the assertions would match
+        // their own literals again. `split_once(..)` errors instead.
         let src = src
-            .split("#[cfg(test)]\nmod tests")
-            .next()
-            .expect("production slice before the tests module must exist");
+            .split_once("#[cfg(test)]\nmod tests")
+            .expect("production slice before the tests module must exist")
+            .0;
         assert!(
             src.contains("downcast_ref::<crate::pipeline::IngestRefused>()"),
             "the IngestRefused downcast must exist at the kick ingest site"
