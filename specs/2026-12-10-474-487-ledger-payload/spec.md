@@ -79,3 +79,19 @@ pub(crate) fn entry_row_outbox_payload(
 - `heavy-build.owner` claim/release around every cargo run, coordinated with CT kanban 1 (PR #489 lane is active on the same host).
 - PR opens `--draft` (branch `lane/474-487-ledger-payload`); `gh pr ready` and `--merge` held for owner word.
 - `/mnt/kv-work` free space checked before each heavy step (> 30 GB floor).
+
+## 5. Errata
+
+- **E1 — F1 usable-host refusal gap (owner ruling 2026-12-11, msg
+  1580973302376177818):** the typed ingest refusal is honored only on the
+  no-host exit; on the usable-generation-host path `ingest_refusal` is
+  dropped, so a refused document can still end `ingested`. Ruled OUT OF
+  SCOPE for this PR (latent, unreachable today — the kick passes
+  `force=false`, so the ingest funnel never refuses); documented in code
+  at the wisdom_deposit.rs downcast site and in `docs/ROADMAP.md`
+  ("Outside the steps"). No tracking issue (owner burn-down freeze);
+  surface if that path ever opens.
+- **E2 — helper-level test seam (owner ruling 2026-12-11, same msg):** the
+  §3 pins ride the sanctioned helper seam (`ledger474_*` tests) rather
+  than an end-to-end kick-path test, because the refusal arm is not
+  reachable through kick end-to-end today. Approved by the owner.

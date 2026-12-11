@@ -382,3 +382,15 @@ premise-verified against the code before disposition:
   three rungs). Fable T4 r1 (parallel session) folded in 467fc758; the
   Fable phase continues on this head per its recorded plan. Merge remains
   HELD for owner word (F1 + helper-seam ratifications queued).
+
+## Owner merge ruling (2026-12-11, msg 1580973302376177818)
+
+- **Approved to merge #490 @ 4f0d4ff2 once CI is green.** Rulings: F1
+  routed OUT of the PR as in-code comment + durable spec Errata +
+  ROADMAP note (not LEDGER-only), zero new issues; helper-level seam
+  APPROVED; Fable r2 SKIPPED (converged as-is), parallel Fable session
+  to be parked.
+- Durability folds in the merge head: spec §5 Errata (E1 F1 gap, E2 seam)
+  + `docs/ROADMAP.md` "Outside the steps" F1 entry; PR body amended to
+  add `Closes #487` (previously only #474 auto-closed; #451 stays open
+  via its `Related` ref, D2 on expo-llm-wiki#535).
