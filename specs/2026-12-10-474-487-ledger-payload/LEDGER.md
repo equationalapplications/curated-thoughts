@@ -191,9 +191,10 @@ R3 (on `fc9d3004`) opened ONE new Minor — and it was real: the R2#3 pin
 test's `include_str!("wisdom_deposit.rs")` included its own test module, so
 the three assertions matched their own string literals (a production exit
 passing `None` would still pass). FOLDED: the test now truncates `src`
-before `#[cfg(test)]\nmod tests` (production slice, lines 1-2009), all three
+before `#[cfg(test)]\nmod tests` (production slice, lines 1-2015), all three
 fragments verified present in the production slice
-(`wisdom_deposit.rs:1144/1145/1180`), and the doc comment + spec §3-test-1
+(`wisdom_deposit.rs:1151/1152/1187` — line cites shifted +6/+7 by the
+cycle-2 F1-note comment above them; cycle-3 MINOR 4), and the doc comment + spec §3-test-1
 record the production-only restriction.
 
 ## CodeRabbit R1 adjudication (post ready-flip, 2026-12-10 evening)
@@ -354,3 +355,30 @@ premise-verified against the code before disposition:
   cycle-2 minors 1/3/4/6. Lane protocol note: one writer at a time — the
   Fable T4 phase continues on this repaired head from the LEDGER's
   recorded state.
+
+## Opus 3-3 cycle 3 — CONFIRMATION DELTA, Tier-3 phase CONVERGED (2026-12-11)
+
+- Cycle 3 (opus-5-5 medium @ 1bab028e, **$0.5307 / 3 turns**): **APPROVE
+  WITH NITS — 0 BLOCKER, 0 MAJOR, 5 MINOR.** The reviewer verified the
+  #487 extraction reads, the #474 refusal flow, and the fail-closed
+  `split_once` pin against the tree, and left F1 + the helper-level seam
+  fenced (both queued for the owner at the merge ask). Receipt: vault run
+  dir (`t3-cycle3.log` / `t3-cycle3.json`).
+- Folds (commit following this entry): (1) mcp description stray `)`
+  dropped (introduced by the cycle-2 fold itself) + clause re-punctuated;
+  (2) bounded-retry test now pins the reset's effect (row == pending/NULL
+  right after `register_app_kick` — a future terminal-guard routing cannot
+  silently no-op); (3) payload pin strengthened with name asserts at the
+  load-bearing offsets (0/1/4/9/22) + doc de-stated; (4) records-only:
+  production slice 1-2009 → **1-2015**, fragment cites →
+  `wisdom_deposit.rs:1151/1152/1187`; (5) spec §3 item 6 count replaced by
+  a pointer to the LEDGER's T5 entries.
+- Fold-gate chain on the cycle-3 fold head: **ALL SEVEN STEPS EXIT=0**
+  (10:03–10:33, heavy-build-663681.scope) — fmt, clippy ×2, ledger474
+  **4/0**, payloadpin **1/0**, tools suite **567/0**, CI-exact suite
+  **2909/0**.
+- **Tier-3 phase: converged after 3 cycles** (all APPROVE WITH NITS:
+  cycle 1 $0.5506, cycle 2 $0.5736, cycle 3 $0.5307 — $1.65 this session's
+  three rungs). Fable T4 r1 (parallel session) folded in 467fc758; the
+  Fable phase continues on this head per its recorded plan. Merge remains
+  HELD for owner word (F1 + helper-seam ratifications queued).

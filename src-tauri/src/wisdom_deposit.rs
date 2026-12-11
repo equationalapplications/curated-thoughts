@@ -6973,6 +6973,14 @@ mod tests {
                 // (E0425, caught by the cycle-2 fold gate): the function
                 // lives in THIS module, not crate::db::wisdom.
                 register_app_kick(&conn, refused).unwrap();
+                // Cycle-3 MINOR 2: pin the reset's effect — if this call were
+                // ever routed through the terminal-state guard, the reset
+                // would silently do nothing and the row would stay `failed`.
+                assert_eq!(
+                    ledger_row(&conn, refused),
+                    ("pending".to_string(), None),
+                    "the register_app_kick reset must land the row at pending with no error"
+                );
                 let state = host_unavailable_exit(&conn, refused, Some(reason)).unwrap();
                 assert_eq!(state, "failed", "re-kick re-lands failed with the text");
                 assert_eq!(

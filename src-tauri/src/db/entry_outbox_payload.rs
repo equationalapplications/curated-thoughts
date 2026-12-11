@@ -84,13 +84,20 @@ pub(crate) fn entry_row_outbox_payload(
 mod tests {
     use super::ENTRY_PAYLOAD_COLUMNS;
 
-    /// #487: the payload shape is positional — exactly 26 columns, in this
-    /// order. This count pin catches drift between `ENTRY_PAYLOAD_COLUMNS`
-    /// and the positional reads in [`super::entry_row_outbox_payload`]
-    /// (offsets 0/1/4/9/22+ are load-bearing) without relying only on the
-    /// caller-parity tests (Opus code-r2 cycle-2 MINOR 6).
+    /// #487: the payload shape is positional — exactly 26 columns, with the
+    /// names at the load-bearing offsets pinned (0 `id`, 1 `entity_id`,
+    /// 4 `tags`, 9 `okf_type`, 22 `stale_after_raw`). The count pin catches
+    /// drift between `ENTRY_PAYLOAD_COLUMNS` and
+    /// [`super::entry_row_outbox_payload`]; the name asserts catch a swap
+    /// the count alone would miss (Opus cycle-3 MINOR 3).
     #[test]
     fn entry_payload_columns_count_is_26() {
-        assert_eq!(ENTRY_PAYLOAD_COLUMNS.split(',').count(), 26);
+        let cols: Vec<&str> = ENTRY_PAYLOAD_COLUMNS.split(',').map(str::trim).collect();
+        assert_eq!(cols.len(), 26);
+        assert_eq!(cols[0], "id");
+        assert_eq!(cols[1], "entity_id");
+        assert_eq!(cols[4], "tags");
+        assert_eq!(cols[9], "okf_type");
+        assert_eq!(cols[22], "stale_after_raw");
     }
 }
