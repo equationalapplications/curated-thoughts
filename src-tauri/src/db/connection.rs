@@ -919,9 +919,10 @@ fn migrate(conn: &Connection, vault_root: Option<VaultRoots>, db_dir: Option<&Pa
     apply_deposit_ledger_skipped(conn)?;
     // V36 events `skipped_item_ids` step (#424, spec 2026-12-10-issue-423-
     // 424-365-commit-side-contract §3.2). V36 is the new tail: called after
-    // the deposit-ledger step; body and stamp both gated on V22 (§6.1 step
-    // 2), and the stamp additionally requires the fresh stamp to equal the
-    // preceding tail.
+    // the deposit-ledger step. The stamp is gated on V22 (§6.1 step 2) and
+    // additionally requires the fresh stamp to equal the preceding tail;
+    // the BODY runs on every open, ungated, per the V27/V30 pattern —
+    // gating the body would break the schema guard on rootless opens.
     apply_events_skipped_ids(conn)?;
 
     // Deposit-time attribution index (user-confirmation-queue Task 1, spec
@@ -6311,7 +6312,8 @@ mod tests {
             v, EVENTS_SKIPPED_IDS_VERSION,
             "V36 is the tail: V22 then V23 then V24 then V25 then V26 then V27 then V28 then V29 \
              then V30 then V33 (engine9 mirror) then V34 (OKF v0.3 mirror) then V35 (deposit \
-             ledger `skipped`) then V36 (events `skipped_item_ids`; V22-gated, sso9 31/32 skip \
+             ledger `skipped`) then V36 (events `skipped_item_ids`; stamp V22-gated, body \
+             ungated per the V27/V30 pattern; sso9 31/32 skip \
              in-memory) must be stamped when the migration runs"
         );
 

@@ -10952,8 +10952,9 @@ mod tests {
         );
 
         // Memoization pin (R2.3.0 "once per proposal"): the second lookup
-        // hits the per-proposal memo — no second walk, still exactly ONE
-        // entry, and the memoized verdict (the disarm) is returned as-is.
+        // hits the per-proposal memo — no second walk, the entry count
+        // stays at TWO (one per endpoint, nothing appended — asserted
+        // below), and the memoized verdict (the disarm) is returned as-is.
         let again = resolve_edge_endpoint_vocabulary(
             &conn,
             "ent_plain",

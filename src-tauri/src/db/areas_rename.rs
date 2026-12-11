@@ -44,6 +44,13 @@ pub struct AreasRenameReport {
     pub new: String,
     /// Rows matching `old` across the hub's merge group.
     pub rows: usize,
+    /// Pending proposal payloads whose area key the sweep rewrote (or, on a
+    /// dry run, WOULD rewrite — Opus code-r2 m4: a pending-only rename with
+    /// `rows: 0` still records its sweep count). Note the known divergence:
+    /// a dry run counts a non-compact payload it matches but the real run
+    /// would refuse — only the execute path runs the fail-closed compactness
+    /// check.
+    pub swept: usize,
     /// `false` on a dry run (nothing written); `true` when committed.
     pub executed: bool,
 }
@@ -187,14 +194,16 @@ pub fn areas_rename(
         );
     }
 
-    let report = AreasRenameReport {
+    let mut report = AreasRenameReport {
         hub: hub_id.to_string(),
         old: old.to_string(),
         new: new.to_string(),
         rows: ids.len(),
+        swept: 0,
         executed: execute,
     };
     let Some(tx) = tx else {
+        report.swept = count_sweepable_pending_payloads(db, &repo_group, old)?;
         return Ok(report);
     };
 
@@ -256,7 +265,8 @@ pub fn areas_rename(
     // `area` matches the old name, inside the SAME IMMEDIATE transaction.
     // Proposal rows are LOCAL-ONLY — no outbox replication exists for
     // curated_proposals rows, so this pushes none.
-    sweep_pending_proposal_areas(&tx, &repo_group, old, new)?;
+    let swept = sweep_pending_proposal_areas(&tx, &repo_group, old, new)?;
+    report.swept = swept;
 
     // Full-row payloads (Task 7 shape) for exactly the renamed set. Skipped
     // when no committed entries were renamed (T1.5-r2 MINOR: the sweep-only
@@ -340,6 +350,7 @@ pub fn areas_rename(
         "old": old,
         "new": new,
         "rows": ids.len(),
+        "swept": swept,
     })
     .to_string();
     log_agent_access_checked_with_summary(
@@ -426,9 +437,10 @@ fn sweep_pending_proposal_areas(
     repo_group: &[String],
     old: &str,
     new: &str,
-) -> Result<()> {
+) -> Result<usize> {
     let old_token = format!("\"area\":{}", serde_json::to_string(old)?);
     let new_token = format!("\"area\":{}", serde_json::to_string(new)?);
+    let mut swept_count = 0usize;
     let rows: Vec<(i64, String)> = {
         let placeholders = in_placeholders(repo_group);
         let mut stmt = tx.prepare(&format!(
@@ -488,8 +500,9 @@ fn sweep_pending_proposal_areas(
             "UPDATE curated_proposal_items SET payload = ?1 WHERE rowid = ?2",
             rusqlite::params![updated, rowid],
         )?;
+        swept_count += 1;
     }
-    Ok(())
+    Ok(swept_count)
 }
 
 #[cfg(test)]

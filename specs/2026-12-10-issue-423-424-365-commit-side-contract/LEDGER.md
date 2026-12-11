@@ -15,7 +15,7 @@ Disciplines: record rung/file/probe receipts at the moment they happen; record b
 | Opus plan review r1 | 2026-12-10 — REQUEST CHANGES (2 BLOCKER / 3 MAJOR / 5 minor), **$0.72 / 18 turns / $3.00 cap** (cycle ceiling $8). Verdict archived `review/opus-plan-r1.json`. All 10 findings premise-verified against the tree and folded same-session. |
 | Opus plan review r2 (delta) | 2026-12-10 — REQUEST CHANGES (2 MAJOR / 1 minor), **$0.43 / 9 turns / $2.00 cap**; all nine r1 findings verified FIXED. Folds: ROADMAP Step 5/6 done-mark + stale-Gate coverage (F1), `Refs #390` instead of `Closes #390` (F2), C5 test line (F3). Verdict archived `review/opus-plan-r2.json`. |
 | Opus plan review r3 (delta) | 2026-12-10 — **APPROVE WITH NITS** (2 nits), **$0.39 / 6 turns / $2.00 cap**. Cycle **CONVERGED** — spend **$1.54** of $8.00. Nits folded: RED-waiver for C5 recorded in the spec Errata (CONTRIBUTING §Standing exceptions placement) + PR-body restatement; ROADMAP mark format gains spec links. Verdict archived `review/opus-plan-r3.json`. |
-| Owner plan approval | pending |
+| Owner plan approval | signed off 2026-12-10 (owner msg 1580590064440836228) |
 
 ## Gate log (continued — implementation + ladder phase, 2026-12-10 evening)
 

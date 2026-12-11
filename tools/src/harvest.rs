@@ -952,6 +952,12 @@ impl Reconciliation {
     /// recorded reason class. A recorded id with no consistently flagged
     /// item stays `matched_flag: None` — an inspection signal for the human
     /// reviewing the pack, never a silent drop.
+    ///
+    /// TEST-ONLY (Opus code-r2 m6): no production caller yet — the pairing
+    /// is NOT serialized into the pack JSON (a pack consumer sees the raw
+    /// `event_skipped_ids`); serializing the `PairedSkip`s into packs is
+    /// deferred and recorded in the spec Errata (2026-12-11 Opus code-r2
+    /// entry). Do not assume pack consumers can see the pairing.
     pub fn pair_flagged_items(&self, items: &[HarvestedItem]) -> Vec<PairedSkip> {
         self.event_skipped_ids
             .iter()
@@ -1200,8 +1206,14 @@ pub const PACK_VERSION: u32 = 1;
 pub const RECORDED_SKIP_INSPECTION_ONLY: &str = "recorded_skip_inspection_only";
 
 /// The first failed promotion condition, in spec order (§4.3). The #424
-/// recorded-skip rule leads: a pack whose paired event records a skip is
-/// inspection-only regardless of reconciliation.
+/// recorded-skip rule leads (deliberate, spec §3.2): a pack whose paired
+/// event records a skip is inspection-only regardless of reconciliation.
+/// Trade-off recorded deliberately (Opus code-r2 m5): such a pack reports
+/// `recorded_skip_inspection_only` even when it ALSO fails reconciliation,
+/// so `unreconciled_commit_rejects` never fires for it and reason tallies
+/// under-count that class — the recorded skip is the more specific signal,
+/// and the raw reconciliation state stays visible on the pack's
+/// `reconciled` field.
 fn not_promotable_reason(
     rec: &Reconciliation,
     sources: &[HarvestedSource],
