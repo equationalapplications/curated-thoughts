@@ -230,22 +230,30 @@ spec encodes that. #413 moved to step 7 by owner directive (2026-12-03).
 
 ### Step 5 — The rejected-proposal test set is trustworthy
 
+#422 — Done — merged 2026-12-03, PR #435, spec specs/2026-12-02-issue-422-gate-fidelity/spec.md
+
+#423, #424 — Done — merged 2026-12-11, PR #489, spec specs/2026-12-10-issue-423-424-365-commit-side-contract/spec.md (with the owner-directed #390 fold; #390 closes with this PR — items 4–6 remain parked, documented in the PR closing note)
+
 *Why here:* PR #418 shipped a benchmark built from rejected Librarian
 proposals, and its labels are only as good as these fixes. The fixes
 need a schema change on the side that records decisions, so they come
 after the safety steps.
 
-**Gate:** the owner picks how decisions are recorded for #423. The #422
-truncation contract is decided (owner ruling 2026-12-02, option 1: the
-loaders check key phrases against the 4,000-character window the model
-sees; `specs/2026-12-02-issue-422-gate-fidelity/`). #424 waits on
-#423's recording shape. The owner deferred #423 and #424 out
-of #418 on 2026-12-01; the ruling is recorded on the issues themselves
-(#423 and #424 both carry "Owner ruling (2026-12-01) … DEFERRED").
+**Gate:** the #423 recording shape is decided (owner ruling 2026-12-10:
+the commit refuses a decision set that omits a live item, erroring inside
+the IMMEDIATE transaction; the recording contract + skipped-item identity
+land via PR #489's spec). The #422 truncation contract is decided (owner
+ruling 2026-12-02, option 1: the loaders check key phrases against the
+4,000-character window the model sees;
+`specs/2026-12-02-issue-422-gate-fidelity/`). The owner had deferred
+#423 and #424 out of #418 on 2026-12-01; the ruling is recorded on the
+issues themselves (#423 and #424 both carry "Owner ruling (2026-12-01) …
+DEFERRED").
 **Absorbs:** #422, #423, #424.
-**Promise:** **PLANNED**.
 
 ### Step 6 — Switching vaults and renaming areas leave nothing stale
+
+#365 — Done — merged 2026-12-11, PR #489, spec specs/2026-12-10-issue-423-424-365-commit-side-contract/spec.md (this PR absorbs #365's part; #380 stays open). Scope narrowed per owner ruling (msg 1580973420177391717, Option b): the sweep covers entity-anchored / update proposals only — pending `new_entity` proposals (NULL `entity_id`) are NOT swept; that residual is documented in the spec's Errata (r3 2026-12-11 + the ruling entry).
 
 *Why here:* these are integrity edges that need design choices first;
 neither is urgent.

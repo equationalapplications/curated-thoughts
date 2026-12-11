@@ -208,6 +208,14 @@ pub(crate) struct CommitContext {
     /// anchored no surviving chunk. Counted so the resolution event can
     /// surface the drop rate even though nothing was written.
     skipped_unanchored: usize,
+    /// #424 (spec §3.2): ids of the fact_add items skipped as unanchored —
+    /// written to the resolution event's `skipped_item_ids` with reason
+    /// `"unanchored"` so the event carries identity, not just counts.
+    skipped_unanchored_ids: Vec<String>,
+    /// #424 (spec §3.2): ids of the fact_add items skipped as duplicates —
+    /// written to the resolution event's `skipped_item_ids` with reason
+    /// `"duplicate"`.
+    skipped_duplicate_ids: Vec<String>,
     /// Entry embeddings computed before the transaction opened, keyed by
     /// `LoadedItem::id`. A missing key means "no embedding available" — the
     /// entry is inserted with NULL and the sweep retries it. A key whose
@@ -391,7 +399,7 @@ fn ontology_leg(conn: &Connection, entity_id: &str, lookup: &str) -> OntologyLeg
 /// row of its own, so each cascades to the SAME `tier_fact` manifest — an
 /// uncached walk of a K-partition hub re-reads and re-parses that manifest
 /// up to twice per partition (~2K `wiki_get_ontology` round-trips). The
-/// writer already memoizes this per commit (`CommitContext::strict_edge_types`,
+/// writer already memoizes this per commit (`CommitContext::edge_endpoint_strict`,
 /// whose comment calls per-item re-parsing "pure waste"); this gives readers
 /// the same treatment.
 ///
@@ -1069,6 +1077,53 @@ pub(crate) fn load_items(conn: &Connection, proposal_id: &str) -> Result<Vec<Loa
         });
     }
     Ok(items)
+}
+
+/// CodeRabbit c4139826 (Minor, Data Integrity — concurrent rename): re-read
+/// each item's `payload` + `edited_payload` through the OPEN WRITE
+/// transaction and update `items` in place, so the commit loop applies the
+/// CURRENT payload instead of the pre-tx cached read. `resolve_proposal_with`
+/// calls this right after BEGIN IMMEDIATE: a concurrent areas rename holds
+/// the write lock across its pending-payload sweep and can commit between
+/// the resolver's pre-tx read and the resolver's own transaction (desktop
+/// handlers hold the app lock; the CLI review path does not) — without the
+/// reload, the fact lands in the retired area after the rename already
+/// reported success. The rename's sweep rewrites only the top-level `area`
+/// token (the body is untouched), so the pre-tx embedding precompute still
+/// matches the reloaded body; an `edited_payload` mentioning `area` refused
+/// the rename outright (`sweep_rewrite_payload`), so a surviving edit cannot
+/// be stale in this dimension. A row that vanished between load and
+/// transaction fails closed.
+fn reload_items_payloads(
+    tx: &rusqlite::Transaction,
+    proposal_id: &str,
+    items: &mut [LoadedItem],
+) -> Result<()> {
+    let mut reload = tx.prepare(
+        "SELECT payload, edited_payload FROM curated_proposal_items
+         WHERE id = ?1 AND proposal_id = ?2",
+    )?;
+    for item in items {
+        let (payload_raw, edited_raw): (String, Option<String>) = reload
+            .query_row(rusqlite::params![item.id, proposal_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "item {} vanished or became unreadable between load and transaction: {e}",
+                    item.id
+                )
+            })?;
+        item.payload = serde_json::from_str(&payload_raw)
+            .with_context(|| format!("invalid payload JSON on item {} at reload", item.id))?;
+        item.edited_payload = edited_raw
+            .map(|s| serde_json::from_str(&s))
+            .transpose()
+            .with_context(|| {
+                format!("invalid edited_payload JSON on item {} at reload", item.id)
+            })?;
+    }
+    Ok(())
 }
 
 fn entity_display_name(conn: &Connection, entity_id: &str) -> Result<String> {
@@ -1964,6 +2019,7 @@ fn commit_fact_add(
     if unanchored {
         warn_unanchored_fact_skipped(&ctx.proposal_id, &title);
         ctx.skipped_unanchored += 1;
+        ctx.skipped_unanchored_ids.push(item.id.clone());
         return Ok(FactAddOutcome::SkippedUnanchored);
     }
 
@@ -2958,6 +3014,8 @@ impl CommitContext {
             tasks_added: 0,
             facts_duplicated: 0,
             skipped_unanchored: 0,
+            skipped_unanchored_ids: Vec::new(),
+            skipped_duplicate_ids: Vec::new(),
             entry_embeddings: std::collections::HashMap::new(),
             deposit_default_tier: crate::config::DEFAULT_DEPOSIT_TIER.to_string(),
             edge_endpoint_strict: std::collections::HashMap::new(),
@@ -2977,9 +3035,12 @@ fn resolve_edge_endpoint_vocabulary(
     gate: &crate::db::entity_gate::GateResolutionContext<'_>,
 ) -> Result<Option<EdgeVocabulary>> {
     // Rung 1a — explicit opt-out on either endpoint → skip the gate. A read
-    // FAULT never reads as "no row" in the disarming direction (D8): it
-    // warns and falls through to the ladder — the fail-safe direction, more
-    // gating, never less.
+    // FAULT never reads as "no row" in the disarming direction (D8): the
+    // pre-#390 fall-through kept the ladder armed (fail-SAFE — a fault never
+    // disarmed the gate). Propagating the error (#390 item 3, owner-
+    // directed R2.3.2a posture) trades availability for loudness: one
+    // broken lookup now aborts the whole resolve instead of continuing
+    // armed.
     //
     // A fact/task endpoint's opt-out lives on its OWNING entity (the same
     // mapping the ladder below walks), so check the owner as well as the
@@ -3008,10 +3069,15 @@ fn resolve_edge_endpoint_vocabulary(
                 Ok(true) => return Ok(None),
                 Ok(false) => {}
                 Err(e) => {
-                    eprintln!(
-                        "[commit] opt-out lookup failed for endpoint {id}: {e}; \
-                         continuing with the edge ladder (fail-safe)"
-                    );
+                    // #390 item 3 (R2.3.2a posture): a DB fault must NOT read
+                    // as "no opt-out" — that would disarm the gate on a
+                    // broken lookup. Propagate like the other edge-gate
+                    // lookups (`endpoint_fact_source_paths`): one lookup
+                    // fault aborts the whole resolve — louder than the old
+                    // fall-through, which kept the gate armed.
+                    return Err(anyhow::anyhow!(
+                        "opt-out lookup failed for endpoint {id}: {e}"
+                    ));
                 }
             }
         }
@@ -3336,11 +3402,27 @@ fn write_resolution_event(
         )
     };
 
+    // #424 (spec §3.2): skipped-item identity rides the event as
+    // `[{"id","reason"}]` objects — self-describing provenance for harvest
+    // and human inspection; NULL when nothing was skipped.
+    let mut skipped: Vec<serde_json::Value> = Vec::new();
+    for id in &ctx.skipped_unanchored_ids {
+        skipped.push(serde_json::json!({ "id": id, "reason": "unanchored" }));
+    }
+    for id in &ctx.skipped_duplicate_ids {
+        skipped.push(serde_json::json!({ "id": id, "reason": "duplicate" }));
+    }
+    let skipped_item_ids = if skipped.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&skipped)?)
+    };
+
     let event_id = generate_llm_id("evt_");
     conn.execute(
-        "INSERT INTO llm_wiki_events (id, entity_id, event_type, summary, related_entry_id, created_at)
-         VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
-        params![event_id, ctx.entity_id, event_type, summary, ctx.now_ms],
+        "INSERT INTO llm_wiki_events (id, entity_id, event_type, summary, related_entry_id, created_at, skipped_item_ids)
+         VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6)",
+        params![event_id, ctx.entity_id, event_type, summary, ctx.now_ms, skipped_item_ids],
     )?;
     Ok(())
 }
@@ -3622,13 +3704,32 @@ pub(crate) fn resolve_proposal_with(
         bail!("proposal is not pending: {}", proposal.status);
     }
 
-    let items = load_items(conn, proposal_id)?;
+    let mut items = load_items(conn, proposal_id)?;
     if items.is_empty() {
         bail!("proposal has no items");
     }
 
     let decisions_by_id: std::collections::HashMap<&str, &ItemDecision> =
         decisions.iter().map(|d| (d.item_id.as_str(), d)).collect();
+
+    // Cheap NON-AUTHORITATIVE completeness pre-check (Fable T4 r1 m5): the
+    // in-transaction check below is the authority, but a subset decision
+    // set otherwise pays for the pre-transaction embedding precompute before
+    // being refused. `load_items` and the in-tx live-ids query use the same
+    // unfiltered item set, so a subset here fails the authoritative check
+    // too — refuse early, same shape.
+    let missing: Vec<&str> = items
+        .iter()
+        .filter(|i| !decisions_by_id.contains_key(i.id.as_str()))
+        .map(|i| i.id.as_str())
+        .collect();
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "resolve_proposal: decision set missing live item(s) {} (pre-transaction \
+             check; the authoritative in-transaction check re-reads the live set)",
+            missing.join(", ")
+        );
+    }
 
     let accepted_any = items.iter().any(|item| {
         decisions_by_id
@@ -3714,6 +3815,60 @@ pub(crate) fn resolve_proposal_with(
     };
 
     let tx = ImmediateTx::begin(conn)?;
+
+    // #423 (spec §3.1): require a decision per live item, read INSIDE the
+    // transaction so a concurrent state change cannot slip between check and
+    // write. The pre-tx `load_items`/`load_proposal` reads are stale by
+    // construction; this check re-reads the live item ids (and the proposal
+    // status) through `tx` and refuses BEFORE any write, naming every
+    // missing item id — an omitted item must never read as a silent
+    // rejection downstream (harvest/synthesis count omissions as rejects).
+    {
+        let live_status: String = tx.query_row(
+            "SELECT status FROM curated_proposals WHERE id = ?1",
+            [proposal_id],
+            |r| r.get(0),
+        )?;
+        if live_status != "pending" {
+            bail!("proposal {proposal_id} already resolved (concurrent or repeated decision)");
+        }
+        let live_ids: Vec<String> = {
+            let mut stmt =
+                tx.prepare("SELECT id FROM curated_proposal_items WHERE proposal_id = ?1")?;
+            let rows = stmt
+                .query_map([proposal_id], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        let missing: Vec<&str> = live_ids
+            .iter()
+            .filter(|id| !decisions_by_id.contains_key(id.as_str()))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            bail!(
+                "resolve_proposal requires a decision for every live item; missing: {}",
+                missing.join(", ")
+            );
+        }
+    }
+
+    // CodeRabbit c4139826 (Minor, Data Integrity — concurrent rename): the
+    // completeness check re-reads only IDs, but the commit loop below writes
+    // the PRE-TX cached payload. A concurrent areas rename holds the write
+    // lock across its pending-payload sweep and can commit in the gap
+    // between this resolver's pre-tx read and BEGIN IMMEDIATE (the desktop
+    // handlers hold the app lock; the CLI review path does not) — the fact
+    // would land in the retired area after the rename already reported
+    // success. Reload every live item's payload + edited_payload THROUGH
+    // the transaction and commit from the reloaded data. The rename's sweep
+    // only rewrites the top-level `area` token (body untouched), so the
+    // pre-tx embedding precompute still matches the reloaded body; an
+    // `edited_payload` mentioning `area` refused the rename outright
+    // (`sweep_rewrite_payload`), so a surviving edit cannot be stale in
+    // this dimension. A row that vanished entirely fails closed (consistent
+    // with the completeness check's divergence posture).
+    reload_items_payloads(&tx, proposal_id, &mut items)?;
 
     // D1 (2026-09-15-deletion-side-effects-design) + issue #299 (Tier-1.5
     // rung 4, Kurt option A): an AUTO-approve must never commit facts whose
@@ -3823,6 +3978,8 @@ pub(crate) fn resolve_proposal_with(
         tasks_added: 0,
         facts_duplicated: 0,
         skipped_unanchored: 0,
+        skipped_unanchored_ids: Vec::new(),
+        skipped_duplicate_ids: Vec::new(),
         entry_embeddings,
         deposit_default_tier: options
             .deposit_default_tier
@@ -3847,13 +4004,18 @@ pub(crate) fn resolve_proposal_with(
     }
 
     for item in &items {
+        // #423 Option 1 (owner msg 1580562564931264593): the completeness
+        // check above refuses any resolve whose decision set misses a live
+        // item, so this arm is structurally unreachable (Opus code-r3 m1:
+        // an implicit `status='rejected'` here would silently reject an
+        // item deleted between the pre-tx load and BEGIN — the contract is
+        // enforced by the code's shape, not by hope).
         let Some(decision) = decisions_by_id.get(item.id.as_str()) else {
-            ctx.rejected_count += 1;
-            tx.execute(
-                "UPDATE curated_proposal_items SET status = 'rejected' WHERE id = ?1",
-                [&item.id],
-            )?;
-            continue;
+            anyhow::bail!(
+                "resolve_proposal: decision set missing live item {} — the completeness \
+                 check and the item walk diverged; refusing instead of silently rejecting",
+                item.id
+            );
         };
 
         if decision.decision == ItemDecisionKind::Reject {
@@ -3878,6 +4040,7 @@ pub(crate) fn resolve_proposal_with(
                         FactAddOutcome::Applied => ItemCommitOutcome::Applied,
                         FactAddOutcome::Duplicate => {
                             ctx.facts_duplicated += 1;
+                            ctx.skipped_duplicate_ids.push(item.id.clone());
                             ItemCommitOutcome::Rejected
                         }
                         FactAddOutcome::SkippedUnanchored => {
@@ -4289,6 +4452,8 @@ mod tests {
             tasks_added: 0,
             facts_duplicated: 0,
             skipped_unanchored: 0,
+            skipped_unanchored_ids: Vec::new(),
+            skipped_duplicate_ids: Vec::new(),
             entry_embeddings: std::collections::HashMap::new(),
             reviewed_by: None,
         }
@@ -7569,6 +7734,179 @@ mod tests {
         assert_eq!(accepted, "accepted");
     }
 
+    /// #423 (spec §3.1): a decision set that omits a live item must refuse —
+    /// inside the IMMEDIATE transaction, re-reading the live item ids through
+    /// it — naming the missing id, with both items still pending and the
+    /// proposal untouched. Omitted items must never read as silent rejections
+    /// downstream.
+    #[test]
+    fn resolve_proposal_stores_no_silent_rejections() {
+        let mut conn = open_in_memory().unwrap();
+        let doc_id = seed_document(&conn, "/vault/documents/contract.pdf");
+        let chunk_id = seed_chunk(&conn, doc_id);
+        seed_entity(&conn, "ent-1", "Existing", "Summary", 100);
+        insert_test_proposal(
+            &conn,
+            "prop-subset",
+            ProposalKind::UpdateEntity,
+            Some("ent-1"),
+            vec![
+                fact_item("item-a", chunk_id, "Decided fact."),
+                fact_item("item-b", chunk_id, "Undecided fact."),
+            ],
+            doc_id,
+        );
+
+        let err = resolve_proposal(
+            &mut conn,
+            "prop-subset",
+            &[ItemDecision {
+                item_id: "item-a".into(),
+                decision: ItemDecisionKind::Reject,
+                edited_payload: None,
+            }],
+            None,
+            ResolveOptions {
+                auto_approve: false,
+                embed_profile: None,
+                ..Default::default()
+            },
+        )
+        .expect_err("a subset decision set must be refused");
+
+        assert!(
+            err.to_string().contains("item-b"),
+            "error must name the missing item id, got: {err}"
+        );
+
+        // DB unchanged: proposal still pending, BOTH items still pending.
+        let (status, pending_items): (String, i64) = conn
+            .query_row(
+                "SELECT p.status,
+                        (SELECT COUNT(*) FROM curated_proposal_items
+                          WHERE proposal_id = p.id AND status = 'pending')
+                 FROM curated_proposals p WHERE p.id = 'prop-subset'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "pending");
+        assert_eq!(pending_items, 2);
+    }
+
+    /// #424 (spec §3.2): the resolution event must carry skipped-item
+    /// IDENTITY — `skipped_item_ids` as `[{"id","reason"}]` objects — so
+    /// harvest and human inspection can pair a flagged item to its recorded
+    /// skip without re-deriving the class. Counts alone are not provenance.
+    #[test]
+    fn resolve_proposal_records_skipped_item_identity_on_the_event() {
+        let mut conn = open_in_memory().unwrap();
+        let doc_id = seed_document(&conn, "/vault/documents/identity.pdf");
+        let chunk_id = seed_chunk(&conn, doc_id);
+        let content_hash: String = conn
+            .query_row(
+                "SELECT content_hash FROM chunks WHERE id = ?1",
+                [chunk_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        seed_entity(&conn, "ent-1", "Existing", "Summary", 100);
+        insert_test_proposal(
+            &conn,
+            "prop-skipid",
+            ProposalKind::UpdateEntity,
+            Some("ent-1"),
+            vec![
+                // Anchored: real chunk id + its stored hash.
+                NewProposalItem {
+                    id: "item-a".into(),
+                    item_type: "fact_add".into(),
+                    target_id: None,
+                    payload: serde_json::json!({
+                        "body": "An anchored fact.",
+                        "tags": [],
+                        "confidence": "inferred"
+                    }),
+                    evidence: vec![StoredEvidenceChunk {
+                        chunk_id: Some(chunk_id),
+                        content_hash: content_hash.clone(),
+                        quote: "evidence".into(),
+                        start_line: Some(1),
+                        end_line: Some(2),
+                        source_kind: None,
+                    }],
+                },
+                // Unanchored: dangling chunk id + unknown hash (same fixture
+                // shape as phase2_resolve_rejects_unanchored_item_and_counts_skip).
+                NewProposalItem {
+                    id: "item-b".into(),
+                    item_type: "fact_add".into(),
+                    target_id: None,
+                    payload: serde_json::json!({
+                        "body": "A fact whose evidence anchors nothing.",
+                        "tags": [],
+                        "confidence": "inferred"
+                    }),
+                    evidence: vec![StoredEvidenceChunk {
+                        chunk_id: Some(999_999),
+                        content_hash: "nosuchhash".into(),
+                        quote: "dangling".into(),
+                        start_line: Some(1),
+                        end_line: Some(2),
+                        source_kind: None,
+                    }],
+                },
+            ],
+            doc_id,
+        );
+
+        let result = resolve_proposal(
+            &mut conn,
+            "prop-skipid",
+            &[
+                ItemDecision {
+                    item_id: "item-a".into(),
+                    decision: ItemDecisionKind::Accept,
+                    edited_payload: None,
+                },
+                ItemDecision {
+                    item_id: "item-b".into(),
+                    decision: ItemDecisionKind::Accept,
+                    edited_payload: None,
+                },
+            ],
+            None,
+            ResolveOptions {
+                auto_approve: false,
+                embed_profile: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // One accepted item + one unanchored-skipped item = the partial
+        // status (the skip counts as an item-level rejection, spec §3.2);
+        // the resolution event still writes, carrying the skip identity.
+        assert_eq!(result.proposal_status, "partial");
+        assert_eq!(result.skipped_unanchored, 1);
+
+        let skipped_raw: Option<String> = conn
+            .query_row(
+                "SELECT skipped_item_ids FROM llm_wiki_events
+                  WHERE event_type = 'approved'
+                  ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let skipped_raw = skipped_raw.expect("the resolution event must carry skipped_item_ids");
+        let skipped: serde_json::Value = serde_json::from_str(&skipped_raw).unwrap();
+        assert_eq!(
+            skipped,
+            serde_json::json!([{ "id": "item-b", "reason": "unanchored" }]),
+            "the event must name the skipped item with its reason class"
+        );
+    }
+
     /// Spec §3.2 writer contract: an entry whose evidence is deposit-origin is
     /// stamped with the configured deposit tier at write time. Before this,
     /// `wiki.deposit_default_tier` had no writer at all — every INSERT left
@@ -9588,6 +9926,93 @@ mod tests {
         );
     }
 
+    /// T1.5-r1 MINOR: the duplicate skip-identity path — `skipped_item_ids`
+    /// must carry `{"id","reason":"duplicate"}` objects, mirroring the
+    /// unanchored-path identity test. Counts alone are not provenance
+    /// (spec §3.2); both skip classes record identity.
+    #[test]
+    fn resolve_proposal_records_duplicate_skip_identity_on_the_event() {
+        let mut conn = open_in_memory().unwrap();
+        let doc_id = seed_document(&conn, "/vault/documents/a.pdf");
+        let chunk_id = seed_chunk(&conn, doc_id);
+        seed_entity(&conn, "ent-1", "Existing", "Summary", 100);
+
+        // Seed an existing fact so the second proposal's items dedupe
+        // (same fixture shape as fact_add_all_duplicates_includes_count_in_rejected_event).
+        insert_test_proposal(
+            &conn,
+            "prop-dup-id",
+            ProposalKind::UpdateEntity,
+            Some("ent-1"),
+            vec![fact_item(
+                "fact-original",
+                chunk_id,
+                "Rust is a systems language.",
+            )],
+            doc_id,
+        );
+        resolve_fact(&mut conn, "prop-dup-id", "fact-original");
+
+        let doc2 = seed_document(&conn, "/vault/documents/b.pdf");
+        let chunk2 = seed_chunk(&conn, doc2);
+        insert_test_proposal(
+            &conn,
+            "prop-dup-id-2",
+            ProposalKind::UpdateEntity,
+            Some("ent-1"),
+            vec![
+                fact_item("fact-d1", chunk2, "Rust is a systems language."),
+                fact_item("fact-d2", chunk2, "Rust is a systems language."),
+            ],
+            doc2,
+        );
+
+        let result = resolve_proposal(
+            &mut conn,
+            "prop-dup-id-2",
+            &[
+                ItemDecision {
+                    item_id: "fact-d1".into(),
+                    decision: ItemDecisionKind::Accept,
+                    edited_payload: None,
+                },
+                ItemDecision {
+                    item_id: "fact-d2".into(),
+                    decision: ItemDecisionKind::Accept,
+                    edited_payload: None,
+                },
+            ],
+            None,
+            ResolveOptions {
+                auto_approve: false,
+                embed_profile: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.proposal_status, "rejected");
+        assert_eq!(result.committed.len(), 0);
+
+        let skipped_raw: Option<String> = conn
+            .query_row(
+                "SELECT skipped_item_ids FROM llm_wiki_events
+                  WHERE event_type = 'rejected'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let skipped_raw = skipped_raw.expect("the rejected event must carry skipped_item_ids");
+        let skipped: serde_json::Value = serde_json::from_str(&skipped_raw).unwrap();
+        assert_eq!(
+            skipped,
+            serde_json::json!([
+                { "id": "fact-d1", "reason": "duplicate" },
+                { "id": "fact-d2", "reason": "duplicate" }
+            ]),
+            "the event must name every duplicate-skipped item with its reason class"
+        );
+    }
+
     #[test]
     fn fact_add_stores_an_embedding_when_a_profile_is_configured() {
         temp_env::with_vars([("CURATED_EMBED_STUB", Some("constant8"))], || {
@@ -10536,11 +10961,32 @@ mod tests {
     /// own. This is the scoped-strict-brain leak the final review's
     /// Critical 1 named: pre-fix, the gate read only the proposal entity's
     /// vocabulary and such edges were written ungated.
+    ///
+    /// Discriminator (Fable T4 r1 M1 — the previous "tightened" form was
+    /// vacuous: `None` + two memo entries also happens when the walk finds
+    /// nothing, because `endpoint_edge_vocabulary_for` memoizes
+    /// unconditionally): a strict `tier_fact` row supplies the vocabulary,
+    /// and the host-wide `ontology_default: off` turns rung 4 OFF for
+    /// endpoints whose sources resolve off (`off_found && !reaches_rung_4`),
+    /// so the ONLY strict signal for the `ops/`-grounded endpoint is the
+    /// rung-2 walk itself. The control endpoint's sources live outside
+    /// `ops/` and resolve off via that same host default.
     #[test]
-    fn strict_source_folder_gates_edge_via_tier_fact_vocabulary() {
+    fn strict_source_folder_prefix_walk_is_discriminated_without_tier_fact() {
         let conn = open_in_memory().unwrap();
         seed_entity(&conn, "ent_plain", "Plain", "summary", 100);
         seed_entity(&conn, "ent_scoped", "Scoped", "summary", 100);
+
+        // Strict `tier_fact` supplies the rung-2/3 edge vocabulary (the
+        // mode-vs-vocabulary rule) AND would gate everything itself via
+        // rung 4 — which the host default below switches off.
+        seed_manifest(
+            &conn,
+            "tier_fact",
+            "strict",
+            &["thing"],
+            &[("depends_on", "thing", "thing")],
+        );
 
         // The scoped endpoint has ONE fact, grounded in a document under
         // the strict `ops/` folder (the rung-2 walk resolves its source).
@@ -10573,21 +11019,58 @@ mod tests {
         )
         .unwrap();
 
-        // tier_fact strict with a fallback supplies the rung-2/3 vocabulary.
-        seed_manifest(
-            &conn,
-            "tier_fact",
-            "strict",
-            &["thing"],
-            &[("depends_on", "thing", "thing")],
-        );
+        // The CONTROL endpoint's fact lives OUTSIDE `ops/` — its path
+        // resolves via the host default (off), so ent_plain contributes no
+        // gate and only the walked `ops/` source can strict-gate the edge.
+        let plain_doc = seed_document(&conn, "/vault/docs/notes.md");
+        let plain_chunk = seed_chunk(&conn, plain_doc);
+        conn.execute(
+            "UPDATE chunks SET content_hash = 'h_plain_notes' WHERE id = ?1",
+            [plain_chunk],
+        )
+        .unwrap();
+        let plain_hash: String = conn
+            .query_row(
+                "SELECT content_hash FROM chunks WHERE id = ?1",
+                [plain_chunk],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (
+                id, entity_id, title, body, tags, confidence, source_type,
+                source_ref, created_at, updated_at
+             ) VALUES ('fact_plain', 'ent_plain', 'Plain', 'body', '[]',
+                       'inferred', 'librarian_inferred', ?1, 100, 100)",
+            [serde_json::json!({
+                "evidence": [{ "content_hash": plain_hash }]
+            })
+            .to_string()],
+        )
+        .unwrap();
 
         let mut ingest = crate::config::IngestConfig::default();
         ingest
             .folder_ontology
             .insert("ops".to_string(), crate::config::OntologyMode::Strict);
+        // Host-wide default OFF: an endpoint whose sources all miss the
+        // folder map resolves off at rung 3 and rung 4 never fires
+        // (`off_found && !reaches_rung_4`) — the strict `tier_fact` row
+        // alone CANNOT gate; only the walked `ops/` source can.
+        ingest.ontology_default = Some(crate::config::OntologyMode::Off);
         let degraded = crate::config::OntologyDegradedState::default();
-        let gate = edge_gate_ctx(&ingest, &degraded);
+        // vault_root is REQUIRED for the walk to see the seeded absolute
+        // paths: `resolve_prefix_detailed` relativizes absolute paths
+        // against it, and an absolute path with no root is `Unplaceable`
+        // (never a match) — the Fable T4 r1 M1 defect class again (the
+        // original fixture's Some came from rung 4 with the walk inert).
+        let gate = crate::db::entity_gate::GateResolutionContext {
+            ingest: &ingest,
+            degraded: &degraded,
+            schema: None,
+            schema_unparseable: false,
+            vault_root: Some(std::path::Path::new("/vault")),
+        };
         let mut ctx = edge_test_ctx("ent_plain");
 
         let outcome = resolve_edge_endpoint_vocabulary(
@@ -10599,7 +11082,14 @@ mod tests {
             &gate,
         )
         .unwrap();
-        let vocab = outcome.expect("a strict source folder on either endpoint must gate");
+        // Positive pin: the rung-2 walk finding the strict `ops/` folder
+        // gates the edge under the `tier_fact` vocabulary (the source side
+        // resolves off via the host default; a STRICT target still gates —
+        // §2.3.3 asymmetry). Red if the walk is deleted (ent_scoped goes
+        // pathless → host-default off → None), red if `ops` leaves the
+        // folder map, green only when the walk decides.
+        let vocab =
+            outcome.expect("the rung-2 walk finding the strict ops/ folder must gate the edge");
         assert_eq!(
             vocab.canonicalize("depends_on"),
             Some("depends_on"),
@@ -10610,12 +11100,40 @@ mod tests {
             "an off-manifest edge type must fail the rung-2 strict gate"
         );
 
+        // CONTROL: a fresh context, BOTH endpoints outside `ops/`. Their
+        // sources resolve off via the host default, the walk finds no
+        // strict folder, and the edge stays ungated — red if the gate
+        // regresses to a rung-4 `tier_fact` fallback (which IS strict
+        // here), green only when the host default keeps rung 4 off.
+        let mut ctrl_ctx = edge_test_ctx("ent_plain");
+        let control = resolve_edge_endpoint_vocabulary(
+            &conn,
+            "ent_plain",
+            "ent_plain",
+            "ent_plain",
+            &mut ctrl_ctx,
+            &gate,
+        )
+        .unwrap();
+        assert!(
+            control.is_none(),
+            "endpoints whose sources all resolve off stay ungated even with a strict tier_fact row (rung 4 off)"
+        );
+
+        // The walk RAN — both endpoints' verdicts are memoized (pre-
+        // r2.3.0 code never walked a fact endpoint's source folders at
+        // all, so its memo stays empty: red there, green here).
+        assert_eq!(
+            ctx.edge_endpoint_strict.len(),
+            2,
+            "the folder walk resolved (and memoized) both endpoints"
+        );
+
         // Memoization pin (R2.3.0 "once per proposal"): the second lookup
-        // hits the per-proposal memo and returns the same verdict. Exactly
-        // ONE entry exists — the strict SOURCE resolved first and the
-        // strict-wins early return never needed the target's ladder (with
-        // `tier_fact` strict, the target would resolve strict too; the
-        // source's vocabulary is the one that gates).
+        // hits the per-proposal memo — no second walk, the entry count
+        // stays at TWO (one per endpoint, nothing appended — asserted
+        // below), and the memoized verdict (the gate vocabulary) is
+        // returned as-is.
         let again = resolve_edge_endpoint_vocabulary(
             &conn,
             "ent_plain",
@@ -10625,12 +11143,74 @@ mod tests {
             &gate,
         )
         .unwrap();
-        assert!(again.is_some(), "memoized resolution must stay strict");
+        assert!(
+            again.is_some(),
+            "the memoized gate verdict is returned as-is"
+        );
         assert_eq!(
             ctx.edge_endpoint_strict.len(),
-            1,
-            "the source endpoint memoized exactly once; the strict-wins early \
-             return skips the target resolution entirely"
+            2,
+            "the second lookup hit the memo; nothing new was appended"
+        );
+    }
+
+    /// CodeRabbit c4139826: `reload_items_payloads` re-reads the payload
+    /// through the open transaction, so a concurrent rename's swept payload
+    /// (top-level area token rewritten, body untouched) wins over the
+    /// resolver's pre-tx cached read — the fact commits into the renamed
+    /// area, and the embedding premise holds (the body is byte-identical).
+    #[test]
+    fn reload_items_payloads_picks_up_swept_area_and_keeps_body() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "INSERT INTO curated_proposals (id, kind, entity_id, model, status, created_at)
+             VALUES ('prop-reload', 'update_entity', 'ent-reload', 'test', 'pending', 100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO curated_proposal_items (id, proposal_id, item_type, payload, evidence, status)
+             VALUES ('it-reload', 'prop-reload', 'fact_add', ?1, '[]', 'pending')",
+            [serde_json::json!({
+                "area": "old",
+                "title": "Reload",
+                "body": "body unchanged by the sweep"
+            })
+            .to_string()],
+        )
+        .unwrap();
+
+        let mut items = load_items(&conn, "prop-reload").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].payload["area"], "old");
+        let body_before = items[0].payload["body"].clone();
+
+        // The concurrent rename's sweep, condensed to its write: the
+        // pending payload is rewritten in place under the rename's write
+        // lock (the sweep's surgical `"area":"old"` → `"area":"new"`
+        // replacement).
+        conn.execute(
+            "UPDATE curated_proposal_items SET payload = ?1 WHERE id = 'it-reload'",
+            [serde_json::json!({
+                "area": "new",
+                "title": "Reload",
+                "body": "body unchanged by the sweep"
+            })
+            .to_string()],
+        )
+        .unwrap();
+
+        // The resolver's own write transaction opens AFTER the rename
+        // committed; the reload must pick up the swept payload.
+        let tx = conn.unchecked_transaction().unwrap();
+        reload_items_payloads(&tx, "prop-reload", &mut items).unwrap();
+        assert_eq!(
+            items[0].payload["area"], "new",
+            "the swept area wins over the pre-tx cached read"
+        );
+        assert_eq!(
+            items[0].payload["body"], body_before,
+            "the body is untouched by the sweep — the embedding precompute premise"
         );
     }
 

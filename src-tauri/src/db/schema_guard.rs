@@ -115,6 +115,10 @@ const LLM_WIKI_TABLES: &[TableExpectation<'static>] = &[
             "created_at",
             "occurred_at",
             "forgotten_at",
+            // V36 (#424, spec 2026-12-10-issue-423-424-365-commit-side-
+            // contract §3.2): CT-local skipped-item identity (JSON array of
+            // {"id","reason"} objects); NULL = pre-migration row / no skips.
+            "skipped_item_ids",
         ],
     },
     TableExpectation {

@@ -917,6 +917,13 @@ fn migrate(conn: &Connection, vault_root: Option<VaultRoots>, db_dir: Option<&Pa
     // mirror; body and stamp both gated on V22 (§6.1 step 2), and the stamp
     // additionally requires the fresh stamp to equal the preceding tail.
     apply_deposit_ledger_skipped(conn)?;
+    // V36 events `skipped_item_ids` step (#424, spec 2026-12-10-issue-423-
+    // 424-365-commit-side-contract §3.2). V36 is the new tail: called after
+    // the deposit-ledger step. The stamp is gated on V22 (§6.1 step 2) and
+    // additionally requires the fresh stamp to equal the preceding tail;
+    // the BODY runs on every open, ungated, per the V27/V30 pattern —
+    // gating the body would break the schema guard on rootless opens.
+    apply_events_skipped_ids(conn)?;
 
     // Deposit-time attribution index (user-confirmation-queue Task 1, spec
     // rev 4.1 §1/D4): the deposit file's frontmatter is authoritative; this
@@ -1501,6 +1508,10 @@ pub(crate) const OKF_V03_MIRROR_VERSION: i64 = 34;
 /// precedent). NOTE: the schema_guard fresh-brain test additionally pins
 /// 31/32/33/34/35 as literals, as historical fact.
 pub(crate) const DEPOSIT_LEDGER_SKIPPED_VERSION: i64 = 35;
+/// V36 (#424, spec 2026-12-10-issue-423-424-365-commit-side-contract §3.2):
+/// CT-local `skipped_item_ids` column on `llm_wiki_events` (nullable TEXT
+/// JSON array of `{"id","reason"}` objects). New tail, post-V35.
+pub(crate) const EVENTS_SKIPPED_IDS_VERSION: i64 = 36;
 
 /// Columns the 9.18.0 engine adds by `ALTER TABLE` in migrations v16/v18/v19
 /// — `(table, column, declared type)`, the type copied verbatim from the
@@ -1890,6 +1901,104 @@ fn apply_deposit_ledger_skipped(conn: &Connection) -> Result<()> {
         conn.execute(
             "INSERT OR IGNORE INTO schema_version (version) VALUES (?1)",
             [DEPOSIT_LEDGER_SKIPPED_VERSION],
+        )?;
+    }
+    Ok(())
+}
+
+/// V36 body + stamp: add the CT-local `skipped_item_ids` column to
+/// `llm_wiki_events` (#424, spec 2026-12-10-issue-423-424-365-commit-side-
+/// contract §3.2). The BODY follows the **V27/V30 additive-column precedent**
+/// (owner-pin deviation, recorded in the spec Errata): it runs UNGATED on
+/// every open — the schema guard demands the full column set on EVERY open,
+/// including V22-deferred rootless ones, so a V22-gated body would leave the
+/// guard failing on exactly those opens (verified: the first V35-shape draft
+/// failed 1311 lib tests that way). Lock-free pragma pre-check keeps the
+/// steady state from taking the write lock on every open; under the lock the
+/// existence is re-inspected (the concurrent desktop/`--mcp` open race, the
+/// V27 sequence). The STAMP keeps the V35 tail predicate: it fires only when
+/// the fresh stamp equals the immediately preceding tail —
+/// [`DEPOSIT_LEDGER_SKIPPED_VERSION`] (35) today, re-read just before the
+/// stamp; the predicate is the preceding-tail constant, never a fixed 36.
+///
+/// The column CANNOT live in the base package DDL — `llm_wiki_events`'s
+/// CREATE TABLE is the engine-mirrored `LLM_WIKI_PACKAGE_DDL`, which must
+/// stay byte-parity with the engine's `setupDatabase` template
+/// (`package_ddl_matches_rust`); CT-local columns ride migrations
+/// (`schema_guard.rs`'s V27 `embed_scheme` / V30 `area` precedent), and the
+/// schema-guard expectation gains the column in the same commit. A
+/// pre-migration event row keeps `skipped_item_ids` NULL — harvest must
+/// never read NULL as "zero skips" (spec §3.2 legacy fallback).
+fn apply_events_skipped_ids(conn: &Connection) -> Result<()> {
+    // Table-absent opens (nothing to alter — the okf_ddl base DDL creates
+    // llm_wiki_events on every open, so this arm is purely defensive).
+    let table_exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'llm_wiki_events'",
+        [],
+        |r| r.get(0),
+    )?;
+    if table_exists == 1 {
+        let has_column: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('llm_wiki_events')
+              WHERE name = 'skipped_item_ids'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_column == 0 {
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            let applied = (|| -> Result<bool> {
+                // Re-inspect UNDER the write lock: a concurrent desktop/`--mcp`
+                // open may have added the column between the snapshot and the
+                // lock (the V27/V30 sequence).
+                let has_column: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('llm_wiki_events')
+                      WHERE name = 'skipped_item_ids'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if has_column == 0 {
+                    conn.execute(
+                        "ALTER TABLE llm_wiki_events ADD COLUMN skipped_item_ids TEXT",
+                        [],
+                    )?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            })();
+
+            match applied.and_then(|added| {
+                conn.execute_batch("COMMIT;")?;
+                Ok(added)
+            }) {
+                Ok(true) => {
+                    // stderr: under `--mcp` stdout is the JSON-RPC channel.
+                    eprintln!(
+                        "[ct::migrate] events skipped-ids (slot \
+                         {EVENTS_SKIPPED_IDS_VERSION}): added CT-local \
+                         skipped_item_ids to llm_wiki_events"
+                    );
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(e);
+                }
+            }
+        }
+    }
+    // Stamp only when the fresh stamp equals the immediately preceding tail
+    // (the V35 tail predicate; INSERT OR IGNORE makes re-stamps free). A
+    // rootless deferred open sits below 35 and cannot mask an unstamped V35.
+    let stamped_now: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+        [],
+        |r| r.get(0),
+    )?;
+    if stamped_now == DEPOSIT_LEDGER_SKIPPED_VERSION {
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_version (version) VALUES (?1)",
+            [EVENTS_SKIPPED_IDS_VERSION],
         )?;
     }
     Ok(())
@@ -4163,7 +4272,7 @@ mod tests {
         let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, DEPOSIT_LEDGER_SKIPPED_VERSION, "V35 is the stamp tail");
+        assert_eq!(v, EVENTS_SKIPPED_IDS_VERSION, "V36 is the stamp tail");
 
         // One-shot backfill semantics: an indexed row was backfilled from `hash`;
         // embed_key got NO migration backfill (NULL until a writer stamps it).
@@ -6200,11 +6309,12 @@ mod tests {
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            v, DEPOSIT_LEDGER_SKIPPED_VERSION,
-            "V35 is the tail: V22 then V23 then V24 then V25 then V26 then V27 then V28 then V29 \
+            v, EVENTS_SKIPPED_IDS_VERSION,
+            "V36 is the tail: V22 then V23 then V24 then V25 then V26 then V27 then V28 then V29 \
              then V30 then V33 (engine9 mirror) then V34 (OKF v0.3 mirror) then V35 (deposit \
-             ledger `skipped`; V22-gated, sso9 31/32 skip in-memory) must be stamped when the \
-             migration runs"
+             ledger `skipped`) then V36 (events `skipped_item_ids`; stamp V22-gated, body \
+             ungated per the V27/V30 pattern; sso9 31/32 skip \
+             in-memory) must be stamped when the migration runs"
         );
 
         let rewritten_path: String = conn
@@ -6248,12 +6358,13 @@ mod tests {
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            version, DEPOSIT_LEDGER_SKIPPED_VERSION,
+            version, EVENTS_SKIPPED_IDS_VERSION,
             "rooted open stamps 26 (ontology gate wave), 27 (embed scheme), \
              28 (two-stage columns), 29 (adjudication hold), 30 (area), \
-             33 (engine9 mirror; sso9 31/32 skip in-memory) and \
-             34 (OKF v0.3 mirror); V35 (deposit ledger `skipped`) is the tail, \
-             MAX must be 35",
+             33 (engine9 mirror; sso9 31/32 skip in-memory), \
+             34 (OKF v0.3 mirror) and 35 (deposit ledger `skipped`); \
+             V36 (events `skipped_item_ids`) is the tail, \
+             MAX must be 36",
         );
 
         let agents: String = conn
@@ -6524,9 +6635,9 @@ mod tests {
         );
         assert_eq!(
             max_version(&conn),
-            DEPOSIT_LEDGER_SKIPPED_VERSION,
-            "rooted open stamps 22..29, V30, V33, V34 and V35 (the tail; the \
-             last four gated on V22)"
+            EVENTS_SKIPPED_IDS_VERSION,
+            "rooted open stamps 22..29, V30, V33, V34, V35 and V36 (the tail; \
+             the last five gated on V22)"
         );
     }
 
@@ -8747,7 +8858,7 @@ mod tests {
         let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 35, "V35 is the stamp tail after the upgrade open");
+        assert_eq!(v, 36, "V36 is the stamp tail after the upgrade open");
         assert_eq!(
             v35_stamp_rows(&conn, 34),
             1,
@@ -8783,7 +8894,7 @@ mod tests {
         let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 35, "V35 is the stamp tail after the upgrade open");
+        assert_eq!(v, 36, "V36 is the stamp tail after the upgrade open");
         v35_assert_ledger_rows_survive(&conn);
 
         conn.execute(
@@ -8810,7 +8921,10 @@ mod tests {
         let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 35, "a fresh rooted brain stamps V35 as the tail");
+        assert_eq!(
+            v, 36,
+            "a fresh rooted brain stamps V36 as the tail (V35 landed; V36 rides the same open)"
+        );
 
         let sql: String = conn
             .query_row(
@@ -8870,7 +8984,10 @@ mod tests {
         let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 35, "the stamp stays 35 across the re-open");
+        assert_eq!(
+            v, 36,
+            "the stamp stays 36 across the re-open (V36 is the tail)"
+        );
     }
 
     /// §7.1 test 6 (first part): a brain with the V22 gate closed (rootless
@@ -9317,9 +9434,13 @@ mod tests {
                     let conn = Connection::open(&path).unwrap();
                     conn.execute_batch("PRAGMA busy_timeout = 5000;").unwrap();
                     barrier.wait();
-                    // Open-path order: the guard also needs the V34 columns.
+                    // Open-path order: the guard also needs the V34 columns,
+                    // the V35 deposit-ledger step, and the V36 events
+                    // skipped_item_ids column (the ladder tail).
                     apply_engine9_mirror(&conn)
                         .and_then(|()| apply_okf_v03_mirror(&conn))
+                        .and_then(|()| apply_deposit_ledger_skipped(&conn))
+                        .and_then(|()| apply_events_skipped_ids(&conn))
                         .map_err(|e| e.to_string())
                 })
             })
