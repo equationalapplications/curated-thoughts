@@ -2989,8 +2989,8 @@ fn resolve_edge_endpoint_vocabulary(
 ) -> Result<Option<EdgeVocabulary>> {
     // Rung 1a — explicit opt-out on either endpoint → skip the gate. A read
     // FAULT never reads as "no row" in the disarming direction (D8): it
-    // warns and falls through to the ladder — the fail-safe direction, more
-    // gating, never less.
+    // propagates as an error (#390 item 3) — the commit fails loudly rather
+    // than continuing fail-open; more gating, never less.
     //
     // A fact/task endpoint's opt-out lives on its OWNING entity (the same
     // mapping the ladder below walks), so check the owner as well as the

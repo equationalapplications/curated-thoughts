@@ -387,6 +387,13 @@ fn count_sweepable_pending_payloads(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut count = 0usize;
     for payload in rows {
+        // Corrupt rows that never mention `area` cannot affect the rename —
+        // skip them instead of failing every rename in the group over
+        // unrelated hand-edited junk (T1.5-r4 MINOR). Rows that DO mention
+        // `area` still go through the fail-closed parse below.
+        if !payload.contains("\"area\"") {
+            continue;
+        }
         let parsed: serde_json::Value = serde_json::from_str(&payload)
             .with_context(|| "rename refused: unreadable pending proposal payload")?;
         if parsed.get("area").and_then(|a| a.as_str()) == Some(old) {
@@ -439,6 +446,13 @@ fn sweep_pending_proposal_areas(
         rows
     };
     for (rowid, payload) in rows {
+        // Corrupt rows that never mention `area` cannot affect the rename —
+        // skip them instead of failing the whole rename over unrelated
+        // hand-edited junk (T1.5-r4 MINOR). Rows that DO mention `area`
+        // still go through the fail-closed parse below.
+        if !payload.contains("\"area\"") {
+            continue;
+        }
         // Top-level anchor: the parsed area must be the old name. A nested
         // `"area"` token elsewhere in the payload never satisfies this and
         // is left untouched.
