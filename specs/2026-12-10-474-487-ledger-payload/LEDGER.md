@@ -152,6 +152,43 @@ the single module declaration.
   0 failed** (489.6s) + all integration binaries green. Receipts in the
   vault run dir (`rung2-*.log`).
 
+## CodeRabbit R2 adjudication (2026-12-11, CT kanban 1 per owner order-swap)
+
+CodeRabbit R2 (CHANGES_REQUESTED on `17593578`, 05:41Z): 4 unresolved Minors.
+Every premise was verified against the tree before folding; all four landed
+in the combined T3 fold commit `fc9d3004` and CodeRabbit's R3 pass
+(`fc9d3004`, 11:02Z) auto-resolved all four threads:
+
+- R2#1 (LEDGER.md:193 "explicit re-kick" reads as a supported retry action on
+  an existing file): re-kick wording corrected across LEDGER:96-97/:193-195
+  and spec §2.1/§3-test-4 — the only `pending` reset is the app's
+  capture-time `register_app_kick` plain write on a NEWLY captured file; no
+  caller re-kicks an existing deposit path (append-only, `deposit_exists`
+  bail).
+- R2#2 (spec §2.2 documented `entry_row_outbox_payload(&r, &tags,
+  &temporals.get(...))` call would not compile): corrected to the compiled
+  shape — `temporals.get(&id).ok_or(rusqlite::Error::QueryReturnedNoRows)?`.
+- R2#3 (downcast coverage claim had no structural assertion): the T3
+  nit-3 pin test `ledger474_refusal_downcast_threads_to_exit` IS that
+  assertion — folded in the same commit wave.
+- R2#4 (`wisdom_deposit_status` description promised forced-rechunk
+  refusals land `failed` + expose the reason): clause replaced — the
+  forced-rechunk refusal resets the documents row and the pipeline worker
+  logs one informational line; the kick-ledger row is untouched
+  (verified: `pipeline/mod.rs:1040-1041` raise, `:407-412` worker consume,
+  `reset_pending_row` documents-row-only).
+
+## CodeRabbit R3 fold (2026-12-11, CT kanban 1)
+
+R3 (on `fc9d3004`) opened ONE new Minor — and it was real: the R2#3 pin
+test's `include_str!("wisdom_deposit.rs")` included its own test module, so
+the three assertions matched their own string literals (a production exit
+passing `None` would still pass). FOLDED: the test now truncates `src`
+before `#[cfg(test)]\nmod tests` (production slice, lines 1-2009), all three
+fragments verified present in the production slice
+(`wisdom_deposit.rs:1144/1145/1180`), and the doc comment + spec §3-test-1
+record the production-only restriction.
+
 ## CodeRabbit R1 adjudication (post ready-flip, 2026-12-10 evening)
 
 CodeRabbit: CHANGES_REQUESTED, 4 threads, all Minor. Every finding

@@ -6971,11 +6971,18 @@ mod tests {
     /// #474 T3-opus item 3: pin the downcast → format!("{e:#}") →
     /// ingest_refusal.as_deref() threading. If this regressed to None, the
     /// refusal would silently come back as `no_ingest_host` + NULL error and
-    /// every behavioral test would stay green (source-level pin, same
-    /// pattern as the MCP-description pin).
+    /// every behavioral test would stay green (source-level pin over the
+    /// PRODUCTION slice only — `src` is truncated before the tests module so
+    /// the assertions cannot match their own string literals; a production
+    /// exit call that passes `None` fails this check, same pattern as the
+    /// MCP-description pin).
     #[test]
     fn ledger474_refusal_downcast_threads_to_exit() {
         let src = include_str!("wisdom_deposit.rs");
+        let src = src
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("production slice before the tests module must exist");
         assert!(
             src.contains("downcast_ref::<crate::pipeline::IngestRefused>()"),
             "the IngestRefused downcast must exist at the kick ingest site"
