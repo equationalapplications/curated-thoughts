@@ -174,8 +174,12 @@ pub fn areas_rename(
 
     // Documented choice: zero matching rows is a REFUSAL, not a success.
     // (On execute=true the just-opened transaction drops here and rolls
-    // back — nothing was written inside it.)
-    if ids.is_empty() {
+    // back — nothing was written inside it.) T1.5-r2 MINOR: the refusal
+    // fires only when NEITHER committed entries NOR sweepable pending
+    // payloads match — an area used only by pending proposals must still
+    // rename (otherwise the #365 symptom returns at approval time, after
+    // the areas file already renamed).
+    if ids.is_empty() && count_sweepable_pending_payloads(db, &repo_group, old)? == 0 {
         bail!(
             "rename refused: area `{old}` matches zero rows across hub {hub_id}'s \
              merge group ({} id(s)); nothing to rename",
@@ -201,55 +205,63 @@ pub fn areas_rename(
     // below) feeds BOTH the bump's max and the outbox push — the bump
     // itself never reaches the outbox (issue #452).
     let wall_now = now_ms();
-    let bump_ms = {
-        let max_stored: i64 = tx.query_row(
-            &format!(
-                "SELECT COALESCE(MAX(updated_at), 0) FROM llm_wiki_entries
-                  WHERE id IN ({})",
-                in_placeholders(&ids)
-            ),
-            rusqlite::params_from_iter(ids.iter()),
-            |r| r.get(0),
-        )?;
-        std::cmp::max(wall_now, max_stored.saturating_add(1))
-    };
 
-    // REVIEW M1: the UPDATE is bound to the CAPTURED ids (single source of
-    // truth — UPDATE/outbox divergence is impossible by construction) and the
-    // changed-row count MUST equal `ids.len()`; a mismatch BAILS (refusal),
-    // never a silent partial rename.
-    // §12.6: `updated_at` bumps — it is the change token the remote orders on.
-    let id_placeholders = in_placeholders(&ids);
-    let changed: usize = {
-        let sql = format!(
-            "UPDATE llm_wiki_entries
-                SET area = ?1, updated_at = ?2
-              WHERE id IN ({id_placeholders})"
-        );
-        let mut stmt = tx.prepare(&sql)?;
-        let mut params: Vec<Box<dyn rusqlite::ToSql>> =
-            vec![Box::new(new.to_string()), Box::new(bump_ms)];
-        params.extend(ids.iter().cloned().map(|id| Box::new(id) as _));
-        stmt.execute(rusqlite::params_from_iter(
-            params.iter().map(|b| b.as_ref()),
-        ))?
-    };
-    if changed != ids.len() {
-        bail!(
-            "rename refused: UPDATE matched {changed} of {} captured row(s) — \
-             refusing a partial rename; transaction rolled back",
-            ids.len()
-        );
+    // T1.5-r2 MINOR: with zero committed entries the entry leg below is a
+    // no-op — an `IN ()` UPDATE would be invalid SQL, so skip it and let
+    // the pending-payload sweep carry the rename.
+    if !ids.is_empty() {
+        let bump_ms = {
+            let max_stored: i64 = tx.query_row(
+                &format!(
+                    "SELECT COALESCE(MAX(updated_at), 0) FROM llm_wiki_entries
+                      WHERE id IN ({})",
+                    in_placeholders(&ids)
+                ),
+                rusqlite::params_from_iter(ids.iter()),
+                |r| r.get(0),
+            )?;
+            std::cmp::max(wall_now, max_stored.saturating_add(1))
+        };
+
+        // REVIEW M1: the UPDATE is bound to the CAPTURED ids (single source of
+        // truth — UPDATE/outbox divergence is impossible by construction) and the
+        // changed-row count MUST equal `ids.len()`; a mismatch BAILS (refusal),
+        // never a silent partial rename.
+        // §12.6: `updated_at` bumps — it is the change token the remote orders on.
+        let id_placeholders = in_placeholders(&ids);
+        let changed: usize = {
+            let sql = format!(
+                "UPDATE llm_wiki_entries
+                    SET area = ?1, updated_at = ?2
+                  WHERE id IN ({id_placeholders})"
+            );
+            let mut stmt = tx.prepare(&sql)?;
+            let mut params: Vec<Box<dyn rusqlite::ToSql>> =
+                vec![Box::new(new.to_string()), Box::new(bump_ms)];
+            params.extend(ids.iter().cloned().map(|id| Box::new(id) as _));
+            stmt.execute(rusqlite::params_from_iter(
+                params.iter().map(|b| b.as_ref()),
+            ))?
+        };
+        if changed != ids.len() {
+            bail!(
+                "rename refused: UPDATE matched {changed} of {} captured row(s) — \
+                 refusing a partial rename; transaction rolled back",
+                ids.len()
+            );
+        }
     }
 
     // #365 (spec §3.3): sweep the pending-proposal payloads whose top-level
     // `area` matches the old name, inside the SAME IMMEDIATE transaction.
     // Proposal rows are LOCAL-ONLY — no outbox replication exists for
     // curated_proposals rows, so this pushes none.
-    sweep_pending_proposal_areas(&tx, old, new)?;
+    sweep_pending_proposal_areas(&tx, &repo_group, old, new)?;
 
-    // Full-row payloads (Task 7 shape) for exactly the renamed set.
-    {
+    // Full-row payloads (Task 7 shape) for exactly the renamed set. Skipped
+    // when no committed entries were renamed (T1.5-r2 MINOR: the sweep-only
+    // path has nothing to push).
+    if !ids.is_empty() {
         let placeholders2 = in_placeholders(&ids);
         let sql = format!(
             "SELECT id, entity_id, title, body, tags, confidence, source_type, source_hash,
@@ -349,11 +361,49 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// T1.5-r2 MINOR: read-only companion to [`sweep_pending_proposal_areas`] —
+/// counts pending-proposal pending-item payloads whose TOP-LEVEL `area`
+/// matches `old`, scoped to the SAME merge-group filter the sweep applies.
+/// Runs before any write so the zero-rows refusal can stay a refusal for
+/// genuinely untouched areas while letting pending-only areas rename.
+fn count_sweepable_pending_payloads(
+    conn: &Connection,
+    repo_group: &[String],
+    old: &str,
+) -> Result<usize> {
+    let placeholders = in_placeholders(repo_group);
+    let sql = format!(
+        "SELECT i.payload FROM curated_proposal_items i
+          JOIN curated_proposals p ON p.id = i.proposal_id
+         WHERE p.status = 'pending' AND i.status = 'pending'
+           AND p.entity_id IN ({placeholders})"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params_from_iter(repo_group.iter().map(String::as_str)),
+            |r| r.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut count = 0usize;
+    for payload in rows {
+        let parsed: serde_json::Value = serde_json::from_str(&payload)
+            .with_context(|| "rename refused: unreadable pending proposal payload")?;
+        if parsed.get("area").and_then(|a| a.as_str()) == Some(old) {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 /// #365 (spec §3.3): rewrite the `area` value in every pending
 /// `curated_proposal_items` payload whose TOP-LEVEL `area` matches `old`.
 /// Runs inside the rename's IMMEDIATE transaction; resolved proposals and
 /// non-pending items are excluded by the dual status filter (proposal
-/// pending AND item pending). No outbox: proposal rows are local-only
+/// pending AND item pending). Scoped to the renamed hub's merge group
+/// (`p.entity_id IN (repo_group)` — T1.5-r2 BLOCKER: other hubs' pending
+/// payloads that share the area name stay byte-identical). No outbox:
+/// proposal rows are local-only
 /// (spec §3.3 note).
 ///
 /// The implementation is a surgical byte-level replacement anchored on the
@@ -364,17 +414,27 @@ fn now_ms() -> i64 {
 /// and the result re-parsed with fail-closed post-conditions: valid JSON
 /// and the top-level area reading `new` — a nested-key token hit bails the
 /// whole rename.
-fn sweep_pending_proposal_areas(tx: &Transaction, old: &str, new: &str) -> Result<()> {
+fn sweep_pending_proposal_areas(
+    tx: &Transaction,
+    repo_group: &[String],
+    old: &str,
+    new: &str,
+) -> Result<()> {
     let old_token = format!("\"area\":{}", serde_json::to_string(old)?);
     let new_token = format!("\"area\":{}", serde_json::to_string(new)?);
     let rows: Vec<(i64, String)> = {
-        let mut stmt = tx.prepare(
+        let placeholders = in_placeholders(repo_group);
+        let mut stmt = tx.prepare(&format!(
             "SELECT i.rowid, i.payload FROM curated_proposal_items i
               JOIN curated_proposals p ON p.id = i.proposal_id
-             WHERE p.status = 'pending' AND i.status = 'pending'",
-        )?;
+             WHERE p.status = 'pending' AND i.status = 'pending'
+               AND p.entity_id IN ({placeholders})"
+        ))?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map(
+                rusqlite::params_from_iter(repo_group.iter().map(String::as_str)),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
@@ -792,6 +852,7 @@ mod tests {
     /// top-level `area`.
     fn seed_proposal_with_area_payload(
         conn: &Connection,
+        entity_id: &str,
         proposal_id: &str,
         item_id: &str,
         item_status: &str,
@@ -800,8 +861,8 @@ mod tests {
     ) -> String {
         conn.execute(
             "INSERT OR IGNORE INTO curated_proposals (id, kind, entity_id, model, status, created_at)
-             VALUES (?1, 'update_entity', 'ent-hub', 'test', ?2, 100)",
-            rusqlite::params![proposal_id, proposal_status],
+             VALUES (?1, 'update_entity', ?2, 'test', ?3, 100)",
+            rusqlite::params![proposal_id, entity_id, proposal_status],
         )
         .unwrap();
         let payload = serde_json::to_string(&serde_json::json!({
@@ -844,6 +905,7 @@ mod tests {
 
         let pending_before = seed_proposal_with_area_payload(
             &conn,
+            "ent-hub",
             "prop-pend",
             "it-pend",
             "pending",
@@ -852,6 +914,7 @@ mod tests {
         );
         let accepted_before = seed_proposal_with_area_payload(
             &conn,
+            "ent-hub",
             "prop-pend",
             "it-acc",
             "accepted",
@@ -859,7 +922,7 @@ mod tests {
             "old",
         );
         let resolved_before = seed_proposal_with_area_payload(
-            &conn, "prop-res", "it-res", "pending", "approved", "old",
+            &conn, "ent-hub", "prop-res", "it-res", "pending", "approved", "old",
         );
 
         let report = areas_rename(&conn, &cfg, "ent-hub", "old", "new", true).unwrap();
@@ -895,7 +958,7 @@ mod tests {
         seed_entity(&conn, "ent-hub");
         seed_fact(&conn, "fact-surv", "ent-hub", Some("old"), 100);
         let before = seed_proposal_with_area_payload(
-            &conn, "prop-dry", "it-dry", "pending", "pending", "old",
+            &conn, "ent-hub", "prop-dry", "it-dry", "pending", "pending", "old",
         );
 
         let report = areas_rename(&conn, &cfg, "ent-hub", "old", "new", false).unwrap();
@@ -933,8 +996,9 @@ mod tests {
         let (cfg, _) = cfg_with_hub(dir.path(), AREAS_YAML);
         seed_entity(&conn, "ent-hub");
         seed_fact(&conn, "fact-surv", "ent-hub", Some("old"), 100);
-        let before =
-            seed_proposal_with_area_payload(&conn, "prop-sp", "it-sp", "pending", "pending", "old");
+        let before = seed_proposal_with_area_payload(
+            &conn, "ent-hub", "prop-sp", "it-sp", "pending", "pending", "old",
+        );
         // Hand-edited spaced form: the top-level area is still `old`, but
         // the compact `"area":"old"` token the sweep rewrites is absent.
         let spaced = before.replacen("\"area\":\"old\"", "\"area\": \"old\"", 1);
@@ -958,6 +1022,81 @@ mod tests {
             spaced,
             "the refusal rolls the transaction back: payload untouched"
         );
+    }
+
+    /// T1.5-r2 BLOCKER: the pending-payload sweep is scoped to the renamed
+    /// hub's merge group. A pending item of an OUT-OF-GROUP entity that
+    /// happens to use the same area name must stay byte-identical — the
+    /// sweep rewrites only this hub's proposals.
+    #[test]
+    fn rename_sweep_leaves_out_of_group_pending_payloads_untouched() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, _) = cfg_with_hub(dir.path(), AREAS_YAML);
+        seed_entity(&conn, "ent-hub");
+        seed_entity(&conn, "ent-other");
+        seed_fact(&conn, "fact-surv", "ent-hub", Some("old"), 100);
+
+        seed_proposal_with_area_payload(
+            &conn,
+            "ent-hub",
+            "prop-pend",
+            "it-pend",
+            "pending",
+            "pending",
+            "old",
+        );
+        let other_before = seed_proposal_with_area_payload(
+            &conn,
+            "ent-other",
+            "prop-other",
+            "it-other",
+            "pending",
+            "pending",
+            "old",
+        );
+
+        let report = areas_rename(&conn, &cfg, "ent-hub", "old", "new", true).unwrap();
+        assert!(report.executed);
+
+        let v: serde_json::Value = serde_json::from_str(&item_payload(&conn, "it-pend")).unwrap();
+        assert_eq!(v["area"], serde_json::json!("new"), "hub payload is swept");
+
+        assert_eq!(
+            item_payload(&conn, "it-other"),
+            other_before,
+            "out-of-group pending payload must stay byte-identical"
+        );
+    }
+
+    /// T1.5-r2 MINOR: an area used ONLY by pending proposal payloads (zero
+    /// committed entries) must still rename — the zero-rows refusal fires
+    /// only when NEITHER committed entries NOR sweepable pending payloads
+    /// match. Otherwise the #365 symptom returns at approval time (the
+    /// areas file already renamed, approvals writing the stale old name).
+    #[test]
+    fn rename_sweeps_pending_only_area_without_committed_entries() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, _) = cfg_with_hub(dir.path(), AREAS_YAML);
+        seed_entity(&conn, "ent-hub");
+
+        seed_proposal_with_area_payload(
+            &conn,
+            "ent-hub",
+            "prop-only",
+            "it-only",
+            "pending",
+            "pending",
+            "old",
+        );
+
+        let report = areas_rename(&conn, &cfg, "ent-hub", "old", "new", true).unwrap();
+        assert!(report.executed);
+        assert_eq!(report.rows, 0, "no committed entries to rename");
+
+        let v: serde_json::Value = serde_json::from_str(&item_payload(&conn, "it-only")).unwrap();
+        assert_eq!(v["area"], serde_json::json!("new"), "pending payload swept");
     }
 
     /// Gauntlet fix 5: a skewed-back local clock must never LOWER the

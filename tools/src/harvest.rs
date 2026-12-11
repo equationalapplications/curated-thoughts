@@ -90,6 +90,7 @@ const REQUIRED_TABLES: &[&str] = &[
 const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("curated_proposals", "reviewed_by"),
     ("chunks", "content_hash"),
+    ("llm_wiki_events", "skipped_item_ids"),
 ];
 
 /// Check every object the harvest reads, by name only (spec §4.2, r2-m3).
@@ -885,7 +886,6 @@ pub fn classify_items(
     Ok(())
 }
 
-/// The commit's resolution-event reconciliation (spec §4.3, r3-MAJOR-1).
 /// One recorded skip on the paired resolution event (#424, spec §3.2): the
 /// item id and its reason class (`"unanchored"` | `"duplicate"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -907,6 +907,7 @@ pub struct PairedSkip {
     pub matched_flag: Option<String>,
 }
 
+/// The commit's resolution-event reconciliation (spec §4.3, r3-MAJOR-1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Reconciliation {
     /// `paired` | `none_by_design` | `missing` | `ambiguous`.
@@ -1190,11 +1191,13 @@ pub const AGENT_TIER_REVIEW: &str = "agent_tier_review";
 
 pub const PACK_VERSION: u32 = 1;
 
+/// `not_promotable_reason` value for the #424 recorded-skip rule (spec
+/// §3.2): a pack whose paired event records a skip is inspection-only.
+pub const RECORDED_SKIP_INSPECTION_ONLY: &str = "recorded_skip_inspection_only";
+
 /// The first failed promotion condition, in spec order (§4.3). The #424
 /// recorded-skip rule leads: a pack whose paired event records a skip is
 /// inspection-only regardless of reconciliation.
-pub const RECORDED_SKIP_INSPECTION_ONLY: &str = "recorded_skip_inspection_only";
-
 fn not_promotable_reason(
     rec: &Reconciliation,
     sources: &[HarvestedSource],
@@ -1764,6 +1767,33 @@ mod tests {
             .unwrap();
         drop(conn);
         assert_gate_names(&db, "chunks.content_hash");
+    }
+
+    #[test]
+    fn harvest_schema_gate_names_missing_events_skipped_item_ids() {
+        let (_dir, db) = scratch_brain();
+        let conn = Connection::open(&db).unwrap();
+        // Indexes and triggers that name the column must go first, or SQLite
+        // refuses the DROP COLUMN.
+        let dependents: Vec<(String, String)> = conn
+            .prepare(
+                "SELECT type, name FROM sqlite_master
+                 WHERE type IN ('index','trigger') AND tbl_name = 'llm_wiki_events'
+                   AND sql LIKE '%skipped_item_ids%'",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for (kind, name) in dependents {
+            conn.execute_batch(&format!("DROP {} \"{}\";", kind.to_uppercase(), name))
+                .unwrap();
+        }
+        conn.execute_batch("ALTER TABLE llm_wiki_events DROP COLUMN skipped_item_ids;")
+            .unwrap();
+        drop(conn);
+        assert_gate_names(&db, "llm_wiki_events.skipped_item_ids");
     }
 
     #[test]
