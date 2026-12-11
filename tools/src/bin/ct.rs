@@ -100,7 +100,7 @@ enum Cmd {
     },
     /// Soft-delete wiki entries whose source references are demonstrably
     /// ungrounded (write; requires --yes). The REAL reconcile command (D14);
-    /// `ct reconcile` remains as a deprecated non-breaking alias.
+    /// `ct heal` remains as a deprecated non-breaking alias (`ReconcileAlias`).
     Reconcile {
         /// Confirm the write.
         #[arg(long)]
