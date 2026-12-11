@@ -918,12 +918,15 @@ pub struct Reconciliation {
     pub event_unanchored: Option<u32>,
     /// #424: the paired event's `skipped_item_ids` column — the recorded
     /// skip identity, `[{"id","reason"}]` objects. Empty when the column is
-    /// NULL (pre-migration rows) or carries no skips.
+    /// NULL (pre-V36 rows, or post-V36 events that wrote no skips) or
+    /// carries no skip objects.
     pub event_skipped_ids: Vec<SkippedItemRef>,
-    /// #424: the paired event's `skipped_item_ids` was non-NULL. Legacy rows
-    /// (pre-V36) carry NULL — their non-zero summary counts still mark the
-    /// pack inspection-only via [`Reconciliation::has_recorded_skip`]; NULL
-    /// must never read as "zero skips".
+    /// #424: the paired event's `skipped_item_ids` was non-NULL. NULL means
+    /// NO identity was recorded — either a legacy pre-V36 row or a post-V36
+    /// event that wrote no skips (`write_resolution_event` stores NULL when
+    /// the skip list is empty) — and such a row is inspection-only only via
+    /// non-zero summary counts ([`Reconciliation::has_recorded_skip`]). NULL
+    /// must never read as "skips recorded".
     pub event_skips_recorded: bool,
     /// Items with `system_duplicate`.
     pub flagged_duplicates: u32,
@@ -1125,8 +1128,9 @@ pub fn reconcile(
             rec.event_duplicates = parse_count(summary, PHRASE_DUPLICATES);
             rec.event_unanchored = parse_count(summary, PHRASE_UNANCHORED);
             // #424: the paired event's skip identity. `skipped_item_ids`
-            // non-NULL means recorded (post-V36 row); NULL is the legacy
-            // pre-migration shape and never reads as "zero skips".
+            // non-NULL means recorded. NULL means NO identity was recorded —
+            // a legacy pre-V36 row OR a post-V36 event with no skips — and
+            // is inspection-only only via non-zero summary counts.
             rec.event_skips_recorded = skipped_raw.is_some();
             rec.event_skipped_ids = parse_skipped_item_ids(skipped_raw);
             rec.reconciled = match (rec.event_duplicates, rec.event_unanchored) {
