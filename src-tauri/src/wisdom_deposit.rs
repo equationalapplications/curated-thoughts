@@ -6323,8 +6323,10 @@ mod tests {
             "OQ-2 ruling A: no untyped watcher-lane exception text; every error ends failed"
         );
         assert!(
-            src.contains("a typed ingest refusal lands failed carrying the true refusal reason"),
-            "#474 (owner design pin 2026-12-10): the refusal contract text must be in the description"
+            src.contains(
+                "when no generation host is available, a typed ingest refusal lands failed carrying the true refusal reason",
+            ),
+            "#474 (owner design pin 2026-12-10): the qualified refusal contract text must be in the description"
         );
         assert!(
             !src.contains("does not advance (documented known gap"),
@@ -6923,6 +6925,42 @@ mod tests {
                         ),
                     ),
                     "the refused row must land failed + true refusal text (#474)"
+                );
+            }
+        });
+    }
+
+    /// #474 spec §3 test 4 (helper-level, same sanctioned seam as the
+    /// pinning test): a re-kick of the same content version resets the row
+    /// to `pending` via the plain register-kick write, and the refusal
+    /// re-lands `failed` + text — bounded cadence, no state loop (the reset
+    /// only happens through an explicit re-kick, never automatically).
+    #[test]
+    fn ledger474_bounded_retry_refusal_relands_failed_with_text() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let refused = "immutable-source-files/agents/refusal-rekick.md";
+            let reason = "ingest refused: forced pure rechunk would orphan evidence hashes";
+            {
+                let conn = ctx.conn.lock().unwrap();
+                set_kick_state(&conn, refused, "chunked", None).unwrap();
+                let state = host_unavailable_exit(&conn, refused, Some(reason)).unwrap();
+                assert_eq!(state, "failed", "first kick lands failed");
+                // Second kick of the SAME content version: the register-kick
+                // plain write resets the row to `pending` (T5 sweep: outcome
+                // writes never clobber terminal states, so the reset is the
+                // only path back), and the refusal re-lands `failed` + text.
+                set_kick_state(&conn, refused, "pending", None).unwrap();
+                let state = host_unavailable_exit(&conn, refused, Some(reason)).unwrap();
+                assert_eq!(state, "failed", "re-kick re-lands failed with the text");
+                assert_eq!(
+                    ledger_row(&conn, refused),
+                    ("failed".to_string(), Some(reason.to_string())),
+                    "the refusal text must ride the error column again"
                 );
             }
         });

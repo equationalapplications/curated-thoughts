@@ -25,7 +25,7 @@ Owner ruling on record: **OQ-4 part 2 = B** (2026-12-09) — the refusal must la
 
 ### 1.2 #487 — the entries outbox payload SELECT is duplicated across two writers
 
-`kind_retag.rs` `push_entry_updates` (:286-335 region) and `tier_switch_clear.rs` `push_entry_updates` (:181) each carry a ~60-line copy of the same 25-column `llm_wiki_entries` SELECT + positional `wiki_fact_outbox_payload` call. When an entries column is added, a missed column silently drops it from one writer's payloads. Both call sites are covered by payload-parity unit tests (drift fails loudly), but the structural duplication is the #451 follow-through debt (filed from the T3 review of PR #485).
+`kind_retag.rs` `push_entry_updates` (:286-335 region) and `tier_switch_clear.rs` `push_entry_updates` (:181) each carry a ~60-line copy of the same 26-column `llm_wiki_entries` SELECT + positional `wiki_fact_outbox_payload` call. When an entries column is added, a missed column silently drops it from one writer's payloads. Both call sites are covered by payload-parity unit tests (drift fails loudly), but the structural duplication is the #451 follow-through debt (filed from the T3 review of PR #485).
 
 ## 2. Design
 
@@ -55,7 +55,7 @@ pub(crate) fn entry_row_outbox_payload(
 
 - Re-derives `OkfV03Cols::from_row(r, 22)` inside the helper.
 - Reads `okf_type` **from the row** — invariant pinned: **payload `okf_type` == the row's column** for both writers (kind_retag updates the column first and re-reads it, kind_retag.rs:306-309; tier_switch_clear NULLs the column first, so the payload carries the explicit null). This is a deliberate simplification of the issue's suggested `okf_type_override: Option<&str>` parameter: both call sites already guarantee column-payload parity by write order, so an override parameter would add a second way to be wrong. Recorded in LEDGER as a spec-level deviation from the issue sketch (same invariant, smaller surface).
-- The 25-column SELECT string also moves into the helper module (`pub(crate) const ENTRY_PAYLOAD_COLS_SQL` or a `prepare_entry_payload_query` helper) so the column list exists exactly once; each writer keeps its own `WHERE` clause and `FactTemporal::load_many`.
+- The 26-column SELECT string also moves into the helper module (`pub(crate) const ENTRY_PAYLOAD_COLS_SQL` or a `prepare_entry_payload_query` helper) so the column list exists exactly once; each writer keeps its own `WHERE` clause and `FactTemporal::load_many`.
 - `kind_retag.rs` and `tier_switch_clear.rs` shrink to: SELECT with the shared column list → `FactTemporal::load_many` → loop calling `entry_row_outbox_payload(&r, &temporals.get(...))` → push.
 - **Boundary:** the helper imports `wiki_fact_outbox_payload`, `FactTemporal`, `OkfV03Cols` from `commit.rs` **read-only** (owner-confirmed). Zero edits to `commit.rs`, `areas_rename.rs`, `okf_ddl.rs`, `proposals_api.rs`, `tools/src/harvest.rs`.
 

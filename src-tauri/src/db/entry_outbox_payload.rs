@@ -4,7 +4,7 @@
 //! `kind_retag.rs` (Lane 5 retag) and `tier_switch_clear.rs` (#451 switch
 //! clear) both push one full-row outbox `Update` per changed
 //! `llm_wiki_entries` row. Until #487 each writer carried its own ~60-line
-//! copy of the 25-column SELECT plus the positional
+//! copy of the 26-column SELECT plus the positional
 //! [`wiki_fact_outbox_payload`] call; when an entries column is added, a
 //! missed column silently drops it from one writer's payloads. The column
 //! list and the row→payload mapping now live here, exactly once.

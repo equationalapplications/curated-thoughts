@@ -34,7 +34,7 @@ the normal test binary; claim before any full-suite/heavy cargo run.
 
 ## T3 — #487 implementation (RED → GREEN)
 
-1. New module `src-tauri/src/db/entry_outbox_payload.rs`: shared 25-column
+1. New module `src-tauri/src/db/entry_outbox_payload.rs`: shared 26-column
    SELECT + `entry_row_outbox_payload(r, temporal)` (spec §2.2 invariant:
    payload okf_type == row column).
 2. `kind_retag.rs` + `tier_switch_clear.rs` rewire to the helper; delete both

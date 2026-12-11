@@ -43,7 +43,7 @@ the single module declaration.
       text via the D5.3 guard; downcast site captures `format!("{e:#}")`;
       stale `#474` comments in wisdom_deposit.rs rewritten (owner pin 1).
 - [x] T3: #487 implemented — new `src-tauri/src/db/entry_outbox_payload.rs`
-      (shared 25-column SELECT const + `entry_row_outbox_payload`);
+      (shared 26-column SELECT const + `entry_row_outbox_payload`);
       kind_retag.rs + tier_switch_clear.rs rewired; helper-level parity
       test added; db/mod.rs edit is the single module declaration (owner
       pin). **Second spec-level deviation recorded:** the tags JSON parse
@@ -61,7 +61,7 @@ the single module declaration.
       declared touched set), mcp_server.rs `wisdom_deposit_status`
       description rewritten (user-facing known-gap wording was now false)
       + its source-level pin test updated.
-- [ ] T5: gate suite under heavy-build.owner. Gate findings from run 1:
+- [x] T5: gate suite under heavy-build.owner. Gate findings from run 1:
       fmt had 2 diffs in new code (fixed, clean); clippy caught 2
       `clippy::needless_borrow` (`&r` where `r` is already `&Row` — the
       extraction initially re-borrowed; fixed); the Q10 verb-module
@@ -123,3 +123,28 @@ the single module declaration.
   the `push` callback re-SELECTs the rows, so the shared payload builder
   reads `okf_type` strictly after the NULL UPDATE — column/payload parity
   holds by write order, as the code comment claims.
+- Rung 2 — `pr-review` sonnet-5-5 `--effort high --review-depth xhigh`, cap
+  $0.50 announced in-thread: **APPROVE WITH NITS**, $0.3015 / 13 turns.
+  Receipt (vault):
+  `records/runs/2026-12-10-ct-474-487-pr490/t15-r2-sonnet-xhigh.md`.
+- R2-M1 (same latent gap as F1, new in-scope angle): the rung-2 fix
+  suggestion (handle the refusal before the host gate) is **REJECTED as
+  scope expansion** — same OUT-OF-SCOPE adjudication as F1. The in-scope
+  part is FOLDED: the `wisdom_deposit_status` tool description now says
+  "**when no generation host is available**, a typed ingest refusal lands
+  failed…" (it previously stated the contract unconditionally, which is
+  only true on the no-host arm), and its source-level pin test follows.
+- R2-M2: spec §3 test 4 (bounded retry) had no test — **FOLDED**: new
+  helper-level test `ledger474_bounded_retry_refusal_relands_failed_with_text`
+  (re-kick resets `pending` via the plain register-kick write; refusal
+  re-lands `failed` + text; same sanctioned seam).
+- R2 nits FOLDED: "25-column" → "26-column" everywhere (count verified
+  programmatically: 26 names; spec §1.2/§2.2, plan T3, LEDGER T3, module
+  doc comment); LEDGER T5 checkbox ticked (text already reported green).
+- Rung-2 fix-fold gates (heavy-build.owner claimed/released, ALL EXIT=0):
+  fmt clean; clippy src-tauri `--all-targets --features test-utils -D
+  warnings` clean; clippy tools (CI shape) clean; targeted ledger474 3/3
+  (incl. the new bounded-retry test); CI-exact suite
+  `--features test-utils,mcp-server --test-threads=1`: **2426 lib passed /
+  0 failed** (489.6s) + all integration binaries green. Receipts in the
+  vault run dir (`rung2-*.log`).
