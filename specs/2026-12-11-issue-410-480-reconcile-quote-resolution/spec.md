@@ -1,0 +1,183 @@
+# Spec — reconcile quote-resolution: doc-scoped hash probes + quote-resolution fallback (#410 + #480)
+
+**Date:** 2026-12-11
+**Status:** Draft
+**Branch:** lane/410-reconcile-quote-resolution
+**Priority:** P1 — the reconcile sweep re-arms a mass soft-delete on every tick; hash-first anchors die under re-chunk churn while the quoted text survives. One PR closes two open issues.
+**Closes:** #410, #480 (owner ruling 2026-12-11: fold #480 into this spec; this PR closes both).
+**Cleanup:** per `AGENTS.md` §Lifecycle (owner-approved 2026-12-08, #462): `plan.md` and `LEDGER.md` are transient and are archived in-tree with the PR; a post-merge follow-through commit on main flips this status line to `Implemented`, citing the merge commit. No cleanup PR.
+**References (parked / hands-off):** #341 stays parked (owner ruling 2026-12-11). Step-3 surfaces #420, #367, #297, #296, #465 are hands-off for this lane. Zero-new-issues freeze: spec discoveries go to Errata, never new tickets.
+
+**Inputs:** owner rulings below, issue equationalapplications/curated-thoughts#410 (engine handoff from expo-llm-wiki#486/#500), issue #480, Step-0 dry-run 2026-12-11 (§Errata).
+
+## Owner rulings this spec implements
+
+- **D6 (verbatim):** "the heal → reconcile rename lands as the first commit of the step's first pull request (D6) — covering the Librarian job's names everywhere they appear: docs, user-facing messages, spec text, and the app UI (including the Heal Database button and the database heal pass, named in CONTRIBUTING.md §Mechanics by rule)."
+- **D14 (verbatim):** "the Librarian database sweep moves to its reconcile-facing command (`ct reconcile`), with `ct heal` kept as a non-breaking deprecated alias pointing at it; the ontology repair section splits onto its own explicitly named subcommand; ... persisted DB/event identifiers (such as the healed event kind in the events table) are historical storage schema — stored event strings are not migrated or renamed."
+- **Rename status:** commit `0151a5d2` IS the D6/D14 rename and is ALREADY LANDED as this PR's commit 1 (`db/heal.rs` → `db/reconcile.rs`, `db/heal_ontology.rs` → `db/ontology_repair.rs`, `heal_invalid_sources*` → `reconcile_*`, `ontology_heal_pass` → `ontology_repair_pass`, `HealScheduler` → `ReconcileScheduler`, `ct reconcile` real command, `ct ontology-repair` split, `ct heal` deprecated alias, UI "Reconcile Database", wire key `healing`). This spec documents it as landed, cites the commit, and does not re-spec it.
+- **Fold ruling (owner, 2026-12-11):** #480 folds into this spec; the PR closes #410 AND #480. #480's D8 guard question is an explicit decision line at the spec gate (§8). The owner decides it; this spec does not pre-decide it.
+- **Fix shape (b), owner-approved Q1 2026-11-28:** no schema change, no engine change. See §3.
+
+## Terms
+
+- **Live chunk** — a `chunks` row whose `content_hash` matches an evidence item's hash (after this spec: within the entry's own document, or resolved by quote).
+- **Verdict projection** — the reconcile sweep's per-entry decision that soft-deletes an entry whose source reference is "demonstrably" ungrounded.
+- **Quote resolution** — resolving an evidence item's minted `quote` against the live chunk set of its own document via the `match_quote_prefix` tiers.
+- **Tier 1 / tier 2** — the existing match tiers: tier 1 = the full normalized quote in exactly one same-doc chunk; tier 2 = a ≥60-char normalized prefix match, narrowed by suffix.
+- **Straddle rescue** — a tier-2 match whose quote spans a chunk seam; the prefix chunk holds the anchor.
+
+## 1. Problem
+
+### 1.1 Hash-first anchors die under re-chunk churn (#410)
+
+The chunk hash is position-bound. `compute_chunk_hash` (`src-tauri/src/db/chunk_hash.rs:18-29`) hashes `sha256(text || doc_path || position_le)`, keeps the first 16 bytes (32 hex chars). Any re-chunk that changes byte boundaries or positions mints new hashes and wipes the old ones (`delete_document_chunks`, `src-tauri/src/db/queries.rs:50-52`). The verdict projection then reads a hash-first, quote-blind, unscoped probe:
+
+- The projection walks live `librarian_inferred` entries (`src-tauri/src/db/reconcile.rs:48-50`, `:75` `WHERE e.deleted_at IS NULL`) and calls `source_ref_is_still_grounded` at `reconcile.rs:97` and `:142`.
+- `source_ref_is_still_grounded` (`src-tauri/src/db/commit.rs:799`) reaches `evidence_has_live_chunk` (`commit.rs:713`, called at `commit.rs:863`).
+- `evidence_has_live_chunk` probes `SELECT 1 FROM chunks WHERE content_hash = ?1 LIMIT 1` (`commit.rs:728`) — a GLOBAL probe over `idx_chunks_content_hash` (`src-tauri/src/db/schema.rs:561`). The path term inside the hash is the only doc scoping today. The re-anchor path repeats the same global probe (`SELECT EXISTS(SELECT 1 FROM chunks WHERE content_hash = ?1)`, `src-tauri/src/db/evidence_reanchor.rs:303`; a second site at `:593`).
+
+Result: every reconcile sweep soft-deletes entries whose quoted text still survives in the same document under a new chunk hash. The wipe+renumber churn re-arms this on every tick. The soft-delete stamp uses the seconds-vs-ms `deleted_at` convention guarded by `SEC_VS_MS_THRESHOLD` (`src-tauri/src/db/schema.rs:9`, migration at `schema.rs:216-235`) — that convention is unchanged by this spec.
+
+### 1.2 The fix machinery already exists, unwired
+
+CT owns the resolution machinery in the re-anchor path; the verdict path does not use it:
+
+- `normalize_for_match` (`evidence_reanchor.rs:740`) — alphanumeric-only, whitespace runs collapse to one space.
+- `ChunkIndex` + `load_chunk_index` (`evidence_reanchor.rs:780`, `:793`) — the per-run chunk snapshot the matcher searches.
+- `match_quote_prefix` (`evidence_reanchor.rs:861`) — tier 1 = full quote in exactly one chunk; tier 2 = ≥60-char normalized prefix with suffix narrowing.
+- `drift_checked` (`evidence_reanchor.rs:942`) — a single match recomputes the hash and rewrites `chunk_id`/`content_hash`/lines; ambiguous or drifted outcomes go to adjudication, never a silent rescue.
+
+### 1.3 The quote survives the wipe (#410)
+
+Evidence items store the minted quote as the whole old chunk text: `quote: chunk.text.clone()` inside `resolve_evidence` (`src-tauri/src/librarian/synthesis.rs:1038`). The quote lives in `librarian_evidence.evidence_json`, so it survives the chunk wipe. This is the resolution key.
+
+### 1.4 The rechunk path can re-enter synthesis (#480)
+
+`requeue_unembedded_docs` (`src-tauri/src/pipeline/mod.rs:1357`) selects `status = 'indexed' AND embed_key IS NULL` documents (`pipeline/mod.rs:1368-1372`) and sends `PipelineJob::rechunk` (`pipeline/mod.rs:1384`). The rechunk Ok arm reaches `generate_summary` (`pipeline/mod.rs:342`). An `indexed` document with NULL `embed_key` can therefore re-enter synthesis autonomously — including re-paying an LLM call for a document whose deposit previously landed `failed`. This contradicts the synthesis-ledger-honesty census line ("the heal tick queues indexed documents for embedding only; it never reaches generate_summary"), corrected as Errata (17) of that spec. The guard question is §8 decision line (b); no code change is pre-decided here.
+
+## 2. Verified cite census (read at HEAD `0151a5d2`)
+
+All cites below were re-verified on this checkout after the rename (pre-rename cites in the issues are stale: `heal.rs`/`heal_ontology.rs` are now `reconcile.rs`/`ontology_repair.rs`, symbols carry the `reconcile_`/`ontology_repair_` names):
+
+| Site | Current cite |
+|---|---|
+| Verdict projection predicate + walk | `src-tauri/src/db/reconcile.rs:48-50`, `:75` |
+| Verdict → grounded calls | `reconcile.rs:97`, `:142` |
+| Shared consumer | `src-tauri/src/db/commit.rs:799` (`source_ref_is_still_grounded`) |
+| Liveness probe | `commit.rs:713` (`evidence_has_live_chunk`), called `:863`; callers `:2018`, `:2544` |
+| Global hash probe (root cause) | `commit.rs:728` |
+| Re-anchor EXISTS probes | `evidence_reanchor.rs:303` (hash), `:312` (chunk id), `:593` (second hash site) |
+| Match machinery | `evidence_reanchor.rs:740` (`normalize_for_match`), `:780`/`:793` (`ChunkIndex`/`load_chunk_index`), `:861` (`match_quote_prefix`), `:942` (`drift_checked`) |
+| Hash mint | `src-tauri/src/db/chunk_hash.rs:18-29` (`compute_chunk_hash`) |
+| Wipe | `src-tauri/src/db/queries.rs:50-52` (`delete_document_chunks`) |
+| Quote mint | `src-tauri/src/librarian/synthesis.rs:1038` |
+| Schema constraints | `src-tauri/src/db/schema.rs:163-166` (`idx_chunks_doc_hash` UNIQUE `(doc_id, content_hash)` partial on `content_hash != ''`), `:561` (`idx_chunks_content_hash` global) |
+| `deleted_at` unit convention | `schema.rs:9` (`SEC_VS_MS_THRESHOLD`), `:216-235` (V12 migration) |
+| GUI reconcile pass | `src-tauri/src/lib.rs:2766` (`reconcile_lost_librarian_inferred`), `lib.rs:693` (CLI wrapper) |
+| CLI surface | `tools/src/bin/ct.rs:96-131` (`Cmd::Reconcile`), `:135` (`Cmd::OntologyRepair`), `:152-153` (`ReconcileAlias`, name `heal`), `:305` (`OntologyCmd{Set}`), `:248` (`WikiCmd`) |
+| #480 path | `pipeline/mod.rs:1357` (`requeue_unembedded_docs`), `:1368-1372` (NULL-`embed_key` select), `:1384` (`PipelineJob::rechunk`), `:342` (`generate_summary` Ok arm) |
+
+## 3. Proposed change (fix shape (b) — no schema change)
+
+### 3.1 Doc-scope the hash probes
+
+`evidence_has_live_chunk` must probe `content_hash` within the entry's own document, not globally. The entry's document is derived through `librarian_evidence.proposal_id` → `curated_proposal_sources.doc_id`. The probe becomes `SELECT 1 FROM chunks WHERE content_hash = ?1 AND doc_id = ?2`. The re-anchor EXISTS probes (`evidence_reanchor.rs:303`, `:593`) gain the same doc scoping, derived from the row's own document. `idx_chunks_doc_hash` (`schema.rs:163-166`) already serves this shape.
+
+### 3.2 Quote-resolution fallback in `evidence_has_live_chunk`
+
+When no evidence item's `content_hash` is live in the entry's document, `evidence_has_live_chunk` must attempt quote resolution before returning false:
+
+1. Extract the shared matcher (`normalize_for_match`, `ChunkIndex`/`load_chunk_index`, `match_quote_prefix`, `drift_checked`) so the verdict path and the re-anchor path cannot drift.
+2. Tier 1: the full normalized quote appears in exactly one same-doc chunk.
+3. Tier 2: a ≥60-char normalized prefix appears in one same-doc chunk, narrowed by suffix.
+4. An entry with a resolving quote is GROUNDED, not soft-deleted.
+5. Adjudication holds keep blocking exactly as today; ambiguous or drifted matches never silently rescue.
+
+### 3.3 Re-anchor policy
+
+- Tier 1 → the containing chunk's own span (today's behavior).
+- Tier 2 straddle → the prefix chunk, flagged as a straddle rescue in the report.
+- Q5 default (owner-approved 2026-11-28): a verbatim quote anywhere in the same document counts as live; the re-anchor points at the surviving copy. Position-neighborhood scoping is deferred.
+
+### 3.4 Doc-scope rationale
+
+`idx_chunks_content_hash` is global, so a hash that survives anywhere grounds an entry — including a different document that re-chunked to the same bytes. Doc scoping plus quote resolution confines both the probe and the rescue to the entry's own document.
+
+## 4. Files touched
+
+- `src-tauri/src/db/commit.rs` — doc-scoped probe + quote-resolution fallback in `evidence_has_live_chunk`; shared matcher extraction; RED tests.
+- `src-tauri/src/db/evidence_reanchor.rs` — doc-scoped EXISTS probes (`:303`, `:593`); consume the extracted matcher; straddle-rescue flag.
+- `src-tauri/src/db/reconcile.rs` — no logic change expected; the projection consumes the fixed `source_ref_is_still_grounded` unchanged; touched only if tests require.
+- New shared module for the extracted matcher (location pinned in plan.md) — or the matcher stays in `evidence_reanchor.rs` and `commit.rs` imports it; the plan pins the choice.
+- `pipeline/mod.rs` — ONLY if the owner picks a D8-style bound or ledger guard at the spec gate (§8 decision line b). Otherwise untouched.
+- `tools/src/bin/ct.rs` — only if the owner picks the nested `ct ontology repair` naming (§8 decision line a). Otherwise untouched.
+- No schema migration, no `schema.rs` change, no `schema_guard.rs` change.
+
+## 5. User-facing strings and CLI surface (already landed; pinned by this spec)
+
+Commit `0151a5d2` fixed the reconcile wording. The PR must not regress it; any touched string keeps reconcile wording:
+
+- `ct reconcile` (real), `ct ontology-repair` (split), `ct heal` (deprecated alias, stderr deprecation notice, combined pre-split behavior).
+- Log targets `[ct::reconcile WARN]` and `[reconcile] scheduler: ...`.
+- App UI "Reconcile Database" / "Reconciling"; wire key `reconciling` (legacy `heal` fallback key kept).
+- Historical storage identifiers stay: the `healed` event-kind string in `events`, `heal_checked_at` columns, `breaker_L_heal` breaker key. No migration, no rename (D14).
+
+## 6. Test plan (RED first)
+
+Every change lands as a RED test first (in-memory SQLite), then the fix, run and read before the next change. New failing tests pin:
+
+1. **Re-chunked same-doc rescue:** an entry whose hash died but whose quote tier-2-resolves in its own document must stay grounded and must re-anchor with a recomputed hash (rewritten `chunk_id`/`content_hash`/lines asserted, not just a true verdict).
+2. **Cross-doc collision pin:** a hash match in a DIFFERENT document must NOT ground the entry (doc-scoping pin).
+3. **Adjudication hold unchanged:** an entry under an adjudication hold stays blocked.
+4. **Tier-1 preference:** a unique full-quote match re-anchors to the containing chunk's own span.
+5. **Edited-text entry:** a quote that resolves nowhere still soft-deletes.
+
+Gate battery (CI-exact): the src-tauri suite with `--test-threads=1` (lib + integration targets), the tools suite, clippy on both crates, frontend vitest (UI strings touched by the rename are already in-tree; run vitest to guard them). Warm-cache cycle times go in the lane record (LEDGER).
+
+## 7. Rejected alternatives
+
+- **Fix shape (a), text-only hash column:** a hash over normalized text alone breaks `idx_chunks_doc_hash` UNIQUE `(doc_id, content_hash)` on same-document duplicates (`schema.rs:163-166`), and keeping the column means a new column — a schema change, which shape (b) forbids.
+- **Fix shape (c), schema change generally:** rejected by the owner-approved shape (b) ruling (Q1 2026-11-28).
+- **Global quote resolution without doc scoping:** a quote matching in another document false-grounds the entry and re-anchors it to the wrong document's chunk.
+- **Position-only normalized-hash variant:** rescues 0 of 3 dead hashes in the Step-0 measurement (§Errata) — the boundary-trimmed re-chunks changed bytes; a normalized-text hash would rescue nothing today at real churn cost.
+
+## 8. Decision lines at the spec gate (owner decides; recommendations stated)
+
+### (a) Ontology-repair command naming
+
+D14 named the split subcommand `ct ontology-repair` (flat), and commit `0151a5d2` already shipped it (`ct.rs:135`). The existing `ct ontology` noun group (`Cmd::Ontology` → `OntologyCmd`, `ct.rs:60-63`, `:305`) currently hosts only `Set`; the repair-adjacent sweeps (`Forget`, `Sweep`, `MergeDuplicates`) live on `WikiCmd` (`ct.rs:248`), not under `ct ontology`.
+
+- Option A (recommended): keep flat `ct ontology-repair`. Zero churn — it is shipped, parse-tested, and named verbatim by D14. Nesting buys nothing: the noun group is config-oriented, and the other sweeps are not nested either.
+- Option B: nest as `ct ontology repair`. Matches the noun group; small churn — rename the variant, keep an alias, re-point parse tests.
+
+**Recommendation: Option A.**
+
+### (b) #480 rechunk re-entry guard
+
+The rechunk path (`requeue_unembedded_docs` → `PipelineJob::rechunk` → `generate_summary` Ok arm) lets an `indexed` document with NULL `embed_key` re-enter synthesis autonomously, including a re-paid LLM call after a `failed` deposit. Three options:
+
+- Option 1: a D8-style attempt bound on the rechunk re-entry.
+- Option 2: a ledger-state guard (the §7.5.6 transient-condition watermark rule — a transient condition must never reach Ok without a current watermark).
+- Option 3: autonomous re-entry is intended embedding-recovery behavior; document it and change nothing.
+
+**Recommendation: Option 2** — the watermark rule is the existing honesty mechanism and this is exactly a transient-condition Ok without a current watermark. But this is owner-decides-at-spec-gate; the spec does not pre-decide it. §4 carries the conditional `pipeline/mod.rs` touch.
+
+### (c) `ct heal` alias behavior (D14 deferred this question to this spec)
+
+- Chosen default (landed in `0151a5d2`, `ct.rs:149-153`): the deprecated alias keeps the combined pre-split behavior (source sweep + ontology repair section) with a byte-identical stdout shape — JSON keys `evaluated`/`soft_deleted`/`edges_purged` plus the ontology section unchanged. This spec states that as the default.
+- Alternative: the alias runs only the source sweep. That breaks scripts that parsed the ontology section — the opposite of "non-breaking alias".
+
+**Recommendation: keep the combined default (landed).** Marked revisable at the gate; the owner may narrow it.
+
+## Errata
+
+(The spec is the durable home for measurement results; plan.md and LEDGER.md are transient, so the Step-0 record lives here.)
+
+- **Step-0 dry-run, 2026-12-11 (read-only scratch copy of the brain; methodology: a faithful Python port of the `match_quote_prefix` tiers + drift gate + hash mint, cross-checked against an independent SQL projection):**
+  - Corpus: 206 live `librarian_inferred` facts. The reconcile projection dooms 23 of them across 3 distinct dead content hashes.
+  - **(i) Fix reach: 23/23 (100%) quote-resolvable** — every doomed entry resolves via the ≥60-char normalized prefix tier (tier 2), and every resolution is within the same document (doc linkage derivable via the `curated_proposal_sources` proposal→`doc_id` join that §3.1 uses).
+  - **(ii) 0 of the 3 dead hashes are pure position moves.** They are boundary-trimmed re-chunks — bytes changed, normalized text survives. A position-only normalized-hash variant would rescue nothing today (§7).
+  - **(iii) Edited-text remainder: 0.**
+  - **The 2026-11-24 audit's 249/1427/43 counts are stale.** The corpus shrank because post-audit reconcile/supersede work HARD-deleted entries (zero soft-deleted rows exist), not because any fix landed. Do not cite 249/1427/43 as current.
+- **Discovery, 2026-12-11 (zero-new-issues freeze):** the `Cmd::Reconcile` doc comment in `tools/src/bin/ct.rs` (~:102-103) reads "`ct reconcile` remains as a deprecated non-breaking alias" — the alias is `ct heal`; the comment names the wrong command (a `0151a5d2` wording slip). Fold a one-line comment fix into this PR's implementation commits if the file is touched (decision line (a) Option B) or note it for the next PR touching `ct.rs`. Recorded here, not filed.
+- **Cite drift:** all issue-body cites were re-verified at HEAD `0151a5d2` (§2). The issue's `heal.rs:50,97,142` → now `reconcile.rs:97,142` (the `:50` predicate moved into the doc block at `reconcile.rs:48-50`); `commit.rs:694/707-711/780/844` → now `:713/:728/:799/:863`; `synthesis.rs:911-921` → now `:1038`; `schema.rs:160-166` → now `:163-166`.
