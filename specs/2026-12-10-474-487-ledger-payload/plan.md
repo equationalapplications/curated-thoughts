@@ -22,6 +22,11 @@ dishonest row (`chunked`, NULL error). Gate: dump matches spec §1.1 before any
 code edit. No heavy-build.owner claim needed for the RED test run if it rides
 the normal test binary; claim before any full-suite/heavy cargo run.
 
+> IMPLEMENTATION NOTE (added post-run, Opus code-r2 NIT): the kick-path
+> refusal could not be reached through the kick seam — see the ledger's T1
+> entry for the recorded deviation and where the dishonest-row behavior is
+> actually pinned (`ledger474_refusal_downcast_threads_to_exit`).
+
 ## T2 — #474 implementation (RED → GREEN)
 
 1. RED: spec §3 tests 1-4 written first against current main behavior.
@@ -35,8 +40,9 @@ the normal test binary; claim before any full-suite/heavy cargo run.
 ## T3 — #487 implementation (RED → GREEN)
 
 1. New module `src-tauri/src/db/entry_outbox_payload.rs`: shared 26-column
-   SELECT + `entry_row_outbox_payload(r, temporal)` (spec §2.2 invariant:
-   payload okf_type == row column).
+   SELECT + `entry_row_outbox_payload(&r, &tags, temporals.get(&id).ok_or(
+   rusqlite::Error::QueryReturnedNoRows)?)` (spec §2.2 invariant as fixed by
+   CR-2: payload okf_type == row column; tags are row-authoritative).
 2. `kind_retag.rs` + `tier_switch_clear.rs` rewire to the helper; delete both
    duplicated ~60-line bodies.
 3. Existing payload-parity tests stay untouched and green (drift alarm);

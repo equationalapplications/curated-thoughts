@@ -69,7 +69,7 @@ pub(crate) fn entry_row_outbox_payload(
 3. **#474 ruling A unchanged:** host-unavailable (non-refusal) still writes `no_ingest_host` NULL — regression guard.
 4. **#474 bounded retry:** a deliberate plain-write reset to `pending` (the `register_app_kick` seam — capture-time, on a newly captured file) re-lands `failed` with the text; no state loop (nothing re-kicks automatically — deposits are append-only, and no caller re-kicks an existing deposit path).
 5. **#487 payload parity:** existing payload-parity tests for both writers must stay green untouched (they are the drift alarm); add one helper-level unit test pinning `payload.okf_type == row.okf_type` for a non-NULL and a NULL row.
-6. Full gates: `cargo fmt --all -- --check`, clippy src-tauri + tools `-D warnings`, all-targets suite, frontend suite (714 baseline) — proportional to a two-module change, per the plan's T5.
+6. Full gates: `cargo fmt --all -- --check`, clippy src-tauri + tools `-D warnings`, all-targets suite, frontend suite (714 baseline at spec time; the ledger's T5 records the post-fold gate run — 715 passed / 1 skipped, +1 for a fold-added test) — proportional to a two-module change, per the plan's T5.
 
 ## 4. Guardrails (owner-ruled, 2026-12-10)
 

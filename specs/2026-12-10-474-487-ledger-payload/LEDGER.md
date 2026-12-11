@@ -7,12 +7,19 @@ spec: specs/2026-12-10-474-487-ledger-payload/spec.md (Reviewed 2026-12-10)
 
 # LEDGER — #474 + #487 burn-down lane
 
-What's in flight: IMPLEMENTATION — spec Reviewed + plan v1 signed off
-(owner msg 1580590064440836228, 2026-12-10); RED-first implementation
-starting. Owner T4 pins: clean up the stale #474 comments
+What's in flight: SHIPPED (2026-12-11) — spec Reviewed + plan v1 signed off
+(owner msg 1580590064440836228, 2026-12-10); implementation complete, CI
+green on `b34cacca`, Opus code-r2 APPROVE WITH NITS (five doc folds landed).
+Owner T4 pins: clean up the stale #474 comments
 (wisdom_deposit.rs:378 region; check connection.rs comments only after
 verifying kanban 1 is not touching connection.rs); keep the mod.rs edit to
 the single module declaration.
+
+> RECEIPT-TRAIL AUDIT NOTE (Opus code-r2 NIT): the dated sections below are
+> NOT in chronological order — they are append-per-adjudication-round. True
+> order: T1/T3/T4/T5 rung sections and CodeRabbit R1 (2026-12-10) PRECEDE
+> the 2026-12-11 CodeRabbit R2/R3 + R3-fold sections that appear above them.
+> Audit accordingly.
 
 ## Checklist
 
