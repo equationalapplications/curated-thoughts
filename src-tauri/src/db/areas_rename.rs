@@ -377,17 +377,41 @@ fn now_ms() -> i64 {
 /// the transactional sweep, the dry-run probe, and the refusal count).
 /// Returns `Ok(None)` when the payload does not carry `old` at TOP level
 /// (corrupt rows that never mention `area` cannot affect the rename —
-/// T1.5-r4 MINOR); `Ok(Some(updated))` for a matched COMPACT payload;
-/// fail-closed `Err` on an unparseable row that mentions `area` (the
-/// message carries the rowid, same shape as the sweep's) or on a matched
-/// non-compact payload (the T1.5-r1 refusal).
+/// T1.5-r4 MINOR); `Ok(Some(updated))` for a matched COMPACT payload whose
+/// rewrite provably lands on the top-level key; fail-closed `Err` on an
+/// unparseable row that mentions `area`, on a matched non-compact payload
+/// (the T1.5-r1 refusal), on a rewrite that missed the top-level key, or
+/// on a pending item carrying an `edited_payload` that mentions `area`
+/// (Fable T4 r1 m1: the commit prefers the edit via `effective_payload`,
+/// so sweeping only the stored payload would commit the stale name).
+/// Every error carries the rowid; dry runs and the real run refuse the
+/// SAME rows (Fable T4 r1 m2).
 fn sweep_rewrite_payload(
     rowid: i64,
     payload: &str,
+    edited: Option<&str>,
     old: &str,
+    new: &str,
     old_token: &str,
     new_token: &str,
 ) -> Result<Option<String>> {
+    // Fable T4 r1 m1 (fail-closed): the commit's `effective_payload`
+    // prefers a stored `edited_payload` over `payload`, so a pending item
+    // with an edit mentioning `area` would commit the stale name after a
+    // rename — the exact #365 symptom. The sweep rewrites only the stored
+    // payload; refuse instead of silently missing the edit. Latent today
+    // (the only production writer sets `edited_payload` together with
+    // status='accepted'), enforced anyway.
+    if let Some(edited) = edited {
+        if edited.contains("\"area\"") {
+            bail!(
+                "area sweep refused: pending proposal item rowid {rowid} carries an \
+                 edited_payload with an area key in it; the sweep rewrites only the stored \
+                 payload and the commit prefers the edit — resolve or clear the edit \
+                 before renaming"
+            );
+        }
+    }
     if !payload.contains("\"area\"") {
         return Ok(None);
     }
@@ -407,7 +431,20 @@ fn sweep_rewrite_payload(
         bail!(
             "area sweep refused: pending proposal item rowid {rowid} carries top-level \
              area {old:?} but its payload is not the compact serialized form the sweep \
-             rewrites (no {old_token} token found); transaction rolled back"
+             rewrites (no {old_token} token found); the rename is refused"
+        );
+    }
+    // Post-rewrite verification (Fable T4 r1 m2: moved INTO the shared
+    // transform so the dry-run probe refuses exactly what the real run
+    // refuses — a payload whose FIRST `\"area\":\"old\"` token is nested
+    // would otherwise count in the probe and fail the real run).
+    let reparsed: serde_json::Value = serde_json::from_str(&updated).with_context(|| {
+        format!("pending proposal item rowid {rowid}: swept payload is not valid JSON")
+    })?;
+    if reparsed.get("area").and_then(|v| v.as_str()) != Some(new) {
+        bail!(
+            "area sweep refused: the payload rewrite for item rowid {rowid} did not land on \
+             the top-level area key; the rename is refused"
         );
     }
     Ok(Some(updated))
@@ -430,7 +467,7 @@ fn probe_pending_area_sweep(
     let new_token = format!("\"area\":{}", serde_json::to_string(new)?);
     let placeholders = in_placeholders(repo_group);
     let sql = format!(
-        "SELECT i.rowid, i.payload FROM curated_proposal_items i
+        "SELECT i.rowid, i.payload, i.edited_payload FROM curated_proposal_items i
           JOIN curated_proposals p ON p.id = i.proposal_id
          WHERE p.status = 'pending' AND i.status = 'pending'
            AND p.entity_id IN ({placeholders})"
@@ -439,12 +476,28 @@ fn probe_pending_area_sweep(
     let rows = stmt
         .query_map(
             rusqlite::params_from_iter(repo_group.iter().map(String::as_str)),
-            |r| Ok((r.get(0)?, r.get::<_, String>(1)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut count = 0usize;
-    for (rowid, payload) in rows {
-        if sweep_rewrite_payload(rowid, &payload, old, &old_token, &new_token)?.is_some() {
+    for (rowid, payload, edited) in rows {
+        if sweep_rewrite_payload(
+            rowid,
+            &payload,
+            edited.as_deref(),
+            old,
+            new,
+            &old_token,
+            &new_token,
+        )?
+        .is_some()
+        {
             count += 1;
         }
     }
@@ -478,10 +531,10 @@ fn sweep_pending_proposal_areas(
     let old_token = format!("\"area\":{}", serde_json::to_string(old)?);
     let new_token = format!("\"area\":{}", serde_json::to_string(new)?);
     let mut swept_count = 0usize;
-    let rows: Vec<(i64, String)> = {
+    let rows: Vec<(i64, String, Option<String>)> = {
         let placeholders = in_placeholders(repo_group);
         let mut stmt = tx.prepare(&format!(
-            "SELECT i.rowid, i.payload FROM curated_proposal_items i
+            "SELECT i.rowid, i.payload, i.edited_payload FROM curated_proposal_items i
               JOIN curated_proposals p ON p.id = i.proposal_id
              WHERE p.status = 'pending' AND i.status = 'pending'
                AND p.entity_id IN ({placeholders})"
@@ -489,25 +542,30 @@ fn sweep_pending_proposal_areas(
         let rows = stmt
             .query_map(
                 rusqlite::params_from_iter(repo_group.iter().map(String::as_str)),
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
-    for (rowid, payload) in rows {
-        let Some(updated) = sweep_rewrite_payload(rowid, &payload, old, &old_token, &new_token)?
+    for (rowid, payload, edited) in rows {
+        let Some(updated) = sweep_rewrite_payload(
+            rowid,
+            &payload,
+            edited.as_deref(),
+            old,
+            new,
+            &old_token,
+            &new_token,
+        )?
         else {
             continue;
         };
-        let reparsed: serde_json::Value = serde_json::from_str(&updated).with_context(|| {
-            format!("pending proposal item rowid {rowid}: swept payload is not valid JSON")
-        })?;
-        if reparsed.get("area").and_then(|v| v.as_str()) != Some(new) {
-            bail!(
-                "area sweep refused: the payload rewrite for item rowid {rowid} did not land on \
-                 the top-level area key; transaction rolled back"
-            );
-        }
         tx.execute(
             "UPDATE curated_proposal_items SET payload = ?1 WHERE rowid = ?2",
             rusqlite::params![updated, rowid],

@@ -2988,9 +2988,12 @@ fn resolve_edge_endpoint_vocabulary(
     gate: &crate::db::entity_gate::GateResolutionContext<'_>,
 ) -> Result<Option<EdgeVocabulary>> {
     // Rung 1a — explicit opt-out on either endpoint → skip the gate. A read
-    // FAULT never reads as "no row" in the disarming direction (D8): it
-    // propagates as an error (#390 item 3) — the commit fails loudly rather
-    // than continuing fail-open; more gating, never less.
+    // FAULT never reads as "no row" in the disarming direction (D8): the
+    // pre-#390 fall-through kept the ladder armed (fail-SAFE — a fault never
+    // disarmed the gate). Propagating the error (#390 item 3, owner-
+    // directed R2.3.2a posture) trades availability for loudness: one
+    // broken lookup now aborts the whole resolve instead of continuing
+    // armed.
     //
     // A fact/task endpoint's opt-out lives on its OWNING entity (the same
     // mapping the ladder below walks), so check the owner as well as the
@@ -3022,8 +3025,9 @@ fn resolve_edge_endpoint_vocabulary(
                     // #390 item 3 (R2.3.2a posture): a DB fault must NOT read
                     // as "no opt-out" — that would disarm the gate on a
                     // broken lookup. Propagate like the other edge-gate
-                    // lookups (`endpoint_fact_source_paths`); the commit
-                    // errors loudly instead of continuing fail-open.
+                    // lookups (`endpoint_fact_source_paths`): one lookup
+                    // fault aborts the whole resolve — louder than the old
+                    // fall-through, which kept the gate armed.
                     return Err(anyhow::anyhow!(
                         "opt-out lookup failed for endpoint {id}: {e}"
                     ));
@@ -3660,6 +3664,25 @@ pub(crate) fn resolve_proposal_with(
 
     let decisions_by_id: std::collections::HashMap<&str, &ItemDecision> =
         decisions.iter().map(|d| (d.item_id.as_str(), d)).collect();
+
+    // Cheap NON-AUTHORITATIVE completeness pre-check (Fable T4 r1 m5): the
+    // in-transaction check below is the authority, but a subset decision
+    // set otherwise pays for the pre-transaction embedding precompute before
+    // being refused. `load_items` and the in-tx live-ids query use the same
+    // unfiltered item set, so a subset here fails the authoritative check
+    // too — refuse early, same shape.
+    let missing: Vec<&str> = items
+        .iter()
+        .filter(|i| !decisions_by_id.contains_key(i.id.as_str()))
+        .map(|i| i.id.as_str())
+        .collect();
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "resolve_proposal: decision set missing live item(s) {} (pre-transaction \
+             check; the authoritative in-transaction check re-reads the live set)",
+            missing.join(", ")
+        );
+    }
 
     let accepted_any = items.iter().any(|item| {
         decisions_by_id
@@ -10874,11 +10897,32 @@ mod tests {
     /// own. This is the scoped-strict-brain leak the final review's
     /// Critical 1 named: pre-fix, the gate read only the proposal entity's
     /// vocabulary and such edges were written ungated.
+    ///
+    /// Discriminator (Fable T4 r1 M1 — the previous "tightened" form was
+    /// vacuous: `None` + two memo entries also happens when the walk finds
+    /// nothing, because `endpoint_edge_vocabulary_for` memoizes
+    /// unconditionally): a strict `tier_fact` row supplies the vocabulary,
+    /// and the host-wide `ontology_default: off` turns rung 4 OFF for
+    /// endpoints whose sources resolve off (`off_found && !reaches_rung_4`),
+    /// so the ONLY strict signal for the `ops/`-grounded endpoint is the
+    /// rung-2 walk itself. The control endpoint's sources live outside
+    /// `ops/` and resolve off via that same host default.
     #[test]
     fn strict_source_folder_prefix_walk_is_discriminated_without_tier_fact() {
         let conn = open_in_memory().unwrap();
         seed_entity(&conn, "ent_plain", "Plain", "summary", 100);
         seed_entity(&conn, "ent_scoped", "Scoped", "summary", 100);
+
+        // Strict `tier_fact` supplies the rung-2/3 edge vocabulary (the
+        // mode-vs-vocabulary rule) AND would gate everything itself via
+        // rung 4 — which the host default below switches off.
+        seed_manifest(
+            &conn,
+            "tier_fact",
+            "strict",
+            &["thing"],
+            &[("depends_on", "thing", "thing")],
+        );
 
         // The scoped endpoint has ONE fact, grounded in a document under
         // the strict `ops/` folder (the rung-2 walk resolves its source).
@@ -10911,18 +10955,58 @@ mod tests {
         )
         .unwrap();
 
-        // NO `tier_fact` manifest row: the rung-2/3 folder-prefix walk is
-        // discriminated on its own (#390 item 1) — the only vocabulary
-        // source available to the gate is the walked `ops/` folder itself,
-        // so any gating behavior here comes from the rung-2 walk, never
-        // from a rung-4 tier_fact fallback.
+        // The CONTROL endpoint's fact lives OUTSIDE `ops/` — its path
+        // resolves via the host default (off), so ent_plain contributes no
+        // gate and only the walked `ops/` source can strict-gate the edge.
+        let plain_doc = seed_document(&conn, "/vault/docs/notes.md");
+        let plain_chunk = seed_chunk(&conn, plain_doc);
+        conn.execute(
+            "UPDATE chunks SET content_hash = 'h_plain_notes' WHERE id = ?1",
+            [plain_chunk],
+        )
+        .unwrap();
+        let plain_hash: String = conn
+            .query_row(
+                "SELECT content_hash FROM chunks WHERE id = ?1",
+                [plain_chunk],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (
+                id, entity_id, title, body, tags, confidence, source_type,
+                source_ref, created_at, updated_at
+             ) VALUES ('fact_plain', 'ent_plain', 'Plain', 'body', '[]',
+                       'inferred', 'librarian_inferred', ?1, 100, 100)",
+            [serde_json::json!({
+                "evidence": [{ "content_hash": plain_hash }]
+            })
+            .to_string()],
+        )
+        .unwrap();
 
         let mut ingest = crate::config::IngestConfig::default();
         ingest
             .folder_ontology
             .insert("ops".to_string(), crate::config::OntologyMode::Strict);
+        // Host-wide default OFF: an endpoint whose sources all miss the
+        // folder map resolves off at rung 3 and rung 4 never fires
+        // (`off_found && !reaches_rung_4`) — the strict `tier_fact` row
+        // alone CANNOT gate; only the walked `ops/` source can.
+        ingest.ontology_default = Some(crate::config::OntologyMode::Off);
         let degraded = crate::config::OntologyDegradedState::default();
-        let gate = edge_gate_ctx(&ingest, &degraded);
+        // vault_root is REQUIRED for the walk to see the seeded absolute
+        // paths: `resolve_prefix_detailed` relativizes absolute paths
+        // against it, and an absolute path with no root is `Unplaceable`
+        // (never a match) — the Fable T4 r1 M1 defect class again (the
+        // original fixture's Some came from rung 4 with the walk inert).
+        let gate = crate::db::entity_gate::GateResolutionContext {
+            ingest: &ingest,
+            degraded: &degraded,
+            schema: None,
+            schema_unparseable: false,
+            vault_root: Some(std::path::Path::new("/vault")),
+        };
         let mut ctx = edge_test_ctx("ent_plain");
 
         let outcome = resolve_edge_endpoint_vocabulary(
@@ -10934,22 +11018,47 @@ mod tests {
             &gate,
         )
         .unwrap();
-        // #390 item 1 tightening: with NO `tier_fact` row, the ONLY strict
-        // signal is the walked `ops/` folder — so the rung-2 walk is
-        // discriminated on its own. Per the mode-vs-vocabulary rule, a
-        // rung-2/3 strict verdict with no strict `tier_fact` vocabulary
-        // DISARMS (§2.1 mirror): the gate skips rather than gating on an
-        // invented vocabulary.
+        // Positive pin: the rung-2 walk finding the strict `ops/` folder
+        // gates the edge under the `tier_fact` vocabulary (the source side
+        // resolves off via the host default; a STRICT target still gates —
+        // §2.3.3 asymmetry). Red if the walk is deleted (ent_scoped goes
+        // pathless → host-default off → None), red if `ops` leaves the
+        // folder map, green only when the walk decides.
+        let vocab =
+            outcome.expect("the rung-2 walk finding the strict ops/ folder must gate the edge");
+        assert_eq!(
+            vocab.canonicalize("depends_on"),
+            Some("depends_on"),
+            "the gate runs under the tier_fact vocabulary (mode-vs-vocabulary rule)"
+        );
         assert!(
-            outcome.is_none(),
-            "a rung-2 strict folder with no tier_fact vocabulary disarms"
+            vocab.canonicalize("made_up_type").is_none(),
+            "an off-manifest edge type must fail the rung-2 strict gate"
         );
 
-        // The discriminator: the walk RAN — both endpoints' verdicts are
-        // memoized. (Without a strict-vocabulary source the strict-wins
-        // early return does not fire, so the target is walked too.) Pre-
-        // r2.3.0 code never walked a fact endpoint's source folders at all,
-        // so its memo stays empty (red there, green here).
+        // CONTROL: a fresh context, BOTH endpoints outside `ops/`. Their
+        // sources resolve off via the host default, the walk finds no
+        // strict folder, and the edge stays ungated — red if the gate
+        // regresses to a rung-4 `tier_fact` fallback (which IS strict
+        // here), green only when the host default keeps rung 4 off.
+        let mut ctrl_ctx = edge_test_ctx("ent_plain");
+        let control = resolve_edge_endpoint_vocabulary(
+            &conn,
+            "ent_plain",
+            "ent_plain",
+            "ent_plain",
+            &mut ctrl_ctx,
+            &gate,
+        )
+        .unwrap();
+        assert!(
+            control.is_none(),
+            "endpoints whose sources all resolve off stay ungated even with a strict tier_fact row (rung 4 off)"
+        );
+
+        // The walk RAN — both endpoints' verdicts are memoized (pre-
+        // r2.3.0 code never walked a fact endpoint's source folders at
+        // all, so its memo stays empty: red there, green here).
         assert_eq!(
             ctx.edge_endpoint_strict.len(),
             2,
@@ -10959,7 +11068,8 @@ mod tests {
         // Memoization pin (R2.3.0 "once per proposal"): the second lookup
         // hits the per-proposal memo — no second walk, the entry count
         // stays at TWO (one per endpoint, nothing appended — asserted
-        // below), and the memoized verdict (the disarm) is returned as-is.
+        // below), and the memoized verdict (the gate vocabulary) is
+        // returned as-is.
         let again = resolve_edge_endpoint_vocabulary(
             &conn,
             "ent_plain",
@@ -10970,8 +11080,8 @@ mod tests {
         )
         .unwrap();
         assert!(
-            again.is_none(),
-            "the memoized disarm verdict is returned as-is"
+            again.is_some(),
+            "the memoized gate verdict is returned as-is"
         );
         assert_eq!(
             ctx.edge_endpoint_strict.len(),
