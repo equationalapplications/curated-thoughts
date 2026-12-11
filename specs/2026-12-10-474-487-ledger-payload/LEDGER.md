@@ -148,3 +148,31 @@ the single module declaration.
   `--features test-utils,mcp-server --test-threads=1`: **2426 lib passed /
   0 failed** (489.6s) + all integration binaries green. Receipts in the
   vault run dir (`rung2-*.log`).
+
+## CodeRabbit R1 adjudication (post ready-flip, 2026-12-10 evening)
+
+CodeRabbit: CHANGES_REQUESTED, 4 threads, all Minor. Every finding
+premise-verified against the code before disposition:
+
+- CR-1 (spec §2.1 said the guarded `chunked` write was "unreachable on the
+  refusal path") — **VERIFIED REAL, FOLDED**: the downcast converts the
+  refusal to `Ok(Some(reason))` and execution falls through the guarded
+  `chunked` write (wisdom_deposit.rs:1153) to the host gate. Spec §2.1
+  items 2-3 rewritten to the actual transition; the usable-host gap is
+  cross-referenced (F1).
+- CR-2 (spec §2.2 documented signature missing `tags`) — **VERIFIED REAL,
+  FOLDED**: signature block corrected to `(r, tags, temporal)` + bullet
+  documenting the pre-parsed tags and the writers' divergent malformed-tags
+  policies; call-site sketch updated.
+- CR-3 (spec §3 test 1 described a kick seam that cannot trigger a
+  refusal) — **VERIFIED REAL, FOLDED**: test 1 rewritten to the sanctioned
+  helper-level seam with the force-gate evidence cited (matches the
+  recorded deviation from rung-1 F2).
+- CR-4 (OUTDATED, description retry guidance) — **underlying claim VERIFIED
+  REAL, FOLDED**: `deposit_inner` refuses an existing path as
+  `deposit_exists` (append-only, wisdom_deposit.rs:1570-1571), so
+  "re-depositing the same content refuses again" was false guidance. The
+  description now says the refusal re-fires on a **forced pure rechunk**,
+  with the append-only behavior stated explicitly. (Thread marked outdated
+  because the fold commit changed the surrounding sentence; the fixed text
+  is on the new head.)

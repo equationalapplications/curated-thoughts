@@ -36,8 +36,8 @@ Owner ruling on record: **OQ-4 part 2 = B** (2026-12-09) — the refusal must la
 Changes, all inside `wisdom_deposit.rs`:
 
 1. `host_unavailable_exit` (wisdom_deposit.rs:379-391): the ruling B arm (typed refusal) writes `failed` + the refusal text through the D5.3 guard instead of leaving the `chunked`/NULL row. Signature: replace `ingest_refused: bool` with `ingest_refusal: Option<&str>` (the refusal reason). `None` keeps ruling A exactly as shipped; `Some(reason)` → `set_kick_state_if_non_terminal(conn, rel_path, "failed", Some(reason))`.
-2. The downcast site (wisdom_deposit.rs:1127-1136): the `or_else` arm captures the true text — `format!("{e:#}")` of the original error (the chain renders the `IngestRefused` Display verbatim) — and threads it to `host_unavailable_exit` as `Some(reason)`. The existing belt-and-suspenders comment block (:1119-1124) is rewritten: a typed refusal is now recorded as an honest terminal `failed`, never `chunked`.
-3. **The `chunked` write at :1143 stays unconditional in code but unreachable on the refusal path**: the refusal is downcast out of the error channel before it, and the refusal arm no longer falls through to it. (Order preserved: ingest leg → `chunked` intermediate write → host gate → refusal rewrite to `failed`. The intermediate `chunked` write remains for the genuine no-host window; the D5.3 guard makes the later `failed` write legal over the non-terminal `chunked`.)
+2. The downcast site (wisdom_deposit.rs:1127-1136): the `or_else` arm captures the true text — `format!("{e:#}")` of the original error (the chain renders the `IngestRefused` Display verbatim) — and threads it to `host_unavailable_exit` as `Some(reason)`. The existing belt-and-suspenders comment block (:1119-1124) is rewritten: the refusal text is captured into `ingest_refusal` and threaded to the host gate, which lands the honest terminal `failed` **at the host-unavailable exit**; the row itself passes through the guarded `chunked` intermediate write first (see item 3). On the usable-host path the refusal text is not consumed today — the latent pre-existing gap adjudicated OUT-OF-SCOPE (LEDGER, T1.5 rung 1 F1).
+3. **The `chunked` write at :1153 runs on every path, including the refusal path**: the downcast converts the refusal to `Ok(Some(reason))` before it, so execution falls through to the (D5.3-guarded) intermediate write and then the host gate. Order: ingest leg → guarded `chunked` intermediate write → host gate → at the host-unavailable exit the refusal rewrites the row to `failed` (legal over the non-terminal `chunked`).
 4. No schema change, no migration, no `connection.rs` edit. The CHECK list is untouched.
 
 Consumer sweep (T4): confirm every reader of `deposit_kick_state.state` treats `failed` uniformly (status surface, kick outcome reporting, census queries) — the refusal text rides the existing `error` column, so no consumer needs a new arm.
@@ -49,19 +49,22 @@ New helper in a small new module `src-tauri/src/db/entry_outbox_payload.rs`:
 ```rust
 pub(crate) fn entry_row_outbox_payload(
     r: &rusqlite::Row<'_>,
+    tags: &[String],
     temporal: &crate::db::commit::FactTemporal,
 ) -> Result<serde_json::Value>
 ```
 
+- `tags` is passed in **pre-parsed** (the helper does not parse the tags JSON): the two writers deliberately diverge on malformed tags — `kind_retag` defaults to empty (`unwrap_or_default`, id-capped batch), `tier_switch_clear` fails the transaction (tier-wide sweep). Preserving that divergence byte-for-byte is why parsing stays at the call sites.
+
 - Re-derives `OkfV03Cols::from_row(r, 22)` inside the helper.
 - Reads `okf_type` **from the row** — invariant pinned: **payload `okf_type` == the row's column** for both writers (kind_retag updates the column first and re-reads it, kind_retag.rs:306-309; tier_switch_clear NULLs the column first, so the payload carries the explicit null). This is a deliberate simplification of the issue's suggested `okf_type_override: Option<&str>` parameter: both call sites already guarantee column-payload parity by write order, so an override parameter would add a second way to be wrong. Recorded in LEDGER as a spec-level deviation from the issue sketch (same invariant, smaller surface).
 - The 26-column SELECT string also moves into the helper module (`pub(crate) const ENTRY_PAYLOAD_COLS_SQL` or a `prepare_entry_payload_query` helper) so the column list exists exactly once; each writer keeps its own `WHERE` clause and `FactTemporal::load_many`.
-- `kind_retag.rs` and `tier_switch_clear.rs` shrink to: SELECT with the shared column list → `FactTemporal::load_many` → loop calling `entry_row_outbox_payload(&r, &temporals.get(...))` → push.
+- `kind_retag.rs` and `tier_switch_clear.rs` shrink to: SELECT with the shared column list → `FactTemporal::load_many` → parse tags per their own policy → loop calling `entry_row_outbox_payload(&r, &tags, &temporals.get(...))` → push.
 - **Boundary:** the helper imports `wiki_fact_outbox_payload`, `FactTemporal`, `OkfV03Cols` from `commit.rs` **read-only** (owner-confirmed). Zero edits to `commit.rs`, `areas_rename.rs`, `okf_ddl.rs`, `proposals_api.rs`, `tools/src/harvest.rs`.
 
 ## 3. Tests (RED first)
 
-1. **#474 refusal → `failed` + text:** kick a scratch-brain deposit whose ingest leg returns `IngestRefused` (existing test seam for the funnel refusal); assert `deposit_kick_state` row is `state='failed'`, `error` contains the true refusal text ("would orphan evidence hashes"), and NO `chunked`-with-NULL row remains. RED on current main.
+1. **#474 refusal → `failed` + text (helper-level seam, sanctioned deviation):** the sole `IngestRefused` raise site is force-gated (`pipeline/mod.rs:1041`) and the kick passes `force=false` (T0 evidence), so no end-to-end kick seam can trigger a refusal; the ruling-B branch is pinned through the extracted `host_unavailable_exit` helper instead (same seam the implementation exercises, with the downcast covered by a structural assertion). Seed the row `chunked`/NULL, call the exit with the refusal text, and assert the `deposit_kick_state` row is `state='failed'`, `error` carries the true refusal text ("would orphan evidence hashes"), and no `chunked`-with-NULL row remains. The deviation is recorded in the test doc comment + LEDGER (T1.5 rung 1 F2).
 2. **#474 terminal guard:** with a pre-existing terminal row (`ingested`), a refused kick must NOT clobber it (D5.3 guard asserted).
 3. **#474 ruling A unchanged:** host-unavailable (non-refusal) still writes `no_ingest_host` NULL — regression guard.
 4. **#474 bounded retry:** second kick of the same content version re-lands `failed` with text; no state loop (`pending` reset only via a new content version).
