@@ -99,3 +99,27 @@ the single module declaration.
   proposals_api.rs / tools/src/harvest.rs; read-only imports from commit.rs.
 - No cargo run yet → no heavy-build.owner claim yet; claim at T5 (and any
   full-suite run), coordinated with CT kanban 1.
+
+## Tier-1.5 review ladder (post-T6, 2026-12-10 evening)
+
+- Rung 1 — `pr-review` haiku-5-5 `--review-depth high`, cap $0.15 announced
+  in-thread: **APPROVE WITH NITS**, $0.0094 / 3 turns. Receipt (vault):
+  `records/runs/2026-12-10-ct-474-487-pr490/t15-r1-haiku-high.md`.
+- F1 (MAJOR, latent): the usable-host path drops a typed refusal —
+  `wisdom_deposit.rs` consumes `ingest_refusal` only at the
+  host-unavailable exit, so a refused document on a usable-host path can
+  proceed to summary generation and record `ingested`. Pre-existing (the
+  old `ingest_refused` flag had the same gap) and unreachable today
+  (`force=false`; the funnel does not refuse). **Adjudicated
+  OUT-OF-SCOPE**: spec §2.1 + the owner design pin (Ruling B) cover the
+  host-gate arm only; fixing the usable-host arm mid-lane would expand the
+  PR's single purpose. Flagged to the owner at the merge ask; recorded
+  here as a known gap, NOT filed as an issue.
+- F2 (MINOR): helper-level test replaces the spec §3.1 end-to-end kick —
+  deviation already recorded in the test doc comment + checklist; no
+  further action.
+- F3 confirmation item VERIFIED (rung-1 open question): `clear_table`
+  (tier_switch_clear.rs:98-120) runs `update_okf_null` per chunk BEFORE
+  the `push` callback re-SELECTs the rows, so the shared payload builder
+  reads `okf_type` strictly after the NULL UPDATE — column/payload parity
+  holds by write order, as the code comment claims.
