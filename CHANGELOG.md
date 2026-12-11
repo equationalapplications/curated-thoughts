@@ -1,3 +1,24 @@
+## [3.38.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.37.0...v3.38.0) (2026-12-11)
+
+### Features
+
+* **#365:** sweep stale areas in pending proposal payloads at rename time (C4) ([cc7fbed](https://github.com/equationalapplications/curated-thoughts/commit/cc7fbed08722d85a1365f55c85653ac24ea1e332)), closes [#365](https://github.com/equationalapplications/curated-thoughts/issues/365)
+* **#424:** harvest marks packs with recorded skips inspection-only (C3) ([46fdc5e](https://github.com/equationalapplications/curated-thoughts/commit/46fdc5eb82224d9deacfe54a0d8e15c945484122)), closes [#424](https://github.com/equationalapplications/curated-thoughts/issues/424)
+* **#424:** skipped-item identity on resolution events — V36 migration (C2) ([be2c79d](https://github.com/equationalapplications/curated-thoughts/commit/be2c79dbfcc7e064d59536749eb9be1020e24a3f)), closes [#424](https://github.com/equationalapplications/curated-thoughts/issues/424)
+
+### Bug Fixes
+
+* **#390:** fold items 1-3 in commit.rs (stale comment, fail-open opt-out, test strength) ([bd97b4c](https://github.com/equationalapplications/curated-thoughts/commit/bd97b4c57b438e0713f20cd9a4e9850d758d64b1)), closes [#390](https://github.com/equationalapplications/curated-thoughts/issues/390)
+* **#423:** require a decision per live item — in-tx completeness check (C1) ([601270e](https://github.com/equationalapplications/curated-thoughts/commit/601270e308b46d5500779e8865d8d8a16a9417c0)), closes [#423](https://github.com/equationalapplications/curated-thoughts/issues/423)
+* CodeRabbit c4139826 — reload pending payloads through the write transaction so a concurrent rename cannot strand a fact in the retired area ([96ffdf2](https://github.com/equationalapplications/curated-thoughts/commit/96ffdf212e78618fb1154359e29339bc7ec5253d))
+* Fable T4-r1 folds + owner rulings — discriminating edge-gate test rebuilt (mutation-verified RED), fail-closed sweep guards, ROADMAP narrowed per Option (b) ([8f26302](https://github.com/equationalapplications/curated-thoughts/commit/8f26302d22ad0683b4a887e582a968bc90fbbb73)), closes [#365](https://github.com/equationalapplications/curated-thoughts/issues/365)
+* Opus code-r2 folds — swept count in report+audit, V36 gating comment corrected, doc/status drift closed ([7193a73](https://github.com/equationalapplications/curated-thoughts/commit/7193a73f19ea6f98b9cfd559de8d0db6d56f4b99)), closes [#365](https://github.com/equationalapplications/curated-thoughts/issues/365)
+* Opus code-r3 folds — fail-closed resolve arm, shared sweep transform + read-only probe, ROADMAP format-rule fixes ([aca7a71](https://github.com/equationalapplications/curated-thoughts/commit/aca7a71d05a2ca83d4d05ddfac7dd57a4f45e503)), closes [#423](https://github.com/equationalapplications/curated-thoughts/issues/423) [#365](https://github.com/equationalapplications/curated-thoughts/issues/365)
+* Opus delta nits — edited_payload guard narrowed to a top-level area==old match; plan status line made factual ([b542502](https://github.com/equationalapplications/curated-thoughts/commit/b542502655d9cd0eb722c7566d873a98cdac4202))
+* **review:** fold Tier-1.5 r1 findings — harvest skip pairing, fail-closed sweep, duplicate-identity pin ([b684432](https://github.com/equationalapplications/curated-thoughts/commit/b684432657c1e72f33099af814e02f174c164af9))
+* T1.5-r2 folds — entity-scope the pending-payload sweep, gate the harvest column, pending-only-area renames ([38a1d40](https://github.com/equationalapplications/curated-thoughts/commit/38a1d40ce6a565b30ed24a78c22c665639e6e39a)), closes [#365](https://github.com/equationalapplications/curated-thoughts/issues/365)
+* T1.5-r4 folds — corrupt-payload pre-filter in the sweep + count helper; Rung-1a comment matches the [#390](https://github.com/equationalapplications/curated-thoughts/issues/390) posture ([1cbf2c0](https://github.com/equationalapplications/curated-thoughts/commit/1cbf2c068993f9889fd6f5618ea78193aeba12b1))
+
 ## [3.37.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.36.0...v3.37.0) (2026-12-11)
 
 ### Features
