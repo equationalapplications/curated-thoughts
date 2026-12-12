@@ -700,15 +700,18 @@ line outside `:891-925`; `tools/src/queries.rs` (item 6 is OUT, §7).
 
 ### 5.1 Commands
 
-`src-tauri/` and `tools/` are standalone crates, not a cargo
-workspace. Every cargo command must pass `--manifest-path`.
+The repo root `Cargo.toml` IS a cargo workspace (`members = ["src-tauri",
+"tools"]`, one shared root `Cargo.lock`), but the established convention
+still passes `--manifest-path` on every cargo command — keep that.
 
-Before any cargo command, run the AGENTS.md pre-flight from the
-checkout root:
+Before any cargo command, run this pre-flight from the checkout root
+(owner directive, see §9 Errata E7 — it supersedes the AGENTS.md
+`.cargo-shared-target` default, which is per-worktree for worktrees and
+is exactly the duplicate-cache growth the owner banned):
 
 ```bash
-export CARGO_TARGET_DIR="$(git rev-parse --show-toplevel)/.cargo-shared-target"
-df -h "$(dirname "$CARGO_TARGET_DIR")"   # must show >= 30G free
+export CARGO_TARGET_DIR=/mnt/kv-work/build/cargo/curated-thoughts
+df -h /mnt/kv-work   # must show >= 30G free (floor: 30720 MiB)
 ```
 
 Run Rust commands serially. Do not run two cargo builds at once.
@@ -1000,6 +1003,19 @@ The PR body must also echo §7's #367 dispositions, so the issue
 record carries them at close.
 
 ## 9. Errata
+
+- **E7 — owner build-location directive (recorded 2026-12-11, per the
+  Tier-3 plan review M3).** Owner directive (Kurt VanDusen, 2026-12-11,
+  Discord, quoted in substance): when this lane's Cargo turn arrives,
+  point the worktree's `CARGO_TARGET_DIR` at the existing shared cargo
+  target `/mnt/kv-work/build/cargo/curated-thoughts` (~26G warm) — a
+  per-worktree `target/` is forbidden (the sibling #410 lane grew one to
+  66G). Every cargo run is additionally gated on `/mnt/kv-work` free
+  space above the 30720 MiB floor. This entry supersedes the AGENTS.md
+  `<repo root>/.cargo-shared-target` pre-flight for this lane, because
+  that default is per-worktree for worktrees. The owner may later
+  promote this to a repo-wide standing exception (CONTRIBUTING); that
+  decision is his and is out of this PR's scope.
 
 - **E1 — brief anchors re-derived (2026-12-11, spec time).** The lane
   brief cites `ct.rs` and `tools/src/ct.rs`. The file is
