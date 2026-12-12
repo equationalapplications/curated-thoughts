@@ -32,6 +32,7 @@ pub mod proposals;
 pub mod proposals_review;
 pub mod queries;
 pub mod queue;
+pub mod quote_match;
 pub mod reconcile;
 pub mod redirect_scan;
 pub mod restore_sync;
