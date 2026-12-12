@@ -1011,11 +1011,14 @@ pub(crate) fn load_chunk_index_for_docs(
 
   Add one sentence to the doc comment of `evidence_has_live_chunk`: `When no anchor is live and the scope is known, a unique quote match inside the scope grounds the blob (#410, spec §3.2).`
 
-- [ ] **Step 3.6: Run GREEN.** Run the Step 3.3 command again. Expected: `6 passed; 0 failed`. Then run the full src-tauri lib suite, because every caller of `evidence_has_live_chunk` gains the fallback:
+- [ ] **Step 3.6: Run GREEN.** Run the Step 3.3 command again. Expected: `6 passed; 0 failed`. Then run the full src-tauri suite INCLUDING the integration targets, because every caller of `evidence_has_live_chunk` gains the fallback (the contract is also called from `tools/src/reindex.rs:726` and exercised by the integration targets — T3 review MINOR-4), then the tools suite:
 
 ```bash
-cargo test --manifest-path src-tauri/Cargo.toml --lib --features test-utils,mcp-server -- --test-threads=1
+cargo test --manifest-path src-tauri/Cargo.toml --features test-utils,mcp-server -- --test-threads=1
+cargo test --manifest-path tools/Cargo.toml -- --test-threads=1
 ```
+
+  Classification rule for a failure in either run: read the failing test. If it encodes the #410 bug (a cross-doc hash rescue or a global grounding expectation the fix intentionally narrows), update the test to the fixed behavior and note it in `LEDGER.md` under `T3 GREEN classifications`. Any other failure: STOP and report — do not fix unrelated tests in this lane.
 
   Expected: `0 failed`. If an existing test fails, classify it before any change: (a) the test seeds a linked proposal, re-chunks or deletes an anchor while the quote text survives in a same-proposal document, and expects the entry to fall or the flag to read 1 — the test encodes the #410 bug; update its assertion, add a comment citing spec §3.2, and record the test name in `LEDGER.md`; (b) any other cause — stop and report.
 
@@ -1212,7 +1215,9 @@ pub(crate) enum MatchTier {
 - [ ] **Step 4.5: Print the counter in the CLI.** In `tools/src/cmds.rs`, find the `ct evidence re-anchor` command with `grep -n "evidence_reanchor::re_anchor" tools/src/cmds.rs`. Do not edit any other function in this file. Make exactly these edits:
   1. Dry-run `eprintln!`: change the format line `reanchored={} ambiguous={} unresolved={} hash_mismatch={} \` to `reanchored={} straddle_rescued={} ambiguous={} unresolved={} hash_mismatch={} \`, and add the argument `report.items_straddle_rescued,` directly after `report.items_reanchored,` in that call.
   2. Apply `println!`: change the format line `"[ct::reanchor] entries_examined={} already_anchored={} reanchored_items={} \` to `"[ct::reanchor] entries_examined={} already_anchored={} reanchored_items={} straddle_rescued={} \`, and add the argument `report.items_straddle_rescued,` directly after `report.items_reanchored,` in that call.
-  3. Directly before the final `Ok(0)` of that function, add:
+  3. Add the straddle-rescue listing in BOTH output paths (T3 review MINOR-3: the dry run is the review step a person reads before `--yes`):
+     - Dry-run branch: directly after the `items_flagged_detail` block (`tools/src/cmds.rs:2415-2421`), before its `return Ok(1)`:
+     - Apply path: directly before the final `Ok(0)` of that function.
 
 ```rust
     if !report.items_straddle_detail.is_empty() {
@@ -1342,13 +1347,46 @@ git show --stat HEAD
     }
 ```
 
+  Also add the worker-level RED test the T3 plan review requires (MAJOR-2). In `src-tauri/tests/pipeline.rs`, add a job-parameterized helper beside `run_vault_ingest` (`tests/pipeline.rs:455`) — same body, but it sends `PipelineJob::embed_recovery(doc.to_string())` instead of `PipelineJob::ingest(doc.to_string())` — and this test following the `run_wiring_case_with` fixture pattern (`tests/pipeline.rs:514`; listener-backed contact detection, `PIPELINE_STUB_GUARD`, env ownership):
+
+```rust
+/// #480 (owner ruling (b) 2026-12-11; synthesis-ledger-honesty §7.5.6): the
+/// embedding-recovery job must never start a synthesis attempt on a stale or
+/// missing watermark — the worker guard short-circuits before any LLM call.
+#[test]
+fn embed_recovery_job_never_synthesizes_without_a_current_watermark() {
+    // Stale watermark (the `run_wiring_case_with` fixture writes
+    // synth_model = WIRING_MODEL, and the job runs with the recommended
+    // model, which differs): expect no provider contact and NO ledger
+    // state advance — the deposit row keeps its pre-synthesis state.
+    let out = run_vault_embed_recovery_case(Some(WIRING_MODEL), true);
+    assert_eq!(
+        out.contact,
+        Err(std::io::ErrorKind::WouldBlock),
+        "the #480 guard must short-circuit before any LLM call"
+    );
+    assert_ne!(out.state.as_str(), "ingested");
+    assert_ne!(out.state.as_str(), "failed");
+}
+
+#[test]
+fn embed_recovery_job_synthesizes_on_a_current_watermark() {
+    // Current watermark: the guard passes and the librarian leg runs to
+    // `ingested` exactly like the ingest path (tests/pipeline.rs:693).
+    let out = run_vault_embed_recovery_case(Some(WIRING_MODEL), true);
+    assert_eq!((out.state.as_str(), out.error), ("ingested", None));
+}
+```
+
+  The helper `run_vault_embed_recovery_case` follows `run_wiring_case_with`'s fixture (temp vault, ledger row, provider listener, `WiringOutcome` reader); only the job it sends differs. If the fixture's row state does not reach this helper's path naturally, parameterize `run_wiring_case_with` with the job instead of duplicating the fixture. The assertions are controller-pinned; the fixture wiring is the implementer's to complete from the harness it extends.
+
 - [ ] **Step 5.2: Run the RED tests.** Run the pre-flight block, then the claim block with `task=T5`, then:
 
 ```bash
-cargo test --manifest-path src-tauri/Cargo.toml --lib --features test-utils,mcp-server -- --test-threads=1 reconcile_tick_requeue_sends_embed_recovery_jobs embed_recovery_synthesizes_only_on_a_current_watermark
+cargo test --manifest-path src-tauri/Cargo.toml --features test-utils,mcp-server -- --test-threads=1 reconcile_tick_requeue_sends_embed_recovery_jobs embed_recovery_synthesizes_only_on_a_current_watermark embed_recovery_job
 ```
 
-  Expected: the test build fails with `error[E0026]: variant \`PipelineJob::Ingest\` does not have a field named \`embed_recovery\`` and `error[E0425]: cannot find function \`embed_recovery_may_synthesize\` in this scope`. Record the error lines in `LEDGER.md` under `T5 RED`.
+  Expected: the test build fails with `error[E0026]: variant \`PipelineJob::Ingest\` does not have a field named \`embed_recovery\`` and `error[E0425]: cannot find function \`embed_recovery_may_synthesize\` in this scope` (the integration tests fail on the same missing constructor). Record the error lines in `LEDGER.md` under `T5 RED`.
 
 - [ ] **Step 5.3: Add the job flag and constructor.** In `pipeline/mod.rs`, make these edits:
   1. In `pub enum PipelineJob`, add this field to `Ingest`, after `count_pending: bool,`:
@@ -1628,22 +1666,32 @@ The spec wins on detail. Each item below is a point where the spec is silent or 
 
 **Controller dispositions (2026-12-11, CT kanban 2):** Items 1, 2, 3 CONFIRMED. (1) the `curated_proposal_sources` DDL (`okf_ddl.rs:271-276`, PK `(proposal_id, doc_id)`, roles `trigger`/`evidence`) grounds the set reading; a single-doc probe would ground only the trigger document. (2) the unlinked-blob fallback to the pre-#410 global probe adds no new soft-delete and matches the Step-0 corpus (all 23 doomed entries are linked and quote-resolvable); the strict reading would mass-retire legacy entries on the next sweep. (3) §3.4's "confines both the probe and the rescue" requires the doc-scoped match. Item 8 verified against the rule text (§7.5.6: "A transient condition, such as an unavailable model, must never reach `Ok` without a current watermark", `specs/2026-12-08-synthesis-ledger-honesty/spec.md`). Item 9 accepted: the plan carries `:100`/`:145` as its working cites. Item 6 is escalated to the owner with the plan review (G2 two-machine gate vs. Errata waiver).
 
+**Controller dispositions on the T3 plan review (2026-12-11, verdict REQUEST CHANGES — 2 MAJOR, 4 MINOR, $2.93 of $8 cap; findings transcribed to `.superpowers/plan-review-t3-findings.md`):**
+- **MAJOR-1 (doc-scope rationale):** every premise VERIFIED by the controller (hash construction `chunk_hash.rs:16-26`, `documents.path` UNIQUE `schema.rs:33`, sources cascade `okf_ddl.rs:273`, FK-pragma caveat `commit.rs:576-580`); the reverse Step-0 count the review required is RUN (see deviation item 11): 0 reverse-doomed on the live corpus. Task 2 HELD for the owner ruling between keeping the scoped probe and dropping it; recorded as deviation item 11.
+- **MAJOR-2 (worker RED test):** ACCEPTED. Two worker-level integration tests added to Step 5.1 through the `run_wiring_case_with` fixture pattern; Step 5.2's RED command extended; the stale "no runtime test" risk line replaced.
+- **MINOR-1 (test 4 is a pin):** ACCEPTED — deviation item 5 corrected.
+- **MINOR-2 (undeclared re-anchor reading):** ACCEPTED — declared as deviation item 10.
+- **MINOR-3 (dry-run straddle listing):** ACCEPTED — Step 4.5 item 3 prints the listing in both the dry-run and apply paths.
+- **MINOR-4 (GREEN coverage):** ACCEPTED — Step 3.6 now runs the full src-tauri suite (integration targets included) plus the tools suite, with a failure-classification rule.
+
 1. **The doc scope is a set.** Spec §3.1 shows the probe `SELECT 1 FROM chunks WHERE content_hash = ?1 AND doc_id = ?2` with one `doc_id`. `curated_proposal_sources` can hold several documents per proposal (one `trigger` row, zero or more `evidence` rows; `synthesis.rs` `collect_sources`). Scoping to the trigger document alone would soft-delete an entry whose evidence came from an evidence document. The plan runs the spec's probe once for each doc in the set.
 2. **Unlinked blobs keep the global probe.** The spec does not say what happens when the blob has no `proposal_id` or its proposal has no `curated_proposal_sources` rows. The plan keeps the pre-#410 global hash probe there and runs no quote fallback. This choice adds no new soft-delete and keeps every existing fixture that seeds no source rows unchanged. The other reading (an unlinked blob is never grounded by hash) would soft-delete legacy entries on the next sweep.
 3. **The re-anchor match is doc-scoped too.** Spec §4 lists only the `:303`/`:593` probes for `evidence_reanchor.rs`. Spec §3.4 ("confines both the probe and the rescue to the entry's own document") and §7 (global quote resolution rejected) require the match itself to respect the scope. The plan scopes it for linked rows; unlinked rows keep today's global match, consistent with item 2.
 4. **Chunk-id probes stay unscoped.** `evidence_reanchor.rs:312` and the hash-less branch of `evidence_has_live_chunk` probe `chunks.id`. Spec §3.1 scopes hash probes only, so the plan leaves both unchanged.
-5. **Two of the five §6 tests are pins, not RED.** Spec §6 calls all five tests "new failing tests". Test 3 (adjudication hold) and test 5 (edited text) pin behavior that this PR does not change, so they pass before and after. Test 3 is the existing `adjudication_hold_keeps_ungrounded_row_from_reconcile`; test 5 is `quote_resolving_nowhere_still_falls`. Tests 1, 2 and 4 are RED as specified.
+5. **Three of the five §6 tests are pins, not RED.** Spec §6 calls all five tests "new failing tests". Test 3 (adjudication hold) and test 5 (edited text) pin behavior that this PR does not change, so they pass before and after. Test 3 is the existing `adjudication_hold_keeps_ungrounded_row_from_reconcile`; test 5 is `quote_resolving_nowhere_still_falls`. Test 4 (`tier1_full_quote_anchors_containing_chunk_span`) also passes before this PR: tier 1 already wins today (`evidence_reanchor.rs:880-890`, the `full.len() == 1` path); it goes RED only because Step 4.2 adds the `items_straddle_rescued` field the test asserts (T3 review MINOR-1). It is a pin on the re-anchor policy plus a compile-anchored assertion on the new field, not a behavior RED. Tests 1, 2 and 4-as-to-the-field are RED as specified.
 6. **G2 two-machine gate is absent from spec §6 (controller escalation).** `CONTRIBUTING.md` §Benchmark gates G2 requires that "Ingest and reconcile changes must pass the two-machine test", and ROADMAP Step 4's Gate repeats it. Spec §6 does not name a G2 test or a waiver. Under the AGENTS.md authority chain the plan cannot invent the test. The controller must get the G2 obligation stated (spec Errata or an owner waiver in the spec Errata and PR body) before Task 7 closes; Task 7 records the state in `LEDGER.md`.
 7. **Re-anchor report semantics shift.** After Task 3, the shared contract grounds a linked, quote-resolvable row before `re_anchor` runs. Such a row counts as `entries_already_anchored`, not `entries_regrounded`, and its `unanchored` flag reads 0 for every writer. Its dead items are still rewritten. No test pins the old counter for linked rows.
 8. **"Ledger-state guard" reads the watermark.** Ruling (b) names "the ledger-state guard (§7.5.6 transient-watermark rule)". The §7.5.6 rule is stated in terms of the current watermark (`documents.synth_hash` / `synth_model`), so the guard reads the watermark, not `wisdom_deposits` rows. The guard covers the reconcile tick's job only; the manual full reindex (`lib.rs` `queue_full_reindex`) keeps today's behavior.
 9. **Cite drift.** Spec §2 was read at `0151a5d2`. At `1510ac66`, `reconcile.rs`'s grounded calls are at `:100` and `:145` (spec: `:97`, `:142`). Every other cite in spec §2 that this plan uses matched at `1510ac66`.
+10. **The verdict path grounds without re-anchoring (controller-confirmed reading, T3 review MINOR-2).** Spec §6 test 1 says a quote-resolving entry "must re-anchor". This plan reads that as: the sweep grounds the entry (spares it) and leaves `chunk_id`/`content_hash`/line numbers untouched; only `ct evidence re-anchor` rewrites the anchors (Step 3.2). Consequence: a dead-hash-but-live-quote entry keeps its dead hash and the sweep re-runs the fallback for it on every tick. The re-anchor pass consumes the same matcher to repair the anchors on demand. This is the only reading consistent with §3.2 (verdict path) versus §3.3 (re-anchor policy); declared here so the controller and reviewer see it explicitly.
+11. **Doc-scope rationale in spec §3.4 is factually wrong (T3 review MAJOR-1, verified; Task 2 HELD for owner ruling).** The chunk hash is `sha256(text || doc_path || position)` (`chunk_hash.rs:16-26`) and `documents.path` is UNIQUE (`schema.rs:33`), so two LIVE documents can never share a content hash — the spec's "a different document that re-chunked to the same bytes" scenario cannot occur. The scope differs from the global probe only when a document's `doc_id` changes (watcher Remove → `delete_document` (`queue.rs:128-133`), sources cascade (`okf_ddl.rs:273`), re-added file gets a new id), where the scoped probe + scoped fallback can NEWLY doom entries the global probe grounded. The controller ran the reverse Step-0 count the review requires (`~/.hermes/cache/scratch/ct410-step0/step0_reverse.py`, read-only scratch copy, 2026-12-11): **0 reverse-doomed entries** on the live corpus — all 23 differently-treated entries are forward rescues (quote-in-scope), the same 23 as the original Step-0; no entry grounded today becomes ungrounded under the plan's projection. The residual risk is future doc-id churn only. Owner decides between: (i) keep the plan's scoped probe (0 live impact; optionally add the mitigation "a scope holding a `doc_id` no longer in `documents` falls back to Global"), (ii) drop the hash-probe scoping (keep the global probe, which the hash construction already confines to one path) and scope only the quote-fallback search space. Task 2 does not start until this is ruled; Task 3's fallback and Tasks 4-7 proceed under either ruling.
 
 ## Risks
 
 - **Every grounding caller changes (Task 3).** Regrade's destructive purge, repair, bundle apply and the commit gate all gain the quote fallback. The fallback can only turn `false` into `true`, so it can only remove soft-deletes and purges, never add them. Task 3 runs the full src-tauri lib suite and classifies each failure.
 - **Fallback cost.** The fallback loads a chunk index for the entry's own documents on each call for an ungrounded linked entry. The Step-0 corpus had 23 such entries of 206. The reconcile sweep calls the contract twice per row (breaker pre-count and per-row transaction), so the cost doubles; it stays bounded by per-document chunk counts.
 - **The `curated_proposal_sources` table must exist.** `doc_scope_for` errors if the table is missing. Callers already handle a DB error: the reconcile path treats it as grounded; destructive paths halt. The table is base OKF DDL (`okf_ddl.rs`), present on every migrated brain.
-- **Worker wiring has no runtime test.** Task 5's tests pin the job flag and the guard decision. The worker call site is verified by reading (Step 5.7) and by review. A worker-level test needs a counting LLM stub under the pipeline worker; that harness is out of scope for this lane.
+- **Worker wiring RED test added (T3 review MAJOR-2 folded).** Task 5 now carries two worker-level integration tests through the `run_wiring_case_with` fixture pattern (`tests/pipeline.rs:514`): no provider contact and no ledger advance on a stale/missing watermark, `ingested` on a current watermark. The Step 5.7 read-verification remains as a belt-and-braces check.
 - **Parallel lane on `tools/src/cmds.rs`.** Task 4 edits only the `ct evidence re-anchor` function. The parallel lane edits the areas-rename body in the same file. A textual merge conflict is possible but not a logic conflict.
 
 ## Self-check (EA Simplified, `.superpowers/ea-simplified-spec-plan-language.md`)
