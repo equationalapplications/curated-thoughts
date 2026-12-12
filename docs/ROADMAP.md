@@ -176,6 +176,12 @@ and return to the owner if none is robust.
 
 ### Step 3 — Cheap tidy-ups from past reviews
 
+#296 — Done — merged 2026-12-14, PR #492, spec specs/2026-12-11-tidyups-296-297-367-486/spec.md (the UX half: queue modal width)
+
+#297 — Done — merged 2026-12-14, PR #492, spec specs/2026-12-11-tidyups-296-297-367-486/spec.md
+
+#367 — Done — merged 2026-12-14, PR #492, spec specs/2026-12-11-tidyups-296-297-367-486/spec.md (items 2, 3, 4, 5, 7 and 8 built; items 1, 6, 9 and 10 recorded under "Outside the steps")
+
 *Why here:* small fixes that are already ruled; doing them early stops
 review leftovers from piling up.
 
@@ -183,14 +189,14 @@ review leftovers from piling up.
 #418, has merged, and D8 settles #296's summaries half. #390, #367 and
 #351's condition start now too; #324 needs a short spec first. #354's
 doc corrections fold into PR #426 (D7); its residual
-ask — opt-in to search older records — spun out to #465 (2026-12-08)
-and starts here. #351 joins only if
-one green CI log shows the test still fails; otherwise it closes.
+ask — opt-in to search older records — spun out to #465 (2026-12-08);
+#465 closed as not planned by owner ruling 2026-12-11. #351 joins only
+if one green CI log shows the test still fails; otherwise it closes.
 **Absorbs:** #420, #390 (plus the one leftover from #376: engine
 columns lost on wipe-and-reinsert; #390's item 4 is "keep as-is" and
 drops out of scope), #367, #324, #297, #296, #465 (the #354
-residual ask), and #351
-conditionally.
+residual ask; closed as not planned by owner ruling 2026-12-11), and
+#351 conditionally.
 **Promise:** **PLANNED**.
 
 ### Step 4 — Reconcile never throws away good facts
@@ -327,6 +333,17 @@ may start now; no production switch until about 100,000 facts.
   in the lane spec's Errata). Reachable only if a future change makes
   refusals reachable on that path (e.g. `force=true`). No tracking issue
   under the owner's burn-down freeze; surface it if that path ever opens.
+- **Deferred from #367 by owner ruling (2026-12-11):** item 1 (the
+  config reloads 2-4 times per synthesis, and its diagnostics reach
+  the output unfiltered) and item 6 (§7 of
+  `specs/2026-12-11-tidyups-296-297-367-486/spec.md`). Reason: the
+  item-1 fix edits `src-tauri/src/librarian/synthesis.rs`, the
+  re-entry surface of the sibling lane's #480. Item 6 shares the
+  diagnostic-filter design. No tracking issue under the owner's
+  burn-down freeze.
+- **Optional, not built (#367 items 9 and 10, 2026-12-11):** item 9
+  (harden the status-hub re-read) and item 10 (bound the dedupe set
+  with a least-recently-used (LRU) policy). Recorded only.
 
 ## Owner rulings (2026-12-01)
 
