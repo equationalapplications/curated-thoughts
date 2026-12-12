@@ -2806,7 +2806,7 @@ code {
    The shape for "a named operation, its consequences, and the button that
    runs it". Maintenance was the reason this exists: its five controls and
    five explanations were siblings in one unstyled block, so they flowed as
-   one ragged paragraph — "Heal Database" and "Prune Trash" ended up on the
+   one ragged paragraph — "Reconcile Database" and "Prune Trash" ended up on the
    same line with Heal's description wedged between them, and Prune's own
    description landed a line below, under a different control. Name and
    consequence travel together down the left; the control sits right, on the
