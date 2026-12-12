@@ -1,6 +1,6 @@
 # Spec: Tidy-ups bundle — #296, #297, #367 (items 2/3/4/5/7), #486
 
-Status: Reviewed (2026-12-12 — owner approved spec + plan; v1, adds §3.10 WI-D item 8 by owner ruling)
+Status: Implemented (2026-12-12 — merge commit aeea108c, PR #492; T0-T10 complete, 16/16 battery legs RC=0; 3-3 review cycle converged, receipts in reviews/ledger.md)
 Issues: #296, #297, #367, #486
 Branch: lane/296-297-367-486-tidyups
 
