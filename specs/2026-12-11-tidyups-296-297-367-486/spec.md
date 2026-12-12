@@ -463,9 +463,9 @@ only when `tick` is `None`:
 3. On `Wait`, do nothing.
 4. On `Exhausted`, if `exhausted_logged` is false: set it, then call
    `latch_watcher_degraded` with the reason "watcher re-arm gave up
-   after 5 attempts; restart the app or re-select the vault to
-   retry". This writes one `errors.log` line, once per exhausted
-   episode.
+   after 5 attempts; restart the app, or switch to another vault and
+   back, to retry". This writes one `errors.log` line, once per
+   exhausted episode.
 5. On `Attempt`: increment `attempts`, set `last_attempt` to now, set
    `in_flight` to true. Release the lock. Spawn one detached thread.
    The thread resolves the seven managed states through
@@ -481,9 +481,13 @@ log a false "did not exit" line (`:148-156`). The detached thread
 avoids the self-join: `replace_monitor` stops the old monitor from
 another thread, and the old monitor exits within about 200 ms.
 
-A failed attempt needs no new logging. The wrapper's `Err` arm already
-latches and writes one line (`:2046-2054`). The fresh monitor's first
-tick writes its existing "no registered handle" line. Each attempt
+A failed attempt needs no new logging as long as it reaches the start
+wrapper's `Err` arm, which latches and writes one line (`:2046-2054`).
+An early `?` inside `start_file_watcher_inner` (e.g.
+`canonical_vault_from_config` when the vault directory is missing or
+unmounted) bypasses that arm and consumes the attempt silently; the
+exhausted line is then the only trace. The fresh monitor's first tick
+writes its existing "no registered handle" line. Each attempt
 therefore writes at most two lines, and five attempts bound the total.
 
 **Reset.** `clear_watcher_degraded` (`:180`) must reset the record:
@@ -1157,8 +1161,45 @@ record carries them at close.
   this Errata and the plan's rulings are quoted in §7/§9) and adds
   `docs/a11y/index.css` — the CI payload-parity companion to WI-A
   (generated copy had not been regenerated after the `.queue-modal`
-  widening; fix commit `5555e49c`). Final PR diff: 22 paths (the 21
-  spec-§4 paths + the generated parity copy, minus the two transient
-  spec files shown as deletions). Done-line dates corrected to the
+  widening; fix commit `5555e49c`). Final PR diff: **20 paths** (17
+  modified, 3 added) — `plan.md`/`LEDGER.md` were created and deleted
+  within the branch, so they never appear in the three-dot range diff
+  at all; `docs/a11y/index.css` is the one added parity companion.
+  Done-line dates corrected to the
   authorized merge day 2026-12-12 (owner authorization supersedes the
   earlier 2026-12-14 placeholder).
+- **T4 Fable cycle-1 fold (2026-12-12; verdict REQUEST CHANGES, $4.11,
+  48 turns — code sound, no blockers).** Findings and dispositions:
+  **M1** (restore `plan.md`/`LEDGER.md`, citing AGENTS.md "NOT deleted
+  pre-merge") — **REJECTED by owner ruling**: the lane plan (owner-
+  approved 2026-12-12) and the owner's explicit same-day authorization
+  both mandate ready-time deletion, and their durable content lives in
+  this Errata. The owner has since ruled explicitly (2026-12-12, chat,
+  verbatim: "Clean up merge is required per SOP. The spec is wrong in
+  that regard."): the ready-time cleanup commit is the standing
+  practice and the AGENTS.md lifecycle line is wrong; a post-merge
+  AGENTS.md correction lands on main alongside the E7 promotion (kept
+  out of #492 per ruling 4 of the lane record). **m1** (the exhausted
+  "re-select the vault to
+  retry" advice is dead — re-selecting the same vault early-returns at
+  `switching_to_same_vault_as_configured`, `lib.rs:2466-2469`, and the
+  AppShell start effect is keyed on `vaultPath`) — **FIXED**: message
+  now reads "restart the app, or switch to another vault and back, to
+  retry" (§3.3 step 4 amended to match; no test pinned the old string).
+  **m2** (re-arm wiring — `maybe_rearm_watcher`/`run_rearm_attempt`/
+  loop hook — has no automated coverage; reviewer found no defect) —
+  **ACCEPTED residual risk** under the owner's live-window-check
+  waiver; noted, no change. **m3** (`last_attempt` stamped at attempt
+  start, so a slow reconcile collapses the early gaps; bounded at five
+  attempts) — **DEFERRED to ROADMAP** (re-arm spacing follow-up);
+  semantics are spec'd and were reviewed 8×, changing timing recovery
+  behavior after the manual-check waiver would add untested risk.
+  **m4** (doc comment + spec §3.3 overstate the logging guarantee —
+  the early `?` at `canonical_vault_from_config` bypasses the wrapper's
+  `Err` arm) — **FIXED** (comment and spec wording now precise).
+  **m5** (derived `gate_drops` cannot be anything but 1) — **NOTED**,
+  owner-ruled test-only derive; observation, not a deviation. **m6**
+  (`BATCH_PURGE_CHUNK` unclamped vs `commit.rs` clamping) — **NOTED**,
+  correct on the bundled build (8002 binds vs 32,766 limit) and matches
+  the `edge_purge` precedent the spec names. **m7** (errata said "22
+  paths") — **FIXED** (actual 20; counted above).

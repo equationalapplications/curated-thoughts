@@ -396,8 +396,8 @@ fn maybe_rearm_watcher(app: &AppHandle) {
                 rec.exhausted_logged = true;
                 drop(rec);
                 let reason = format!(
-                    "watcher re-arm gave up after {} attempts; restart the app or \
-                     re-select the vault to retry",
+                    "watcher re-arm gave up after {} attempts; restart the \
+                     app, or switch to another vault and back, to retry",
                     REARM_MIN_GAPS.len()
                 );
                 latch_watcher_degraded(app, &reason);
@@ -430,8 +430,12 @@ fn maybe_rearm_watcher(app: &AppHandle) {
 }
 
 /// One re-arm attempt: resolve the seven managed states, then start.
-/// A missing state ends the attempt; the result is discarded because
-/// the start wrapper's `Err` arm already latches and logs.
+/// A missing state ends the attempt; the result is discarded. Failure
+/// paths that reach the start wrapper's `Err` arm latch and log, but
+/// an early `?` inside `start_file_watcher_inner` (e.g.
+/// `canonical_vault_from_config` on a missing or unmounted vault
+/// directory) consumes the attempt silently; until the exhausted line
+/// fires, those attempts leave no other trace.
 fn run_rearm_attempt(app: &AppHandle) {
     let (
         Some(pipeline),

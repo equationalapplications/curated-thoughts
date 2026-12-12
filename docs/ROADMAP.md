@@ -344,6 +344,14 @@ may start now; no production switch until about 100,000 facts.
 - **Optional, not built (#367 items 9 and 10, 2026-12-11):** item 9
   (harden the status-hub re-read) and item 10 (bound the dedupe set
   with a least-recently-used (LRU) policy). Recorded only.
+- **Deferred from PR #492's T4 review fold (2026-12-12):** re-arm
+  spacing — `last_attempt` is stamped at attempt START
+  (`src-tauri/src/lib.rs`, watcher re-arm monitor), so on a vault whose
+  pre-lock reconcile exceeds a gap the early attempts run back-to-back.
+  Bounded at five attempts and already spec'd (`specs/2026-12-11-tidyups-296-297-367-486/spec.md`
+  §3.3), so shipped as-is; the follow-up would stamp at attempt end to
+  restore the intended spacing. Found by the T4 Fable review (m3); no
+  tracking issue under the owner's burn-down freeze.
 
 ## Owner rulings (2026-12-01)
 
