@@ -5,9 +5,25 @@ Transient scaffolding; deleted by the cleanup commit before `gh pr ready`
 `lane/296-297-367-486-tidyups`. Spec: `spec.md` (Reviewed v1, 3299e96d).
 Plan: `plan.md` (v1, T0-T10 + T8b).
 
-## Baseline (base tree 3299e96d, docs-only vs 16562d2c)
+## Baseline (base tree 279a6dba, docs-only vs 16562d2c)
 
-- (pending — filled from baseline-logs RC receipts)
+- prereqs: pnpm install RC=0 (3.4s), pnpm build RC=0 (2.4s), dist/index.html
+  OK, sidecar stub created.
+- BASE_FMT_CHECK_ROOT_RC=0; BASE_FMT_CHECK_TAURI_RC=0.
+- BASE_LIB_TAURI_RC=0 — **2434 passed / 0 failed / 2 ignored** (318.19s).
+- BASE_TOOLS_FULL_RC=0.
+- Floor breach (26707M) killed the chain before clippy: shared cache had
+  grown 26G→59G (40G hashed test executables in debug/deps + 7.9G
+  debug/incremental; root cause: profile-debug exports omitted from the
+  first baseline script). Pruned per the owner's standing directive
+  (deps executables + incremental; rlibs/rmeta/fingerprints preserved);
+  drive 67G free, write probe OK; kanban announcement posted (00:50 EST).
+  All subsequent gate scripts carry CARGO_PROFILE_DEV_DEBUG=0 +
+  CARGO_PROFILE_TEST_DEBUG=0.
+- clippy legs + tsc + vitest: BASE_CLIPPY_TAURI_RC=0,
+  BASE_CLIPPY_TOOLS_RC=0, BASE_TSC_RC=0, BASE_VITEST_RC=0 — vitest
+  baseline **106 files / 715 passed + 1 skipped**. Baseline GREEN (8/8
+  legs).
 
 ## Run record
 
