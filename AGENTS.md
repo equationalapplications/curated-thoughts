@@ -54,13 +54,20 @@ inconsistently-set `CARGO_TARGET_DIR`. Follow these rules exactly.
   A RELATIVE value resolves against the current directory — running from
   `tools/` or `src-tauri/` with a bare `.cargo-shared-target` silently creates a
   second multi-GB tree. Always use the absolute path.
+- **Worktree lanes build into the SHARED machine cache, not a per-worktree
+  tree**: when working in a git worktree of this repo, export
+  `CARGO_TARGET_DIR=/mnt/kv-work/build/cargo/curated-thoughts` (the shared
+  warm cache; owner ruling 2026-12-12, CONTRIBUTING §Standing exceptions E4).
+  A per-worktree `target/` is forbidden — the #410 lane grew one to 66G.
+  The `<repo-root>/.cargo-shared-target` default above applies to the primary
+  clone only.
 - **Pre-flight**: `df -h "$(dirname "$CARGO_TARGET_DIR")"` must show ≥30G free before
   launching full test suites (check the filesystem that actually holds the build
   cache, not `/`); fresh builds reach tens of GB.
 - **On linker `Bus error` (signal 7) or `ENOSPC` / `os error 122`**: the disk
   hit 100% under the build — this is an environment failure. STOP and report.
-  NEVER delete caches to unblock yourself; cache deletion is a controller
-  decision made only after `lsof +D <dir>` confirms no open handles.
+  NEVER delete caches to unblock yourself (hard ban below); only the
+  owner-phrase exception authorizes any cache reset.
 - **No stray target dirs**: only `.cargo-shared-target/` should exist in the
   repo. If you find `target/` elsewhere (e.g. `src-tauri/target/`), verify no
   open handles (`lsof +D`) and remove it.
@@ -70,3 +77,45 @@ inconsistently-set `CARGO_TARGET_DIR`. Follow these rules exactly.
   stage.
 - **Post-session sweep**: `du -sh .cargo-shared-target` and check for stray
   `target/` dirs before ending a session that ran Rust gates.
+- **HARD BAN — never wipe the warm cargo cache** (owner ruling 2026-12-13,
+  card t_2c1d9357): agents and closeout scripts are strictly forbidden from
+  running `cargo clean` or deleting/resetting the shared `CARGO_TARGET_DIR` —
+  at lane start, mid-lane, or PR closeout. Wiping the warm `.rlib`/`.rmeta`/
+  `build/`/`incremental/` dependency cache wastes 20–45 minutes of cold
+  recompilation on the very next PR. The 2026-12-13
+  `debug=2 → line-tables-only` re-seed (t_2c1d9357) is the LAST full wipe.
+- **No ad-hoc flag overrides**: changing `RUSTFLAGS` or setting
+  `CARGO_PROFILE_*` env overrides per lane is forbidden — flag drift forks
+  artifact hashes and bypasses the warm cache. All lanes use the workspace
+  `Cargo.toml` profile defaults as-is (env overrides also silently defeat a
+  profile change like the `line-tables-only` default).
+- **Reclaiming disk — surgical executable prune ONLY** (keep `.rlib`/`.rmeta`
+  100% intact): if `/mnt/kv-work` approaches the 30,720 MiB floor (or after a
+  full `--tests` gate battery), reclaim space exclusively by pruning linked
+  test executables, AFTER verifying via `lsof +D <dir>` / `heavy-build.owner`
+  that no test binary is running, and announce the prune on the lane's
+  coordination card first:
+  - ALLOWED to delete: top-level hashed ELF executables in
+    `$CARGO_TARGET_DIR/debug/deps/`
+    (`find "$CARGO_TARGET_DIR/debug/deps" -maxdepth 1 -type f -executable
+    ! -name '*.so' -delete`) and dead per-worktree directories after a PR
+    merges (worktrees should not contain a `target/` anyway — all worktrees
+    point `CARGO_TARGET_DIR` at the shared cache). A prune pays a RELINK on
+    the next run, not a recompile.
+  - NEVER delete: `*.rlib`, `*.rmeta`, `*.d`, `*.so` proc-macro dylibs,
+    `.a` static archives, `$CARGO_TARGET_DIR/debug/build/`, or
+    `$CARGO_TARGET_DIR/debug/incremental/`. (`.a` deletion is OUT per the
+    owner SOP 2026-12-13 — the #491 controller prune deleted `.a`
+    alongside executables; do not repeat that.)
+- **Full shared-cache reset is OWNER-ONLY**: permitted only when the human
+  owner explicitly writes the exact phrase **"reset shared cargo cache"** in
+  chat (e.g. after a Rust toolchain upgrade or workspace profile change). A
+  general "clean up after merge" instruction means remove the merged git
+  worktree only — leave the shared `CARGO_TARGET_DIR` untouched and warm.
+- **Build-hygiene profiles**: the workspace `[profile.dev]` and
+  `[profile.test]` sections in the root `Cargo.toml` carry
+  `debug = "line-tables-only"` (owner-directed 2026-12-12). They MUST stay
+  identical to each other — `cargo check`, `--lib`, and `--tests` then share
+  one unified `.rlib` graph; changing one alone mints new artifact hashes and
+  strands dead artifacts beside the warm cache. Do not remove these to
+  "speed up a build"; the profile IS the disk-space fix.
