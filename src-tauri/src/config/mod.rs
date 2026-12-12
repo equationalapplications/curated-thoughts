@@ -99,7 +99,7 @@ impl IngestTier {
 }
 
 /// Directory-level gate mode for the node/edge ontology gate (spec
-/// 2026-10-03-ontology-node-type-gate-and-heal §2.2, R2.2.1/R2.2.3).
+/// 2026-10-03-ontology-node-type-gate-and-reconcile §2.2, R2.2.1/R2.2.3).
 /// Values are LOWERCASE and case-sensitive: a hand-edited `"Off"` is a bad
 /// value — dropped by salvage with `ingest_ontology_degraded` set, never
 /// silently parsed into a legal value.
@@ -851,7 +851,7 @@ impl IngestConfig {
                 // (3) Absolute path couldn't be placed (vault moved, no
                 // effective root). Hold when the map carries any off
                 // entry, any tie, or any degraded/dropped state — a silent
-                // climb would let heal --yes retype folders the user
+                // climb would let reconcile --yes retype folders the user
                 // marked off. NEVER a climb (D8).
                 //
                 // (3b) Same 2b gate as NoMatch below: absent default +
@@ -884,7 +884,7 @@ impl IngestConfig {
             PrefixOutcome::NoMatch => {
                 // (2a) The default scalar was dropped by salvage → Hold
                 // (else `{"ontology_default":"Off"}` dropped → climbs to
-                // schema strict → heal retypes an opted-out brain).
+                // schema strict → reconcile retypes an opted-out brain).
                 if degraded.default_dropped {
                     return OntologyLookup::Hold;
                 }
@@ -955,7 +955,7 @@ fn rung3_resolution(
 /// the plan's complete global-trigger list (plan-p11-m2) excludes ties.
 /// Ties surface through [`ontology_ties`] instead (the plan's queryable
 /// source of truth): resolver step (2) Holds tied prefixes per-path, and
-/// refuse sites (e.g. `ct ontology set`, heal) refuse while
+/// refuse sites (e.g. `ct ontology set`, reconcile) refuse while
 /// `ontology_degraded.any()` OR `!ontology_ties(..).is_empty()`.
 #[derive(Debug, Clone, Default)]
 pub struct OntologyDegradedState {
@@ -1217,7 +1217,7 @@ pub fn ingest_policy_for_db(db_path: Option<&str>) -> IngestPolicy {
             return IngestPolicy::default();
         }
         // EACCES, EISDIR, …: NOT "missing". A degraded policy keeps the
-        // gate from climbing (unreadable config + heal --yes → zero
+        // gate from climbing (unreadable config + reconcile --yes → zero
         // retypes); silently defaulting would retype opted-out folders.
         // The stderr line is memoized per path (I-5): this fn runs per
         // document, and one line per document would flood the log.

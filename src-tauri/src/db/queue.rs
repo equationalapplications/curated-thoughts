@@ -124,7 +124,7 @@ pub fn enqueue_vault_event(
     // Deletes must run BEFORE the exclusion check: a `documents` row staged
     // by pre-filter code (or another tool) must still be deletable when the
     // scratch file's Remove event arrives. Exclusion only gates STAGING new
-    // rows, not healing old ones.
+    // rows, not reconciling old ones.
     if matches!(event_kind, EventKind::Remove(_)) {
         // Checked transaction: `conn` is `&mut` (issue #211 spec D5).
         let tx = conn.transaction()?;
@@ -1010,7 +1010,7 @@ pub fn deny_fact_at(conn: &Connection, vault_root: &Path, fact_id: &str) -> Resu
     //    and the disposition is superseded. The append guard preserves the
     //    Low-2 no-duplicate discipline; the brain transaction below is
     //    idempotent (INSERT OR REPLACE + archive no-ops on an archived row)
-    //    and completes the deny on the retry — the same heal the confirm
+    //    and completes the deny on the retry — the same reconcile the confirm
     //    side already had.
     if !ledger_has_key {
         crate::db::stated_ledger::append_denial(
@@ -1498,7 +1498,7 @@ mod tests {
     #[test]
     fn remove_event_deletes_even_excluded_named_rows() {
         // A row staged for a temp-named file by pre-filter code (or another
-        // tool) must still be healable: when the scratch file's Remove event
+        // tool) must still be reconcilable: when the scratch file's Remove event
         // arrives, the exclusion check must not swallow the delete. Deleting
         // is always safe regardless of naming; exclusion only gates staging.
         let dir = tempfile::TempDir::new().unwrap();
@@ -1827,7 +1827,7 @@ mod tests {
         assert!(staged_paths(&conn2).is_empty());
     }
 
-    /// Deletes stay ungated: a pre-staged .brain row must still heal.
+    /// Deletes stay ungated: a pre-staged .brain row must still reconcile.
     #[test]
     fn remove_event_still_deletes_pre_staged_brain_row() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1859,7 +1859,7 @@ mod tests {
 
         assert!(
             staged_paths(&conn).is_empty(),
-            "Remove must run BEFORE the gate so old rows can heal"
+            "Remove must run BEFORE the gate so old rows can reconcile"
         );
     }
 
@@ -1919,7 +1919,10 @@ mod tests {
             Some(&root),
         )
         .unwrap();
-        assert!(staged_paths(&conn).is_empty(), "Remove must heal the row");
+        assert!(
+            staged_paths(&conn).is_empty(),
+            "Remove must reconcile the row"
+        );
     }
 
     /// Spec test 6: the gate does not depend on vault-root resolution
@@ -3851,7 +3854,7 @@ mod confirmation_action_tests {
     /// (`source_type` AND `confidence`) deliberately lets a half-applied row
     /// back into the full transaction.
     #[test]
-    fn confirm_retry_does_not_duplicate_ledger_line_and_heals() {
+    fn confirm_retry_does_not_duplicate_ledger_line_and_reconciles() {
         let now = crate::wisdom_deposit::now_ms();
         let conn = conn();
         let (_tmp, vault) = vault();
@@ -3892,7 +3895,7 @@ mod confirmation_action_tests {
         assert_eq!(source_type, "user_confirmed", "retry completes the stamp");
         assert_eq!(
             confidence, "confirmed",
-            "retry heals the half-applied row (the MAJOR-2 refute: nothing is stuck)"
+            "retry reconciles the half-applied row (the MAJOR-2 refute: nothing is stuck)"
         );
     }
 

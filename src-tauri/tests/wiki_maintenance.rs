@@ -1,10 +1,10 @@
-// Phase 4 spec: Database "Heal" and "Prune" Automation
+// Phase 4 spec: Database "Reconcile" and "Prune" Automation
 //
-// These tests verify the SQL contract that run_wiki_heal and run_wiki_prune
+// These tests verify the SQL contract that run_wiki_reconcile and run_wiki_prune
 // implement in src-tauri/src/lib.rs. They operate at the DB level (no Tauri
 // IPC layer) because the commands are async and their core invariants are SQL.
 //
-// Heal contract  (run_wiki_heal):
+// Reconcile contract  (run_wiki_reconcile):
 //   - vault-relative source_ref that resolves to an existing file → unchanged
 //   - source_ref whose resolved path does not exist              → deleted_at = NOW
 //   - absolute paths and parent-traversal refs                   → deleted_at = NOW
@@ -15,7 +15,7 @@
 //   - non-librarian_inferred + any soft-delete age   → retained
 //   - no deleted_at (not yet soft-deleted)            → retained
 //
-// CI breakage checklist: if you touch the SQL inside run_wiki_heal or
+// CI breakage checklist: if you touch the SQL inside run_wiki_reconcile or
 // run_wiki_prune, update these tests to match.
 
 use rusqlite::Connection;
@@ -98,9 +98,9 @@ fn row_exists(conn: &Connection, rowid: i64) -> bool {
         > 0
 }
 
-// ─── heal ─────────────────────────────────────────────────────────────────────
+// ─── reconcile ─────────────────────────────────────────────────────────────────────
 
-fn run_heal(conn: &Connection, vault_root: &std::path::Path) {
+fn run_reconcile(conn: &Connection, vault_root: &std::path::Path) {
     let entries: Vec<(i64, String, String)> = {
         let mut stmt = conn
             .prepare(
@@ -155,7 +155,7 @@ fn run_heal(conn: &Connection, vault_root: &std::path::Path) {
 }
 
 #[test]
-fn heal_keeps_entry_whose_source_file_exists() {
+fn reconcile_keeps_entry_whose_source_file_exists() {
     let tmp = TempDir::new().unwrap();
     let vault = tmp.path().join("vault");
     std::fs::create_dir_all(&vault).unwrap();
@@ -164,16 +164,16 @@ fn heal_keeps_entry_whose_source_file_exists() {
     let conn = open_migrated_db(&tmp);
     let rowid = insert_entry(&conn, "tier_fact", Some("note.md"), "librarian_inferred");
 
-    run_heal(&conn, &vault);
+    run_reconcile(&conn, &vault);
 
     assert!(
         deleted_at(&conn, rowid).is_none(),
-        "existing file entry must not be soft-deleted by heal"
+        "existing file entry must not be soft-deleted by reconcile"
     );
 }
 
 #[test]
-fn heal_soft_deletes_entry_whose_source_file_is_missing() {
+fn reconcile_soft_deletes_entry_whose_source_file_is_missing() {
     let tmp = TempDir::new().unwrap();
     let vault = tmp.path().join("vault");
     std::fs::create_dir_all(&vault).unwrap();
@@ -181,16 +181,16 @@ fn heal_soft_deletes_entry_whose_source_file_is_missing() {
     let conn = open_migrated_db(&tmp);
     let rowid = insert_entry(&conn, "tier_fact", Some("ghost.md"), "librarian_inferred");
 
-    run_heal(&conn, &vault);
+    run_reconcile(&conn, &vault);
 
     assert!(
         deleted_at(&conn, rowid).is_some(),
-        "missing file entry must be soft-deleted by heal"
+        "missing file entry must be soft-deleted by reconcile"
     );
 }
 
 #[test]
-fn heal_soft_deletes_absolute_source_ref() {
+fn reconcile_soft_deletes_absolute_source_ref() {
     let tmp = TempDir::new().unwrap();
     let vault = tmp.path().join("vault");
     std::fs::create_dir_all(&vault).unwrap();
@@ -203,16 +203,16 @@ fn heal_soft_deletes_absolute_source_ref() {
         "librarian_inferred",
     );
 
-    run_heal(&conn, &vault);
+    run_reconcile(&conn, &vault);
 
     assert!(
         deleted_at(&conn, rowid).is_some(),
-        "absolute source_ref must be treated as missing by heal"
+        "absolute source_ref must be treated as missing by reconcile"
     );
 }
 
 #[test]
-fn heal_soft_deletes_traversal_source_ref() {
+fn reconcile_soft_deletes_traversal_source_ref() {
     let tmp = TempDir::new().unwrap();
     let vault = tmp.path().join("vault");
     std::fs::create_dir_all(&vault).unwrap();
@@ -225,16 +225,16 @@ fn heal_soft_deletes_traversal_source_ref() {
         "librarian_inferred",
     );
 
-    run_heal(&conn, &vault);
+    run_reconcile(&conn, &vault);
 
     assert!(
         deleted_at(&conn, rowid).is_some(),
-        "parent-traversal source_ref must be treated as missing by heal"
+        "parent-traversal source_ref must be treated as missing by reconcile"
     );
 }
 
 #[test]
-fn heal_ignores_already_soft_deleted_entries() {
+fn reconcile_ignores_already_soft_deleted_entries() {
     let tmp = TempDir::new().unwrap();
     let vault = tmp.path().join("vault");
     std::fs::create_dir_all(&vault).unwrap();
@@ -249,12 +249,12 @@ fn heal_ignores_already_soft_deleted_entries() {
         original_ts,
     );
 
-    run_heal(&conn, &vault);
+    run_reconcile(&conn, &vault);
 
     assert_eq!(
         deleted_at(&conn, rowid),
         Some(original_ts),
-        "heal must not overwrite an already-soft-deleted entry's timestamp"
+        "reconcile must not overwrite an already-soft-deleted entry's timestamp"
     );
 }
 
@@ -275,7 +275,7 @@ fn heal_writes_healed_event() {
     // Insert an entry with invalid source_ref
     let _rowid = insert_entry(&conn, "ent-1", Some("../escape.md"), "librarian_inferred");
 
-    run_heal(&conn, &vault);
+    run_reconcile(&conn, &vault);
 
     // Verify healed event was written
     let count: i64 = conn

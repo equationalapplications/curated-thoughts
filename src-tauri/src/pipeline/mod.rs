@@ -1339,7 +1339,7 @@ fn upsert_embedding(conn: &Connection, chunk_id: i64, vector: &[f32]) -> Result<
     Ok(())
 }
 
-/// Heal-tick recovery for documents left without embeddings (#393 W4.7):
+/// Reconcile-tick recovery for documents left without embeddings (#393 W4.7):
 /// while the embedding gate is open, re-queue up to
 /// [`crate::embed_sweep::SWEEP_BATCH_SIZE`] `indexed` docs with a NULL
 /// `embed_key`, ordered by id. Returns the number queued.
@@ -1600,7 +1600,7 @@ pub fn start_pipeline(db_path: PathBuf, vault_root: Option<PathBuf>) -> Pipeline
 /// (`stated_ledger::entries_watermark`), which moves for every insert and
 /// delete — two bounded miss classes are accepted (T4 n1): in-place
 /// title/body rewrites and a hard-delete-plus-insert that reuses the rowid;
-/// such a crossing may skip once and the miss heals on the next writer or
+/// such a crossing may skip once and the miss reconciles on the next writer or
 /// ledger append (see the field doc below for the full statement).
 /// (worker ingests as well as out-of-worker deposits, approvals, and
 /// synthesis). Memoized state survives respawns; the hook is the only
@@ -2948,10 +2948,10 @@ mod diff_swap_tests {
         assert_eq!(doc_state(&conn, &p).3.as_deref(), Some(want.as_str()));
     }
 
-    // ── #393 W4.7: the bounded heal-tick re-queue ────────────────────────
+    // ── #393 W4.7: the bounded reconcile-tick re-queue ────────────────────────
 
-    /// One heal tick followed by the worker draining what it queued.
-    fn heal_tick(
+    /// One reconcile tick followed by the worker draining what it queued.
+    fn reconcile_tick(
         conn: &Connection,
         profile: &EmbedProfile,
         paths: &crate::retrieval::BrainPaths,
@@ -2966,26 +2966,30 @@ mod diff_swap_tests {
     }
 
     #[test]
-    fn heal_tick_reembeds_gated_docs_once_the_gate_opens() {
+    fn reconcile_tick_reembeds_gated_docs_once_the_gate_opens() {
         let conn = open_in_memory().unwrap();
         let tmp = tempfile::TempDir::new().unwrap();
-        let file = tmp.path().join("documents").join("heal.md");
-        let p = seed_gated(&conn, &file, &prose_body("heal", 30));
+        let file = tmp.path().join("documents").join("reconcile.md");
+        let p = seed_gated(&conn, &file, &prose_body("reconcile", 30));
         let (doc_id, ..) = doc_state(&conn, &p);
 
         in_brain(STRICT_CFG, None, None, |paths| {
             assert_eq!(
-                heal_tick(&conn, &external_profile(), paths),
+                reconcile_tick(&conn, &external_profile(), paths),
                 0,
                 "closed gate re-queues nothing"
             );
         });
         in_brain("{ not json", None, None, |paths| {
-            assert_eq!(heal_tick(&conn, &external_profile(), paths), 0);
+            assert_eq!(reconcile_tick(&conn, &external_profile(), paths), 0);
         });
         in_brain(CONNECTED_CFG, Some("constant8"), None, |paths| {
-            assert_eq!(heal_tick(&conn, &external_profile(), paths), 1);
-            assert_eq!(heal_tick(&conn, &external_profile(), paths), 0, "healed");
+            assert_eq!(reconcile_tick(&conn, &external_profile(), paths), 1);
+            assert_eq!(
+                reconcile_tick(&conn, &external_profile(), paths),
+                0,
+                "healed"
+            );
         });
         let rows = rows_per_chunk(&conn, doc_id);
         assert!(rows.iter().all(|&n| n == 1), "{rows:?}");
@@ -2993,7 +2997,7 @@ mod diff_swap_tests {
     }
 
     #[test]
-    fn heal_tick_gate_is_open_for_loopback_local_under_strict() {
+    fn reconcile_tick_gate_is_open_for_loopback_local_under_strict() {
         let conn = open_in_memory().unwrap();
         let tmp = tempfile::TempDir::new().unwrap();
         let file = tmp.path().join("documents").join("local.md");
@@ -3017,7 +3021,7 @@ mod diff_swap_tests {
     }
 
     #[test]
-    fn persistently_failing_doc_is_attempted_once_per_heal_tick() {
+    fn persistently_failing_doc_is_attempted_once_per_reconcile_tick() {
         // W4.7 AC (T4 fix-verify)
         let conn = open_in_memory().unwrap();
         let tmp = tempfile::TempDir::new().unwrap();
@@ -3030,7 +3034,7 @@ mod diff_swap_tests {
             Some(count.as_str()),
             |paths| {
                 for tick in 1..=3 {
-                    assert_eq!(heal_tick(&conn, &external_profile(), paths), 1);
+                    assert_eq!(reconcile_tick(&conn, &external_profile(), paths), 1);
                     let lines = std::fs::read_to_string(&count).unwrap().lines().count();
                     assert_eq!(lines, tick, "exactly one attempt per tick");
                 }
@@ -3039,7 +3043,7 @@ mod diff_swap_tests {
     }
 
     #[test]
-    fn heal_tick_requeue_is_bounded_and_id_ordered() {
+    fn reconcile_tick_requeue_is_bounded_and_id_ordered() {
         let conn = open_in_memory().unwrap();
         let tmp = tempfile::TempDir::new().unwrap();
         let total = crate::embed_sweep::SWEEP_BATCH_SIZE + 2;

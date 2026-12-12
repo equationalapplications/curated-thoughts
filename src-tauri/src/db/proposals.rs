@@ -1150,7 +1150,7 @@ mod tests {
 
     /// Spec test 6, new_entity arm.
     #[test]
-    fn supersede_heals_a_move_for_new_entity() {
+    fn supersede_reconciles_a_move_for_new_entity() {
         use crate::db::proposals::test_support::{delete_path, status_of};
 
         let mut conn = open_in_memory().unwrap();
@@ -1175,7 +1175,7 @@ mod tests {
 
     /// Spec test 6, update_entity arm.
     #[test]
-    fn supersede_heals_a_move_for_update_entity() {
+    fn supersede_reconciles_a_move_for_update_entity() {
         use crate::db::proposals::test_support::{delete_path, status_of};
 
         let mut conn = open_in_memory().unwrap();

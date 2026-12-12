@@ -14,9 +14,9 @@
 #[cfg(test)]
 mod tests {
     use crate::db::breaker::{
-        breaker_check, breaker_reset, breaker_spend, breaker_spent, heal_denominator,
-        heal_threshold, regrade_denominator, regrade_threshold, BreakerVerdict, BREAKER_L_HEAL,
-        BREAKER_L_REGRADE,
+        breaker_check, breaker_reset, breaker_spend, breaker_spent, reconcile_denominator,
+        reconcile_threshold, regrade_denominator, regrade_threshold, BreakerVerdict,
+        BREAKER_L_HEAL, BREAKER_L_REGRADE,
     };
     use crate::db::connection::{open_app_db, open_in_memory};
     use rusqlite::params;
@@ -89,27 +89,27 @@ mod tests {
     // ── Threshold math: max(⌈0.05·L⌉, 10) on BOTH denominators ──────────────
 
     #[test]
-    fn heal_threshold_is_max_ceil_5pct_of_selection_floor_10() {
+    fn reconcile_threshold_is_max_ceil_5pct_of_selection_floor_10() {
         // L=3 → ceil(0.15)=1 → floor wins → 10.
         let conn = open_in_memory().unwrap();
         seed_selection(&conn, 0, 3);
-        assert_eq!(heal_denominator(&conn).unwrap(), 3);
-        assert_eq!(heal_threshold(&conn).unwrap(), 10);
+        assert_eq!(reconcile_denominator(&conn).unwrap(), 3);
+        assert_eq!(reconcile_threshold(&conn).unwrap(), 10);
 
         // L=7 → ceil(0.35)=1 → 10 (the spec's Small-L test row).
         let conn = open_in_memory().unwrap();
         seed_selection(&conn, 0, 7);
-        assert_eq!(heal_threshold(&conn).unwrap(), 10);
+        assert_eq!(reconcile_threshold(&conn).unwrap(), 10);
 
         // L=50 → ceil(2.5)=3 → floor wins → 10.
         let conn = open_in_memory().unwrap();
         seed_selection(&conn, 50, 0);
-        assert_eq!(heal_threshold(&conn).unwrap(), 10);
+        assert_eq!(reconcile_threshold(&conn).unwrap(), 10);
 
         // L=400 → ceil(20)=20 → formula wins → 20.
         let conn = open_in_memory().unwrap();
         seed_selection(&conn, 400, 0);
-        assert_eq!(heal_threshold(&conn).unwrap(), 20);
+        assert_eq!(reconcile_threshold(&conn).unwrap(), 20);
 
         // Soft-deleted rows and NULL/other-type refs are OUT of the denominator.
         let conn = open_in_memory().unwrap();
@@ -124,13 +124,13 @@ mod tests {
             [],
         )
         .unwrap();
-        assert_eq!(heal_denominator(&conn).unwrap(), 2);
+        assert_eq!(reconcile_denominator(&conn).unwrap(), 2);
     }
 
     #[test]
     fn regrade_threshold_uses_librarian_evidence_join_denominator() {
         // L = COUNT(librarian_evidence JOIN live entries) — a DIFFERENT
-        // denominator than heal's (spec §10 pins both). L=3 → 10.
+        // denominator than reconcile's (spec §10 pins both). L=3 → 10.
         let conn = open_in_memory().unwrap();
         seed_evidence_population(&conn, 3);
         assert_eq!(regrade_denominator(&conn).unwrap(), 3);
@@ -161,7 +161,7 @@ mod tests {
 
         // L=12 → threshold max(⌈0.6⌉,10) = 10.
         seed_selection(&c1, 0, 12);
-        assert_eq!(heal_threshold(&c2).unwrap(), 10);
+        assert_eq!(reconcile_threshold(&c2).unwrap(), 10);
 
         // Writer 1 spends the whole budget through ITS OWN connection.
         breaker_spend(&c1, 10).unwrap();
@@ -169,9 +169,15 @@ mod tests {
         // Writer 2 (a fresh Connection on the same file) must see the trip:
         // even a small batch (|doomed|=2 < threshold) is refused through the
         // shared counter — no TOCTOU across processes (spec §10).
-        let own_l = heal_denominator(&c2).unwrap();
-        let verdict =
-            breaker_check(&c2, 2, own_l, heal_threshold(&c2).unwrap(), BREAKER_L_HEAL).unwrap();
+        let own_l = reconcile_denominator(&c2).unwrap();
+        let verdict = breaker_check(
+            &c2,
+            2,
+            own_l,
+            reconcile_threshold(&c2).unwrap(),
+            BREAKER_L_HEAL,
+        )
+        .unwrap();
         match verdict {
             BreakerVerdict::Refuse { reason } => {
                 assert!(reason.contains("TRIPPED"), "reason: {reason}");
@@ -194,8 +200,14 @@ mod tests {
         // L=7, |doomed|=7 ⇒ refuse.
         let conn = open_in_memory().unwrap();
         seed_selection(&conn, 0, 7);
-        let verdict =
-            breaker_check(&conn, 7, 7, heal_threshold(&conn).unwrap(), BREAKER_L_HEAL).unwrap();
+        let verdict = breaker_check(
+            &conn,
+            7,
+            7,
+            reconcile_threshold(&conn).unwrap(),
+            BREAKER_L_HEAL,
+        )
+        .unwrap();
         assert!(
             matches!(verdict, BreakerVerdict::Refuse { .. }),
             "L=7 with the whole selection doomed must refuse"
@@ -204,8 +216,14 @@ mod tests {
         // L=3, |doomed|=3 ⇒ refuse.
         let conn = open_in_memory().unwrap();
         seed_selection(&conn, 0, 3);
-        let verdict =
-            breaker_check(&conn, 3, 3, heal_threshold(&conn).unwrap(), BREAKER_L_HEAL).unwrap();
+        let verdict = breaker_check(
+            &conn,
+            3,
+            3,
+            reconcile_threshold(&conn).unwrap(),
+            BREAKER_L_HEAL,
+        )
+        .unwrap();
         assert!(matches!(verdict, BreakerVerdict::Refuse { .. }));
 
         // L=50, |doomed|=50 ⇒ refuse (the budget floor alone would NOT refuse
@@ -217,7 +235,7 @@ mod tests {
             &conn,
             50,
             50,
-            heal_threshold(&conn).unwrap(),
+            reconcile_threshold(&conn).unwrap(),
             BREAKER_L_HEAL,
         )
         .unwrap();
@@ -231,8 +249,14 @@ mod tests {
         // L=50, |doomed|=4 ⇒ proceeds (budget-governed: 4 ≤ 10, rev-34 row).
         let conn = open_in_memory().unwrap();
         seed_selection(&conn, 46, 4);
-        let verdict =
-            breaker_check(&conn, 4, 50, heal_threshold(&conn).unwrap(), BREAKER_L_HEAL).unwrap();
+        let verdict = breaker_check(
+            &conn,
+            4,
+            50,
+            reconcile_threshold(&conn).unwrap(),
+            BREAKER_L_HEAL,
+        )
+        .unwrap();
         assert!(
             matches!(verdict, BreakerVerdict::Allow),
             "partial batch within budget must proceed"
@@ -308,7 +332,7 @@ mod tests {
     /// Fix round (task-reviewer IMPORTANT 1): the epoch's trip-ness is a
     /// PERSISTED, SHARED fact — when ANY writer refuses, the epoch is marked
     /// tripped, and no writer may roll it over. Concrete hole: regrade
-    /// (L=100 → threshold 10) trips at spent=10; heal (L=1000 → threshold 50)
+    /// (L=100 → threshold 10) trips at spent=10; reconcile (L=1000 → threshold 50)
     /// checking >24h later used to infer "healthy" from 10 < 50, ROLL the
     /// epoch, and reset spent to 0 — erasing the trip and reopening a fresh
     /// budget. B must be refused (naming ITS threshold), the epoch must NOT
@@ -339,7 +363,7 @@ mod tests {
         )
         .unwrap();
 
-        // Writer B (heal, L=1000 → threshold 50): spent 10 < 50, but the
+        // Writer B (reconcile, L=1000 → threshold 50): spent 10 < 50, but the
         // epoch is MARKED tripped — B must be refused, naming ITS threshold.
         let verdict = breaker_check(&conn, 1, 1000, 50, BREAKER_L_HEAL).unwrap();
         match verdict {
@@ -366,7 +390,7 @@ mod tests {
         );
     }
 
-    // ── Reset surface: `ct heal --reset-breaker` semantics ───────────────────
+    // ── Reset surface: `ct reconcile --reset-breaker` semantics ───────────────────
 
     #[test]
     fn breaker_reset_clears_epoch_ts_spent_and_both_l_keys() {
@@ -432,8 +456,14 @@ mod tests {
         // Full-population refusal: names |doomed| and L.
         let conn = open_in_memory().unwrap();
         seed_selection(&conn, 0, 5);
-        let verdict =
-            breaker_check(&conn, 5, 5, heal_threshold(&conn).unwrap(), BREAKER_L_HEAL).unwrap();
+        let verdict = breaker_check(
+            &conn,
+            5,
+            5,
+            reconcile_threshold(&conn).unwrap(),
+            BREAKER_L_HEAL,
+        )
+        .unwrap();
         match verdict {
             BreakerVerdict::Refuse { reason } => {
                 assert!(reason.contains("|doomed|"), "reason: {reason}");

@@ -1071,7 +1071,7 @@ mod tests {
         assert_eq!(outbox, 0, "no orphan outbox row may survive the abort");
 
         // The trigger is scoped to this test: dropped before any further
-        // assertions, the user's natural retry heals the row completely (the
+        // assertions, the user's natural retry reconciles the row completely (the
         // ledger line from the first attempt is the durable carrier; the
         // ledger-duplicate guard keeps it at exactly one line).
         conn.execute_batch("DROP TRIGGER d1v2b_abort_event;")

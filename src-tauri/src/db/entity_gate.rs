@@ -11,7 +11,7 @@
 //!
 //! The SHARED source-resolution core ([`crate::db::entities::resolve_source_core`]
 //! / [`crate::db::entities::SourceResolution`]) lives in `db/entities.rs` per
-//! the File Structure table — both the write-time gate (Task 3) and the heal
+//! the File Structure table — both the write-time gate (Task 3) and the reconcile
 //! census (Task 5) consume it from there.
 //!
 //! What this module does NOT do: it does NOT call the gate at insert sites.
@@ -806,7 +806,7 @@ pub fn redirect_survivor(conn: &Connection, entity_id: &str) -> Result<RedirectO
 /// The ensure's pure decision (§2.4.4): what [`ensure_manifest_vocabulary`]
 /// WOULD do to `manifest_json`, without touching the database. The single
 /// owner of the subset guard / fallback preference / `document`+`process`
-/// extension rules — the read-only `ct heal` report derives from this too
+/// extension rules — the read-only `ct reconcile` report derives from this too
 /// (review finding: a hand-rolled second copy could silently diverge).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EnsurePlan {
@@ -820,7 +820,7 @@ pub(crate) enum EnsurePlan {
     /// (R2.4.5: an existing fallback naming no declared type, or an empty
     /// declared set) — every mint on it holds. Foreign-row shapes the
     /// ensure must not rewrite (§2.4.4 declare-or-report); reported loudly
-    /// via heal instead, never memoized, so the pass re-reports until the
+    /// via reconcile instead, never memoized, so the pass re-reports until the
     /// operator fixes it with `ct ontology set --fallback`.
     UnusableVocabulary { reason: HoldReason },
     /// The edited manifest to write back.
@@ -1336,7 +1336,7 @@ pub fn ensure_manifest_vocabulary(conn: &Connection, entity_id: &str) -> Result<
 /// return them for the caller's CAS UPDATE. Any error propagates so the
 /// refresh transaction rolls back and the next open retries the whole step.
 /// `UnusableVocabulary` is NOT fatal — the same reported-loudly outcome the
-/// ensure loop itself produces (the row is left for heal / the desktop pass),
+/// ensure loop itself produces (the row is left for reconcile / the desktop pass),
 /// never memoized so the pass re-reports.
 pub(crate) fn fold_sso9_ensure(
     conn: &Connection,
@@ -1393,7 +1393,7 @@ pub enum EnsureOutcome {
     ForeignNoPreferredFallback { entity_id: String },
     /// The row (post any ensure edits) still carries a vocabulary the gate
     /// cannot run — R2.4.5 holds every mint on it. The ensure writes
-    /// nothing and records no memo; heal reports the row until the
+    /// nothing and records no memo; reconcile reports the row until the
     /// operator fixes it (`ct ontology set --fallback`).
     UnusableVocabulary {
         entity_id: String,
@@ -1410,7 +1410,7 @@ pub enum EnsureOutcome {
 /// bytes: a memo is a cached "planned healthy", and one recorded by an
 /// older planner must never short-circuit a newer one (review finding: a
 /// pre-r26 memo kept `Complete` on rows r26 repairs or reports, so the
-/// ensure answered `AlreadyEnsured` forever while read-only `ct heal`
+/// ensure answered `AlreadyEnsured` forever while read-only `ct reconcile`
 /// reported the row unusable).
 const ENSURE_PLANNER_EPOCH: &str = "r27";
 
@@ -2216,7 +2216,7 @@ pub(crate) fn entity_has_optout(conn: &Connection, entity_id: &str) -> rusqlite:
 
 /// Insert an `entity_type_origin` ledger row (spec R2.4.6 r21).
 ///
-/// `INSERT OR IGNORE` — first-origin-wins. A heal retype of an entity that
+/// `INSERT OR IGNORE` — first-origin-wins. A reconcile retype of an entity that
 /// already has a row writes nothing (the spec's reversibility record; r21
 /// locks in the first label, never overwrites it).
 ///
@@ -2248,7 +2248,7 @@ pub fn write_origin_ledger_row(
     Ok(rows)
 }
 
-/// Stamp the initial watermark row at first gate/heal resolution (r13-MAJOR-3).
+/// Stamp the initial watermark row at first gate/reconcile resolution (r13-MAJOR-3).
 ///
 /// Best-effort: skipped on read-only or contended connections, where the
 /// write would fail. The function returns the rows affected (0 on a
@@ -2756,7 +2756,7 @@ mod tests {
 
     /// r25/r26: a FOREIGN row whose fallback names no declared type is
     /// beyond the ensure's declare-or-report charter — nothing is written
-    /// and the row is REPORTED (heal's `unusable_vocabulary` count),
+    /// and the row is REPORTED (reconcile's `unusable_vocabulary` count),
     /// never stamped healthy. No memo: every pass reports it again until
     /// the operator fixes it.
     #[test]
@@ -2823,8 +2823,8 @@ mod tests {
     /// Review finding (memo epoch): a memo recorded by the PRE-r26 planner
     /// (key = sha256 of the bytes alone) marked rows `Complete` that r26
     /// reports or repairs. It must not short-circuit the new planner, or
-    /// `ct heal --yes` answers `AlreadyEnsured` forever while read-only
-    /// `ct heal` reports the row unusable.
+    /// `ct reconcile --yes` answers `AlreadyEnsured` forever while read-only
+    /// `ct reconcile` reports the row unusable.
     #[test]
     fn legacy_memo_does_not_suppress_the_r26_planner() {
         let conn = open_in_memory().unwrap();

@@ -74,7 +74,7 @@ describe('startAutoMaintenance', () => {
         ingestStage?: string | null;
         ingestSubject?: string | null;
         librarian: boolean;
-        healing: boolean;
+        reconciling: boolean;
         pruning: boolean;
         forgetting: boolean;
       };
@@ -87,7 +87,7 @@ describe('startAutoMaintenance', () => {
 
     const cleanup = startAutoMaintenance();
     statusCallback({
-      payload: { ingest: 'working', librarian: false, healing: false, pruning: false, forgetting: false },
+      payload: { ingest: 'working', librarian: false, reconciling: false, pruning: false, forgetting: false },
     });
 
     await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000);
@@ -105,7 +105,7 @@ describe('MaintenanceDashboard', () => {
       ingestStage: null,
       ingestSubject: null,
       librarian: false,
-      healing: false,
+      reconciling: false,
       pruning: false,
       forgetting: false,
       busy: false,

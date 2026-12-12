@@ -500,7 +500,7 @@ let _wikiUpdateGeneration = 0;
 // (config.setupBudgetMs, default 1500 ms). On an existing vault the first open
 // can leave the index "rebuilding"; until it converges, keyword search is
 // unavailable (WikiSearchUnavailableError) — which degrades embed-fallback
-// retrieval, librarian and heal passes. core never schedules its own catch-up:
+// retrieval, librarian and reconcile passes. core never schedules its own catch-up:
 // the host must call the no-arg syncSearchIndex() on its own schedule (see the
 // syncSearchIndex JSDoc in the engine dist). No-arg calls never reject and the
 // engine self-cools re-init attempts (5 s doubling to 5 min), so a bounded
@@ -691,18 +691,18 @@ type VaultEventPayload = {
   path: string;
 };
 
-export function startAutoHeal(): () => void {
+export function startAutoReconcile(): () => void {
   let debounce: ReturnType<typeof setTimeout> | null = null;
   let active = true;
-  const scheduleHeal = () => {
+  const scheduleReconcile = () => {
     if (!active) return;
     if (debounce) clearTimeout(debounce);
     debounce = setTimeout(async () => {
       if (!active) return;
       try {
-        await invoke('run_wiki_heal');
+        await invoke('run_wiki_reconcile');
       } catch (err) {
-        if (!(err instanceof WikiBusyError)) console.error('[auto-heal]', err);
+        if (!(err instanceof WikiBusyError)) console.error('[auto-reconcile]', err);
       }
     }, 3000);
   };
@@ -712,10 +712,10 @@ export function startAutoHeal(): () => void {
       listen<VaultEventPayload>('vault-event', (event) => {
         if (!active) return;
         if (event.payload.kind === 'Deleted') {
-          scheduleHeal();
+          scheduleReconcile();
         }
       }),
-      'vault-event (auto-heal)',
+      'vault-event (auto-reconcile)',
     ),
   ];
 
@@ -736,7 +736,7 @@ export function startAutoMaintenance(): () => void {
     isBusy = !!(
       (p.ingest && p.ingest !== "idle") ||
       p.librarian ||
-      (p.healing ?? p.heal) ||
+      (p.reconciling ?? p.heal) ||
       (p.pruning ?? p.prune) ||
       p.forgetting
     );

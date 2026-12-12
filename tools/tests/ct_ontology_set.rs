@@ -130,7 +130,7 @@ fn dir_mode_writes_the_folder_ontology_map() {
 
 /// An inert `--dir` (absolute, `./`-prefixed, or empty) is refused with
 /// config untouched; a trailing-slash form of an existing key REPLACES it
-/// (normalized) instead of writing a tie the heal pass would refuse.
+/// (normalized) instead of writing a tie the reconcile pass would refuse.
 #[test]
 fn dir_mode_rejects_inert_keys_and_replaces_same_normalized_key() {
     with_brain(|dir| {
