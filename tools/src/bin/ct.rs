@@ -901,6 +901,19 @@ fn wisdom_deposit_cmd(
         dispatch_wisdom_deposit_awaiting_kick, WisdomDepositParams,
     };
     require_yes(yes, "wisdom deposit")?;
+    // #367 item 7: refuse a padded or empty --repo-path BEFORE any brain or
+    // vault access. Refuse, never trim: a trailing space is a legal path
+    // character, so a silent trim could change which path the caller meant.
+    if let Some(p) = repo_path {
+        if p.trim().is_empty() {
+            bail!(
+                "--repo-path is empty or whitespace-only; pass the checkout path or omit the flag"
+            );
+        }
+        if p.trim() != p {
+            bail!("--repo-path has leading or trailing whitespace; pass the path without padding");
+        }
+    }
     // §6.8.2: absolutize a given --repo-path against the cwd (pure string
     // operation); there is NO cwd default — the param either comes or it
     // doesn't, and the door maps a missing param to `hub_reason: "absent"`.
