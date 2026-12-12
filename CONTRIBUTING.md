@@ -95,6 +95,16 @@ opt-out stands; the facts themselves keep their ingested state
 (rule 3). This is an approved divergence from rule 4's "Fixed,
 published rules decide it at once".
 
+**E4 — Shared cargo build cache for worktree lanes (owner ruling
+2026-12-12; promoted from PR #492 spec §9 E7).** Any lane working in a
+git worktree of this repo builds Rust with
+`CARGO_TARGET_DIR=/mnt/kv-work/build/cargo/curated-thoughts` (the
+shared warm cache) instead of a per-worktree `target/`; per-worktree
+`target/` directories are forbidden (the #410 lane grew one to 66G).
+Every cargo run is gated on `/mnt/kv-work` free space above a
+30720 MiB floor, and concurrent lane builds coordinate through the
+`heavy-build.owner` resource file.
+
 ---
 
 ## §Mechanics by rule

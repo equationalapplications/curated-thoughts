@@ -15,8 +15,13 @@
   `plan.md`, `LEDGER.md`. The folder is the unit of review.
 - **Lifecycle:** the spec's status line carries `Draft` → `Reviewed` →
   `Implemented`; one PR carries spec + plan + implementation and stays
-  draft until implemented; `plan.md` + `LEDGER.md` are archived in-tree
-  with the PR and are NOT deleted pre-merge; after merge, a follow-through
+  draft until implemented; `plan.md` + `LEDGER.md` are transient
+  in-flight scaffolding — the ready-time cleanup commit removes them
+  before merge, and their durable receipts (review verdicts,
+  dispositions, waivers) are folded into the spec's Errata and archived
+  in `specs/<name>/reviews/` post-merge (owner ruling 2026-12-12,
+  PR #492: "Clean up merge is required per SOP. The spec is wrong in
+  that regard."); after merge, a follow-through
   commit — a direct commit on main touching spec-folder status lines only —
   flips the spec status line to `Implemented` (citing the
   merge commit). A cleanup PR that only deletes scaffolding is never
