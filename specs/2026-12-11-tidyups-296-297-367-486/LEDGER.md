@@ -27,6 +27,13 @@ Plan: `plan.md` (v1, T0-T10 + T8b).
 
 ## Run record
 
+- 2026-12-12 T1 ACCEPTED. Commit 2cb5a1f5 (test +33/-0, index.css +1/-1,
+  byte-exact vs plan T1). Controller gates: targeted vitest 19 passed,
+  a11y 8 passed. Independent review session (Opus, $0.36):
+  VERDICT APPROVE, 2 NITs (plan-level design notes, no change requested),
+  findings at task-T1-review-findings.md. Visual check deferred to
+  controller/owner (plan T1) — pending.
+
 - 2026-12-12 lane open: owner approved spec + plan (ruling record = PR
   comment 7645299015). Approval fold commit 3299e96d: spec Reviewed/v1,
   §3.10 WI-D item 8 added (test-only derive, owner ruling; item-8 surface
