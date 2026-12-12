@@ -312,10 +312,38 @@ mod watcher_rearm_tests {
     }
 
     #[test]
+    fn rearm_gaps_match_the_spec_table() {
+        // Pins the exact §3.3 values, not just monotonicity: each gap
+        // boundary flips Wait → Attempt at the gap, never before.
+        let spec: [u64; 5] = [0, 60, 120, 300, 600];
+        for (n, gap) in spec.iter().enumerate() {
+            let g = Duration::from_secs(*gap);
+            assert_eq!(REARM_MIN_GAPS[n], g, "gap {n} must match spec §3.3");
+            if *gap > 0 {
+                assert_eq!(
+                    rearm_decision(n as u32, Some(g - Duration::from_secs(1))),
+                    RearmDecision::Wait,
+                    "one second before gap {n} must still Wait"
+                );
+            }
+            assert_eq!(
+                rearm_decision(n as u32, Some(g)),
+                RearmDecision::Attempt,
+                "the gap {n} boundary must Attempt"
+            );
+        }
+    }
+
+    #[test]
     fn rearm_exhausts_after_five() {
         assert_eq!(
             rearm_decision(5, Some(Duration::from_secs(3600))),
             RearmDecision::Exhausted
+        );
+        // Off-by-one guard on the other side: the last attempt stays live.
+        assert_eq!(
+            rearm_decision(4, Some(Duration::from_secs(601))),
+            RearmDecision::Attempt
         );
     }
 
