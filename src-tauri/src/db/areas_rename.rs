@@ -1545,6 +1545,20 @@ mod tests {
         let group = vec!["ent-hub".to_string(), "ent-hub".to_string()];
         let report = rename_group(&conn, tx, "ent-hub", "old", "new", group, 1).unwrap();
         assert_eq!(report.rows, 3, "rows must equal the distinct fact count");
+        // Full no-double-capture contract (T5 review NIT 1): each fact
+        // carries the new area exactly once, with one outbox Update each.
+        let renamed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM llm_wiki_entries WHERE area = 'new'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            renamed, 3,
+            "every fact must carry the new area exactly once"
+        );
+        assert_eq!(outbox_updates(&conn).len(), 3, "one outbox Update per fact");
     }
 
     /// #367 item 3: a rename above SQLITE_MAX_VARIABLE_NUMBER (32766 on the
