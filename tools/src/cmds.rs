@@ -2738,9 +2738,27 @@ pub fn wisdom_areas_rename_cmd(hub: &str, old: &str, new: &str, yes: bool) -> Re
         .map_err(|e| anyhow::anyhow!("open {}: {e}", paths.db_path.display()))?;
     let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
 
-    let cfg = BrainConfig::load(&paths)
+    // #367 item 2: the LENIENT loader is safe here. This command never
+    // writes the config back: it reads `wisdom` only, and `areas_rename`
+    // writes database rows only. So a block the lenient loader resets to
+    // its default cannot persist. The lenient report keeps the reason the
+    // strict loader's fallback discards.
+    let cfg_report = BrainConfig::load_lenient(&paths)
         .map_err(|e| anyhow::anyhow!("load brain config {}: {e}", paths.config_path.display()))?;
-    let Some(wisdom) = cfg.wisdom.as_ref() else {
+    for d in &cfg_report.diagnostics {
+        eprintln!(
+            "config: {}",
+            tauri_app_lib::config::redact_wisdom_dup_drop_dir(d)
+        );
+    }
+    let Some(wisdom) = cfg_report.config.wisdom.as_ref() else {
+        if cfg_report.config.raw_wisdom.is_some() {
+            anyhow::bail!(
+                "rename refused: the wisdom block in {} did not load (see the config: \
+                 lines above); fix the block, then retry",
+                paths.config_path.display()
+            );
+        }
         anyhow::bail!(
             "rename refused: wisdom.areas_paths is not configured in {} — there is no hub \
              to rename against",
