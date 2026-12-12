@@ -201,6 +201,8 @@ residual ask; closed as not planned by owner ruling 2026-12-11), and
 
 ### Step 4 — Reconcile never throws away good facts
 
+#410, #480 — Done — merged 2026-12-12, PR #491, spec specs/2026-12-11-issue-410-480-reconcile-quote-resolution/spec.md (#480 folded into the #410 spec by owner ruling 2026-12-11; #341 stays parked)
+
 *Why here:* **reconcile** is the Librarian's upkeep job (part of it was
 formerly called "heal"). Today its sweep can retire many facts at once even though
 the text they quote still exists in their source file. That is the
@@ -223,14 +225,14 @@ charter match; and persisted DB/event identifiers (such as the
 `healed` event kind in the events table) are historical storage schema —
 stored event strings are not migrated or renamed. The spec states
 whether the deprecated alias still runs the ontology section, or the
-question returns to the owner. #410 waits on its Step-0 dry run — a count,
-taken before any code changes, of how many facts the new rule would
-treat differently. #341 needs the owner to pick option (a), (b) or (c).
+question returns to the owner. #410's Step-0 dry run ran on 2026-12-11,
+before any code change: the old rule doomed 23 of 206 live facts, and
+all 23 resolve by quote (spec Errata). #341 needs the owner to pick option (a), (b) or (c).
 #331's retry policy is ruled (D9): stamp a "dropped" marker, auto-retry
 once, park the document for human review after a second failure — its
 spec encodes that. #413 moved to step 7 by owner directive (2026-12-03).
 #410 goes before #341 because they change the same code.
-**Absorbs:** #410, #341, #331.
+**Absorbs:** #410, #480 (folded into the #410 spec by owner ruling 2026-12-11), #341, #331.
 **Promise:** **BINDING** for #410 (fix shape owner-approved
 2026-11-28); **PLANNED** for #341 and #331 inside the step.
 

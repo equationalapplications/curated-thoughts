@@ -47,3 +47,4 @@ Lane record. Archived in-tree with the PR (AGENTS.md §Lifecycle).
   - Step 5.9 (prior session, unchanged): clippy CI-exact clean both crates; fmt clean after rustfmt on the two touched .rs only (db/mod.rs never touched).
   Boundary note: two earlier clean stops (prunes #2→ resume, #3→ resume) were at stricter-than-plan mid-command readings; no evidence lost, all steps re-run green afterward.
   TDD chain: RED recorded first (T5 RED above, exact E0026/E0425/E0599), production guard Steps 5.3-5.6, GREEN pins + battery all 0 failed. Pins stayed pins. lib.rs untouched; no schema changes; files touched: src-tauri/src/pipeline/mod.rs, src-tauri/tests/pipeline.rs, this LEDGER (constraint-10 note: brief Step 5.1 prescribes the tests/pipeline.rs edits, allowed by its "unless the brief's steps prescribe an edit there" clause; commit stages it explicitly).
+T6: ROADMAP done mark dated 2026-12-12, source controller dispatch
