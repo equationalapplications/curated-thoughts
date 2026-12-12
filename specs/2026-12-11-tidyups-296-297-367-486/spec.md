@@ -1113,9 +1113,15 @@ record carries them at close.
   `src/__tests__/MigrationDisclosureModal.test.tsx`, loop script with a
   trap on EXIT/INT/TERM, `ps -p` on the six recorded PIDs confirmed
   zero survivors. Spinner cleanup verified.
-- Manual-check results (WI-C): pending — controller-side; needs the app
-  launched against a test vault (never the owner's live brain without
-  owner approval).
+- Manual-check results (WI-C), owner waiver (2026-12-12): the two
+  live-window checks — the T1 Queue-mode screenshot (long fact in the
+  widened modal) and the §5.2 manual lock-contention check — are
+  **owner-waived to normal post-merge dogfooding** (Kurt VanDusen,
+  2026-12-12, Discord). Rationale: all 16 automated T10 legs are green
+  (2,930 src-tauri / 576 tools / 718+1sk vitest) and 8/8 independent
+  Opus reviews approved; launching desktop app windows was declined for
+  this session. Zero new GitHub issues (lane rule holds); findings from
+  dogfooding go to ROADMAP as normal follow-ups.
 - **Full-suite result (WI-B, T10, 2026-12-12):** `pnpm test` on the
   final tree: 107 files passed (107), 718 passed + 1 skipped (719).
   Both wrapped modal tests passed under full-suite parallelism.
@@ -1126,3 +1132,33 @@ record carries them at close.
   cmds 2741-2743 within 2713-2790, ct 903 within 891-925; 21 changed
   files all in spec §4); sweep: shared cache 24G, no per-worktree
   target dirs, 61G free.
+- **Review ledger — durable receipts (folded from the transient
+  LEDGER.md before its cleanup deletion, 2026-12-12).** Baseline: GREEN
+  8/8 legs on base tree 279a6dba (lib 2,434 passed / 0 failed; tools,
+  clippy ×2, tsc, vitest 106 files / 715+1sk). Per-task independent
+  Opus reviews, all VERDICT APPROVE: T1 $0.36 (2 plan-level NITs, no
+  change requested), T2 $0.33 (2 NITs noted), T4 $0.45 (2 rustfmt-only
+  NITs), T5 $0.41 (NIT 1 discharged by commit `1ed79a25`; NITs 2-3
+  noted), T7 $0.32 (1 comment-stacking NIT noted), T8 $0.34 (NIT 1
+  discharged by commit `14b33de3`; NIT 2 recorded-not-built), T3 $0.47
+  (NITs 1-2 discharged by test-hardening commit `7efaf838`; NITs 3-4
+  bounded manual-check guidance). Whole-branch Opus review: APPROVE,
+  $1.03, 3 doc-precision NITs — NIT 1 discharged (areas spec §20 errata
+  anchors cite the post-merge tree, verified live: `band_predicate_where`
+  at `wisdom_match.rs:787`, call site `:1236`); NIT 2 noted-no-change
+  (the reviewer's own disposition: `REARM_MIN_GAPS` index-0 reading,
+  guarded by `rearm_gaps_match_the_spec_table`); NIT 3 discharged in
+  the cleanup commit (ROADMAP #296 done-line wording). Full findings
+  files: task-T*-review-findings.md + branch-review-findings.md in the
+  lane's `.superpowers` scaffold, archived in-repo at closeout per the
+  delivery-flow house rule.
+- **Ready-time cleanup commit (2026-12-12).** Removes the transient
+  `LEDGER.md` + `plan.md` (house rule; their durable content lives in
+  this Errata and the plan's rulings are quoted in §7/§9) and adds
+  `docs/a11y/index.css` — the CI payload-parity companion to WI-A
+  (generated copy had not been regenerated after the `.queue-modal`
+  widening; fix commit `5555e49c`). Final PR diff: 22 paths (the 21
+  spec-§4 paths + the generated parity copy, minus the two transient
+  spec files shown as deletions). Done-line dates corrected to the
+  authorized merge day 2026-12-12 (owner authorization supersedes the
+  earlier 2026-12-14 placeholder).

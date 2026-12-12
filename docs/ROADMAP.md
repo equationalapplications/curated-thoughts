@@ -176,11 +176,11 @@ and return to the owner if none is robust.
 
 ### Step 3 — Cheap tidy-ups from past reviews
 
-#296 — Done — merged 2026-12-14, PR #492, spec specs/2026-12-11-tidyups-296-297-367-486/spec.md (the UX half: queue modal width)
+#296 — Done — merged 2026-12-12, PR #492, spec specs/2026-12-11-tidyups-296-297-367-486/spec.md (queue modal width; issue closed outright by PR #492 — the summaries half is settled by the Step-3 Gate text, not left open on the issue)
 
-#297 — Done — merged 2026-12-14, PR #492, spec specs/2026-12-11-tidyups-296-297-367-486/spec.md
+#297 — Done — merged 2026-12-12, PR #492, spec specs/2026-12-11-tidyups-296-297-367-486/spec.md
 
-#367 — Done — merged 2026-12-14, PR #492, spec specs/2026-12-11-tidyups-296-297-367-486/spec.md (items 2, 3, 4, 5, 7 and 8 built; items 1, 6, 9 and 10 recorded under "Outside the steps")
+#367 — Done — merged 2026-12-12, PR #492, spec specs/2026-12-11-tidyups-296-297-367-486/spec.md (items 2, 3, 4, 5, 7 and 8 built; items 1, 6, 9 and 10 recorded under "Outside the steps")
 
 *Why here:* small fixes that are already ruled; doing them early stops
 review leftovers from piling up.
