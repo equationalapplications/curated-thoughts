@@ -45,8 +45,22 @@ Plan: `plan.md` (v1, T0-T10 + T8b).
  the child run: compound-command grant shape — child adapted via Write
  tool; briefs should pre-split any compound setup commands.
 
+- 2026-12-12 T3 CODE COMPLETE (acceptance pending review + manual check).
+ Channel note: the approval layer denies compound heavy-build commands
+ from implementer sessions (4 permission_denied events in the first
+ pass) — ALL heavy-build gate duty moved controller-side; the child
+ resumed in-session (95c64d79) for code-only work (steps 3-9, 11 turns,
+ $0.32; first pass 12 turns $0.22). RED receipt: EXIT=101 on the five
+ missing symbols (t3-red-receipt.log). Controller GREEN: EXIT=0, 30
+ passed / 0 failed (5 new watcher_rearm_tests + all verdict tests),
+ 22.59s. Region check: all hunk anchors 177/180/223/245/326 within
+ 126-341. fmt write+check clean. Commit 5477d399 pushed (223+/1-,
+ lib.rs only). Manual lock-contention check (spec §5.2) deferred —
+ controller-side, needs test vault + app launch. Independent Opus
+ review dispatched (cap $4).
+
 - 2026-12-12 lane open: owner approved spec + plan (ruling record = PR
-  comment 7645299015). Approval fold commit 3299e96d: spec Reviewed/v1,
+   comment 7645299015). Approval fold commit 3299e96d: spec Reviewed/v1,
   §3.10 WI-D item 8 added (test-only derive, owner ruling; item-8 surface
   check passed — no heal/reconcile/synthesis imports), plan T8b inserted,
   T9 ROADMAP quote reduced to two bullets, E2/E3 rulings recorded in
