@@ -1292,23 +1292,25 @@ git show --stat HEAD
 /// missing watermark — the worker guard short-circuits before any LLM call.
 #[test]
 fn embed_recovery_job_never_synthesizes_without_a_current_watermark() {
-    // Stale watermark (the `run_wiring_case_with` fixture writes
-    // synth_model = WIRING_MODEL, and the job runs with the recommended
-    // model, which differs): expect no provider contact and NO ledger
-    // state advance — the deposit row keeps its pre-synthesis state.
-    let out = run_vault_embed_recovery_case(Some(WIRING_MODEL), true);
+    // Stale watermark: the fixture's config `model_name` is "stale-model",
+    // which differs from the recommended model the embed_recovery job would
+    // use — same setup as the #396 negative control (`tests/pipeline.rs:708`),
+    // but here the #480 guard must short-circuit BEFORE the provider call,
+    // so expect NO provider contact and NO ledger state advance: the deposit
+    // row keeps its pre-synthesis state.
+    let out = run_vault_embed_recovery_case(Some("stale-model"), true);
     assert_eq!(
         out.contact,
         Err(std::io::ErrorKind::WouldBlock),
         "the #480 guard must short-circuit before any LLM call"
     );
-    assert_ne!(out.state.as_str(), "ingested");
-    assert_ne!(out.state.as_str(), "failed");
+    assert_eq!(out.state, "queued_watcher", "got: {:?}", out.error);
 }
 
 #[test]
 fn embed_recovery_job_synthesizes_on_a_current_watermark() {
-    // Current watermark: the guard passes and the librarian leg runs to
+    // Current watermark (config model_name = WIRING_MODEL, the string the
+    // worker resolves): the guard passes and the librarian leg runs to
     // `ingested` exactly like the ingest path (tests/pipeline.rs:693).
     let out = run_vault_embed_recovery_case(Some(WIRING_MODEL), true);
     assert_eq!((out.state.as_str(), out.error), ("ingested", None));
@@ -1434,7 +1436,7 @@ grep -n "embed_recovery" src-tauri/src/pipeline/mod.rs
 
   Expected: the enum field, the five constructor literals, the `embed_recovery` constructor, the guard function, the `requeue_unembedded_docs` send, the worker pattern and the worker `if embed_recovery` line, plus the two tests. If the worker lines are missing, the guard is not wired; fix it before Step 5.8.
 
-- [ ] **Step 5.8: Run GREEN and the D8 pins.** Run the Step 5.2 command again. Expected: `2 passed; 0 failed`. Then run the existing pins that the synthesis-ledger-honesty spec §7.5 item 1 names (the heal-tick test carries its post-rename name):
+- [ ] **Step 5.8: Run GREEN and the D8 pins.** Run the Step 5.2 command again. Expected: the src-tauri lib target prints `2 passed; 0 failed` (the two `reconcile_tick_*` / `embed_recovery_synthesizes_*` lib tests) and the `--test pipeline` target prints `2 passed; 0 failed` (the two `embed_recovery_job_*` integration tests) — 4 passed in total. Then run the existing pins that the synthesis-ledger-honesty spec §7.5 item 1 names (the heal-tick test carries its post-rename name):
 
 ```bash
 cargo test --manifest-path src-tauri/Cargo.toml --lib --features test-utils,mcp-server -- --test-threads=1 persistently_failing_doc_is_attempted_once_per_reconcile_tick reconcile_tick_ enqueue_modify_indexed_with_diff_hash_flips_to_pending enqueue_modify_indexed_with_same_hash_is_noop status_suppresses_stale_failed_error_after_later_success rechunk_does_not_count_pending_by_default
@@ -1625,6 +1627,10 @@ The spec wins on detail. Each item below is a point where the spec is silent or 
 
 **Controller dispositions on owner rulings (2026-12-12):**
 - **Doc-scope ruling, option 1 — folded.** The owner ruled (2026-12-12, option 1 of the doc-scope question): the hash probes stay GLOBAL (exactly today's code) and only the quote-fallback search space is scoped to the entry's own document set (`librarian_evidence.proposal_id` → `curated_proposal_sources.doc_id`, a set per `okf_ddl.rs:271-276`); unlinked blobs keep the global probe and run no fallback. Plan sections rewritten to the ruling: header (Goal, Architecture, Status), File map rows for `quote_match.rs`/`evidence_reanchor.rs`/`commit.rs`, Task outline (Task 2), Task 2 (title, Why, doc-scope rule, Files, Step 2.1 tests — the cross-doc RED test became the §6.2-replacement pin `hash_probe_is_global_when_own_doc_set_misses_the_document` — Steps 2.3, 2.4 (`hash_is_live` removed), 2.6 (probe left global), 2.7 (probes global, match scoped), 2.8 classification, 2.10 commit message), Task 3 (Why, Step 3.5 scope derivation, Step 3.6 classification), Task 4 Step 4.4 import, Task 7 Step 7.9, and "Spec deviations" items 1, 2, 3, 4, 5, 11. The T3 review's MAJOR-1 disposition block above (2026-12-11) is kept as history; its "Task 2 HELD" state is superseded.
+
+**Delta rung 1 (2026-12-12, same reviewer session resumed, effort medium):** verdict REQUEST CHANGES (delta) — five of six findings closed with quotes; one MAJOR + one MINOR remained, both in Task 5's worker tests:
+- **MAJOR: the "never synthesizes" test used a CURRENT watermark.** `run_wiring_case_with(Some(WIRING_MODEL), true)` writes `model_name = WIRING_MODEL` — the string the worker resolves — so the negative case would fail at GREEN. FIXED per the reviewer's prescription: the test now uses `Some("stale-model")` (the same setup as the `#396` negative control at `tests/pipeline.rs:708`), keeps `contact == Err(WouldBlock)`, asserts the row stays `queued_watcher`, and the comment states the guard short-circuits BEFORE the provider call (unlike the ingest path's §7.6 errata control, where a stale watermark reaches the LLM).
+- **MINOR: Step 5.8 expected count.** FIXED: the lib target expects `2 passed; 0 failed` and the `--test pipeline` target `2 passed; 0 failed` — 4 passed in total.
 - **G2 two-machine gate — OWNER WAIVED (2026-12-12)** on the #396 (2026-12-05) / PR #477 (2026-12-10) precedent: zero outbox payload schema or peer-replication transport changes. The waiver is recorded in the spec Errata and the PR #491 body. Task 7 records the waiver state in `LEDGER.md`; nothing blocks Task 7 on G2 (the 2026-12-11 disposition block's "escalated to the owner" note above is historical).
 
 ## Risks
