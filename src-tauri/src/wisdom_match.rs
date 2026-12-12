@@ -783,8 +783,7 @@ pub struct BandBindings<'a> {
 /// (an inlined `o'reilly` would be a SQL syntax error) — every value travels
 /// as a named `:band_N` binding, returned alongside the fragment for the
 /// caller to bind in BOTH execute branches of [`gated_entries`].
-/// Post-merge errata candidate: spec §9.2 pins a bare `String` return; the
-/// named-bind return pair is the plan-rev-8 governing form.
+/// Spec §9.2 amended to this signature (areas spec §20 Errata, #367 item 4).
 pub fn band_predicate_where(
     bindings: &BandBindings,
     has_area: bool,
