@@ -57,7 +57,10 @@ pub struct ReconcileSummary {
 /// are UNGROUNDED, computed per row inside the same IMMEDIATE transaction
 /// that soft-deletes it; the pre-loop check pins the batch decision (a refusal
 /// deletes NOTHING) while the spend increments ride the per-row transactions.
-pub fn reconcile_invalid_sources_conn(conn: &mut Connection, _vault: PathBuf) -> Result<ReconcileSummary> {
+pub fn reconcile_invalid_sources_conn(
+    conn: &mut Connection,
+    _vault: PathBuf,
+) -> Result<ReconcileSummary> {
     reconcile_invalid_sources_conn_opts(conn, _vault, ReconcileOpts::default())
 }
 
@@ -262,7 +265,10 @@ mod tests {
             "only live rows are evaluated (the pre-soft-deleted partner is excluded; \
              the Task-10 grounded companion is live and therefore evaluated)"
         );
-        assert_eq!(summary.soft_deleted, 1, "only the ungrounded row reconciles");
+        assert_eq!(
+            summary.soft_deleted, 1,
+            "only the ungrounded row reconciles"
+        );
         assert_eq!(
             summary.edges_purged, 2,
             "both edges of the healed entry purge once their partners are dead"

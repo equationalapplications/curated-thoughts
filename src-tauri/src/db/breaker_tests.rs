@@ -15,8 +15,8 @@
 mod tests {
     use crate::db::breaker::{
         breaker_check, breaker_reset, breaker_spend, breaker_spent, reconcile_denominator,
-        reconcile_threshold, regrade_denominator, regrade_threshold, BreakerVerdict, BREAKER_L_HEAL,
-        BREAKER_L_REGRADE,
+        reconcile_threshold, regrade_denominator, regrade_threshold, BreakerVerdict,
+        BREAKER_L_HEAL, BREAKER_L_REGRADE,
     };
     use crate::db::connection::{open_app_db, open_in_memory};
     use rusqlite::params;
@@ -170,8 +170,14 @@ mod tests {
         // even a small batch (|doomed|=2 < threshold) is refused through the
         // shared counter — no TOCTOU across processes (spec §10).
         let own_l = reconcile_denominator(&c2).unwrap();
-        let verdict =
-            breaker_check(&c2, 2, own_l, reconcile_threshold(&c2).unwrap(), BREAKER_L_HEAL).unwrap();
+        let verdict = breaker_check(
+            &c2,
+            2,
+            own_l,
+            reconcile_threshold(&c2).unwrap(),
+            BREAKER_L_HEAL,
+        )
+        .unwrap();
         match verdict {
             BreakerVerdict::Refuse { reason } => {
                 assert!(reason.contains("TRIPPED"), "reason: {reason}");
@@ -194,8 +200,14 @@ mod tests {
         // L=7, |doomed|=7 ⇒ refuse.
         let conn = open_in_memory().unwrap();
         seed_selection(&conn, 0, 7);
-        let verdict =
-            breaker_check(&conn, 7, 7, reconcile_threshold(&conn).unwrap(), BREAKER_L_HEAL).unwrap();
+        let verdict = breaker_check(
+            &conn,
+            7,
+            7,
+            reconcile_threshold(&conn).unwrap(),
+            BREAKER_L_HEAL,
+        )
+        .unwrap();
         assert!(
             matches!(verdict, BreakerVerdict::Refuse { .. }),
             "L=7 with the whole selection doomed must refuse"
@@ -204,8 +216,14 @@ mod tests {
         // L=3, |doomed|=3 ⇒ refuse.
         let conn = open_in_memory().unwrap();
         seed_selection(&conn, 0, 3);
-        let verdict =
-            breaker_check(&conn, 3, 3, reconcile_threshold(&conn).unwrap(), BREAKER_L_HEAL).unwrap();
+        let verdict = breaker_check(
+            &conn,
+            3,
+            3,
+            reconcile_threshold(&conn).unwrap(),
+            BREAKER_L_HEAL,
+        )
+        .unwrap();
         assert!(matches!(verdict, BreakerVerdict::Refuse { .. }));
 
         // L=50, |doomed|=50 ⇒ refuse (the budget floor alone would NOT refuse
@@ -231,8 +249,14 @@ mod tests {
         // L=50, |doomed|=4 ⇒ proceeds (budget-governed: 4 ≤ 10, rev-34 row).
         let conn = open_in_memory().unwrap();
         seed_selection(&conn, 46, 4);
-        let verdict =
-            breaker_check(&conn, 4, 50, reconcile_threshold(&conn).unwrap(), BREAKER_L_HEAL).unwrap();
+        let verdict = breaker_check(
+            &conn,
+            4,
+            50,
+            reconcile_threshold(&conn).unwrap(),
+            BREAKER_L_HEAL,
+        )
+        .unwrap();
         assert!(
             matches!(verdict, BreakerVerdict::Allow),
             "partial batch within budget must proceed"
@@ -432,8 +456,14 @@ mod tests {
         // Full-population refusal: names |doomed| and L.
         let conn = open_in_memory().unwrap();
         seed_selection(&conn, 0, 5);
-        let verdict =
-            breaker_check(&conn, 5, 5, reconcile_threshold(&conn).unwrap(), BREAKER_L_HEAL).unwrap();
+        let verdict = breaker_check(
+            &conn,
+            5,
+            5,
+            reconcile_threshold(&conn).unwrap(),
+            BREAKER_L_HEAL,
+        )
+        .unwrap();
         match verdict {
             BreakerVerdict::Refuse { reason } => {
                 assert!(reason.contains("|doomed|"), "reason: {reason}");

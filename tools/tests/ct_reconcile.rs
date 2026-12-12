@@ -401,7 +401,10 @@ fn heal_alias_yes_with_unconfirmed_drift_still_source_reconciles_and_skips_ontol
         );
         assert_eq!(out.status.code(), Some(1), "unconfirmed drift exits 1");
         let summary = parse_stdout_object(&out);
-        assert_eq!(summary["soft_deleted"], 1, "source-reconcile ran: {summary}");
+        assert_eq!(
+            summary["soft_deleted"], 1,
+            "source-reconcile ran: {summary}"
+        );
         assert_eq!(
             summary["ontology"]["skipped_reason"], "unconfirmed_drift",
             "{summary}"
@@ -424,7 +427,10 @@ fn ontology_repair_yes_waive_matching_hash_skips_remap_and_keeps_watermark() {
         seed_watermark(dir, "deadbeef", 7);
         seed_tier_fact_manifest(dir);
         seed_entity(dir, "e1", "agent");
-        let out = run_ct(dir, &["ontology-repair", "--yes", "--waive-drift", "deadbeef"]);
+        let out = run_ct(
+            dir,
+            &["ontology-repair", "--yes", "--waive-drift", "deadbeef"],
+        );
         assert_eq!(out.status.code(), Some(0), "waived drift exits 0");
         let summary = parse_stdout_object(&out);
         assert_eq!(summary["ontology"]["drift"]["waived"], true, "{summary}");
@@ -474,7 +480,10 @@ fn ontology_repair_yes_confirm_matching_hash_proceeds_and_stores_watermark() {
         seed_watermark(dir, "deadbeef", 7);
         seed_tier_fact_manifest(dir);
         seed_entity(dir, "e1", "agent");
-        let out = run_ct(dir, &["ontology-repair", "--yes", "--confirm-drift", "deadbeef"]);
+        let out = run_ct(
+            dir,
+            &["ontology-repair", "--yes", "--confirm-drift", "deadbeef"],
+        );
         assert_eq!(out.status.code(), Some(0));
         let summary = parse_stdout_object(&out);
         assert_eq!(summary["ontology"]["drift"]["confirmed"], true, "{summary}");
@@ -510,7 +519,10 @@ fn ontology_repair_yes_drift_flags_ignored_when_no_drift_fires() {
     let dir_str = dir.to_str().unwrap().to_string();
     with_vars([("CURATED_BRAIN_DIR", Some(dir_str.as_str()))], move || {
         init_brain_db(&dir);
-        let out = run_ct(&dir, &["ontology-repair", "--yes", "--confirm-drift", "whatever"]);
+        let out = run_ct(
+            &dir,
+            &["ontology-repair", "--yes", "--confirm-drift", "whatever"],
+        );
         assert_eq!(
             out.status.code(),
             Some(0),
@@ -554,7 +566,10 @@ fn heal_alias_yes_with_degraded_config_still_source_reconciles_but_refuses_ontol
         let out = run_ct(dir, &["heal", "--yes"]);
         assert_eq!(out.status.code(), Some(1));
         let summary = parse_stdout_object(&out);
-        assert_eq!(summary["soft_deleted"], 1, "source-reconcile ran: {summary}");
+        assert_eq!(
+            summary["soft_deleted"], 1,
+            "source-reconcile ran: {summary}"
+        );
         assert_eq!(
             summary["ontology"]["skipped_reason"], "degraded_config",
             "{summary}"

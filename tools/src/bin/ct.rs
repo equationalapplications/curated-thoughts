@@ -1457,7 +1457,12 @@ fn run(cmd: Cmd, matches: &clap::ArgMatches) -> Result<i32> {
             if !yes {
                 reconcile_refuse()
             } else {
-                cli_common::reconcile_alias_run(confirm_drift, waive_drift, reset_breaker, allow_bulk)
+                cli_common::reconcile_alias_run(
+                    confirm_drift,
+                    waive_drift,
+                    reset_breaker,
+                    allow_bulk,
+                )
             }
         }
         Cmd::Trust { link, list, revoke } => trust_cmd(link, list, revoke),
