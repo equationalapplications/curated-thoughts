@@ -10,4 +10,4 @@ Lane record. Archived in-tree with the PR (AGENTS.md §Lifecycle).
 
 ## Task records
 
-- T1 (matcher extraction, no behavior change): db::evidence_reanchor 22 passed before, 22 passed after; db::commit 148 passed.
+- T1 (matcher extraction, no behavior change): db::evidence_reanchor 22 passed before, 22 passed after; db::commit 148 passed. Review verdict APPROVED (0 Critical / 0 Important / 1 Minor). Minor recorded: commit subject used the binding Commits constraint's type (`refactor:`) instead of Step 1.11's `fix:` — constraint wins, reviewer concurred; no change needed.
