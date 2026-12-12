@@ -14,6 +14,7 @@
 //! for the matching rules and their adjudication history.
 
 use rusqlite::{Connection, OptionalExtension};
+use serde_json::Value;
 
 use crate::db::chunk_hash::compute_chunk_hash;
 /// One current chunk a quote matched.
@@ -81,6 +82,7 @@ pub(crate) struct ChunkIndex {
 
 pub(crate) struct ChunkIndexRow {
     pub(crate) id: i64,
+    pub(crate) doc_id: i64,
     pub(crate) stored_hash: String,
     /// Normalized chunk text, PADDED with a space on each side — searches use
     /// the same padding so a needle can never match mid-word ("art" cannot
@@ -95,7 +97,7 @@ pub(crate) fn load_chunk_index(conn: &Connection) -> rusqlite::Result<ChunkIndex
     // magnitude larger needs a bounded/LRU index or a SQL-side candidate
     // prefilter before calling re_anchor on it.
     let mut stmt = conn.prepare(
-        "SELECT c.id, c.chunk_text, c.content_hash
+        "SELECT c.id, c.doc_id, c.chunk_text, c.content_hash
            FROM chunks c
            JOIN documents d ON d.id = c.doc_id",
     )?;
@@ -103,21 +105,28 @@ pub(crate) fn load_chunk_index(conn: &Connection) -> rusqlite::Result<ChunkIndex
         .query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
+                r.get::<_, i64>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(ChunkIndex {
+    Ok(index_from_rows(rows))
+}
+
+/// Build the normalized index from `(id, doc_id, chunk_text, content_hash)`.
+fn index_from_rows(rows: Vec<(i64, i64, String, String)>) -> ChunkIndex {
+    ChunkIndex {
         rows: rows
             .into_iter()
-            .map(|(id, text, stored_hash)| ChunkIndexRow {
+            .map(|(id, doc_id, text, stored_hash)| ChunkIndexRow {
                 id,
+                doc_id,
                 stored_hash,
                 norm: format!(" {} ", normalize_for_match(&text)),
             })
             .collect(),
-    })
+    }
 }
 
 /// Raw chunk text + path + position for the drift guard — fetched only for
@@ -162,6 +171,7 @@ pub(crate) fn match_quote_prefix(
     conn: &Connection,
     index: &ChunkIndex,
     quote: &str,
+    scope: &DocScope,
 ) -> rusqlite::Result<QuoteMatch> {
     let qn = normalize_for_match(quote);
     if qn.is_empty() {
@@ -176,7 +186,7 @@ pub(crate) fn match_quote_prefix(
     let mut full: Vec<&ChunkIndexRow> = index
         .rows
         .iter()
-        .filter(|r| r.norm.contains(padded_qn.as_str()))
+        .filter(|r| scope.admits(r.doc_id) && r.norm.contains(padded_qn.as_str()))
         .collect();
     if full.len() == 1 {
         return drift_checked(conn, full.remove(0));
@@ -207,7 +217,10 @@ pub(crate) fn match_quote_prefix(
     // Textual candidates by normalized prefix (distinct chunk ids).
     let mut candidates: Vec<&ChunkIndexRow> = Vec::new();
     for row in &index.rows {
-        if row.norm.contains(padded_prefix.as_str()) && !candidates.iter().any(|c| c.id == row.id) {
+        if scope.admits(row.doc_id)
+            && row.norm.contains(padded_prefix.as_str())
+            && !candidates.iter().any(|c| c.id == row.id)
+        {
             candidates.push(row);
         }
     }
@@ -263,4 +276,53 @@ pub(crate) fn drift_checked(
         start_line,
         end_line,
     }))
+}
+
+/// The documents an evidence blob's QUOTE may resolve in (#410, spec §3.2/§3.4
+/// as amended by the owner ruling 2026-12-12). The hash probes are GLOBAL for
+/// every blob (spec §3.1 as amended); this scope confines only the
+/// quote-fallback search space and the re-anchor quote match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DocScope {
+    /// The blob names no proposal with recorded source documents. The
+    /// verdict path runs no quote fallback (global quote resolution is
+    /// rejected, spec §7), and the re-anchor match is unconfined (today's
+    /// behavior for unlinked rows).
+    Global,
+    /// The `curated_proposal_sources.doc_id` set of the blob's proposal.
+    Docs(Vec<i64>),
+}
+
+impl DocScope {
+    /// True when a chunk of `doc_id` is inside the scope.
+    pub(crate) fn admits(&self, doc_id: i64) -> bool {
+        match self {
+            DocScope::Global => true,
+            DocScope::Docs(ids) => ids.contains(&doc_id),
+        }
+    }
+}
+
+/// Derive the scope from the blob's top-level `proposal_id` key (the same
+/// value `librarian_evidence.proposal_id` carries — both are written by
+/// `evidence_json_with_hashes`).
+pub(crate) fn doc_scope_for(conn: &Connection, evidence: &Value) -> rusqlite::Result<DocScope> {
+    let Some(proposal_id) = evidence
+        .get("proposal_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(DocScope::Global);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT doc_id FROM curated_proposal_sources WHERE proposal_id = ?1 ORDER BY doc_id",
+    )?;
+    let ids = stmt
+        .query_map([proposal_id], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(if ids.is_empty() {
+        DocScope::Global
+    } else {
+        DocScope::Docs(ids)
+    })
 }

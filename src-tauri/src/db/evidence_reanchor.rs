@@ -66,7 +66,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 
 use crate::db::commit::evidence_has_live_chunk;
-use crate::db::quote_match::{load_chunk_index, match_quote_prefix, QuoteMatch};
+use crate::db::quote_match::{doc_scope_for, load_chunk_index, match_quote_prefix, QuoteMatch};
 
 /// Outcome of one `re_anchor` pass.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -271,6 +271,11 @@ pub fn re_anchor(
         let Ok(mut value) = serde_json::from_str::<Value>(&evidence_json) else {
             continue;
         };
+        // #410 spec §3.2/§3.4 (owner ruling 2026-12-12): the hash EXISTS
+        // probes stay global; only the quote match below is confined to the
+        // row's own document set for linked rows (Global keeps today's
+        // unconfined match for unlinked blobs).
+        let scope = doc_scope_for(conn, &value)?;
         let Some(evidence) = value.get_mut("evidence").and_then(|v| v.as_array_mut()) else {
             continue;
         };
@@ -338,7 +343,7 @@ pub fn re_anchor(
                     .push((entry_id.clone(), "unresolved", item_idx));
                 continue;
             }
-            match match_quote_prefix(conn, &chunk_index, quote)? {
+            match match_quote_prefix(conn, &chunk_index, quote, &scope)? {
                 QuoteMatch::None => {
                     report.items_unresolved += 1;
                     report
@@ -1697,5 +1702,55 @@ mod tests {
         );
         assert!(again.entries_race_skipped == 0);
         assert_eq!(backups().len(), 1, "no backup growth on a converged apply");
+    }
+
+    /// #410 doc scope (spec §3.4; RED before Task 2): a linked row whose
+    /// quote survives only in ANOTHER document must not re-anchor there.
+    #[test]
+    fn linked_row_does_not_reanchor_into_another_document() {
+        let conn = open_in_memory().unwrap();
+        conn.execute(
+            "INSERT INTO documents (path, hash, tier, status)
+             VALUES ('/v/source.md', 'h', 'user_doc', 'indexed')",
+            [],
+        )
+        .unwrap();
+        let source_doc = conn.last_insert_rowid();
+        // seed_chunk writes into DOC_PATH — a document outside the proposal.
+        let text = "the decisive quote here";
+        let other_hash = compute_chunk_hash(text, DOC_PATH, 0usize);
+        seed_chunk(&conn, text, 0, &other_hash);
+        conn.execute(
+            "INSERT INTO curated_proposals (id, kind, model, created_at)
+             VALUES ('prop_scoped', 'new_entity', 'test-model', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO curated_proposal_sources (proposal_id, doc_id, role)
+             VALUES ('prop_scoped', ?1, 'trigger')",
+            [source_doc],
+        )
+        .unwrap();
+        seed_flagged(
+            &conn,
+            "fact_scoped",
+            &format!(
+                r#"{{"evidence":[{}],"proposal_id":"prop_scoped"}}"#,
+                dead_item(
+                    "dead0000000000000000000000000000000000000000000000000000000000",
+                    "the decisive quote here"
+                )
+            ),
+            None,
+        );
+
+        let report = re_anchor(&conn, true, None).unwrap();
+        assert_eq!(
+            report.items_reanchored, 0,
+            "the rescue must stay inside the proposal's documents"
+        );
+        assert_eq!(report.items_unresolved, 1);
+        assert!(!stored_json(&conn, "fact_scoped").contains(&other_hash));
     }
 }

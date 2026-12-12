@@ -11841,4 +11841,156 @@ mod source_ref_grounded_tests {
             &librarian_source_ref_token("fact_a")
         ));
     }
+
+    // ── #410 doc scope + quote resolution (spec 2026-12-11 §3, §6) ──────────
+
+    /// #410 fixture: one document row; returns its id.
+    fn doc_410(conn: &Connection, path: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO documents (path, hash, tier, status)
+             VALUES (?1, 'h', 'user_doc', 'indexed')",
+            [path],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    /// #410 fixture: one chunk carrying the REAL position-bound hash
+    /// (text || path || position); returns (chunk_id, hash).
+    fn chunk_410(
+        conn: &Connection,
+        doc_id: i64,
+        path: &str,
+        text: &str,
+        position: usize,
+    ) -> (i64, String) {
+        let hash = crate::db::chunk_hash::compute_chunk_hash(text, path, position);
+        conn.execute(
+            "INSERT INTO chunks (doc_id, chunk_text, position, start_line, end_line,
+                                 entity_id, content_hash)
+             VALUES (?1, ?2, ?3, 1, 9, 'ent', ?4)",
+            rusqlite::params![doc_id, text, position as i64, hash],
+        )
+        .unwrap();
+        (conn.last_insert_rowid(), hash)
+    }
+
+    /// #410 fixture: a proposal whose source documents are `doc_ids`
+    /// (first = trigger, rest = evidence).
+    fn link_proposal_410(conn: &Connection, proposal_id: &str, doc_ids: &[i64]) {
+        conn.execute(
+            "INSERT INTO curated_proposals (id, kind, model, created_at)
+             VALUES (?1, 'new_entity', 'test-model', 1)",
+            [proposal_id],
+        )
+        .unwrap();
+        for (i, doc_id) in doc_ids.iter().enumerate() {
+            let role = if i == 0 { "trigger" } else { "evidence" };
+            conn.execute(
+                "INSERT INTO curated_proposal_sources (proposal_id, doc_id, role)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![proposal_id, doc_id, role],
+            )
+            .unwrap();
+        }
+    }
+
+    /// #410 fixture: a live librarian_inferred entry plus its evidence row on
+    /// a settled (V20-stamped) brain; returns the entry's source_ref token.
+    fn fact_410(
+        conn: &Connection,
+        entry_id: &str,
+        proposal_id: &str,
+        evidence_json: &str,
+    ) -> String {
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_version (version) VALUES (20)",
+            [],
+        )
+        .unwrap();
+        let token = librarian_source_ref_token(entry_id);
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (id, entity_id, title, body, tags, confidence,
+                 source_type, source_ref, created_at, updated_at, access_count)
+             VALUES (?1,'ent','t','b','[]','inferred','librarian_inferred',?2,1,1,0)",
+            rusqlite::params![entry_id, token],
+        )
+        .unwrap();
+        insert_librarian_evidence(conn, entry_id, proposal_id, evidence_json, false, 1).unwrap();
+        token
+    }
+
+    /// #410 spec §6 test 2 — the "Hash-probe scope pin" (pin, green before
+    /// and after; owner ruling 2026-12-12): the hash probe is GLOBAL — an
+    /// entry whose evidence hash is live in ANY document stays grounded even
+    /// when its own document set misses that document; the doc set can never
+    /// narrow the hash probe. A cross-document hash match is unreachable in
+    /// live data (the hash binds the path, `chunk_hash.rs:16-26`;
+    /// `documents.path` UNIQUE, `schema.rs:33`), so this pin uses a synthetic
+    /// shared hash string.
+    #[test]
+    fn hash_probe_is_global_when_own_doc_set_misses_the_document() {
+        let conn = open_in_memory().unwrap();
+        let doc_a = doc_410(&conn, "/v/a.md");
+        let doc_b = doc_410(&conn, "/v/b.md");
+        conn.execute(
+            "INSERT INTO chunks (doc_id, chunk_text, position, start_line, end_line,
+                                 entity_id, content_hash)
+             VALUES (?1, 'unrelated text in another document', 0, 1, 1, 'ent', 'h_shared')",
+            [doc_b],
+        )
+        .unwrap();
+        link_proposal_410(&conn, "prop_cross", &[doc_a]);
+        let token = fact_410(
+            &conn,
+            "fact_cross",
+            "prop_cross",
+            r#"{"evidence":[{"chunk_id":999,"content_hash":"h_shared","quote":"","start_line":1,"end_line":1}],"proposal_id":"prop_cross"}"#,
+        );
+        assert!(
+            source_ref_is_still_grounded(&conn, &token),
+            "the hash probe is global: a hash live in any document grounds the entry even when its own document set misses that document (spec §3.1/§6 test 2, owner ruling 2026-12-12)"
+        );
+    }
+
+    /// #410 pin (green before and after): a hash live in the proposal's own
+    /// document still grounds the entry.
+    #[test]
+    fn same_doc_hash_still_grounds_linked_entry() {
+        let conn = open_in_memory().unwrap();
+        let doc_a = doc_410(&conn, "/v/a.md");
+        let (chunk_id, hash) = chunk_410(&conn, doc_a, "/v/a.md", "kept text", 0);
+        link_proposal_410(&conn, "prop_same", &[doc_a]);
+        let evidence = serde_json::json!({
+            "proposal_id": "prop_same",
+            "evidence": [{"chunk_id": chunk_id, "content_hash": hash, "quote": "kept text",
+                          "start_line": 1, "end_line": 9}],
+        })
+        .to_string();
+        let token = fact_410(&conn, "fact_same", "prop_same", &evidence);
+        assert!(source_ref_is_still_grounded(&conn, &token));
+    }
+
+    /// #410 pin (green before and after; spec §3.2 as amended): a blob whose
+    /// proposal has no source rows runs no quote fallback and keeps the
+    /// global probe.
+    #[test]
+    fn unlinked_proposal_keeps_global_hash_probe() {
+        let conn = open_in_memory().unwrap();
+        let doc_b = doc_410(&conn, "/v/b.md");
+        conn.execute(
+            "INSERT INTO chunks (doc_id, chunk_text, position, start_line, end_line,
+                                 entity_id, content_hash)
+             VALUES (?1, 'text', 0, 1, 1, 'ent', 'h_global')",
+            [doc_b],
+        )
+        .unwrap();
+        let token = fact_410(
+            &conn,
+            "fact_unlinked",
+            "prop_unlinked",
+            r#"{"evidence":[{"chunk_id":999,"content_hash":"h_global","quote":"","start_line":1,"end_line":1}],"proposal_id":"prop_unlinked"}"#,
+        );
+        assert!(source_ref_is_still_grounded(&conn, &token));
+    }
 }
