@@ -482,13 +482,32 @@ avoids the self-join: `replace_monitor` stops the old monitor from
 another thread, and the old monitor exits within about 200 ms.
 
 A failed attempt needs no new logging as long as it reaches the start
-wrapper's `Err` arm, which latches and writes one line (`:2046-2054`).
+wrapper's `Err` arm, which latches and writes one line (`:2046-2054`)
+and then starts a fresh monitor. That fresh monitor's first tick finds
+no registered handle and latches its own line, so an attempt that
+reaches the arm writes at most two lines, and five attempts bound the
+total.
+
 An early `?` inside `start_file_watcher_inner` (e.g.
 `canonical_vault_from_config` when the vault directory is missing or
 unmounted) bypasses that arm and consumes the attempt silently; the
-exhausted line is then the only trace. The fresh monitor's first tick
-writes its existing "no registered handle" line. Each attempt
-therefore writes at most two lines, and five attempts bound the total.
+exhausted line is then the only trace. Two shapes of that bypass are
+distinguished:
+
+- **Re-arm failure.** The attempt runs while a monitor already exists,
+  and the failure returns before the `Err` arm, so no monitor is
+  created or replaced. The existing monitor keeps ticking; it latched
+  its "no registered handle" line once at its first degraded tick and
+  does not re-write it, but every no-handle tick re-runs the re-arm
+  decision, so the gap schedule still drives the next attempt.
+- **Initial-start failure.** If the first `start_file_watcher` call
+  fails at the same early `?`, no monitor exists at all — no tick
+  driver, therefore no re-arm attempt, no exhaustion line, and no
+  Degraded latch. The watcher stays down silently until a
+  user-initiated `start_file_watcher` or `switch_vault` call succeeds.
+  Initial failures do not self-recover by design: the re-arm monitor
+  is itself the recovery mechanism, and it cannot exist before a start
+  succeeds.
 
 **Reset.** `clear_watcher_degraded` (`:180`) must reset the record:
 `attempts = 0`, `last_attempt = None`, `exhausted_logged = false`. It
@@ -1230,3 +1249,28 @@ record carries them at close.
   approach at all four build sites is the spec'd D5 design; a helper
   refactor is a ROADMAP-class follow-up. Convergence: all findings
   adjudicated; no code changes required by the tail.
+- **CodeRabbit round on `e8b0be69` (2026-12-12; bot review, watchdog
+  adjudication).** Inline Minor at spec §3.3 (residual of the T4 m4
+  fold): the paragraph's "fresh monitor's first tick" sentence sat
+  after the early-`?` bypass discussion and read as covering it, but a
+  bypass attempt creates no monitor; and the initial-start failure case
+  (the first `start_file_watcher` call failing at
+  `canonical_vault_from_config` before any monitor exists) was
+  uncovered — no tick driver, so no re-arm attempt, no exhaustion line,
+  and no Degraded latch — **FIXED** (spec-only rewrite: the
+  fresh-monitor sentence is attached to the `Err`-arm path it
+  describes, and the bypass is split into re-arm failure — existing
+  monitor keeps ticking, latch written once per episode, every
+  no-handle tick re-runs the re-arm decision — versus initial-start
+  failure — no self-recovery by design, waits for a user-initiated
+  `start_file_watcher` or `switch_vault`; verified against
+  `start_file_watcher_inner`'s first-statement `?` at `e8b0be69`,
+  identical on `main`). "Linked Issues check" (the PR body's `closes
+  #367` with items 1 and 6 deferred) — **REJECTED**: the closing
+  keyword is deliberate per the owner rulings recorded in §7/§9 and the
+  ROADMAP entry ("items 2, 3, 4, 5, 7 and 8 built; items 1, 6, 9 and 10
+  recorded under 'Outside the steps'"); under the owner's burn-down
+  freeze deferred work is recorded in ROADMAP, not kept open on the
+  issue, so auto-close loses nothing. The two earlier findings (restore
+  `plan.md`/`LEDGER.md`) were **WITHDRAWN by the reviewer** after the
+  owner-ruling dispositions recorded above. No code changes.
