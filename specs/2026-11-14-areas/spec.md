@@ -206,4 +206,4 @@ The new-fact INSERT sets no `okf_type` (`db/commit.rs:1697-1702`). The budget dr
 
 ## 20. Errata
 
-- 2026-12-11 (#367 item 4, PR for spec `2026-12-11-tidyups-296-297-367-486`): §9 item 2 signature amended to the shipped form (`wisdom_match.rs:788`, call site `:1237`).
+- 2026-12-11 (#367 item 4, PR for spec `2026-12-11-tidyups-296-297-367-486`): §9 item 2 signature amended to the shipped form (`wisdom_match.rs`, `pub fn band_predicate_where`, post-merge at `:787`; call site `:1236`).
