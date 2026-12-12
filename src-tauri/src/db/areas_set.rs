@@ -449,6 +449,10 @@ fn overlap_warnings(target: &std::path::Path, areas: &[(String, Vec<String>)]) -
     for (_, patterns) in areas {
         let mut per_area = Vec::with_capacity(patterns.len());
         for p in patterns {
+            // Areas glob semantics (#367 item 5): plain `Glob::new` keeps
+            // globset's default `literal_separator(false)`, so `*` matches `/`
+            // (`src/*` matches `src/a/b.rs`). Every areas build site must use
+            // the same default; tests in hub_resolver.rs pin it.
             let set = Glob::new(p)
                 .map_err(anyhow::Error::from)
                 .and_then(|g| Ok(GlobSetBuilder::new().add(g).build()?));

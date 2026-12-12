@@ -109,6 +109,10 @@ pub fn parse_areas_file(text: &str) -> Result<AreasFile> {
                 .to_string();
             // FIX 3a: a bad glob pattern is a PARSE error — malformed file,
             // no partial state (consistent with the loader rule).
+            // Areas glob semantics (#367 item 5): plain `Glob::new` keeps
+            // globset's default `literal_separator(false)`, so `*` matches `/`
+            // (`src/*` matches `src/a/b.rs`). Every areas build site must use
+            // the same default; tests in hub_resolver.rs pin it.
             Glob::new(&pat)
                 .with_context(|| format!("invalid glob pattern `{pat}` in areas file"))?;
             ps.push(pat);
@@ -169,6 +173,10 @@ impl AreasCache {
             for p in patterns {
                 // Patterns were validated at parse time (FIX 3a); a build
                 // failure here is unreachable and loud if it ever happens.
+                // Areas glob semantics (#367 item 5): plain `Glob::new` keeps
+                // globset's default `literal_separator(false)`, so `*` matches `/`
+                // (`src/*` matches `src/a/b.rs`). Every areas build site must use
+                // the same default; tests in hub_resolver.rs pin it.
                 let g = Glob::new(p).expect("pattern validated at parse time");
                 builder.add(g);
             }
@@ -664,5 +672,35 @@ mod checkout_root_tests {
         std::fs::write(&path, "areas:\n  docs: []\n  src:\n    - \"src/**\"\n").unwrap();
         let loaded = load_areas_file(&path).expect("load must accept an empty pattern list");
         assert_eq!(loaded.areas.len(), 2);
+    }
+
+    /// #367 item 5: globset's default `literal_separator(false)` lets `*`
+    /// match `/`. A globset upgrade that flips the default fails here.
+    #[test]
+    fn glob_star_crosses_separator_by_default() {
+        let m = Glob::new("src/*").unwrap().compile_matcher();
+        assert!(m.is_match("src/a/b.rs"));
+    }
+
+    /// #367 item 5: the resolver path (`match_area`) keeps the same default.
+    #[test]
+    fn match_area_star_crosses_separator() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let areas = root.join(".ct-areas.yaml");
+        std::fs::write(&areas, "areas:\n  core:\n    - \"src/*\"\n").unwrap();
+        let hit = match_area(&areas, &root.join("src/a/b.rs").to_string_lossy()).unwrap();
+        assert_eq!(hit.as_deref(), Some("core"));
+    }
+
+    /// #367 item 5: a bare `*.md` pattern matches nested markdown.
+    #[test]
+    fn match_area_star_matches_nested_markdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let areas = root.join(".ct-areas.yaml");
+        std::fs::write(&areas, "areas:\n  docs:\n    - \"*.md\"\n").unwrap();
+        let hit = match_area(&areas, &root.join("docs/guide/x.md").to_string_lossy()).unwrap();
+        assert_eq!(hit.as_deref(), Some("docs"));
     }
 }

@@ -214,6 +214,10 @@ pub(crate) fn areas_check_walk_parsed(
     let mut pattern_sets: Vec<(String, String, GlobSet)> = Vec::new();
     for (name, patterns) in &file.areas {
         for p in patterns {
+            // Areas glob semantics (#367 item 5): plain `Glob::new` keeps
+            // globset's default `literal_separator(false)`, so `*` matches `/`
+            // (`src/*` matches `src/a/b.rs`). Every areas build site must use
+            // the same default; tests in hub_resolver.rs pin it.
             let g = Glob::new(p)
                 .with_context(|| format!("invalid glob pattern {p:?} in area {name:?}"))?;
             let set = GlobSetBuilder::new()
