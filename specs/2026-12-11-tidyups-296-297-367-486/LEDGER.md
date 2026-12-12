@@ -45,7 +45,23 @@ Plan: `plan.md` (v1, T0-T10 + T8b).
  the child run: compound-command grant shape — child adapted via Write
  tool; briefs should pre-split any compound setup commands.
 
-- 2026-12-12 T3 CODE COMPLETE (acceptance pending review + manual check).
+- 2026-12-12 T4 ACCEPTED. Commit b4599c6d (cmds.rs 22+/2- inside
+  :2713-2790, tests 47+). Split-channel RED/GREEN: controller RED
+  (malformed test FAILED as predicted, EXIT=101), child phase 2 (lenient
+  block, fmt, region; $0.32 across both passes), controller GREEN (7
+  passed / 0 failed). Independent review (Opus, $0.45): VERDICT APPROVE,
+  2 NITs (rustfmt wrapping only; stderr diagnostics on degraded sibling
+  blocks noted-for-completeness — spec §3.4 records the missing-file
+  change explicitly). Findings at task-T4-review-findings.md.
+
+- 2026-12-12 T3 ACCEPTED (code, gates, review). Review (Opus, $0.47):
+  VERDICT APPROVE, 4 NITs — NITs 1-2 (weak schedule pins) discharged by
+  controller test hardening commit 7efaf838 (gap-table test +
+  last-attempt edge; focused gate 31 passed / 0 failed); NITs 3-4 are
+  manual-check guidance (single errors.log line on the early-Err path;
+  no-vault-configured still spends all five attempts — bounded, noted).
+  Remaining T3 item: controller manual lock-contention check (spec §5.2)
+  — scheduled after code tasks T4-T8b, needs test vault + app launch.
  Channel note: the approval layer denies compound heavy-build commands
  from implementer sessions (4 permission_denied events in the first
  pass) — ALL heavy-build gate duty moved controller-side; the child
