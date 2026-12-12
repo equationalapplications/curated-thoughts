@@ -2,15 +2,15 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** The reconcile sweep grounds a `librarian_inferred` entry by doc-scoped hash probes plus a quote-resolution fallback. The pipeline's embedding-recovery job does not start a synthesis attempt on a document without a current watermark. One PR fixes #410 and #480: branch `lane/410-reconcile-quote-resolution`, PR #491. Commits 1–3 (rename `0151a5d2`, spec, comment fix `4d4b587d`) and the follow-up fix commits (`b6542074`, `1510ac66`) are already on the branch.
+**Goal:** The reconcile sweep grounds a `librarian_inferred` entry by its existing GLOBAL hash probe plus a quote-resolution fallback confined to the entry's own document set (owner ruling 2026-12-12, option 1: the hash probes stay global; only the quote-fallback search space is scoped). The pipeline's embedding-recovery job does not start a synthesis attempt on a document without a current watermark. One PR fixes #410 and #480: branch `lane/410-reconcile-quote-resolution`, PR #491. Commits 1–3 (rename `0151a5d2`, spec, comment fix `4d4b587d`) and the follow-up fix commits (`b6542074`, `1510ac66`) are already on the branch.
 
-**Architecture:** A new module `src-tauri/src/db/quote_match.rs` holds the one quote matcher. The verdict path (`evidence_has_live_chunk` in `db/commit.rs`) and the re-anchor path (`db/evidence_reanchor.rs`) both call it. A `DocScope` value carries the document set of an evidence blob: the `curated_proposal_sources.doc_id` rows of the blob's `proposal_id`. Every hash probe and every quote match runs inside that set. `src-tauri/src/pipeline/mod.rs` gains a new job flag (`embed_recovery`) and a watermark guard. The guard satisfies the synthesis-ledger-honesty §7.5.6 rule under owner ruling (b).
+**Architecture:** A new module `src-tauri/src/db/quote_match.rs` holds the one quote matcher. The verdict path (`evidence_has_live_chunk` in `db/commit.rs`) and the re-anchor path (`db/evidence_reanchor.rs`) both call it. A `DocScope` value carries the document set of an evidence blob: the `curated_proposal_sources.doc_id` rows of the blob's `proposal_id`. The hash probes stay GLOBAL (spec §3.1 as amended, owner ruling 2026-12-12 — the chunk hash binds the document path and `documents.path` is UNIQUE); the scope confines only the quote-resolution fallback and the re-anchor quote match for linked rows. `src-tauri/src/pipeline/mod.rs` gains a new job flag (`embed_recovery`) and a watermark guard. The guard satisfies the synthesis-ledger-honesty §7.5.6 rule under owner ruling (b).
 
 **Tech Stack:** Rust (rusqlite, tokio). Two standalone crates: `src-tauri/` (Tauri app library) and `tools/` (the `ct` CLI). They are not a cargo workspace, so every cargo command uses `--manifest-path`. This plan does not change the vitest frontend; the final task runs vitest only as a guard.
 
 **Spec:** `specs/2026-12-11-issue-410-480-reconcile-quote-resolution/spec.md` (status `Reviewed`; owner rulings (a), (b), (c) of 2026-12-11 are in its §8).
 
-**Status:** plan written 2026-12-11 at HEAD `1510ac66`; no task has started. The controller confirms "Spec deviations" items 1–3 before Task 2 starts.
+**Status:** plan written 2026-12-11 at HEAD `1510ac66`; amended 2026-12-12 for the owner's doc-scope ruling (option 1: hash probes global, quote-fallback search space scoped) and the G2 waiver; no task has started. Task 2 is UNBLOCKED — see 'Spec deviations' item 11 and the 'Controller dispositions on owner rulings (2026-12-12)' block.
 
 ---
 
@@ -74,10 +74,10 @@ On a linker `Bus error` (signal 7), `ENOSPC` or `os error 122`: the disk is full
 
 | File | Task | Change |
 |---|---|---|
-| `src-tauri/src/db/quote_match.rs` (new) | 1, 2, 3, 4 | The shared matcher, `DocScope`, the scoped hash probe, the scoped chunk index, the match tier. |
+| `src-tauri/src/db/quote_match.rs` (new) | 1, 2, 3, 4 | The shared matcher, the doc-set scope type (`DocScope`), the chunk index, the match tier. The hash probe stays global — no scoped hash probe lives here. |
 | `src-tauri/src/db/mod.rs` | 1 | `pub mod quote_match;` |
-| `src-tauri/src/db/evidence_reanchor.rs` | 1, 2, 3, 4 | Consume the shared matcher; doc-scope the `:303` and `:593` hash probes; doc-scope the match; straddle-rescue report. |
-| `src-tauri/src/db/commit.rs` | 2, 3 | Doc-scoped hash probe and quote fallback in `evidence_has_live_chunk`; RED tests in `mod source_ref_grounded_tests`. |
+| `src-tauri/src/db/evidence_reanchor.rs` | 1, 2, 3, 4 | Consume the shared matcher; the `:303`/`:593` hash EXISTS probes stay global; the quote match is scoped to the row's own document set for linked rows; straddle-rescue report. |
+| `src-tauri/src/db/commit.rs` | 2, 3 | Unchanged global hash probe; doc-set-scoped quote fallback in `evidence_has_live_chunk`; RED tests in `mod source_ref_grounded_tests`. |
 | `tools/src/cmds.rs` | 4 | Print `straddle_rescued=` in the `ct evidence re-anchor` output lines only (not the areas-rename body). |
 | `src-tauri/src/pipeline/mod.rs` | 5 | `embed_recovery` job flag, `PipelineJob::embed_recovery`, the watermark guard, RED tests. |
 | `docs/ROADMAP.md` | 6 | Step 4 done mark and the corrected status lines. |
@@ -90,7 +90,7 @@ Files this plan does not touch: `src-tauri/src/db/reconcile.rs` (spec §4: no lo
 ## Task outline
 
 - Task 1 — Extract the shared quote matcher into `db/quote_match.rs` (no behavior change).
-- Task 2 — Doc-scope the hash probes and the re-anchor match (RED: a cross-doc hash collision must not ground an entry).
+- Task 2 — Add the doc-set derivation and scope the re-anchor match (RED: a linked row must not re-anchor into another document).
 - Task 3 — Quote-resolution fallback in `evidence_has_live_chunk` (RED: a hash-dead, quote-alive entry must stay grounded).
 - Task 4 — Re-anchor policy: match tier and the straddle-rescue report.
 - Task 5 — `pipeline/mod.rs` watermark guard per ruling (b) (RED: an embedding-recovery job must not start synthesis without a current watermark).
@@ -247,13 +247,13 @@ git show --stat HEAD
 
 ---
 
-## Task 2 — Doc-scope the hash probes and the re-anchor match
+## Task 2 — Doc-set derivation and the scoped re-anchor match
 
-**Why:** Spec §3.1 and §3.4. `evidence_has_live_chunk` probes `content_hash` over every document (`commit.rs:728`, served by the global `idx_chunks_content_hash`). A same-hash chunk in another document grounds the entry. The re-anchor EXISTS probes (`evidence_reanchor.rs:303`, `:593`) repeat the global probe. The re-anchor match searches every document's chunks (`load_chunk_index`). Spec §3.4 confines the probe and the rescue to the entry's own documents.
+**Why:** Spec §3.1, §3.2 and §3.4 as amended (owner ruling 2026-12-12, option 1). The hash probes stay GLOBAL and unmodified: `evidence_has_live_chunk`'s probe (`commit.rs:728`, served by the global `idx_chunks_content_hash`) and the re-anchor EXISTS probes (`evidence_reanchor.rs:303`, `:593`) keep exactly today's SQL, because the chunk hash binds the document path (`chunk_hash.rs:16-26`) and `documents.path` is UNIQUE (`schema.rs:33`) — a doc-scoped hash probe protects nothing and adds doc-id-churn risk (Tier-3 review MAJOR-1, verified). What IS scoped: the re-anchor QUOTE match (linked rows search only the row's own document set; unlinked rows keep today's global match) and, in Task 3, the quote-fallback search space.
 
-**Doc scope rule (this plan's reading of spec §3.1):** The blob's top-level `proposal_id` key selects the rows `SELECT doc_id FROM curated_proposal_sources WHERE proposal_id = ?1`. That doc set is the scope. A proposal can have more than one source document (one `trigger` row and zero or more `evidence` rows), so the scope is a set, not one `doc_id`. The probe runs the spec's shape `content_hash = ?1 AND doc_id = ?2` once for each doc in the set. A blob without a `proposal_id`, or a proposal without source rows, gets `DocScope::Global`: the pre-#410 global probe, and no quote fallback (Task 3). See "Spec deviations" items 1 and 2.
+**Doc scope rule (spec §3.2/§3.4 as amended):** The scope is a SET, and it feeds ONLY the quote-fallback search space (verdict path, Task 3) and the re-anchor quote match. The blob's top-level `proposal_id` key selects the rows `SELECT doc_id FROM curated_proposal_sources WHERE proposal_id = ?1`. A proposal can have more than one source document (one `trigger` row and zero or more `evidence` rows, `okf_ddl.rs:271-276`), so the scope is a set, not one `doc_id`. A blob without a `proposal_id`, or a proposal without source rows, gets `DocScope::Global`: the hash probes are global either way (spec §3.1 as amended), Global runs no quote fallback (Task 3), and Global keeps today's unconfined re-anchor match. The hash probes never consult the scope — today's SQL is untouched. See "Spec deviations" items 1 and 2.
 
-**Files:** modify `src-tauri/src/db/quote_match.rs`, `src-tauri/src/db/commit.rs`, `src-tauri/src/db/evidence_reanchor.rs`, `LEDGER.md`.
+**Files:** modify `src-tauri/src/db/quote_match.rs`, `src-tauri/src/db/commit.rs` (tests only — the hash probe itself is untouched), `src-tauri/src/db/evidence_reanchor.rs`, `LEDGER.md`.
 
 - [ ] **Step 2.1: Write the RED and pin tests in `commit.rs`.** Find the module with `grep -n "^mod source_ref_grounded_tests" src-tauri/src/db/commit.rs`. Append these items at the end of that module, before its closing `}`:
 
@@ -328,10 +328,16 @@ git show --stat HEAD
         token
     }
 
-    /// #410 spec §6 test 2 (RED before Task 2): a same-hash chunk in a
-    /// DIFFERENT document must not ground the entry.
+    /// #410 spec §6 test 2 — the "Hash-probe scope pin" (pin, green before
+    /// and after; owner ruling 2026-12-12): the hash probe is GLOBAL — an
+    /// entry whose evidence hash is live in ANY document stays grounded even
+    /// when its own document set misses that document; the doc set can never
+    /// narrow the hash probe. A cross-document hash match is unreachable in
+    /// live data (the hash binds the path, `chunk_hash.rs:16-26`;
+    /// `documents.path` UNIQUE, `schema.rs:33`), so this pin uses a synthetic
+    /// shared hash string.
     #[test]
-    fn cross_doc_hash_collision_does_not_ground_entry() {
+    fn hash_probe_is_global_when_own_doc_set_misses_the_document() {
         let conn = open_in_memory().unwrap();
         let doc_a = doc_410(&conn, "/v/a.md");
         let doc_b = doc_410(&conn, "/v/b.md");
@@ -350,8 +356,8 @@ git show --stat HEAD
             r#"{"evidence":[{"chunk_id":999,"content_hash":"h_shared","quote":"","start_line":1,"end_line":1}],"proposal_id":"prop_cross"}"#,
         );
         assert!(
-            !source_ref_is_still_grounded(&conn, &token),
-            "a hash that lives only in another document must not ground the entry (doc scope, spec §3.1)"
+            source_ref_is_still_grounded(&conn, &token),
+            "the hash probe is global: a hash live in any document grounds the entry even when its own document set misses that document (spec §3.1/§6 test 2, owner ruling 2026-12-12)"
         );
     }
 
@@ -373,8 +379,9 @@ git show --stat HEAD
         assert!(source_ref_is_still_grounded(&conn, &token));
     }
 
-    /// #410 pin (green before and after; plan "Spec deviations" item 2): a
-    /// blob whose proposal has no source rows keeps the pre-#410 global probe.
+    /// #410 pin (green before and after; spec §3.2 as amended): a blob whose
+    /// proposal has no source rows runs no quote fallback and keeps the
+    /// global probe.
     #[test]
     fn unlinked_proposal_keeps_global_hash_probe() {
         let conn = open_in_memory().unwrap();
@@ -453,24 +460,27 @@ git show --stat HEAD
 - [ ] **Step 2.3: Run the RED tests.** Run the pre-flight block, then the claim block with `task=T2`, then:
 
 ```bash
-cargo test --manifest-path src-tauri/Cargo.toml --lib --features test-utils,mcp-server -- --test-threads=1 cross_doc_hash_collision_does_not_ground_entry linked_row_does_not_reanchor_into_another_document same_doc_hash_still_grounds_linked_entry unlinked_proposal_keeps_global_hash_probe
+cargo test --manifest-path src-tauri/Cargo.toml --lib --features test-utils,mcp-server -- --test-threads=1 hash_probe_is_global_when_own_doc_set_misses_the_document linked_row_does_not_reanchor_into_another_document same_doc_hash_still_grounds_linked_entry unlinked_proposal_keeps_global_hash_probe
 ```
 
-  Expected: `2 passed; 2 failed`. The failures must be exactly these two, with this text:
-  - `cross_doc_hash_collision_does_not_ground_entry` panics with `a hash that lives only in another document must not ground the entry (doc scope, spec §3.1)`.
+  Expected: `3 passed; 1 failed`. The three pins (`hash_probe_is_global_when_own_doc_set_misses_the_document`, `same_doc_hash_still_grounds_linked_entry`, `unlinked_proposal_keeps_global_hash_probe`) are green before and after — the global probe is today's behavior (spec §3.1 as amended, owner ruling 2026-12-12). The failure must be exactly this one, with this text:
   - `linked_row_does_not_reanchor_into_another_document` panics with `assertion \`left == right\` failed: the rescue must stay inside the proposal's documents` and `left: 1`, `right: 0`.
 
-  If a failure has any other cause (for example, a fixture `INSERT` error), fix the fixture, not the production code, and re-run. Record both failure texts in `LEDGER.md` under `T2 RED`.
+  If a failure has any other cause (for example, a fixture `INSERT` error), fix the fixture, not the production code, and re-run. Record the failure text in `LEDGER.md` under `T2 RED`.
 
-- [ ] **Step 2.4: Add the scope types to `quote_match.rs`.** Add `use serde_json::Value;` below the existing `use` lines. Append this code at the end of the file:
+- [ ] **Step 2.4: Add the scope type to `quote_match.rs`.** Add `use serde_json::Value;` below the existing `use` lines. Append this code at the end of the file. Note there is NO scoped hash-probe helper here: the hash probes stay global (spec §3.1 as amended), so the callers keep today's probe SQL untouched.
 
 ```rust
-/// The documents an evidence blob may anchor in (#410, spec §3.1/§3.4).
+/// The documents an evidence blob's QUOTE may resolve in (#410, spec §3.2/§3.4
+/// as amended by the owner ruling 2026-12-12). The hash probes are GLOBAL for
+/// every blob (spec §3.1 as amended); this scope confines only the
+/// quote-fallback search space and the re-anchor quote match.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DocScope {
-    /// The blob names no proposal with recorded source documents. Hash
-    /// probes keep the pre-#410 global behavior, and the verdict path runs
-    /// no quote fallback (global quote resolution is rejected, spec §7).
+    /// The blob names no proposal with recorded source documents. The
+    /// verdict path runs no quote fallback (global quote resolution is
+    /// rejected, spec §7), and the re-anchor match is unconfined (today's
+    /// behavior for unlinked rows).
     Global,
     /// The `curated_proposal_sources.doc_id` set of the blob's proposal.
     Docs(Vec<i64>),
@@ -508,32 +518,6 @@ pub(crate) fn doc_scope_for(conn: &Connection, evidence: &Value) -> rusqlite::Re
     } else {
         DocScope::Docs(ids)
     })
-}
-
-/// True when a chunk with `hash` exists inside `scope`. The `Docs` arm runs
-/// the spec §3.1 probe shape once per document; `idx_chunks_doc_hash`
-/// `(doc_id, content_hash)` serves it.
-pub(crate) fn hash_is_live(conn: &Connection, hash: &str, scope: &DocScope) -> rusqlite::Result<bool> {
-    match scope {
-        DocScope::Global => conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM chunks WHERE content_hash = ?1)",
-            [hash],
-            |r| r.get(0),
-        ),
-        DocScope::Docs(ids) => {
-            for doc_id in ids {
-                let live: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM chunks WHERE content_hash = ?1 AND doc_id = ?2)",
-                    rusqlite::params![hash, doc_id],
-                    |r| r.get(0),
-                )?;
-                if live {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
-    }
 }
 ```
 
@@ -620,82 +604,24 @@ pub(crate) fn match_quote_prefix(
 
   The `// … unchanged …` comments mark code that stays as it is; do not type them into the file.
 
-- [ ] **Step 2.6: Doc-scope `evidence_has_live_chunk`.** In `commit.rs`, inside `evidence_has_live_chunk`, add the scope line after the `let Some(evidence) = …` statement, and replace the hash-probe `if let Some(hash) = hash { … }` arm. The full function after the edit:
+- [ ] **Step 2.6: Leave `evidence_has_live_chunk`'s hash probe global.** Spec §3.1 as amended (owner ruling 2026-12-12, option 1): `evidence_has_live_chunk`'s hash probe (`SELECT 1 FROM chunks WHERE content_hash = ?1`, `commit.rs:728`, served by the global `idx_chunks_content_hash`) is UNMODIFIED in this task. The chunk hash binds the document path (`chunk_hash.rs:16-26`) and `documents.path` is UNIQUE (`schema.rs:33`), so a global probe can never ground an entry from a different LIVE document, and doc-scoping it would only add doc-id-churn risk (Tier-3 review MAJOR-1, verified 2026-12-12). `evidence_has_live_chunk` gains no production code in this task; the doc-set derivation joins the fallback in Step 3.5. The `idx_chunks_doc_hash` (`schema.rs:163-166`) partial index is not consumed by this fix. (No edit in `commit.rs` production code in this step; Step 2.1 added only tests.)
 
-```rust
-pub fn evidence_has_live_chunk(conn: &Connection, evidence_json: &str) -> rusqlite::Result<bool> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(evidence_json) else {
-        return Ok(false);
-    };
-    let Some(evidence) = value.get("evidence").and_then(|v| v.as_array()) else {
-        return Ok(false);
-    };
-    // #410 spec §3.1: the hash probe runs inside the proposal's own documents.
-    let scope = crate::db::quote_match::doc_scope_for(conn, &value)?;
-    for entry in evidence {
-        let hash = entry
-            .get("content_hash")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty());
-        if let Some(hash) = hash {
-            if crate::db::quote_match::hash_is_live(conn, hash, &scope)? {
-                return Ok(true);
-            }
-        } else if let Some(cid) = entry.get("chunk_id").and_then(|v| v.as_i64()) {
-            let found: Option<i64> = conn
-                .query_row("SELECT 1 FROM chunks WHERE id = ?1 LIMIT 1", [cid], |r| {
-                    r.get(0)
-                })
-                .optional()?;
-            if found.is_some() {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-```
-
-  Add one sentence to the function's doc comment, after "Prefers `content_hash` …": `The hash probe is doc-scoped to the blob's proposal source documents when they are recorded (#410, spec §3.1).`
-
-- [ ] **Step 2.7: Doc-scope the two re-anchor probes and the match.** In `evidence_reanchor.rs`:
-  1. Extend the import line to `use crate::db::quote_match::{doc_scope_for, hash_is_live, load_chunk_index, match_quote_prefix, QuoteMatch};`.
+- [ ] **Step 2.7: Scope the re-anchor quote match; the hash EXISTS probes stay global.** In `evidence_reanchor.rs`:
+  1. Extend the import line to `use crate::db::quote_match::{doc_scope_for, load_chunk_index, match_quote_prefix, QuoteMatch};` (there is no `hash_is_live` import — the probes stay global).
   2. In `re_anchor`'s match loop (`for (entry_id, evidence_json, unanchored_flag, held) in live_rows`), add this line directly after the `let Ok(mut value) = … else { continue; };` statement and before `let Some(evidence) = value.get_mut(…)`:
 
 ```rust
-        // #410 spec §3.1/§3.4: probes and the rescue stay inside the
-        // proposal's own documents (Global for unlinked blobs).
+        // #410 spec §3.2/§3.4 (owner ruling 2026-12-12): the hash EXISTS
+        // probes stay global; only the quote match below is confined to the
+        // row's own document set for linked rows (Global keeps today's
+        // unconfined match for unlinked blobs).
         let scope = doc_scope_for(conn, &value)?;
 ```
 
-  3. Replace the probe at the `:303` site (`"SELECT EXISTS(SELECT 1 FROM chunks WHERE content_hash = ?1)"` inside `if let Some(h) = hash {`) with:
-
-```rust
-            if let Some(h) = hash {
-                if hash_is_live(conn, h, &scope)? {
-                    continue;
-                }
-```
-
+  3. The hash EXISTS probes at the `:303` and `:593` sites stay UNCHANGED — today's global shape (`SELECT EXISTS(SELECT 1 FROM chunks WHERE content_hash = ?1)`), spec §3.4 as amended: only the quote match is scoped; the probe needs no confinement.
   4. Change the call `match_quote_prefix(conn, &chunk_index, quote)?` to `match_quote_prefix(conn, &chunk_index, quote, &scope)?`.
-  5. At the `:593` site (the apply transaction's re-check), add this line directly before the `if let (Some(old_items), Some(new_items)) = (` statement:
 
-```rust
-                let scope = doc_scope_for(&tx, &live_value)?;
-```
-
-  and replace the probe inside `if let Some(h) = new_h.filter(|s| !s.is_empty()) {` with:
-
-```rust
-                        if let Some(h) = new_h.filter(|s| !s.is_empty()) {
-                            if !hash_is_live(&tx, h, &scope)? {
-                                chunk_gone = true;
-                                break;
-                            }
-                        }
-```
-
-  Leave the `:312` chunk-id probe unchanged (spec §3.1 scopes hash probes only; see "Spec deviations" item 4).
+  Leave the `:312` chunk-id probe unchanged (no probe of any kind is scoped in this plan; see "Spec deviations" item 4).
 
 - [ ] **Step 2.8: Run GREEN.** Run the Step 2.3 command again. Expected: `4 passed; 0 failed`. Then run the module guards:
 
@@ -704,7 +630,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib --features test-utils,mcp-
 cargo test --manifest-path src-tauri/Cargo.toml --lib --features test-utils,mcp-server db:: -- --test-threads=1
 ```
 
-  Expected: `0 failed` in both. If an existing test fails, classify it before any change: (a) the test seeds a linked proposal and expects a cross-document hash to ground — the test encodes the #410 bug; update its assertion, add a comment citing spec §3.1, and record the test name in `LEDGER.md`; (b) any other cause — stop and report.
+  Expected: `0 failed` in both. If an existing test fails, classify it before any change: (a) the test seeds a linked proposal whose quote survives outside the row's own document set and expects a re-anchor there — the test encodes the #410 quote-rescue leak; update its assertion, add a comment citing spec §3.2/§3.4 as amended, and record the test name in `LEDGER.md`; (b) any other cause — stop and report. (No existing test can fail because a hash grounds across documents: the probes are global before and after, owner ruling 2026-12-12.)
 
 - [ ] **Step 2.9: Clippy, fmt, release.** Run:
 
@@ -719,7 +645,7 @@ cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 
 ```bash
 git add src-tauri/src/db/quote_match.rs src-tauri/src/db/commit.rs src-tauri/src/db/evidence_reanchor.rs specs/2026-12-11-issue-410-480-reconcile-quote-resolution/LEDGER.md
-git commit -m "fix: doc-scope evidence hash probes and the re-anchor match to the proposal's source documents (#410)" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+git commit -m "fix: scope the re-anchor quote match to the proposal's source documents (#410; hash probes stay global)" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 git show --stat HEAD
 ```
 
@@ -729,7 +655,7 @@ git show --stat HEAD
 
 ## Task 3 — Quote-resolution fallback in `evidence_has_live_chunk`
 
-**Why:** Spec §3.2. The quote survives the chunk wipe inside `librarian_evidence.evidence_json` (minted at `synthesis.rs:1038` as the whole old chunk text). When no anchor is live inside the scope, `evidence_has_live_chunk` must try quote resolution before it returns `false`. A unique tier-1 or tier-2 match (`QuoteMatch::One`) grounds the entry. `Ambiguous`, `HashMismatch` and `None` do not ground it (spec §3.2 step 5). The fallback runs only for `DocScope::Docs`; an unlinked blob gets no fallback (spec §7 rejects global quote resolution).
+**Why:** Spec §3.2. The quote survives the chunk wipe inside `librarian_evidence.evidence_json` (minted at `synthesis.rs:1038` as the whole old chunk text). When no evidence item's hash is live under the GLOBAL probe (spec §3.1 as amended — the probe itself is untouched), `evidence_has_live_chunk` must try quote resolution before it returns `false`. A unique tier-1 or tier-2 match (`QuoteMatch::One`) grounds the entry. `Ambiguous`, `HashMismatch` and `None` do not ground it (spec §3.2 step 5). The fallback runs only for `DocScope::Docs`; an unlinked blob gets no fallback and keeps today's global-probe-only behavior (spec §3.2 as amended; spec §7 rejects global quote resolution).
 
 **Effect on every caller:** `evidence_has_live_chunk` is the shared grounding contract. The reconcile sweep (`source_ref_is_still_grounded`), the commit gate (`commit.rs:2018`, `:2544`), regrade (`evidence_regrade.rs:234`, `:333`), repair (`evidence_repair.rs:313`), bundle apply (`bundle_apply.rs:601`), re-anchor and `tools/src/reindex.rs:726` all gain the fallback. This is intended: a quote-resolvable entry is grounded for every writer, so the `unanchored == !grounded` invariant holds everywhere. The adjudication-hold check in `source_ref_is_still_grounded` runs before `evidence_has_live_chunk` and stays unchanged (spec §3.2 step 5).
 
@@ -980,14 +906,25 @@ pub(crate) fn load_chunk_index_for_docs(
 }
 ```
 
-- [ ] **Step 3.5: Add the fallback to `evidence_has_live_chunk`.** In `commit.rs`, replace the final `Ok(false)` of `evidence_has_live_chunk` with:
+- [ ] **Step 3.5: Add the fallback to `evidence_has_live_chunk`.** In `commit.rs`, add the scope derivation inside `evidence_has_live_chunk` — directly after the `let Some(evidence) = …` statement, before the hash-probe loop. The hash probe itself stays global; the scope feeds ONLY this fallback:
 
 ```rust
-    // #410 spec §3.2: no anchor is live inside the scope — try quote
-    // resolution against the proposal's own documents. A unique tier-1 or
-    // tier-2 match grounds the entry; ambiguous, drifted and unmatched quotes
-    // do not (never a silent rescue). An unlinked blob (DocScope::Global)
-    // gets no fallback: global quote resolution is rejected (spec §7).
+    // #410 spec §3.2 (owner ruling 2026-12-12): the scope feeds ONLY the
+    // quote fallback below. The hash probe above stays global (spec §3.1
+    // as amended).
+    let scope = crate::db::quote_match::doc_scope_for(conn, &value)?;
+```
+
+  and replace the final `Ok(false)` of `evidence_has_live_chunk` with:
+
+```rust
+    // #410 spec §3.2: no hash is live under the global probe — try quote
+    // resolution against the entry's own document set (never the whole
+    // brain: global quote resolution is rejected, spec §7). A unique tier-1
+    // or tier-2 match grounds the entry; ambiguous, drifted and unmatched
+    // quotes do not (never a silent rescue). An unlinked blob
+    // (DocScope::Global) gets no fallback and keeps the global-probe-only
+    // behavior.
     if let crate::db::quote_match::DocScope::Docs(doc_ids) = &scope {
         let quotes: Vec<&str> = evidence
             .iter()
@@ -1018,7 +955,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --features test-utils,mcp-server
 cargo test --manifest-path tools/Cargo.toml -- --test-threads=1
 ```
 
-  Classification rule for a failure in either run: read the failing test. If it encodes the #410 bug (a cross-doc hash rescue or a global grounding expectation the fix intentionally narrows), update the test to the fixed behavior and note it in `LEDGER.md` under `T3 GREEN classifications`. Any other failure: STOP and report — do not fix unrelated tests in this lane.
+  Classification rule for a failure in either run: read the failing test. If it encodes the #410 bug (a quote rescue that ignores the entry's own document set — a rescue the fix intentionally narrows; the hash probes are global before and after, owner ruling 2026-12-12), update the test to the fixed behavior and note it in `LEDGER.md` under `T3 GREEN classifications`. Any other failure: STOP and report — do not fix unrelated tests in this lane.
 
   Expected: `0 failed`. If an existing test fails, classify it before any change: (a) the test seeds a linked proposal, re-chunks or deletes an anchor while the quote text survives in a same-proposal document, and expects the entry to fall or the flag to read 1 — the test encodes the #410 bug; update its assertion, add a comment citing spec §3.2, and record the test name in `LEDGER.md`; (b) any other cause — stop and report.
 
@@ -1167,7 +1104,7 @@ pub(crate) enum MatchTier {
   3. In `match_quote_prefix`, change the tier-1 call to `return drift_checked(conn, full.remove(0), MatchTier::FullQuote);` and the final call to `drift_checked(conn, survivor, MatchTier::Prefix)`.
 
 - [ ] **Step 4.4: Add the report fields and counting in `evidence_reanchor.rs`.**
-  1. Extend the import to `use crate::db::quote_match::{doc_scope_for, hash_is_live, load_chunk_index, match_quote_prefix, MatchTier, QuoteMatch};`.
+  1. Extend the import to `use crate::db::quote_match::{doc_scope_for, load_chunk_index, match_quote_prefix, MatchTier, QuoteMatch};` (no `hash_is_live` — the hash probes stay global, owner ruling 2026-12-12).
   2. In `ReanchorReport`, add these fields directly after `items_hash_mismatch`:
 
 ```rust
@@ -1646,7 +1583,7 @@ df -h /mnt/kv-work
 
   Expected: `find` prints nothing. If it prints a `target/` directory, check `lsof +D <dir>`; with no open handles, remove it (AGENTS.md "No stray target dirs").
 
-- [ ] **Step 7.9: LEDGER and commit.** Append a `T7 gate battery` section to `LEDGER.md`: the rebase-check result, each suite's `test result:` lines, the elapsed seconds of Steps 7.5 and 7.6 (warm-cache cycle times, spec §6), the vitest summary, and the G2 state from "Spec deviations" item 6. Then:
+- [ ] **Step 7.9: LEDGER and commit.** Append a `T7 gate battery` section to `LEDGER.md`: the rebase-check result, each suite's `test result:` lines, the elapsed seconds of Steps 7.5 and 7.6 (warm-cache cycle times, spec §6), the vitest summary, and the G2 waiver state from "Spec deviations" item 6 (record it as `G2: WAIVED by owner 2026-12-12, spec Errata + PR #491 body` — no longer 'pending owner'). Then:
 
 ```bash
 git add specs/2026-12-11-issue-410-480-reconcile-quote-resolution/LEDGER.md
@@ -1662,7 +1599,7 @@ git show --stat HEAD
 
 ## Spec deviations and open points
 
-The spec wins on detail. Each item below is a point where the spec is silent or this plan reads it in a specific way. The controller confirms items 1–3 before Task 2 starts; item 6 needs a controller answer before Task 7 closes.
+The spec wins on detail. Each item below is a point where the spec is silent or this plan reads it in a specific way. The controller confirmed items 1–3 on 2026-12-11; the owner's 2026-12-12 rulings (doc-scope option 1; G2 waiver) are folded in — see the "Controller dispositions on owner rulings (2026-12-12)" block below. The 2026-12-11 disposition blocks below are kept verbatim as history; where they record wording the 2026-12-12 rulings supersede, the ruling block and the rewritten items govern.
 
 **Controller dispositions (2026-12-11, CT kanban 2):** Items 1, 2, 3 CONFIRMED. (1) the `curated_proposal_sources` DDL (`okf_ddl.rs:271-276`, PK `(proposal_id, doc_id)`, roles `trigger`/`evidence`) grounds the set reading; a single-doc probe would ground only the trigger document. (2) the unlinked-blob fallback to the pre-#410 global probe adds no new soft-delete and matches the Step-0 corpus (all 23 doomed entries are linked and quote-resolvable); the strict reading would mass-retire legacy entries on the next sweep. (3) §3.4's "confines both the probe and the rescue" requires the doc-scoped match. Item 8 verified against the rule text (§7.5.6: "A transient condition, such as an unavailable model, must never reach `Ok` without a current watermark", `specs/2026-12-08-synthesis-ledger-honesty/spec.md`). Item 9 accepted: the plan carries `:100`/`:145` as its working cites. Item 6 is escalated to the owner with the plan review (G2 two-machine gate vs. Errata waiver).
 
@@ -1674,17 +1611,21 @@ The spec wins on detail. Each item below is a point where the spec is silent or 
 - **MINOR-3 (dry-run straddle listing):** ACCEPTED — Step 4.5 item 3 prints the listing in both the dry-run and apply paths.
 - **MINOR-4 (GREEN coverage):** ACCEPTED — Step 3.6 now runs the full src-tauri suite (integration targets included) plus the tools suite, with a failure-classification rule.
 
-1. **The doc scope is a set.** Spec §3.1 shows the probe `SELECT 1 FROM chunks WHERE content_hash = ?1 AND doc_id = ?2` with one `doc_id`. `curated_proposal_sources` can hold several documents per proposal (one `trigger` row, zero or more `evidence` rows; `synthesis.rs` `collect_sources`). Scoping to the trigger document alone would soft-delete an entry whose evidence came from an evidence document. The plan runs the spec's probe once for each doc in the set.
-2. **Unlinked blobs keep the global probe.** The spec does not say what happens when the blob has no `proposal_id` or its proposal has no `curated_proposal_sources` rows. The plan keeps the pre-#410 global hash probe there and runs no quote fallback. This choice adds no new soft-delete and keeps every existing fixture that seeds no source rows unchanged. The other reading (an unlinked blob is never grounded by hash) would soft-delete legacy entries on the next sweep.
-3. **The re-anchor match is doc-scoped too.** Spec §4 lists only the `:303`/`:593` probes for `evidence_reanchor.rs`. Spec §3.4 ("confines both the probe and the rescue to the entry's own document") and §7 (global quote resolution rejected) require the match itself to respect the scope. The plan scopes it for linked rows; unlinked rows keep today's global match, consistent with item 2.
-4. **Chunk-id probes stay unscoped.** `evidence_reanchor.rs:312` and the hash-less branch of `evidence_has_live_chunk` probe `chunks.id`. Spec §3.1 scopes hash probes only, so the plan leaves both unchanged.
-5. **Three of the five §6 tests are pins, not RED.** Spec §6 calls all five tests "new failing tests". Test 3 (adjudication hold) and test 5 (edited text) pin behavior that this PR does not change, so they pass before and after. Test 3 is the existing `adjudication_hold_keeps_ungrounded_row_from_reconcile`; test 5 is `quote_resolving_nowhere_still_falls`. Test 4 (`tier1_full_quote_anchors_containing_chunk_span`) also passes before this PR: tier 1 already wins today (`evidence_reanchor.rs:880-890`, the `full.len() == 1` path); it goes RED only because Step 4.2 adds the `items_straddle_rescued` field the test asserts (T3 review MINOR-1). It is a pin on the re-anchor policy plus a compile-anchored assertion on the new field, not a behavior RED. Tests 1, 2 and 4-as-to-the-field are RED as specified.
-6. **G2 two-machine gate is absent from spec §6 (controller escalation).** `CONTRIBUTING.md` §Benchmark gates G2 requires that "Ingest and reconcile changes must pass the two-machine test", and ROADMAP Step 4's Gate repeats it. Spec §6 does not name a G2 test or a waiver. Under the AGENTS.md authority chain the plan cannot invent the test. The controller must get the G2 obligation stated (spec Errata or an owner waiver in the spec Errata and PR body) before Task 7 closes; Task 7 records the state in `LEDGER.md`.
+1. **The doc scope is a set — and it feeds ONLY the quote-fallback search space (CONFIRMED 2026-12-11; owner ruling 2026-12-12, option 1).** The set reading applies only to the quote-fallback search space, per spec §3.2 as amended: the blob's proposal can hold several `curated_proposal_sources` documents (one `trigger` row, zero or more `evidence` rows; `okf_ddl.rs:271-276`), so the fallback's search space is that set, not one `doc_id` — scoping to the trigger document alone would miss quotes that live in an evidence document. The HASH probe is GLOBAL: spec §3.1 as amended (owner ruling 2026-12-12, superseding the Reviewed rev) keeps `SELECT 1 FROM chunks WHERE content_hash = ?1` exactly as today; the plan never runs a doc-scoped hash probe, and the Reviewed rev's per-document shape `content_hash = ?1 AND doc_id = ?2` is superseded and not implemented.
+2. **Unlinked blobs keep the global probe and run no fallback (spec-mandated; spec §3.2 as amended).** No longer a deviation: the amended spec states it — an entry with no `proposal_id`, or whose proposal has no `curated_proposal_sources` rows, runs no quote fallback and keeps today's global-probe-only behavior (adds no new soft-delete). The substance and rationale stand: this keeps every existing fixture that seeds no source rows unchanged, and the other reading (an unlinked blob is never grounded by hash) would soft-delete legacy entries on the next sweep.
+3. **Re-anchor: the quote match is doc-set-scoped; the hash EXISTS probes stay global (owner ruling 2026-12-12; spec §3.2/§3.4 as amended).** The re-anchor QUOTE match (`match_quote_prefix` over the chunk index) is confined to the row's own document set for linked rows (`librarian_evidence.proposal_id` → `curated_proposal_sources.doc_id`); unlinked rows keep today's global match. The re-anchor hash EXISTS probes (`evidence_reanchor.rs:303`, `:593`) stay GLOBAL and unmodified — only the quote match is scoped, because the probe needs no confinement (spec §3.4 as amended).
+4. **Chunk-id probes stay unscoped.** `evidence_reanchor.rs:312` and the hash-less branch of `evidence_has_live_chunk` probe `chunks.id`. No probe is scoped in this plan — the hash probes stay global (spec §3.1 as amended, owner ruling 2026-12-12) and the chunk-id probes stay unchanged too.
+5. **Four of the five §6 tests are pins as to the probe, three are RED.** Spec §6 (as amended) calls its tests "new failing tests", but test 2 is now the "Hash-probe scope pin": the global probe is today's behavior, so the pin (`hash_probe_is_global_when_own_doc_set_misses_the_document`) passes before and after — the amended spec explicitly notes no cross-doc test is written (a cross-document hash match is unreachable in live data). Test 3 (adjudication hold) and test 5 (edited text) pin behavior that this PR does not change, so they pass before and after. Test 3 is the existing `adjudication_hold_keeps_ungrounded_row_from_reconcile`; test 5 is `quote_resolving_nowhere_still_falls`. Test 4 (`tier1_full_quote_anchors_containing_chunk_span`) also passes before this PR: tier 1 already wins today (`evidence_reanchor.rs:880-890`, the `full.len() == 1` path); it goes RED only because Step 4.2 adds the `items_straddle_rescued` field the test asserts (T3 review MINOR-1). It is a pin on the re-anchor policy plus a compile-anchored assertion on the new field, not a behavior RED. Test 1 and test 4-as-to-the-field are RED as specified; test 2 pins the §6.2 replacement ruling (hash probe is global) instead of going RED.
+6. **G2 two-machine gate: OWNER WAIVED (2026-12-12).** The obligation (`CONTRIBUTING.md` §Benchmark gates G2 — "Ingest and reconcile changes must pass the two-machine test"; ROADMAP Step 4's Gate repeats it) is WAIVED by the owner on 2026-12-12, on the #396 (2026-12-05) / PR #477 (2026-12-10) precedent: this change makes zero outbox payload schema or peer-replication transport changes. The waiver is recorded in the spec Errata and the PR #491 body. Task 7 records the waiver state in `LEDGER.md` (as `G2: WAIVED by owner 2026-12-12` — no longer "pending owner"); nothing blocks Task 7 on G2. (The 2026-12-11 escalation note in the disposition block above is historical.)
 7. **Re-anchor report semantics shift.** After Task 3, the shared contract grounds a linked, quote-resolvable row before `re_anchor` runs. Such a row counts as `entries_already_anchored`, not `entries_regrounded`, and its `unanchored` flag reads 0 for every writer. Its dead items are still rewritten. No test pins the old counter for linked rows.
 8. **"Ledger-state guard" reads the watermark.** Ruling (b) names "the ledger-state guard (§7.5.6 transient-watermark rule)". The §7.5.6 rule is stated in terms of the current watermark (`documents.synth_hash` / `synth_model`), so the guard reads the watermark, not `wisdom_deposits` rows. The guard covers the reconcile tick's job only; the manual full reindex (`lib.rs` `queue_full_reindex`) keeps today's behavior.
 9. **Cite drift.** Spec §2 was read at `0151a5d2`. At `1510ac66`, `reconcile.rs`'s grounded calls are at `:100` and `:145` (spec: `:97`, `:142`). Every other cite in spec §2 that this plan uses matched at `1510ac66`.
 10. **The verdict path grounds without re-anchoring (controller-confirmed reading, T3 review MINOR-2).** Spec §6 test 1 says a quote-resolving entry "must re-anchor". This plan reads that as: the sweep grounds the entry (spares it) and leaves `chunk_id`/`content_hash`/line numbers untouched; only `ct evidence re-anchor` rewrites the anchors (Step 3.2). Consequence: a dead-hash-but-live-quote entry keeps its dead hash and the sweep re-runs the fallback for it on every tick. The re-anchor pass consumes the same matcher to repair the anchors on demand. This is the only reading consistent with §3.2 (verdict path) versus §3.3 (re-anchor policy); declared here so the controller and reviewer see it explicitly.
-11. **Doc-scope rationale in spec §3.4 is factually wrong (T3 review MAJOR-1, verified; Task 2 HELD for owner ruling).** The chunk hash is `sha256(text || doc_path || position)` (`chunk_hash.rs:16-26`) and `documents.path` is UNIQUE (`schema.rs:33`), so two LIVE documents can never share a content hash — the spec's "a different document that re-chunked to the same bytes" scenario cannot occur. The scope differs from the global probe only when a document's `doc_id` changes (watcher Remove → `delete_document` (`queue.rs:128-133`), sources cascade (`okf_ddl.rs:273`), re-added file gets a new id), where the scoped probe + scoped fallback can NEWLY doom entries the global probe grounded. The controller ran the reverse Step-0 count the review requires (`~/.hermes/cache/scratch/ct410-step0/step0_reverse.py`, read-only scratch copy, 2026-12-11): **0 reverse-doomed entries** on the live corpus — all 23 differently-treated entries are forward rescues (quote-in-scope), the same 23 as the original Step-0; no entry grounded today becomes ungrounded under the plan's projection. The residual risk is future doc-id churn only. Owner decides between: (i) keep the plan's scoped probe (0 live impact; optionally add the mitigation "a scope holding a `doc_id` no longer in `documents` falls back to Global"), (ii) drop the hash-probe scoping (keep the global probe, which the hash construction already confines to one path) and scope only the quote-fallback search space. Task 2 does not start until this is ruled; Task 3's fallback and Tasks 4-7 proceed under either ruling.
+11. **Doc-scope rationale — RESOLVED (owner ruled option 1, 2026-12-12; Task 2 UNBLOCKED).** The verified premises stand: the chunk hash is `sha256(text || doc_path || position)` (`chunk_hash.rs:16-26`) and `documents.path` is UNIQUE (`schema.rs:33`), so two LIVE documents can never share a content hash — the Reviewed rev's "a different document that re-chunked to the same bytes" scenario cannot occur (Tier-3 review MAJOR-1, verified 2026-12-12). The reverse Step-0 count the review required (`~/.hermes/cache/scratch/ct410-step0/step0_reverse.py`, read-only scratch copy) measured **0 reverse-doomed entries** on the live corpus — all 23 differently-treated entries are forward rescues (quote-in-scope), the same 23 as the original Step-0. OWNER RULING (2026-12-12, option 1): drop the hash-probe scoping — the hash probes stay exactly today's global shape — and scope ONLY the quote-fallback search space to the entry's own document set. This supersedes the Reviewed rev's §3.1/§3.4; the superseded rationale is recorded in the spec Errata. Task 2 is UNBLOCKED and implements the ruling; the residual risk is future doc-id churn only, which the ruling accepts.
+
+**Controller dispositions on owner rulings (2026-12-12):**
+- **Doc-scope ruling, option 1 — folded.** The owner ruled (2026-12-12, option 1 of the doc-scope question): the hash probes stay GLOBAL (exactly today's code) and only the quote-fallback search space is scoped to the entry's own document set (`librarian_evidence.proposal_id` → `curated_proposal_sources.doc_id`, a set per `okf_ddl.rs:271-276`); unlinked blobs keep the global probe and run no fallback. Plan sections rewritten to the ruling: header (Goal, Architecture, Status), File map rows for `quote_match.rs`/`evidence_reanchor.rs`/`commit.rs`, Task outline (Task 2), Task 2 (title, Why, doc-scope rule, Files, Step 2.1 tests — the cross-doc RED test became the §6.2-replacement pin `hash_probe_is_global_when_own_doc_set_misses_the_document` — Steps 2.3, 2.4 (`hash_is_live` removed), 2.6 (probe left global), 2.7 (probes global, match scoped), 2.8 classification, 2.10 commit message), Task 3 (Why, Step 3.5 scope derivation, Step 3.6 classification), Task 4 Step 4.4 import, Task 7 Step 7.9, and "Spec deviations" items 1, 2, 3, 4, 5, 11. The T3 review's MAJOR-1 disposition block above (2026-12-11) is kept as history; its "Task 2 HELD" state is superseded.
+- **G2 two-machine gate — OWNER WAIVED (2026-12-12)** on the #396 (2026-12-05) / PR #477 (2026-12-10) precedent: zero outbox payload schema or peer-replication transport changes. The waiver is recorded in the spec Errata and the PR #491 body. Task 7 records the waiver state in `LEDGER.md`; nothing blocks Task 7 on G2 (the 2026-12-11 disposition block's "escalated to the owner" note above is historical).
 
 ## Risks
 
