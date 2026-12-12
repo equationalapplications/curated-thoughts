@@ -37,6 +37,10 @@ pub enum PipelineJob {
         path: String,
         force: bool,
         count_pending: bool,
+        /// #480: set only by [`PipelineJob::embed_recovery`]. The worker runs
+        /// the librarian leg for this job only on a current watermark (owner
+        /// ruling (b) 2026-12-11; synthesis-ledger-honesty §7.5.6).
+        embed_recovery: bool,
     },
 }
 
@@ -50,6 +54,7 @@ impl PipelineJob {
             path: path.into(),
             force: false,
             count_pending: false,
+            embed_recovery: false,
         }
     }
 
@@ -58,6 +63,7 @@ impl PipelineJob {
             path: path.into(),
             force: false,
             count_pending: true,
+            embed_recovery: false,
         }
     }
 
@@ -66,6 +72,7 @@ impl PipelineJob {
             path: path.into(),
             force: true,
             count_pending: false,
+            embed_recovery: false,
         }
     }
 
@@ -75,6 +82,19 @@ impl PipelineJob {
             path: path.into(),
             force: true,
             count_pending: true,
+            embed_recovery: false,
+        }
+    }
+
+    /// #480 embedding-recovery job, sent only by `requeue_unembedded_docs`:
+    /// a forced rechunk that starts no synthesis attempt without a current
+    /// watermark.
+    pub fn embed_recovery(path: impl Into<String>) -> Self {
+        Self::Ingest {
+            path: path.into(),
+            force: true,
+            count_pending: false,
+            embed_recovery: true,
         }
     }
 }
@@ -308,7 +328,12 @@ impl PipelineWorker {
 
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 match job {
-                    PipelineJob::Ingest { path, force, .. } => {
+                    PipelineJob::Ingest {
+                        path,
+                        force,
+                        embed_recovery,
+                        ..
+                    } => {
                         let vault_root = worker_vault_root
                             .as_deref()
                             .or_else(|| {
@@ -339,6 +364,27 @@ impl PipelineWorker {
                                 let model = crate::librarian::active_generation_model(
                                     crate::setup::recommended_model(),
                                 );
+                                // #480 guard (owner ruling (b) 2026-12-11):
+                                // an embedding-recovery job starts no
+                                // synthesis attempt without a current
+                                // watermark.
+                                if embed_recovery {
+                                    match embed_recovery_may_synthesize(&conn, &path, &model) {
+                                        Ok(true) => {}
+                                        Ok(false) => {
+                                            eprintln!(
+                                                "[pipeline] embed recovery: no current watermark for {path}; synthesis skipped (#480)"
+                                            );
+                                            return;
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "[pipeline] embed recovery: watermark read failed for {path}: {e}; synthesis skipped (#480)"
+                                            );
+                                            return;
+                                        }
+                                    }
+                                }
                                 match crate::librarian::generate_summary(
                                     &mut conn, &path, &model, false,
                                 ) {
@@ -1339,6 +1385,38 @@ fn upsert_embedding(conn: &Connection, chunk_id: i64, vector: &[f32]) -> Result<
     Ok(())
 }
 
+/// #480 guard (owner ruling (b) 2026-12-11). Synthesis-ledger-honesty spec
+/// §7.5.6: "A transient condition, such as an unavailable model, must never
+/// reach `Ok` without a current watermark." An embedding-recovery job may
+/// enter `generate_summary` only when the document already carries a current
+/// watermark; `generate_summary`'s own watermark gate then returns before any
+/// LLM call. Without one, the job is embedding-only: no synthesis attempt and
+/// no ledger write. Same check as that gate: `documents.hash` against
+/// `synth_hash`/`synth_model` via `is_doc_clean`.
+pub(crate) fn embed_recovery_may_synthesize(
+    conn: &Connection,
+    path: &str,
+    model: &str,
+) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    let row: Option<(String, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT hash, synth_hash, synth_model FROM documents WHERE path = ?1",
+            [path],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((hash, synth_hash, synth_model)) => crate::librarian::is_doc_clean(
+            synth_hash.as_deref(),
+            synth_model.as_deref(),
+            &hash,
+            model,
+        ),
+        None => false,
+    })
+}
+
 /// Reconcile-tick recovery for documents left without embeddings (#393 W4.7):
 /// while the embedding gate is open, re-queue up to
 /// [`crate::embed_sweep::SWEEP_BATCH_SIZE`] `indexed` docs with a NULL
@@ -1354,6 +1432,11 @@ fn upsert_embedding(conn: &Connection, chunk_id: i64, vector: &[f32]) -> Result<
 ///
 /// Docs with no chunks are skipped: the zero-chunk path never writes a key,
 /// so they would hold a slot forever with nothing to embed.
+///
+/// #480 (owner ruling (b) 2026-12-11): the jobs are
+/// [`PipelineJob::embed_recovery`] jobs. The worker runs the librarian leg
+/// for one only on a current watermark, so this tick never starts a
+/// synthesis attempt (synthesis-ledger-honesty §7.5.6).
 pub(crate) fn requeue_unembedded_docs(
     conn: &Connection,
     profile: &EmbedProfile,
@@ -1381,7 +1464,7 @@ pub(crate) fn requeue_unembedded_docs(
             continue;
         }
         // Never block: whatever does not fit waits for the next tick.
-        if tx.try_send(PipelineJob::rechunk(path)).is_err() {
+        if tx.try_send(PipelineJob::embed_recovery(path)).is_err() {
             break;
         }
         queued += 1;
@@ -3064,6 +3147,79 @@ mod diff_swap_tests {
                 .collect();
             assert_eq!(got, paths_in_id_order[..queued]);
         });
+    }
+
+    /// #480 (RED before Task 5): the reconcile tick marks its jobs as
+    /// embedding recovery, so the worker can apply the watermark guard.
+    #[test]
+    fn reconcile_tick_requeue_sends_embed_recovery_jobs() {
+        let conn = open_in_memory().unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("documents").join("recover.md");
+        seed_gated(&conn, &file, &prose_body("recover", 3));
+        in_brain(CONNECTED_CFG, Some("constant8"), None, |paths| {
+            let (tx, rx) = mpsc::sync_channel(8);
+            let queued = requeue_unembedded_docs(&conn, &external_profile(), paths, &tx).unwrap();
+            assert_eq!(queued, 1);
+            drop(tx);
+            let jobs: Vec<PipelineJob> = rx.into_iter().collect();
+            assert_eq!(jobs.len(), 1);
+            let PipelineJob::Ingest {
+                force,
+                count_pending,
+                embed_recovery,
+                ..
+            } = &jobs[0];
+            assert!(*force, "embedding recovery stays a forced rechunk");
+            assert!(!*count_pending);
+            assert!(
+                *embed_recovery,
+                "#480: reconcile-tick jobs must be marked as embedding recovery"
+            );
+        });
+    }
+
+    /// #480 guard (RED before Task 5; owner ruling (b) 2026-12-11;
+    /// synthesis-ledger-honesty §7.5.6): an embedding-recovery job may enter
+    /// the librarian leg only on a current watermark.
+    #[test]
+    fn embed_recovery_synthesizes_only_on_a_current_watermark() {
+        let conn = open_in_memory().unwrap();
+        let p = "/v/documents/g.md";
+        conn.execute(
+            "INSERT INTO documents (path, hash, tier, status)
+             VALUES (?1, 'hash_now', 'user_doc', 'indexed')",
+            [p],
+        )
+        .unwrap();
+        // No watermark (a `failed` deposit's document): refused.
+        assert!(!embed_recovery_may_synthesize(&conn, p, "model-a").unwrap());
+        // Watermark over older bytes: refused.
+        conn.execute(
+            "UPDATE documents SET synth_hash = 'hash_old', synth_model = 'model-a' WHERE path = ?1",
+            [p],
+        )
+        .unwrap();
+        assert!(!embed_recovery_may_synthesize(&conn, p, "model-a").unwrap());
+        // Current bytes under another model: refused.
+        conn.execute(
+            "UPDATE documents SET synth_hash = 'hash_now', synth_model = 'model-b' WHERE path = ?1",
+            [p],
+        )
+        .unwrap();
+        assert!(!embed_recovery_may_synthesize(&conn, p, "model-a").unwrap());
+        // Current watermark: allowed (generate_summary's gate then returns
+        // before any LLM call).
+        conn.execute(
+            "UPDATE documents SET synth_model = 'model-a' WHERE path = ?1",
+            [p],
+        )
+        .unwrap();
+        assert!(embed_recovery_may_synthesize(&conn, p, "model-a").unwrap());
+        // Unknown path: refused.
+        assert!(
+            !embed_recovery_may_synthesize(&conn, "/v/documents/missing.md", "model-a").unwrap()
+        );
     }
 
     #[test]
