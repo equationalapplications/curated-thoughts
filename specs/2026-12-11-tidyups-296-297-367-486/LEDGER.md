@@ -78,6 +78,29 @@ Plan: `plan.md` (v1, T0-T10 + T8b).
   removed, doc line above pub fn band_predicate_where). Docs-only task;
   no gates per plan.
 
+- 2026-12-12 T8 ACCEPTED. Commit 32876de5 (refusal block in
+  wisdom_deposit_cmd after require_yes, hunk anchor :901 inside the body
+  region; + new test file with 3 refusal pins). Split-channel RED (3
+  failed, EXIT=101) / phase-2 resume / GREEN (3 passed, EXIT=0) — clap
+  passes empty/padded args through, the body refuses them (plan's T8
+  risk note resolved empirically). Independent review (Opus, $0.34):
+  VERDICT APPROVE, 2 NITs — NIT 1 (trailing-space case untested) NOTE:
+  discharged by controller commit 14b33de3 (focused gate 4 passed); NIT
+  2 (no positive control) out of plan scope, recorded not built (the
+  guard never rebinds, clean values reach absolute unchanged — reviewer
+  verified by reading). Findings at task-T8-review-findings.md.
+
+- 2026-12-12 T8b ACCEPTED (controller-direct per owner ruling — no child,
+  no extra review round). Commit 713f59b2 (gate_drops derived via
+  usize::from(gate_dropped_committed == 0) + relabeled print, 8+/3-).
+  GREEN: EXIT=0, 3 passed, print exactly
+  `candidate-gate drops: 1 (derived: bait committed 0 rows)`.
+  PLAN DEFECT D8 (execution-time): plan T8b's verify command omitted
+  `--features test-utils` — bare `--test areas_write_path` fails E0432
+  on the gated helpers (tauri::test / make_test_app); controller reran
+  with the feature per the canonical core-gates form. The T10 battery's
+  commands already carry the feature.
+
 - 2026-12-12 T3 ACCEPTED (code, gates, review). Review (Opus, $0.47):
   VERDICT APPROVE, 4 NITs — NITs 1-2 (weak schedule pins) discharged by
   controller test hardening commit 7efaf838 (gap-table test +

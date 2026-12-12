@@ -1444,8 +1444,9 @@ docs diffs.
 
    The text is the spec §3.9 text. One change only: the bare "(§7)"
    names the spec file, because the ROADMAP has its own section
-   numbers. The item-8 cite stays `:651` as the spec writes it (spec
-   defect D4).
+   numbers. (Approval-fold update, D9: the item-8 bullet and its D4
+   cite note are gone — item 8 is built in this PR as §3.10, so the
+   ROADMAP carries only the two surviving bullets.)
 2. **§3.9 item 2, done lines.** Directly under the heading
    `### Step 3 — Cheap tidy-ups from past reviews` (`docs/ROADMAP.md:177`),
    before the `*Why here:*` paragraph, add three per-issue done lines.
@@ -1457,7 +1458,7 @@ docs diffs.
 
    #297 — Done — merged <merge day>, PR #492, spec specs/2026-12-11-tidyups-296-297-367-486/spec.md
 
-   #367 — Done — merged <merge day>, PR #492, spec specs/2026-12-11-tidyups-296-297-367-486/spec.md (items 2, 3, 4, 5 and 7 built; items 1, 6, 8, 9 and 10 recorded under "Outside the steps")
+   #367 — Done — merged <merge day>, PR #492, spec specs/2026-12-11-tidyups-296-297-367-486/spec.md (items 2, 3, 4, 5, 7 and 8 built; items 1, 6, 9 and 10 recorded under "Outside the steps")
    ```
 
    Replace `<merge day>` with the expected merge day in Eastern time,
@@ -1496,7 +1497,7 @@ docs diffs.
 **Verify:**
 
 ```bash
-grep -n 'Deferred from #367 by owner ruling\|Deferred from #367 by controller evidence correction\|Optional, not built (#367 items 9 and 10' docs/ROADMAP.md
+grep -n 'Deferred from #367 by owner ruling\|Optional, not built (#367 items 9 and 10' docs/ROADMAP.md
 grep -n '^#296 — Done\|^#297 — Done\|^#367 — Done' docs/ROADMAP.md
 grep -n 'starts here' docs/ROADMAP.md
 tr '\n' ' ' < docs/ROADMAP.md | tr -s ' ' | grep -o 'closed as not planned by owner' | wc -l
@@ -1510,7 +1511,7 @@ A plain `grep -c` counts lines and misses a split phrase.
 
 Expected results:
 
-- The first command prints three lines, all below the
+- The first command prints two lines, both below the
   `### Outside the steps` heading.
 - The second command prints three lines, all between the Step 3 and
   Step 4 headings, with no `<merge day>` text left.
