@@ -3,7 +3,7 @@
 // it must carry the same honest copy: the sync sentence present, the old
 // "nothing syncs" promise absent.
 import { describe, it, expect, vi } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { MigrationDisclosureModal } from "../components/privacy/MigrationDisclosureModal";
 
 vi.mock("../lib/tauri", () => ({
@@ -121,6 +121,6 @@ describe("MigrationDisclosureModal a11y + in-flight (#464)", () => {
     await screen.findByText(/could not save the acknowledgement/i);
     const button = screen.getByRole("button", { name: "I understand" });
     expect(button).toBeEnabled();
-    expect(button).toHaveFocus();
+    await waitFor(() => expect(button).toHaveFocus());
   });
 });
