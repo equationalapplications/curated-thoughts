@@ -1106,5 +1106,12 @@ record carries them at close.
   strict-load fallback "dropped the wisdom block". On this tree both
   loaders produce the same `wisdom` value; the strict path loses only
   the reason (§2.4). The fix is the same either way.
-- Stability-bar and manual-check results (WI-B, WI-C) go here at
-  implementation time.
+- **Stability-bar results (WI-B, 2026-12-12):** 100/100 passes, 0
+  failures, elapsed 807 s under 6 spinner processes on 4 cores
+  (`nproc=4`), target files
+  `src/__tests__/EphemeralDisclosureModal.test.tsx` +
+  `src/__tests__/MigrationDisclosureModal.test.tsx`, loop script with a
+  trap on EXIT/INT/TERM, `ps -p` on the six recorded PIDs confirmed
+  zero survivors. Spinner cleanup verified.
+- Manual-check results (WI-C): due at implementation time.
+- Full-suite result (T10): due at implementation time.

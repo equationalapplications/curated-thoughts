@@ -34,6 +34,17 @@ Plan: `plan.md` (v1, T0-T10 + T8b).
   findings at task-T1-review-findings.md. Visual check deferred to
   controller/owner (plan T1) — pending.
 
+- 2026-12-12 T2 ACCEPTED. Commit a56a47bd (4 ++--, exactly 2+2/-2 per
+ file vs plan T2). Controller gates: targeted vitest 22 passed. Channel
+ deviation (sanctioned): plan T2 steps 4-5 run controller-side — the
+ 100-run stability loop ran here (pass=100 fail=0, 807 s, 6 spinners,
+ nproc=4, trap-guarded, zero survivor PIDs) and its result is written
+ into spec §9 errata by docs commit (next commit). Independent review
+ session (Opus, $0.33): VERDICT APPROVE, 2 NITs, findings at
+ task-T2-review-findings.md. Root cause of the blocked mkdir+echo in
+ the child run: compound-command grant shape — child adapted via Write
+ tool; briefs should pre-split any compound setup commands.
+
 - 2026-12-12 lane open: owner approved spec + plan (ruling record = PR
   comment 7645299015). Approval fold commit 3299e96d: spec Reviewed/v1,
   §3.10 WI-D item 8 added (test-only derive, owner ruling; item-8 surface
