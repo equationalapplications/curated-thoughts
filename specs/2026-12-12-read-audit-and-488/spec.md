@@ -10,9 +10,11 @@ WI-C (repair/doctor surface) re-verifies `okf/repair_scan.rs` post-#491.
 Issues: #445, #488 (closes together, per owner pin)
 Branch: lane/bundle3-445-488-spec
 Review state: pre-draft awaiting delta-review when the lane opens.
-Evidence: `trace-receipt.md` (in this folder) — the controller-verified
-2026-12-12 read-only trace of the peer-apply path, preserved here per the
-owner's durable-staging instruction.
+Evidence: §6 below — the controller-verified 2026-12-12 read-only trace of
+the peer-apply path, folded into this spec per the spec-folder convention
+(one folder per cycle carries only spec.md + plan.md + LEDGER.md;
+trace-receipt.md was removed from the branch). Post-merge, if the full
+receipt warrants archival, its designed home is this folder's `reviews/`.
 
 | WI  | Issue | Kind | Surface |
 |-----|-------|------|---------|
@@ -170,6 +172,48 @@ coordination card announcements; executable-prune after battery close.
    review ladder, ready + merge held for owner word.
 3. #488 closes ONLY when WI-B and WI-C are both merged (owner pin).
 
+## 6. Folded trace receipt — #488(1) concurrent-undeny LWW trace (2026-12-12)
+
+Controller-verified read-only trace (subagent run, every decisive pin
+re-checked against `97e81325` by the controller before folding; full call
+chains lived in the removed `trace-receipt.md` and are re-derivable from
+the pins below in one grep pass).
+
+**Verdict: RACE IMPOSSIBLE (vacuously) — no peer apply with LWW exists in
+this tree.**
+- Outbox is push-only to an append-only Postgres event log:
+  `outbox/postgres.rs:52-66`, `ON CONFLICT (id) DO NOTHING` — no row
+  state, no `updated_at` comparison.
+- The only inbound row apply is OKF v0.3 bundle import, skip-if-exists in
+  Merge mode: `bundle_apply.rs:447-452` (merge-skip test pin `:1653`) — a
+  bundle cannot re-tombstone a resurrected row.
+- Repo-wide grep for last-writer/LWW hits only the spec comment itself
+  (`tier_switch_clear.rs:661`).
+- Ruled out as an apply path: `okf/write.rs:369-399` is a vault-file
+  If-Match guard, not a row merge.
+
+**Latent defect (makes the race deterministic under any future LWW):**
+`undeny_fact_at` resurrects via `UPDATE llm_wiki_entries SET deleted_at =
+NULL WHERE id = ?1` WITHOUT bumping `updated_at` (`queue.rs:1100` on
+`97e81325`), while switch-clear bumps its token to `MAX(wall, stored+1)`
+(`tier_switch_clear.rs:165-172`). Both payloads start from the same
+pre-state token, so the switch-clear token is strictly fresher BY
+CONSTRUCTION — a future LWW apply would always re-tombstone the
+resurrected row, even when the undeny ran later.
+
+**Minimal proposal (owner-approved, implemented by WI-B):**
+1. Bump `updated_at` in `undeny_fact_at` with the same skew-safe per-row
+   shape (`MAX(wall, stored+1)`); payload built after the bump.
+2. When a peer apply is eventually written, LWW on payload `updated_at`
+   honoring the carried `deleted_at` (switch-clear already transports it,
+   `tier_switch_clear.rs:667-674`).
+
+**#491 overlap flags (re-verify post-merge, §8):** `stated_ledger.rs`
+(`:175`, undeny's `remove_denial` leg) and `okf/write.rs` are inside
+#491's diff territory; `ontology_set.rs` is #491 territory but contains no
+switch-clear code (the clear lives in `tier_switch_clear.rs`, which is
+outside #491's list, as are `queue.rs`, `bundle_apply.rs`, `outbox/*`).
+
 ## 8. Re-verification checklist (implementation-time)
 
 - [ ] `log_curated_access_rw` + best-effort block + §7 carve-out cites
@@ -190,9 +234,9 @@ coordination card announcements; executable-prune after battery close.
 
 ## 9. Errata (pre-draft)
 
-- The trace receipt (this folder) is the authoritative WI-B evidence;
-  its cites were controller-verified on `97e81325` 2026-12-12 (one
-  line-number drift corrected in transit: the no-bump UPDATE is
+- The #488(1) trace receipt is folded into §6 per the spec-folder
+  convention; its cites were controller-verified on `97e81325` 2026-12-12
+  (one line-number drift corrected in transit: the no-bump UPDATE is
   `queue.rs:1100`, the subagent's `1078-1081` was stale).
 - WI-C's command shape is deliberately unpinned: the corrupt-row UX must
   match whatever `ct` repair conventions exist post-#491 (its lane
