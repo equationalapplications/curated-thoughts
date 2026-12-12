@@ -54,6 +54,24 @@ Plan: `plan.md` (v1, T0-T10 + T8b).
   blocks noted-for-completeness — spec §3.4 records the missing-file
   change explicitly). Findings at task-T4-review-findings.md.
 
+- 2026-12-12 T5 ACCEPTED. Commit ea4e1cc8 (areas_rename.rs 279+/113-,
+  seam split per plan table; public signature kept; BATCH_PURGE_CHUNK
+  reused, no second constant). Split-channel RED (too many SQL
+  variables, EXIT=101 — 20 passed/1 failed) / phase-2 resume ($0.32+)
+  / GREEN (focused 23 passed / 0 failed, all 3 new tests by name).
+  Independent review (Opus, $0.41): VERDICT APPROVE, 3 NITs — NIT 1
+  (weak dedup assertions) discharged by controller commit 1ed79a25
+  (full no-double-capture pin: 3 renamed rows + 3 outbox Updates;
+  focused gate 23 passed re-run); NITs 2-3 noted-for-completeness.
+  Findings at task-T5-review-findings.md.
+
+- 2026-12-12 T6 ACCEPTED. Commit 21d44729 (areas spec §9.2 signature
+  amended + inserted sentence + new §20 Errata; wisdom_match.rs two doc
+  lines → one). Child self-committed/pushed ($0.19). Controller verify:
+  all five plan-T6 checks pass (status line unchanged, candidate lines
+  removed, doc line above pub fn band_predicate_where). Docs-only task;
+  no gates per plan.
+
 - 2026-12-12 T3 ACCEPTED (code, gates, review). Review (Opus, $0.47):
   VERDICT APPROVE, 4 NITs — NITs 1-2 (weak schedule pins) discharged by
   controller test hardening commit 7efaf838 (gap-table test +
