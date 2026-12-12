@@ -129,6 +129,36 @@ fn index_from_rows(rows: Vec<(i64, i64, String, String)>) -> ChunkIndex {
     }
 }
 
+/// The chunk index for the given documents only — the verdict path's quote
+/// fallback loads it per call, so its cost is bounded by the entry's own
+/// documents, not the whole brain.
+pub(crate) fn load_chunk_index_for_docs(
+    conn: &Connection,
+    doc_ids: &[i64],
+) -> rusqlite::Result<ChunkIndex> {
+    let mut stmt = conn.prepare(
+        "SELECT c.id, c.doc_id, c.chunk_text, c.content_hash
+           FROM chunks c
+           JOIN documents d ON d.id = c.doc_id
+          WHERE c.doc_id = ?1",
+    )?;
+    let mut rows = Vec::new();
+    for doc_id in doc_ids {
+        let part = stmt
+            .query_map([doc_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.extend(part);
+    }
+    Ok(index_from_rows(rows))
+}
+
 /// Raw chunk text + path + position for the drift guard — fetched only for
 /// the few textual candidates of one item, not the whole index.
 pub(crate) fn chunk_hash_inputs(

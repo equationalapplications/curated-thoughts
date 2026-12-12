@@ -710,6 +710,9 @@ pub fn proposal_id_from_evidence_json(evidence_json: &str) -> Option<String> {
 /// must halt on a DB fault rather than read it as "no live chunk", and the
 /// reconcile path in `source_ref_is_still_grounded` downgrades the error to its
 /// own fail-safe policy.
+///
+/// When no anchor is live and the scope is known, a unique quote match inside
+/// the scope grounds the blob (#410, spec §3.2).
 pub fn evidence_has_live_chunk(conn: &Connection, evidence_json: &str) -> rusqlite::Result<bool> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(evidence_json) else {
         return Ok(false);
@@ -717,6 +720,10 @@ pub fn evidence_has_live_chunk(conn: &Connection, evidence_json: &str) -> rusqli
     let Some(evidence) = value.get("evidence").and_then(|v| v.as_array()) else {
         return Ok(false);
     };
+    // #410 spec §3.2 (owner ruling 2026-12-12): the scope feeds ONLY the
+    // quote fallback below. The hash probe above stays global (spec §3.1
+    // as amended).
+    let scope = crate::db::quote_match::doc_scope_for(conn, &value)?;
     for entry in evidence {
         let hash = entry
             .get("content_hash")
@@ -741,6 +748,31 @@ pub fn evidence_has_live_chunk(conn: &Connection, evidence_json: &str) -> rusqli
                 .optional()?;
             if found.is_some() {
                 return Ok(true);
+            }
+        }
+    }
+    // #410 spec §3.2: no hash is live under the global probe — try quote
+    // resolution against the entry's own document set (never the whole
+    // brain: global quote resolution is rejected, spec §7). A unique tier-1
+    // or tier-2 match grounds the entry; ambiguous, drifted and unmatched
+    // quotes do not (never a silent rescue). An unlinked blob
+    // (DocScope::Global) gets no fallback and keeps the global-probe-only
+    // behavior.
+    if let crate::db::quote_match::DocScope::Docs(doc_ids) = &scope {
+        let quotes: Vec<&str> = evidence
+            .iter()
+            .filter_map(|e| e.get("quote").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .collect();
+        if !quotes.is_empty() {
+            let index = crate::db::quote_match::load_chunk_index_for_docs(conn, doc_ids)?;
+            for quote in quotes {
+                if let crate::db::quote_match::QuoteMatch::One(_) =
+                    crate::db::quote_match::match_quote_prefix(conn, &index, quote, &scope)?
+                {
+                    return Ok(true);
+                }
             }
         }
     }
@@ -11992,5 +12024,139 @@ mod source_ref_grounded_tests {
             r#"{"evidence":[{"chunk_id":999,"content_hash":"h_global","quote":"","start_line":1,"end_line":1}],"proposal_id":"prop_unlinked"}"#,
         );
         assert!(source_ref_is_still_grounded(&conn, &token));
+    }
+
+    /// The #410 resplit fixture: a long quote (the librarian quotes the WHOLE
+    /// old chunk) and a current chunk that holds only its first twelve
+    /// sentences, re-cased and re-wrapped. The full quote fits no chunk, so
+    /// only tier 2 (the normalized 60-char prefix) can resolve it.
+    fn resplit_410() -> (String, String) {
+        let mut quote = String::new();
+        for i in 0..40 {
+            quote.push_str(&format!(
+                "Word number {i} in the long, decisive quote text. "
+            ));
+        }
+        let mut chunk_text = String::new();
+        for i in 0..12 {
+            chunk_text.push_str(&format!(
+                "WORD  NUMBER {i} IN THE long decisive\nquote text,\n"
+            ));
+        }
+        (quote, chunk_text)
+    }
+
+    fn dead_hash_evidence_410(proposal_id: &str, quote: &str) -> String {
+        serde_json::json!({
+            "proposal_id": proposal_id,
+            "evidence": [{"chunk_id": 999, "content_hash": "dead_hash_410", "quote": quote,
+                          "start_line": 10, "end_line": 20}],
+        })
+        .to_string()
+    }
+
+    /// #410 spec §6 test 1, verdict half (RED before Task 3): a re-chunked
+    /// entry whose hash died but whose quote tier-2-resolves in its own
+    /// document stays grounded.
+    #[test]
+    fn rechunked_same_doc_quote_keeps_entry_grounded() {
+        let conn = open_in_memory().unwrap();
+        let path = "/v/rechunked.md";
+        let doc = doc_410(&conn, path);
+        let (quote, chunk_text) = resplit_410();
+        chunk_410(&conn, doc, path, &chunk_text, 3);
+        link_proposal_410(&conn, "prop_rechunk", &[doc]);
+        let token = fact_410(
+            &conn,
+            "fact_rechunk",
+            "prop_rechunk",
+            &dead_hash_evidence_410("prop_rechunk", &quote),
+        );
+        assert!(
+            source_ref_is_still_grounded(&conn, &token),
+            "a hash-dead entry whose quote resolves in its own document must stay grounded (spec §3.2)"
+        );
+    }
+
+    /// #410 end to end (RED before Task 3): the reconcile sweep keeps the
+    /// quote-resolvable entry. `allow_bulk` is set because a one-row
+    /// selection whose only row is doomed trips the breaker
+    /// (doomed == selection), which would hide the pre-fix soft-delete.
+    #[test]
+    fn reconcile_sweep_keeps_quote_resolvable_entry() {
+        let mut conn = open_in_memory().unwrap();
+        let path = "/v/sweep.md";
+        let doc = doc_410(&conn, path);
+        let (quote, chunk_text) = resplit_410();
+        chunk_410(&conn, doc, path, &chunk_text, 3);
+        link_proposal_410(&conn, "prop_sweep", &[doc]);
+        fact_410(
+            &conn,
+            "fact_sweep",
+            "prop_sweep",
+            &dead_hash_evidence_410("prop_sweep", &quote),
+        );
+        let summary = crate::db::reconcile::reconcile_invalid_sources_conn_opts(
+            &mut conn,
+            std::path::PathBuf::new(),
+            crate::db::reconcile::ReconcileOpts { allow_bulk: true },
+        )
+        .unwrap();
+        assert_eq!(summary.evaluated, 1);
+        assert_eq!(
+            summary.soft_deleted, 0,
+            "the sweep must keep an entry whose quote resolves in its own document (#410)"
+        );
+        let deleted_at: Option<i64> = conn
+            .query_row(
+                "SELECT deleted_at FROM llm_wiki_entries WHERE id = 'fact_sweep'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(deleted_at.is_none());
+    }
+
+    /// #410 spec §6 test 5 (pin, green before and after): a quote that
+    /// resolves nowhere in the entry's documents still falls.
+    #[test]
+    fn quote_resolving_nowhere_still_falls() {
+        let conn = open_in_memory().unwrap();
+        let path = "/v/edited.md";
+        let doc = doc_410(&conn, path);
+        chunk_410(
+            &conn,
+            doc,
+            path,
+            "completely rewritten words with nothing in common",
+            0,
+        );
+        link_proposal_410(&conn, "prop_edited", &[doc]);
+        let token = fact_410(
+            &conn,
+            "fact_edited",
+            "prop_edited",
+            &dead_hash_evidence_410("prop_edited", "the decisive quote here"),
+        );
+        assert!(!source_ref_is_still_grounded(&conn, &token));
+    }
+
+    /// #410 spec §3.2 step 5 (pin, green before and after): an ambiguous
+    /// same-doc match never silently rescues.
+    #[test]
+    fn ambiguous_same_doc_quote_does_not_rescue() {
+        let conn = open_in_memory().unwrap();
+        let path = "/v/twice.md";
+        let doc = doc_410(&conn, path);
+        chunk_410(&conn, doc, path, "intro the decisive quote here", 0);
+        chunk_410(&conn, doc, path, "the decisive quote here again", 1);
+        link_proposal_410(&conn, "prop_twice", &[doc]);
+        let token = fact_410(
+            &conn,
+            "fact_twice",
+            "prop_twice",
+            &dead_hash_evidence_410("prop_twice", "the decisive quote here"),
+        );
+        assert!(!source_ref_is_still_grounded(&conn, &token));
     }
 }

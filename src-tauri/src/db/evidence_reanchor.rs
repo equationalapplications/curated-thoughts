@@ -1753,4 +1753,69 @@ mod tests {
         assert_eq!(report.items_unresolved, 1);
         assert!(!stored_json(&conn, "fact_scoped").contains(&other_hash));
     }
+
+    /// #410 spec §6 test 1, re-anchor half (pin): a linked row re-anchors
+    /// inside its own document with the RECOMPUTED hash and the chunk's
+    /// line bounds.
+    #[test]
+    fn linked_row_reanchors_in_own_document_with_recomputed_hash() {
+        let conn = open_in_memory().unwrap();
+        let mut quote = String::new();
+        for i in 0..40 {
+            quote.push_str(&format!(
+                "Word number {} in the long, decisive quote text. ",
+                i
+            ));
+        }
+        let mut chunk_text = String::new();
+        for i in 0..12 {
+            chunk_text.push_str(&format!(
+                "WORD  NUMBER {} IN THE long decisive\nquote text,\n",
+                i
+            ));
+        }
+        let live_hash = compute_chunk_hash(&chunk_text, DOC_PATH, 3usize);
+        let chunk_id = seed_chunk(&conn, &chunk_text, 3, &live_hash);
+        let doc_id: i64 = conn
+            .query_row(
+                "SELECT id FROM documents WHERE path = ?1",
+                [DOC_PATH],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO curated_proposals (id, kind, model, created_at)
+             VALUES ('prop_own', 'new_entity', 'test-model', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO curated_proposal_sources (proposal_id, doc_id, role)
+             VALUES ('prop_own', ?1, 'trigger')",
+            [doc_id],
+        )
+        .unwrap();
+        seed_flagged(
+            &conn,
+            "fact_own",
+            &format!(
+                r#"{{"evidence":[{}],"proposal_id":"prop_own"}}"#,
+                dead_item(
+                    "dead0000000000000000000000000000000000000000000000000000000000",
+                    &quote
+                )
+            ),
+            None,
+        );
+
+        let report = re_anchor(&conn, true, None).unwrap();
+        assert_eq!(report.items_reanchored, 1);
+        let v: Value = serde_json::from_str(&stored_json(&conn, "fact_own")).unwrap();
+        let item = &v["evidence"][0];
+        assert_eq!(item["chunk_id"], Value::from(chunk_id));
+        assert_eq!(item["content_hash"], Value::from(live_hash.as_str()));
+        assert_eq!(item["start_line"], Value::from(1));
+        assert_eq!(item["end_line"], Value::from(99));
+        assert_eq!(stored_unanchored(&conn, "fact_own"), 0);
+    }
 }
