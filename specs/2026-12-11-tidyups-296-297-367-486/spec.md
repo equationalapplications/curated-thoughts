@@ -1203,3 +1203,30 @@ record carries them at close.
   correct on the bundled build (8002 binds vs 32,766 limit) and matches
   the `edge_purge` precedent the spec names. **m7** (errata said "22
   paths") — **FIXED** (actual 20; counted above).
+- **T3 tail convergence cycle (2026-12-12; opus medium, $0.96, 21
+  turns, over `fd613051` — verdict REQUEST CHANGES, "code is sound").**
+  **M1** (restore `plan.md`/`LEDGER.md` or record an owner waiver) —
+  **DISCHARGED via the reviewer's own alternative arm**: the single-PR
+  owner waiver IS recorded in this Errata (verbatim owner ruling above)
+  AND in the PR body's Ready-time section, satisfying both conditions
+  the reviewer named. **m1** (re-arm wiring untested by automation:
+  `maybe_rearm_watcher`/`RearmInFlightGuard`/`run_rearm_attempt`) —
+  **ACCEPTED coverage note** under the owner's live-window-check
+  waiver; the reviewer hand-checked the locking (guard drop before
+  latch/spawn, join on replace) and found it correct. **m2** (the
+  "switch to another vault and back, to retry" advice — if the switch's
+  start also fails, no automatic retry follows) — **NOTED-no-change**,
+  mechanism verified: a vault switch issues a fresh `start_file_watcher`
+  call outside the re-arm path, so each switch-and-back IS one genuine
+  retry, and the text does not promise automatic success; the residual
+  (failed switch leaves degraded until the person retries manually) is
+  inherent to manual-recovery advice. **m3** (errata "22 paths") —
+  **STALE**: the reviewer quoted the diff's minus side; the current
+  errata at `fd613051` already states the corrected count (20 paths,
+  transient files vanish from the three-dot diff). **n1** (derived
+  `gate_drops` always 1) — **NOTED**, owner-ruled test-only derive
+  (same finding as T4 m5). **n2** (shared `areas_glob(p)` helper instead
+  of four comment copies) — **NOTED, out of lane scope**: the comment
+  approach at all four build sites is the spec'd D5 design; a helper
+  refactor is a ROADMAP-class follow-up. Convergence: all findings
+  adjudicated; no code changes required by the tail.
