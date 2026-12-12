@@ -450,7 +450,7 @@ fn run_rearm_attempt(app: &AppHandle) {
         app.try_state::<DbState>(),
         app.try_state::<VaultConfigState>(),
         app.try_state::<WatcherStarted>(),
-        app.try_state::<HealScheduler>(),
+        app.try_state::<ReconcileScheduler>(),
         app.try_state::<WatcherMonitor>(),
         app.try_state::<WikiStatusState>(),
     )
