@@ -648,14 +648,19 @@ fn measurement_attach_rate_four_buckets() {
         gate_dropped_committed, 0,
         "a candidate-gate-dropped proposal must commit nothing"
     );
-    let gate_drops = 1; // the bait proposal (reported drop; stderr names hub-gate)
-                        // Bucket: no-owner-signal — both §6.8.5 sub-counters' deltas.
+    // The fixture deploys exactly one gate-bait proposal (stderr names
+    // hub-gate). Its drop is measured: the assert above proves it
+    // committed zero rows.
+    let gate_drops = usize::from(gate_dropped_committed == 0);
+    // Bucket: no-owner-signal — both §6.8.5 sub-counters' deltas.
     let unresolved_delta = deposit_hub_unresolved_count() - unresolved_before;
     let unconf_delta = wisdom_hub_unconfigured_count() - unconf_before;
     let no_owner = unresolved_delta + unconf_delta;
 
     println!("MEASUREMENT §11.2 four buckets:");
-    println!("  candidate-gate drops: {gate_drops} (bait proposal uncommitted: {gate_dropped_committed} rows)");
+    println!(
+        "  candidate-gate drops: {gate_drops} (derived: bait committed {gate_dropped_committed} rows)"
+    );
     println!("  model misses:         {model_misses}");
     println!(
         "  no-owner-signal:      {no_owner} (unresolved {unresolved_delta} + wisdom-unconfigured {unconf_delta})"
