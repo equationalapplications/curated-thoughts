@@ -175,9 +175,40 @@ fn latch_watcher_degraded(app: &AppHandle, reason: &str) {
     });
 }
 
+/// Process-wide re-arm backoff (#297). A `static`, not per monitor:
+/// every start replaces the monitor, so a per-monitor count would
+/// reset on each failure and never exhaust.
+struct RearmBackoff {
+    attempts: u32,
+    last_attempt: Option<Instant>,
+    in_flight: bool,
+    exhausted_logged: bool,
+}
+
+impl RearmBackoff {
+    /// Start a fresh episode. `in_flight` stays: the detached re-arm
+    /// thread owns that flag.
+    fn reset(&mut self) {
+        self.attempts = 0;
+        self.last_attempt = None;
+        self.exhausted_logged = false;
+    }
+}
+
+static WATCHER_REARM: Mutex<RearmBackoff> = Mutex::new(RearmBackoff {
+    attempts: 0,
+    last_attempt: None,
+    in_flight: false,
+    exhausted_logged: false,
+});
+
 /// Clear the degraded latch (recovery: monitor tick saw an armed, live,
 /// error-free watcher again, or a fresh watcher just armed successfully).
 fn clear_watcher_degraded(app: &AppHandle) {
+    WATCHER_REARM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .reset();
     update_wiki_status_from_app(app, |flags| {
         flags.watcher_health = WatcherHealth::Working;
     });
@@ -221,6 +252,191 @@ fn monitor_tick_verdict(tick: Option<(u64, u64, bool)>, last_seen_error_secs: u6
     }
 }
 
+/// Minimum gap before re-arm attempt N+1, measured from attempt N.
+/// Attempt 1 fires at the first tick that finds no handle.
+const REARM_MIN_GAPS: [Duration; 5] = [
+    Duration::from_secs(0),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+    Duration::from_secs(600),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RearmDecision {
+    Attempt,
+    Wait,
+    Exhausted,
+}
+
+/// Pure backoff verdict (#297): `Exhausted` once every gap is spent,
+/// `Attempt` when no attempt ran yet or the gap has passed, else `Wait`.
+fn rearm_decision(attempts: u32, since_last: Option<Duration>) -> RearmDecision {
+    let Some(gap) = REARM_MIN_GAPS.get(attempts as usize) else {
+        return RearmDecision::Exhausted;
+    };
+    match since_last {
+        None => RearmDecision::Attempt,
+        Some(elapsed) if elapsed >= *gap => RearmDecision::Attempt,
+        Some(_) => RearmDecision::Wait,
+    }
+}
+
+#[cfg(test)]
+mod watcher_rearm_tests {
+    use super::{rearm_decision, RearmBackoff, RearmDecision, REARM_MIN_GAPS};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn rearm_first_attempt_fires_at_once() {
+        assert_eq!(rearm_decision(0, None), RearmDecision::Attempt);
+    }
+
+    #[test]
+    fn rearm_waits_for_the_gap() {
+        assert_eq!(
+            rearm_decision(1, Some(Duration::from_secs(59))),
+            RearmDecision::Wait
+        );
+        assert_eq!(
+            rearm_decision(1, Some(Duration::from_secs(60))),
+            RearmDecision::Attempt
+        );
+    }
+
+    #[test]
+    fn rearm_schedule_is_non_decreasing() {
+        for pair in REARM_MIN_GAPS.windows(2) {
+            assert!(pair[1] >= pair[0], "gaps must not decrease: {pair:?}");
+        }
+    }
+
+    #[test]
+    fn rearm_exhausts_after_five() {
+        assert_eq!(
+            rearm_decision(5, Some(Duration::from_secs(3600))),
+            RearmDecision::Exhausted
+        );
+    }
+
+    #[test]
+    fn clear_resets_the_backoff_record() {
+        let mut rec = RearmBackoff {
+            attempts: 3,
+            last_attempt: Some(Instant::now()),
+            in_flight: true,
+            exhausted_logged: true,
+        };
+        rec.reset();
+        assert_eq!(rec.attempts, 0);
+        assert!(rec.last_attempt.is_none());
+        assert!(!rec.exhausted_logged);
+        assert!(rec.in_flight, "the detached thread owns in_flight");
+    }
+}
+
+/// Clears `WATCHER_REARM.in_flight` when the detached re-arm thread
+/// ends: on a normal return, on a missing state, and on a panic unwind.
+/// Without the guard, a panic in the attempt would leave `in_flight`
+/// set, and the monitor would never re-arm again in this process.
+struct RearmInFlightGuard;
+
+impl Drop for RearmInFlightGuard {
+    fn drop(&mut self) {
+        WATCHER_REARM
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .in_flight = false;
+    }
+}
+
+/// One re-arm step for a "no registered handle" tick (#297). Runs on the
+/// monitor thread; the attempt itself runs on a detached thread, because
+/// `start_file_watcher_inner` calls `replace_monitor`, which joins the
+/// calling monitor (a self-join waits the full 2 s timeout).
+fn maybe_rearm_watcher(app: &AppHandle) {
+    let mut rec = WATCHER_REARM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if rec.in_flight {
+        return;
+    }
+    match rearm_decision(rec.attempts, rec.last_attempt.map(|t| t.elapsed())) {
+        RearmDecision::Wait => {}
+        RearmDecision::Exhausted => {
+            if !rec.exhausted_logged {
+                rec.exhausted_logged = true;
+                drop(rec);
+                let reason = format!(
+                    "watcher re-arm gave up after {} attempts; restart the app or \
+                     re-select the vault to retry",
+                    REARM_MIN_GAPS.len()
+                );
+                latch_watcher_degraded(app, &reason);
+            }
+        }
+        RearmDecision::Attempt => {
+            rec.attempts += 1;
+            rec.last_attempt = Some(Instant::now());
+            rec.in_flight = true;
+            drop(rec);
+            let app_thread = app.clone();
+            let spawned = std::thread::Builder::new()
+                .name("watcher-rearm".into())
+                .spawn(move || {
+                    let _in_flight = RearmInFlightGuard;
+                    run_rearm_attempt(&app_thread);
+                });
+            if spawned.is_err() {
+                // Spawn refused (e.g. thread limit): clear in_flight so
+                // a later tick retries after the gap; the failure counts
+                // as one attempt, so the schedule stays bounded. No
+                // errors.log write here (T3 step 9 rule).
+                let mut rec = WATCHER_REARM
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                rec.in_flight = false;
+            }
+        }
+    }
+}
+
+/// One re-arm attempt: resolve the seven managed states, then start.
+/// A missing state ends the attempt; the result is discarded because
+/// the start wrapper's `Err` arm already latches and logs.
+fn run_rearm_attempt(app: &AppHandle) {
+    let (
+        Some(pipeline),
+        Some(db_state),
+        Some(vault_state),
+        Some(watcher_started),
+        Some(heal_scheduler),
+        Some(monitor),
+        Some(status_state),
+    ) = (
+        app.try_state::<PipelineHolder>(),
+        app.try_state::<DbState>(),
+        app.try_state::<VaultConfigState>(),
+        app.try_state::<WatcherStarted>(),
+        app.try_state::<HealScheduler>(),
+        app.try_state::<WatcherMonitor>(),
+        app.try_state::<WikiStatusState>(),
+    )
+    else {
+        return;
+    };
+    let _ = start_file_watcher_inner(
+        app,
+        pipeline,
+        db_state,
+        vault_state,
+        watcher_started,
+        heal_scheduler,
+        monitor,
+        status_state,
+    );
+}
+
 /// Spawn the periodic self-check thread. First tick after 5s (quick
 /// detection of the never-armed incident class), then every 60s.
 ///
@@ -242,7 +458,10 @@ fn monitor_tick_verdict(tick: Option<(u64, u64, bool)>, last_seen_error_secs: u6
 /// Degraded until the next start/restart. That is ACCEPTED: the next vault
 /// operation clears it, the alternative (per-tick `WikiStatusState` reads)
 /// couples the thread to the status lock, and the stale-Degraded window is
-/// bounded by the next user-visible watcher action.
+/// bounded by the next user-visible watcher action. A missing handle (no
+/// registered watcher) now triggers bounded re-arm attempts instead (#297;
+/// see `maybe_rearm_watcher`). A "re-arm attempt" is one call of
+/// `start_file_watcher_inner` that the monitor triggers after a failed start.
 fn spawn_watcher_monitor(app: AppHandle) -> WatcherMonitorHandle {
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_thread = cancel.clone();
@@ -323,6 +542,9 @@ fn spawn_watcher_monitor(app: AppHandle) -> WatcherMonitorHandle {
                         }
                     };
                     latch_watcher_degraded(&app, &reason);
+                }
+                if tick.is_none() {
+                    maybe_rearm_watcher(&app);
                 }
                 continue;
             }
