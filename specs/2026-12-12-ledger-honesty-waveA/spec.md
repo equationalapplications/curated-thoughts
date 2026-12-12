@@ -1,0 +1,274 @@
+# Spec: Ledger-honesty Wave A — #479, #481, #482, #483, #484 (owner-ruled)
+
+Status: PRE-DRAFT (2026-12-12) — owner rulings locked (Kurt, Discord msg
+1581425941190807725); implementation GATED on PR #491 merge (this wave's
+files overlap #491's diff territory). Every pinned site below was verified
+against main `97e81325` (v3.38.1) by function anchor; line numbers drift
+with #491 — RE-VERIFY each anchor at implementation time (§8).
+Issues: #479, #481, #482, #483, #484
+Branch: lane/bundle2-waveA-spec
+Review state: pre-draft awaiting delta-review when the lane opens.
+
+This spec bundles the five ledger-honesty follow-ups (all surfaced by the
+synthesis-ledger-honesty spec, PR #477, and its review ladder) whose owner
+options were ruled in one shot on 2026-12-12. Each work item (WI) is
+independent; no WI depends on another. They are bundled because they share
+the deposit/ledger file surfaces and one review cycle.
+
+| WI  | Issue | Ruled option | Surface |
+|-----|-------|--------------|---------|
+| WI-A | #479 | (b) retain early outcome, apply at seed | `wisdom_deposit.rs` watcher flip + seed |
+| WI-B | #481 | (a) reorder eligibility before target validation | `librarian/synthesis.rs` discriminator |
+| WI-C | #482 | (a) read-back inside the string contract | `wisdom_deposit.rs` `run_kick_with` outer Err |
+| WI-D | #483 | (a) watcher gains the kick's config gate | `pipeline/mod.rs` + §7.3.8-pinned tests |
+| WI-E | #484 | (a) `mark_watcher_lane_synthesis_failed` in the ingest Err arm | `pipeline/mod.rs` ingest leg |
+
+## 1. Owner rulings (verbatim, Discord msg 1581425941190807725, 2026-12-12)
+
+- **#479 → (b)** Retain the early watcher outcome and apply it at seed time.
+- **#481 → (a)** Reorder eligibility before target validation so
+  unknown-target completes as designed-empty while reporting the drop.
+- **#482 → (a)** Add the spec-required read-back inside the existing string
+  contract (persist → read back → return read value; no `Result` signature
+  churn across callers).
+- **#483 → (a)** Harmonize watcher with kick's config gate so no-host →
+  `no_ingest_host` (non-terminal), updating §7.3.8's table + the two pinned
+  tests.
+- **#484 → (a)** Call `mark_watcher_lane_synthesis_failed` (best-effort) in
+  the ingest `Err` arm so `queued_watcher` never hangs permanently on ingest
+  error.
+
+## 2. Lane constraints (hard)
+
+- Implementation opens ONLY after #491 merges AND closes out (Wave A edits
+  `pipeline/mod.rs`, `wisdom_deposit.rs`, `synthesis.rs` — all inside #491's
+  diff territory) and after the build-hygiene lane (t_2c1d9357) lands its
+  `line-tables-only` re-seed, so the gate battery runs on the fresh cache.
+- Rust/cargo work follows AGENTS.md: shared machine cache
+  `CARGO_TARGET_DIR=/mnt/kv-work/build/cargo/curated-thoughts` (worktree
+  lanes), 30720 MiB `/mnt/kv-work` floor, `heavy-build.owner` coordination.
+- No new GitHub issues from this lane; discoveries go to §9 Errata.
+- This spec does NOT cover #468/#341/#380/#327 (ruled the same day; they are
+  Bundle 2 later waves — #341 additionally re-verifies its call-site
+  composition against #491 post-merge per the owner's ruling).
+
+## 3. Work items
+
+### 3.1 WI-A (#479) — pre-seed watcher outcome is lost
+
+**Problem (verified).** The deposit FILE is created+fsynced
+(`wisdom_deposit.rs`, `audit_and_seed_kick` caller path, fn anchor
+`audit_and_seed_kick` at `:1275` on `97e81325`) BEFORE the ledger row is
+seeded, and the two writes cannot share a transaction.
+`flip_queued_watcher_row` (fn anchor `:901`) silently no-ops when no
+matching row exists, so a watcher-lane synthesis outcome landing in that
+pre-seed window is lost; the later-seeded `queued_watcher` row then drives a
+fresh kick. The spec's D5 race coverage starts AFTER the seed and the
+"queued_watcher is strictly transient with zero exceptions" claim
+(spec.md:29-30 of PR #477) is false in this window. Recorded as Errata (16)
+in the #477 spec.
+
+**Ruled behavior (b).** Retain the early outcome and apply it at seed time.
+
+**Design.**
+1. When `flip_queued_watcher_row` (or its watcher-lane outcome equivalent)
+   finds NO matching row, instead of silently no-oping, stage the outcome
+   keyed by deposit path + a monotonically comparable token
+   (`updated_at`-style) in a bounded pending-outcome record (new small
+   table or a reuse of the existing kick-state row shape — decide at
+   implementation; the table must survive restart like the ledger does).
+2. `audit_and_seed_kick`, immediately after seeding the `queued_watcher`
+   row, checks the staged outcome for the just-seeded path; if present and
+   the staged token is not older than the seed's own token, applies the
+   outcome to the fresh row (same state machine the post-seed flip uses)
+   and clears the staging row.
+3. The strictly-transient claim becomes true including the pre-seed window;
+   document the mechanism in the §5 D5 race section of the #477 spec via a
+   one-line errata note pointing here.
+4. Bound the staging table: rows are consumed only by seed-time application;
+   a reaper (or seed of a NEWER deposit for the same path) clears stale
+   staged outcomes so a crashed watcher cannot poison a later deposit.
+
+**Tests.** (a) outcome lands in the window → row reaches the outcome state
+after seed, no second kick; (b) no outcome in window → unchanged lifecycle;
+(c) staged outcome older than a newer deposit's seed → dropped, new row
+lifecycle proceeds; (d) restart between stage and seed (unit-level: staging
+row read by a fresh connection) → still applied.
+
+### 3.2 WI-B (#481) — unknown-target designed empty fails the leg
+
+**Problem (verified).** In `run_synthesis`'s validated-empty discriminator
+(fn anchors `has_mode_eligible_item` `:1415`, the designed-empty branch and
+`!dropped.is_empty() || eligible > 0` check around `:2043-2049` on
+`97e81325`), a proposal whose target is an unknown `existing_id` AND
+carries an `area` field is pushed to `dropped` by the candidate-gate branch
+REGARDLESS of mode eligibility. In Summarize mode a fact-only proposal is a
+designed empty, so `eligible = 0` and `!dropped.is_empty()` fires → the leg
+FAILS instead of completing as a designed empty. Current behavior is
+spec-conformant as written (spec.md:611-613 of PR #477; D7 mandates
+reporting unknown targets).
+
+**Ruled behavior (a).** Reorder eligibility before target validation: an
+unknown-target proposal in a mode where the leg would otherwise be a
+designed empty completes AS a designed empty while STILL reporting the
+unknown-target drop (D7 reporting preserved; the leg does not fail).
+
+**Design.**
+1. In the discriminator, evaluate mode eligibility FIRST: if the leg has no
+   mode-eligible item, the unknown-target push goes to a REPORTED-drop
+   bucket that does not participate in the `!dropped.is_empty()` failure
+   predicate (the §7.2 "designed-empty-only output" definition gains: a
+   designed empty may carry reported drops that are not eligible-item
+   drops).
+2. The §7.2 case table and the §6/§7 spec text of PR #477 gain a
+   corresponding amendment line (spec amendment is part of this WI, with
+   the owner ruling cited).
+3. Connected/labs modes keep today's behavior for eligible items: an
+   unknown target on a MODE-ELIGIBLE item still fails the leg (D7 mandates
+   reporting; the ruling only covers the designed-empty case).
+
+**Tests.** (a) Summarize mode, single unknown-target area-carrying
+fact-only proposal → leg completes as designed empty, unknown-target drop
+reported; (b) same proposal in a mode where the item IS eligible → leg
+fails as today; (c) existing §7.2 pinned cases unchanged.
+
+### 3.3 WI-C (#482) — kick persistence failure silently swallowed
+
+**Problem (verified).** In `run_kick_with`'s outer Err wrapper (fn anchors
+`run_kick` `:1034`, `run_kick_with` `:1057`; the `let _ =
+set_kick_state(...)` at `:1250` on `97e81325`), the failure persist is
+best-effort and the wrapper unconditionally returns "failed" — a
+persistence failure of the failure-write itself is swallowed and the state
+is reported WITHOUT the read-back the #477 spec requires elsewhere
+("the kick reads the row back and returns the state it reads").
+
+**Ruled behavior (a).** Add the read-back INSIDE the existing string
+contract: persist → read back → return the state that was read. No
+`Result` signature churn; callers unchanged.
+
+**Design.**
+1. In the outer Err arm: attempt the `failed` persist as today; then read
+   the row back (`set_kick_state` already has a read-back shape elsewhere —
+   reuse it); return the READ state, not a hard-coded "failed".
+2. If the read-back itself errors, return "failed" (the last known intended
+   state) and log the double failure via the existing error channel — the
+   caller-visible contract stays the D5.2 state string.
+3. Errata (5) of PR #477 ("Err outcome persists failed and returns failed")
+   gains one clarifying line: "returns the state it reads back after the
+   failed persist" with the owner ruling cited.
+
+**Tests.** (a) persist succeeds → read-back returns "failed" (unchanged
+observable behavior); (b) persist fails, read-back shows prior state →
+returns the prior state; (c) read-back errors → returns "failed" + logged.
+
+### 3.4 WI-D (#483) — watcher worker lacks the kick lane's config gate
+
+**Problem (verified).** The kick-owned lane checks
+`llm_generation_configured()` (fn anchor `librarian/synthesis.rs:1645`)
+BEFORE calling `generate_summary` and routes a missing host to
+`host_unavailable_exit` (row → `no_ingest_host`, non-terminal, no attempt).
+The pipeline worker has NO such gate: with no provider configured the
+attempt errors (untyped "LLM provider not configured") and per OQ-2 ruling
+A the row lands terminal `failed`. Same no-host condition → different
+ledger states depending on which lane ran.
+
+**Ruled behavior (a).** Harmonize: give the watcher worker the kick's
+config gate so a no-host watcher attempt is a non-outcome (row stays
+`no_ingest_host`; "nothing drives again automatically" per the spec line
+that pins it). §7.3.8's table and the two pinned tests are updated (owner
+ruled the change explicitly).
+
+**Design.**
+1. In the pipeline worker's ingest/synthesis entry (fn anchors: the
+   `catch_unwind` legs at `pipeline/mod.rs:255` and `:309` bound the worker
+   leg), check the same readiness helper the kick uses before any
+   `generate_summary` call; on not-configured, route to
+   `host_unavailable_exit` semantics: row → `no_ingest_host`, no attempt
+   recorded, non-terminal.
+2. Update the PR #477 spec §7.3.8 untyped-error row: no-host now routes to
+   `no_ingest_host` in BOTH lanes; genuinely untyped provider errors during
+   a configured attempt still land `failed`.
+3. Update the two pinned tests to the new expectation; add one
+   cross-lane parity test (same no-host input through kick and watcher →
+   identical row state).
+
+**Tests.** (a) watcher, no host configured → `no_ingest_host`, no attempt;
+(b) watcher, configured host that errors mid-call → `failed` (unchanged);
+(c) kick/watcher parity test; (d) the two previously-pinned tests updated
+and green.
+
+### 3.5 WI-E (#484) — ingest-leg error never advances `queued_watcher`
+
+**Problem (verified).** `wisdom_deposit_status`'s description and the V35
+schema comment promise `queued_watcher` is transient, but the worker's
+`ingest_file` `Err` arm (fn anchors: the pipeline worker leg bounded by the
+`catch_unwind` calls at `pipeline/mod.rs:255`/`:309`) only journals the
+error — embed-provider failures, read errors and DB faults never touch the
+ledger; a `catch_unwind` panic is the same. A deposit whose kick lost the
+lock followed by an ingest-leg failure stays `queued_watcher` forever.
+OQ-2 ruling A covers watcher SYNTHESIS errors only; the ingest leg is
+unanswered.
+
+**Ruled behavior (a).** Call `mark_watcher_lane_synthesis_failed`
+(best-effort, same shape) in the ingest `Err` arm too.
+
+**Design.**
+1. In the worker's ingest `Err` arm (and the `catch_unwind` panic arm for
+   the ingest leg), call the same best-effort failure marker the synthesis
+   side uses, with an honest reason string (`ingest_failed:...`) — the row
+   reaches terminal `failed`, matching the description's promise.
+2. Keep the mark best-effort: if the ledger write itself fails, journal the
+   error as today (the double-failure path is WI-C's read-back on the kick
+   side, not here).
+3. The description and V35 schema comment need NO text change (the promise
+   becomes true); verify the wording covers ingest errors — if it says
+   "synthesis error" only, widen the word to "ingest or synthesis" in the
+   same PR (comment-only change, D9 text source pin updated accordingly).
+
+**Tests.** (a) ingest `Err` (embed provider failure, mocked) → row lands
+`failed` with an ingest reason; (b) ingest panic arm → same; (c) ledger
+write fails during the mark → error journaled, no crash; (d) the existing
+synthesis-error rows' behavior unchanged.
+
+## 4. Gates
+
+Full battery after implementation (post-#491, post-re-seed):
+`cargo check`, `--lib`, `--tests` with the canonical feature set
+(`--features test-utils,mcp-server` for focused lib runs), frontend suite,
+parity copy check (`docs/a11y/index.css` only if frontend CSS changes —
+none planned here), CodeQL. Rust runs serial in the shared machine cache
+per AGENTS.md; announce on the coordination card; executable-prune after
+the battery-bearing close per the standing rule.
+
+## 5. Sequencing
+
+1. PR #491 merges + closes out (kanban 2).
+2. Build-hygiene lane (t_2c1d9357): profiles + re-seed + gates + merge.
+3. This lane: re-verify §3 anchors against post-#491 main (§8), fold any
+   drift, open the PR (branch carries this pre-draft), run the review
+   ladder, ready + merge held for owner word.
+
+## 8. Re-verification checklist (implementation-time, §2 constraint)
+
+- [ ] `audit_and_seed_kick` + `flip_queued_watcher_row` anchors (WI-A)
+- [ ] `has_mode_eligible_item` / designed-empty discriminator (WI-B) —
+      synthesis.rs is #491's re-entry surface; expect the largest drift
+- [ ] `run_kick_with` outer Err + `set_kick_state` shapes (WI-C)
+- [ ] pipeline worker leg boundaries + `llm_generation_configured` call
+      shape (WI-D)
+- [ ] ingest `Err` arm + panic arm (WI-E)
+- [ ] PR #477 spec errata targets still resolve (spec lives on main once
+      #491's lane merges)
+
+## 9. Errata (pre-draft)
+
+- Pin drift already observed vs the issue bodies (verified against older
+  main): `let _ = set_kick_state` issue-said `:1162` → `:1250` on
+  `97e81325`; `flip_queued_watcher_row` `:843-846` → fn at `:901`;
+  `audit_and_seed_kick` `:1573-1584` → fn at `:1275`; `catch_unwind`
+  `:416` → `:255`/`:309`; discriminator `:2036-2046` → `:2043-2049`
+  region. Function anchors are authoritative; line numbers in this spec
+  are `97e81325` snapshots only.
+- #479's staging-table choice (new table vs kick-state row reuse) is
+  deliberately left to implementation-time verification — both keep the
+  ledger crash-safe; the spec pins behavior, not storage.
