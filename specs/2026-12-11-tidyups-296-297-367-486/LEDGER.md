@@ -54,6 +54,12 @@ Plan: `plan.md` (v1, T0-T10 + T8b).
   blocks noted-for-completeness — spec §3.4 records the missing-file
   change explicitly). Findings at task-T4-review-findings.md.
 
+- 2026-12-12 T7 ACCEPTED. Commit 75076f16 (3 pinning tests + 4 site
+  comments, 46 insertions, zero behavior change). Controller GREEN: 5
+  passed (3 new by name + 2 existing checkout_root tests). Independent
+  review (Opus, $0.32): VERDICT APPROVE, 1 NIT (comment stacking at two
+  sites — noted only). Findings at task-T7-review-findings.md.
+
 - 2026-12-12 T5 ACCEPTED. Commit ea4e1cc8 (areas_rename.rs 279+/113-,
   seam split per plan table; public signature kept; BATCH_PURGE_CHUNK
   reused, no second constant). Split-channel RED (too many SQL
