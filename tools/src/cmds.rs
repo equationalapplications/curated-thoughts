@@ -345,7 +345,10 @@ pub fn reconcile_run(
 /// Returns the process exit code: 0 on success (including a waived drift
 /// report), 1 when the section was refused/skipped for a reason the
 /// operator must act on (unconfirmed drift, degraded config, census fault).
-pub fn ontology_repair_run(confirm_drift: Option<String>, waive_drift: Option<String>) -> Result<i32> {
+pub fn ontology_repair_run(
+    confirm_drift: Option<String>,
+    waive_drift: Option<String>,
+) -> Result<i32> {
     use tauri_app_lib::db::ontology_repair::DriftFlag;
 
     let flag = match (confirm_drift, waive_drift) {

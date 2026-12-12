@@ -2985,7 +2985,11 @@ mod diff_swap_tests {
         });
         in_brain(CONNECTED_CFG, Some("constant8"), None, |paths| {
             assert_eq!(reconcile_tick(&conn, &external_profile(), paths), 1);
-            assert_eq!(reconcile_tick(&conn, &external_profile(), paths), 0, "healed");
+            assert_eq!(
+                reconcile_tick(&conn, &external_profile(), paths),
+                0,
+                "healed"
+            );
         });
         let rows = rows_per_chunk(&conn, doc_id);
         assert!(rows.iter().all(|&n| n == 1), "{rows:?}");

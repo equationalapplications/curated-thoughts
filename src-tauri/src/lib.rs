@@ -60,8 +60,8 @@ use crate::inference::{
 use crate::vault::safe_path::AGENTS_DEPOSIT_DIR;
 use chunker::should_ingest_extension;
 use cloud_bridge::pairing::PairingTokenStore;
-use db::reconcile::ReconcileSummary;
 use db::queue::enqueue_vault_event;
+use db::reconcile::ReconcileSummary;
 use db::AppDb;
 use outbox::{
     postgres::{spawn_postgres_worker, OutboxWorkerHandle},
@@ -964,7 +964,8 @@ fn reconcile_invalid_sources(
 
     let mut guard = db_state.0.lock().unwrap();
     let conn = &mut guard.0;
-    crate::db::reconcile::reconcile_invalid_sources_conn(conn, vault_root).map_err(|e| e.to_string())
+    crate::db::reconcile::reconcile_invalid_sources_conn(conn, vault_root)
+        .map_err(|e| e.to_string())
 }
 
 fn spawn_reconcile_scheduler(app: AppHandle) -> (Sender<()>, std::thread::JoinHandle<()>) {
@@ -6448,7 +6449,7 @@ mod workspace_id_tests {
 #[cfg(test)]
 mod maintenance_command_tests {
     use super::{
-        reconcile_invalid_sources, reconcile_lost_librarian_inferred, prune_old_librarian_inferred,
+        prune_old_librarian_inferred, reconcile_invalid_sources, reconcile_lost_librarian_inferred,
         run_embedding_sweep, run_wiki_prune_steps, trim_pending_overflow,
         trim_vector_removal_backlog, BacklogOutcome, DbState, VaultConfigState,
         MAX_PENDING_LEDGER_ROWS, TRIM_CHUNK_ROWS, WARN_PENDING_LEDGER_ROWS,
@@ -7202,7 +7203,8 @@ mod maintenance_command_tests {
                 let db_state = DbState(std::sync::Mutex::new(db));
                 let vault_state = VaultConfigState(std::sync::Mutex::new(cfg));
 
-                reconcile_invalid_sources(&db_state, &vault_state).expect("reconcile_invalid_sources");
+                reconcile_invalid_sources(&db_state, &vault_state)
+                    .expect("reconcile_invalid_sources");
 
                 let deleted_at_lost: Option<i64> = db_state
                     .0
@@ -7340,7 +7342,8 @@ mod maintenance_command_tests {
                     .expect("set vault");
                 let db_state = DbState(std::sync::Mutex::new(db));
                 let vault_state = VaultConfigState(std::sync::Mutex::new(cfg));
-                reconcile_invalid_sources(&db_state, &vault_state).expect("reconcile_invalid_sources");
+                reconcile_invalid_sources(&db_state, &vault_state)
+                    .expect("reconcile_invalid_sources");
                 let deleted_at_invalid: Option<i64> = db_state
                     .0
                     .lock()
@@ -7694,7 +7697,8 @@ mod maintenance_command_tests {
         )
         .unwrap();
 
-        let healed = reconcile_lost_librarian_inferred(&conn, std::path::Path::new("/vault")).unwrap();
+        let healed =
+            reconcile_lost_librarian_inferred(&conn, std::path::Path::new("/vault")).unwrap();
         assert_eq!(healed, 1, "the ungrounded entry should be soft-deleted");
 
         let dangling: i64 = conn

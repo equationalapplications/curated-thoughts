@@ -1060,9 +1060,11 @@ mod tests {
             .unwrap();
         }
         let mut reconcile_conn = conn;
-        let summary =
-            crate::db::reconcile::reconcile_invalid_sources_conn(&mut reconcile_conn, PathBuf::from("/vault"))
-                .unwrap();
+        let summary = crate::db::reconcile::reconcile_invalid_sources_conn(
+            &mut reconcile_conn,
+            PathBuf::from("/vault"),
+        )
+        .unwrap();
         assert_eq!(
             summary.soft_deleted, 0,
             "a tripped breaker (persisted by regrade's refusal) must refuse the reconcile pass"

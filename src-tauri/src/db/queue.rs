@@ -1919,7 +1919,10 @@ mod tests {
             Some(&root),
         )
         .unwrap();
-        assert!(staged_paths(&conn).is_empty(), "Remove must reconcile the row");
+        assert!(
+            staged_paths(&conn).is_empty(),
+            "Remove must reconcile the row"
+        );
     }
 
     /// Spec test 6: the gate does not depend on vault-root resolution
