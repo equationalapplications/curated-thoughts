@@ -120,8 +120,11 @@ function safeUnderSrcTauri(entry) {
 }
 
 // --- 2. bundle.icon existence -----------------------------------------------
-const icons = bundle.icon ?? [];
-if (icons.length === 0) {
+const iconRaw = bundle.icon ?? [];
+const icons = typeof iconRaw === 'string' ? [iconRaw] : iconRaw;
+if (!Array.isArray(icons)) {
+  fail(`bundle.icon has an unexpected form (${typeof icons}) — probe covers string and array forms`);
+} else if (icons.length === 0) {
   warn('bundle.icon is empty — releases would ship without an app icon');
 } else {
   for (const icon of icons) {
@@ -137,12 +140,15 @@ if (icons.length === 0) {
 }
 
 // --- 3. bundle.resources existence ------------------------------------------
+// Tauri v2 forms: array of source globs, a single source string, or a map
+// { sourceGlob: targetDir } — in the map form the KEYS are the sources (the
+// values are destinations), so existence is checked on the keys.
 const resources = bundle.resources ?? [];
 const resList = typeof resources === 'string'
   ? [resources]
   : Array.isArray(resources)
     ? resources
-    : Object.values(resources ?? {});
+    : Object.keys(resources ?? {});
 if (resList.length === 0) {
   pass('bundle.resources is empty (nothing to verify)');
 } else {
