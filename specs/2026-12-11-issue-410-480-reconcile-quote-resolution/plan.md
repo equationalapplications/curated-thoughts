@@ -1292,12 +1292,14 @@ git show --stat HEAD
 /// missing watermark — the worker guard short-circuits before any LLM call.
 #[test]
 fn embed_recovery_job_never_synthesizes_without_a_current_watermark() {
-    // Stale watermark: the fixture's config `model_name` is "stale-model",
-    // which differs from the recommended model the embed_recovery job would
-    // use — same setup as the #396 negative control (`tests/pipeline.rs:708`),
-    // but here the #480 guard must short-circuit BEFORE the provider call,
-    // so expect NO provider contact and NO ledger state advance: the deposit
-    // row keeps its pre-synthesis state.
+    // Stale watermark: the fixture stamps the document's watermark
+    // `synth_model` to "stale-model" (the first argument is the stamped
+    // watermark, not the config `model_name`, which stays WIRING_MODEL —
+    // that is the model string the worker resolves). Same setup as the
+    // #396 negative control (`tests/pipeline.rs:708`), but here the #480
+    // guard must short-circuit BEFORE the provider call, so expect NO
+    // provider contact and NO ledger state advance: the deposit row keeps
+    // its pre-synthesis state.
     let out = run_vault_embed_recovery_case(Some("stale-model"), true);
     assert_eq!(
         out.contact,
