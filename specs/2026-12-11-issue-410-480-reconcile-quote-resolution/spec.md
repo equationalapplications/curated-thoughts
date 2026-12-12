@@ -1,7 +1,7 @@
 # Spec — reconcile quote-resolution: doc-scoped hash probes + quote-resolution fallback (#410 + #480)
 
 **Date:** 2026-12-11
-**Status:** Draft
+**Status:** Reviewed
 **Branch:** lane/410-reconcile-quote-resolution
 **Priority:** P1 — the reconcile sweep re-arms a mass soft-delete on every tick; hash-first anchors die under re-chunk churn while the quoted text survives. One PR closes two open issues.
 **Closes:** #410, #480 (owner ruling 2026-12-11: fold #480 into this spec; this PR closes both).
@@ -109,8 +109,8 @@ When no evidence item's `content_hash` is live in the entry's document, `evidenc
 - `src-tauri/src/db/evidence_reanchor.rs` — doc-scoped EXISTS probes (`:303`, `:593`); consume the extracted matcher; straddle-rescue flag.
 - `src-tauri/src/db/reconcile.rs` — no logic change expected; the projection consumes the fixed `source_ref_is_still_grounded` unchanged; touched only if tests require.
 - New shared module for the extracted matcher (location pinned in plan.md) — or the matcher stays in `evidence_reanchor.rs` and `commit.rs` imports it; the plan pins the choice.
-- `pipeline/mod.rs` — ONLY if the owner picks a D8-style bound or ledger guard at the spec gate (§8 decision line b). Otherwise untouched.
-- `tools/src/bin/ct.rs` — only if the owner picks the nested `ct ontology repair` naming (§8 decision line a). Otherwise untouched.
+- `pipeline/mod.rs` — ACTIVE per §8(b) owner ruling (2026-12-11): the rechunk re-entry (`requeue_unembedded_docs` → `PipelineJob::rechunk` → `generate_summary`) gains the §7.5.6 transient-watermark ledger-state guard.
+- `tools/src/bin/ct.rs` — untouched: §8(a) owner ruling keeps flat `ct ontology-repair` (the §Errata doc-comment slip is already fixed by `4d4b587d`).
 - No schema migration, no `schema.rs` change, no `schema_guard.rs` change.
 
 ## 5. User-facing strings and CLI surface (already landed; pinned by this spec)
@@ -152,6 +152,8 @@ D14 named the split subcommand `ct ontology-repair` (flat), and commit `0151a5d2
 
 **Recommendation: Option A.**
 
+**OWNER RULING (2026-12-11, Kurt VanDusen, delivered in-thread): "Approved — keep flat `ct ontology-repair`" (matches D14 verbatim).** Option A is settled; §4's conditional `ct.rs` touch stays inactive.
+
 ### (b) #480 rechunk re-entry guard
 
 The rechunk path (`requeue_unembedded_docs` → `PipelineJob::rechunk` → `generate_summary` Ok arm) lets an `indexed` document with NULL `embed_key` re-enter synthesis autonomously, including a re-paid LLM call after a `failed` deposit. Three options:
@@ -162,12 +164,16 @@ The rechunk path (`requeue_unembedded_docs` → `PipelineJob::rechunk` → `gene
 
 **Recommendation: Option 2** — the watermark rule is the existing honesty mechanism and this is exactly a transient-condition Ok without a current watermark. But this is owner-decides-at-spec-gate; the spec does not pre-decide it. §4 carries the conditional `pipeline/mod.rs` touch.
 
+**OWNER RULING (2026-12-11, Kurt VanDusen, delivered in-thread): "Approved — use the ledger-state guard (§7.5.6 transient-watermark rule)" rather than an attempt-count cap or permitting autonomous synthesis re-entry on un-embedded docs.** Option 2 is settled; §4's `pipeline/mod.rs` touch becomes ACTIVE for the implementation plan.
+
 ### (c) `ct heal` alias behavior (D14 deferred this question to this spec)
 
 - Chosen default (landed in `0151a5d2`, `ct.rs:149-153`): the deprecated alias keeps the combined pre-split behavior (source sweep + ontology repair section) with a byte-identical stdout shape — JSON keys `evaluated`/`soft_deleted`/`edges_purged` plus the ontology section unchanged. This spec states that as the default.
 - Alternative: the alias runs only the source sweep. That breaks scripts that parsed the ontology section — the opposite of "non-breaking alias".
 
 **Recommendation: keep the combined default (landed).** Marked revisable at the gate; the owner may narrow it.
+
+**OWNER RULING (2026-12-11, Kurt VanDusen, delivered in-thread): "Approved — keep the combined pre-split behavior with byte-identical stdout"** so existing callers/scripts keep working while `ct reconcile` and `ct ontology-repair` expose the clean split. The landed default is final.
 
 ## Errata
 
@@ -179,5 +185,5 @@ The rechunk path (`requeue_unembedded_docs` → `PipelineJob::rechunk` → `gene
   - **(ii) 0 of the 3 dead hashes are pure position moves.** They are boundary-trimmed re-chunks — bytes changed, normalized text survives. A position-only normalized-hash variant would rescue nothing today (§7).
   - **(iii) Edited-text remainder: 0.**
   - **The 2026-11-24 audit's 249/1427/43 counts are stale.** The corpus shrank because post-audit reconcile/supersede work HARD-deleted entries (zero soft-deleted rows exist), not because any fix landed. Do not cite 249/1427/43 as current.
-- **Discovery, 2026-12-11 (zero-new-issues freeze):** the `Cmd::Reconcile` doc comment in `tools/src/bin/ct.rs` (~:102-103) reads "`ct reconcile` remains as a deprecated non-breaking alias" — the alias is `ct heal`; the comment names the wrong command (a `0151a5d2` wording slip). Fold a one-line comment fix into this PR's implementation commits if the file is touched (decision line (a) Option B) or note it for the next PR touching `ct.rs`. Recorded here, not filed.
+- **Discovery, 2026-12-11 (zero-new-issues freeze):** the `Cmd::Reconcile` doc comment in `tools/src/bin/ct.rs` (~:102-103) reads "`ct reconcile` remains as a deprecated non-breaking alias" — the alias is `ct heal`; the comment names the wrong command (a `0151a5d2` wording slip). RESOLVED: fixed comment-only in `4d4b587d` (this PR's commit 3).
 - **Cite drift:** all issue-body cites were re-verified at HEAD `0151a5d2` (§2). The issue's `heal.rs:50,97,142` → now `reconcile.rs:97,142` (the `:50` predicate moved into the doc block at `reconcile.rs:48-50`); `commit.rs:694/707-711/780/844` → now `:713/:728/:799/:863`; `synthesis.rs:911-921` → now `:1038`; `schema.rs:160-166` → now `:163-166`.
