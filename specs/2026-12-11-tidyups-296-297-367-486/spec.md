@@ -1,6 +1,6 @@
 # Spec: Tidy-ups bundle — #296, #297, #367 (items 2/3/4/5/7), #486
 
-Status: Draft (2026-12-11)
+Status: Reviewed (2026-12-12 — owner approved spec + plan; v1, adds §3.10 WI-D item 8 by owner ruling)
 Issues: #296, #297, #367, #486
 Branch: lane/296-297-367-486-tidyups
 
@@ -12,7 +12,7 @@ Each work item (WI) stands alone. No WI depends on another WI.
 | WI-A | #296 | CSS change | queue modal width |
 | WI-B | #486 | test-only change | focus assertion race |
 | WI-C | #297 | Rust change | watcher re-arm with backoff |
-| WI-D | #367 | Rust changes + spec errata | items 2, 3, 4, 5, 7 |
+| WI-D | #367 | Rust changes + spec errata + one test-only change | items 2, 3, 4, 5, 7, 8 |
 | WI-E | — | docs folds | ROADMAP entries, status-line ruling |
 
 Lane constraints (hard, from the lane brief):
@@ -638,12 +638,6 @@ change.
      edits `src-tauri/src/librarian/synthesis.rs`, the re-entry surface
      of the sibling lane's #480. Item 6 shares the diagnostic-filter
      design. No tracking issue under the owner's burn-down freeze.
-   - "Deferred from #367 by controller evidence correction
-     (2026-12-11)": item 8 (the test's "candidate-gate drops" line
-     prints a hardcoded 1 at `src-tauri/tests/areas_write_path.rs:651`).
-     Reason: a prior moot ruling rested on a misread receipt
-     (`37614d83` added the line, it never removed one). Test-only
-     derive-or-relabel.
    - "Optional, not built (#367 items 9 and 10, 2026-12-11)": item 9
      (harden the status-hub re-read) and item 10 (bound the dedupe set
      with a least-recently-used (LRU) policy). Recorded only.
@@ -667,6 +661,35 @@ change.
    This edit touches the status line only. No other line in that spec
    changes.
 
+### 3.10 WI-D item 8 — derive the gate-drops count (#367, added by owner ruling 2026-12-12)
+
+The measurement print in `src-tauri/tests/areas_write_path.rs:658`
+reports "candidate-gate drops" from a hardcoded `let gate_drops = 1;`
+(`:651`). The count must be derived from the measured bucket, not
+asserted as a constant. The change is test-only.
+
+Replace the constant with a derivation from the bucket the test
+already measures:
+
+```rust
+// The fixture deploys exactly one gate-bait proposal (stderr names
+// hub-gate). Its drop is measured: the assert above proves it
+// committed zero rows.
+let gate_drops = usize::from(gate_dropped_committed == 0);
+```
+
+And relabel the print so it names the derivation:
+
+```rust
+println!(
+    "  candidate-gate drops: {gate_drops} (derived: bait committed {gate_dropped_committed} rows)"
+);
+```
+
+No production file changes. The test file imports no
+`heal.rs` / `reconcile` / `synthesis.rs` surface (controller-verified
+against the sibling lane's #480 files).
+
 ## 4. Files touched
 
 | File | WI | Change |
@@ -686,6 +709,7 @@ change.
 | `src-tauri/src/db/areas_check.rs` | D5 | comment at `:217` |
 | `tools/src/bin/ct.rs` | D7 | `wisdom_deposit_cmd` `:891-925` only |
 | `tools/tests/ct_wisdom_deposit_repo_path.rs` | D7 | new CLI test file |
+| `src-tauri/tests/areas_write_path.rs` | D8 | gate-drops derivation at `:651` and print at `:658` only |
 | `docs/ROADMAP.md` | E | two "Outside the steps" entries; Step 3 lines |
 | `specs/2026-11-13-working-memory-age/spec.md` | E | status line `:4` only |
 | `specs/2026-12-11-tidyups-296-297-367-486/` | — | this spec, `plan.md`, `LEDGER.md` |
@@ -860,9 +884,28 @@ using `tools/tests/common` (`run_ct`):
 4. Each test asserts that no file appears under the deposit folder of
    the seeded vault.
 
+**WI-D item 8.** In `src-tauri/tests/areas_write_path.rs`, the
+existing measurement test itself is the pin: after the edit, the
+"candidate-gate drops" line must print `1 (derived: bait committed 0
+rows)`. The test's own assertions must stay green. Run:
+
+```bash
+export CARGO_TARGET_DIR=/mnt/kv-work/build/cargo/curated-thoughts
+cargo test --manifest-path src-tauri/Cargo.toml \
+  --test areas_write_path -- --nocapture
+```
+
+The command must exit 0 and the four-bucket measurement must print
+with the derived count.
+
 **WI-E.** No test. Review reads the three docs diffs.
 
 ## 6. Rejected alternatives
+
+**WI-D item 8.** Relabeling the constant (keeping `let gate_drops = 1;`
+with a longer comment) was rejected: a relabeled constant can still
+drift from the measured bucket. Deriving from `gate_dropped_committed`
+makes the print track the measurement the test already asserts.
 
 **WI-A.**
 
@@ -961,7 +1004,7 @@ using `tools/tests/common` (`run_ct`):
 | #367 item 5 | IN this PR | §3.7 |
 | #367 item 6 (filter unrelated diagnostics from the `wisdom_scoped_diagnostic` token) | OUT — verified at spec time; routed to `docs/ROADMAP.md` with item 1 | See below |
 | #367 item 7 | IN this PR | §3.8 |
-| #367 item 8 (hardcoded `gate_drops = 1`) | LIVE — prior MOOT ruling REVERSED by controller 2026-12-11 | See §9 Errata E2 (resolved); routed to `docs/ROADMAP.md` with items 1/6/9/10 (§3.9) — owner may pull it into this PR as a test-only derive-or-relabel |
+| #367 item 8 (hardcoded `gate_drops = 1`) | IN this PR — owner ruling 2026-12-12 (test-only derive) | §3.10; prior routing to ROADMAP superseded; see §9 Errata E2 for the evidence history |
 | #367 item 9 (status-hub re-read hardening) | OPTIONAL — recorded, not built; routed to `docs/ROADMAP.md` | §3.9 |
 | #367 item 10 (LRU for the dedupe set) | OPTIONAL — recorded, not built; routed to `docs/ROADMAP.md` | §3.9 |
 | #465 (opt-in to search older records) | CLOSED as not planned by owner ruling 2026-12-11 | Status-line fold and ROADMAP correction (§3.9) |
@@ -1040,10 +1083,15 @@ record carries them at close.
   instead of the bait proposal's measured outcome. Disposition: routed
   to `docs/ROADMAP.md` with items 1/6/9/10 (§3.9); the owner may pull
   it into this PR as a test-only derive-or-relabel at spec review.
+  Owner ruling 2026-12-12: item 8 is pulled INTO this PR as a
+  test-only derive (§3.10); the ROADMAP routing above is superseded.
+  The test file imports no `heal.rs` / `reconcile` / `synthesis.rs`
+  surface (controller-verified).
 - **E3 — WI-B scope widened by one defensive wrap.** §3.2 Fix 2
   wraps `src/__tests__/MigrationDisclosureModal.test.tsx:124`. #486
   names only the Ephemeral test. The Migration test has the same race
-  (§2.2). The owner may strike Fix 2 at spec review.
+  (§2.2). The owner may strike Fix 2 at spec review. Owner ruling
+  2026-12-12: Fix 2 stays.
 - **E4 — WI-C open boundary.** A concurrent `switch_vault` and a
   re-arm attempt can overlap. In that window, the two starts can
   contend for the vault lock, and one of them fails. The

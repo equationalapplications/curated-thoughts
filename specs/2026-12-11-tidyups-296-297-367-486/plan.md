@@ -1,11 +1,16 @@
 # Plan — tidy-ups bundle, #296 / #297 / #367 / #486 (PR #492)
 
 Authority: `specs/2026-12-11-tidyups-296-297-367-486/spec.md` (status
-`Draft`, first committed at `dc6a6591`; the controller amended §5.1 and
-added §9 Errata E7 after plan review round 1). This plan implements that spec
-exactly. It adds no work item and changes no design. When this plan and
-the spec disagree, the spec wins. The section "Spec defects found during
+`Reviewed` per owner ruling 2026-12-12; first committed at `dc6a6591`;
+the controller amended §5.1 and added §9 Errata E7 after plan review
+round 1; the owner added §3.10 WI-D item 8 at approval). This plan
+implements that spec exactly. It adds no work item and changes no
+design beyond the owner-directed §3.10 fold. When this plan and the
+spec disagree, the spec wins. The section "Spec defects found during
 planning" lists each disagreement that this plan found.
+
+Version: 1 (2026-12-12 — owner approval; +T8b item-8 fold; task order
+T8b inserted between T8 and T9).
 
 Branch: `lane/296-297-367-486-tidyups`.
 Worktree root: `/mnt/kv-work/ct-worktrees/296-297-367-486-tidyups`.
@@ -78,12 +83,13 @@ Rules for the preface:
 | T6 | §3.6 | WI-D item 4, areas spec errata | T0 |
 | T7 | §3.7 | WI-D item 5, glob pins | T0 |
 | T8 | §3.8 | WI-D item 7, `--repo-path` refusal | T0 |
-| T9 | §3.9 | WI-E docs folds (ROADMAP + status line) | T1-T8 |
+| T8b | §3.10 | WI-D item 8, gate-drops derivation (test-only) | T0 |
+| T9 | §3.9 | WI-E docs folds (ROADMAP + status line) | T1-T8b |
 | T10 | §5.1 | full gate battery | T1-T9 |
 
-No work item depends on another work item (spec preamble). T1 to T8 can
-run in any order. Run them in the listed order to keep the cargo
-builds serial. T9 runs after T1-T8 because the ROADMAP done lines must
+No work item depends on another work item (spec preamble). T1 to T8b
+can run in any order. Run them in the listed order to keep the cargo
+builds serial. T9 runs after T1-T8b because the ROADMAP done lines must
 describe finished work. T10 runs last, on the final tree.
 
 Each spec §3 subsection maps to exactly one task. T9 is the ROADMAP
@@ -1359,6 +1365,40 @@ start line between 891 and 925.
 **Done when:** the three tests went RED then GREEN, and the diff stays
 inside `wisdom_deposit_cmd`.
 
+## T8b — WI-D item 8: derive the gate-drops count (spec §3.10)
+
+Added by owner ruling 2026-12-12 (E2 closeout): the owner pulled item 8
+into this PR as a test-only derive. No production file changes. The
+test file imports no `heal.rs` / `reconcile` / `synthesis.rs` surface
+(controller-verified against the sibling lane's #480 files).
+
+**Files touched:** `src-tauri/tests/areas_write_path.rs` — `:651` and
+the print at `:658` only.
+
+**Steps:**
+
+1. Replace `let gate_drops = 1;` and its comment with the §3.10
+   derivation (`let gate_drops = usize::from(gate_dropped_committed == 0);`)
+   with the §3.10 comment above it.
+2. Relabel the print at `:658` to
+   `candidate-gate drops: {gate_drops} (derived: bait committed {gate_dropped_committed} rows)`.
+3. Change nothing else in the file.
+
+**Verify:**
+
+```bash
+export CARGO_TARGET_DIR=/mnt/kv-work/build/cargo/curated-thoughts
+df -h /mnt/kv-work   # must show >= 30G free
+cargo test --manifest-path src-tauri/Cargo.toml \
+  --test areas_write_path -- --nocapture
+```
+
+The command must exit 0 and the measurement must print
+`candidate-gate drops: 1 (derived: bait committed 0 rows)`.
+
+**Done when:** the test passes at the new head, and
+`git show --stat` names exactly one file.
+
 ## T9 — WI-E: docs folds, ROADMAP and status line (spec §3.9)
 
 **Files touched:**
@@ -1380,11 +1420,13 @@ docs diffs.
 **Steps:**
 
 1. **§3.9 item 1.** In `docs/ROADMAP.md`, section "Outside the steps",
-   append three bullets after the last bullet (the "Known gap routed
+   append two bullets after the last bullet (the "Known gap routed
    out of PR #490" entry). Use that entry's format: a bold label, a
-   colon, then the text. Spec §3.9 says "two entries" but lists three;
-   the third is the controller-added item-8 entry (spec defect D1).
-   Add all three:
+   colon, then the text. Spec §3.9 originally said "two entries" and
+   listed three; the third was the controller-added item-8 entry,
+   now superseded — the owner pulled item 8 into this PR (spec §3.10,
+   owner ruling 2026-12-12), so ROADMAP gets only the two surviving
+   bullets:
 
    ```markdown
    - **Deferred from #367 by owner ruling (2026-12-11):** item 1 (the
@@ -1395,12 +1437,6 @@ docs diffs.
      re-entry surface of the sibling lane's #480. Item 6 shares the
      diagnostic-filter design. No tracking issue under the owner's
      burn-down freeze.
-   - **Deferred from #367 by controller evidence correction
-     (2026-12-11):** item 8 (the test's "candidate-gate drops" line
-     prints a hardcoded 1 at `src-tauri/tests/areas_write_path.rs:651`).
-     Reason: a prior moot ruling rested on a misread receipt
-     (`37614d83` added the line, it never removed one). Test-only
-     derive-or-relabel.
    - **Optional, not built (#367 items 9 and 10, 2026-12-11):** item 9
      (harden the status-hub re-read) and item 10 (bound the dedupe set
      with a least-recently-used (LRU) policy). Recorded only.
