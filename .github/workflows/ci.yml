@@ -268,3 +268,26 @@ jobs:
 
       - name: Release config smoke test
         run: node scripts/check-release-config.mjs
+
+  tauri-alignment:
+    # PR-CI never runs tauri-action — release.yml is the only place the
+    # npm<->crate Tauri alignment executes, so a green PR could ship a broken
+    # release tag (v3.10.3 shipped with zero assets via exactly this class;
+    # #301/#306 fixed it after the fact). This job is the fast, near-free
+    # pre-merge gate: config parse, icon/resource/externalBin paths, and
+    # @tauri-apps/* majors vs the committed Cargo.lock crate majors.
+    # Node-only: no Rust toolchain, no bundle build, no secrets.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-node-pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Tauri npm<->crate alignment probe
+        run: node scripts/check-tauri-alignment.mjs
