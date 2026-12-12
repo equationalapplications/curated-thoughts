@@ -4,7 +4,7 @@
 // service retains is governed by its own terms; rule 11.5 for sync).
 // Render test + verbatim copy pins so neither layer can drift.
 import { describe, it, expect, vi } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { EphemeralDisclosureModal } from "../components/privacy/EphemeralDisclosureModal";
 
 vi.mock("../lib/tauri", () => ({
@@ -150,6 +150,6 @@ describe("EphemeralDisclosureModal dismissal (#455)", () => {
     await screen.findByText(/could not save the acknowledgement/i);
     const button = screen.getByRole("button", { name: "Continue" });
     expect(button).toBeEnabled();
-    expect(button).toHaveFocus();
+    await waitFor(() => expect(button).toHaveFocus());
   });
 });

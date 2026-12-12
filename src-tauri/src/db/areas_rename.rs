@@ -89,6 +89,27 @@ pub fn areas_rename(
     new: &str,
     execute: bool,
 ) -> Result<AreasRenameReport> {
+    areas_rename_with_chunk(
+        conn,
+        cfg,
+        hub_id,
+        old,
+        new,
+        execute,
+        crate::db::edge_purge::BATCH_PURGE_CHUNK,
+    )
+}
+
+/// [`areas_rename`] with an explicit `IN`-list chunk size (test seam).
+fn areas_rename_with_chunk(
+    conn: &Connection,
+    cfg: &WisdomConfig,
+    hub_id: &str,
+    old: &str,
+    new: &str,
+    execute: bool,
+    chunk: usize,
+) -> Result<AreasRenameReport> {
     // Selector is the CONFIGURED KEY, named directly (owner ruling): no
     // path resolution, no fuzzy lookup — the exact `wisdom.areas_paths` id.
     let Some((_, areas_path)) = cfg.areas_paths.iter().find(|(id, _)| id == hub_id) else {
@@ -160,25 +181,55 @@ pub fn areas_rename(
         );
     }
 
+    rename_group(conn, tx, hub_id, old, new, repo_group, chunk)
+}
+
+/// #367 item 3: order-preserving dedupe, run ONCE before any chunk loop.
+/// A repeated id across two chunks would capture a fact twice, and the
+/// UPDATE count check would then refuse a valid rename.
+fn dedupe_in_order(ids: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    ids.into_iter()
+        .filter(|id| seen.insert(id.clone()))
+        .collect()
+}
+
+/// The capture → UPDATE → outbox → audit body of the rename, over an
+/// already-resolved merge group. `tx` is `Some` exactly when the rename
+/// executes (`open_write_tx`); every `IN` list is chunked by `chunk`.
+fn rename_group(
+    conn: &Connection,
+    tx: Option<Transaction<'_>>,
+    hub_id: &str,
+    old: &str,
+    new: &str,
+    repo_group: Vec<String>,
+    chunk: usize,
+) -> Result<AreasRenameReport> {
+    assert!(chunk > 0, "rename chunk size must be positive");
+    let repo_group = dedupe_in_order(repo_group);
+    let execute = tx.is_some();
+    let db: &Connection = tx.as_deref().unwrap_or(conn);
+
     // The affected set, captured INSIDE the write transaction (execute) or on
     // the read-only autocommit path (dry run) so the payload re-SELECT
     // iterates exactly the same rows.
-    let placeholders = in_placeholders(&repo_group);
-    let capture = |c: &Connection| -> Result<Vec<String>> {
+    let mut ids: Vec<String> = Vec::new();
+    for group in repo_group.chunks(chunk) {
+        let placeholders = in_placeholders(group);
         let sql = format!(
             "SELECT id FROM llm_wiki_entries
               WHERE area = ?1 AND entity_id IN ({placeholders})"
         );
-        let mut stmt = c.prepare(&sql)?;
+        let mut stmt = db.prepare(&sql)?;
         let params: Vec<&str> = std::iter::once(old)
-            .chain(repo_group.iter().map(String::as_str))
+            .chain(group.iter().map(String::as_str))
             .collect();
-        let rows: Vec<String> = stmt
+        let part: Vec<String> = stmt
             .query_map(rusqlite::params_from_iter(params), |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    };
-    let ids = capture(db)?;
+        ids.extend(part);
+    }
 
     // Documented choice: zero matching rows is a REFUSAL, not a success.
     // (On execute=true the just-opened transaction drops here and rolls
@@ -187,7 +238,7 @@ pub fn areas_rename(
     // payloads match — an area used only by pending proposals must still
     // rename (otherwise the #365 symptom returns at approval time, after
     // the areas file already renamed).
-    if ids.is_empty() && probe_pending_area_sweep(db, &repo_group, old, new)? == 0 {
+    if ids.is_empty() && probe_pending_area_sweep(db, &repo_group, old, new, chunk)? == 0 {
         bail!(
             "rename refused: area `{old}` matches zero rows across hub {hub_id}'s \
              merge group ({} id(s)); nothing to rename",
@@ -204,7 +255,7 @@ pub fn areas_rename(
         executed: execute,
     };
     let Some(tx) = tx else {
-        report.swept = probe_pending_area_sweep(db, &repo_group, old, new)?;
+        report.swept = probe_pending_area_sweep(db, &repo_group, old, new, chunk)?;
         return Ok(report);
     };
 
@@ -221,15 +272,19 @@ pub fn areas_rename(
     // the pending-payload sweep carry the rename.
     if !ids.is_empty() {
         let bump_ms = {
-            let max_stored: i64 = tx.query_row(
-                &format!(
-                    "SELECT COALESCE(MAX(updated_at), 0) FROM llm_wiki_entries
-                      WHERE id IN ({})",
-                    in_placeholders(&ids)
-                ),
-                rusqlite::params_from_iter(ids.iter()),
-                |r| r.get(0),
-            )?;
+            let mut max_stored: i64 = 0;
+            for group in ids.chunks(chunk) {
+                let chunk_max: i64 = tx.query_row(
+                    &format!(
+                        "SELECT COALESCE(MAX(updated_at), 0) FROM llm_wiki_entries
+                          WHERE id IN ({})",
+                        in_placeholders(group)
+                    ),
+                    rusqlite::params_from_iter(group.iter()),
+                    |r| r.get(0),
+                )?;
+                max_stored = max_stored.max(chunk_max);
+            }
             std::cmp::max(wall_now, max_stored.saturating_add(1))
         };
 
@@ -238,8 +293,9 @@ pub fn areas_rename(
         // changed-row count MUST equal `ids.len()`; a mismatch BAILS (refusal),
         // never a silent partial rename.
         // §12.6: `updated_at` bumps — it is the change token the remote orders on.
-        let id_placeholders = in_placeholders(&ids);
-        let changed: usize = {
+        let mut changed: usize = 0;
+        for group in ids.chunks(chunk) {
+            let id_placeholders = in_placeholders(group);
             let sql = format!(
                 "UPDATE llm_wiki_entries
                     SET area = ?1, updated_at = ?2
@@ -248,11 +304,11 @@ pub fn areas_rename(
             let mut stmt = tx.prepare(&sql)?;
             let mut params: Vec<Box<dyn rusqlite::ToSql>> =
                 vec![Box::new(new.to_string()), Box::new(bump_ms)];
-            params.extend(ids.iter().cloned().map(|id| Box::new(id) as _));
-            stmt.execute(rusqlite::params_from_iter(
+            params.extend(group.iter().cloned().map(|id| Box::new(id) as _));
+            changed += stmt.execute(rusqlite::params_from_iter(
                 params.iter().map(|b| b.as_ref()),
-            ))?
-        };
+            ))?;
+        }
         if changed != ids.len() {
             bail!(
                 "rename refused: UPDATE matched {changed} of {} captured row(s) — \
@@ -266,81 +322,83 @@ pub fn areas_rename(
     // `area` matches the old name, inside the SAME IMMEDIATE transaction.
     // Proposal rows are LOCAL-ONLY — no outbox replication exists for
     // curated_proposals rows, so this pushes none.
-    let swept = sweep_pending_proposal_areas(&tx, &repo_group, old, new)?;
+    let swept = sweep_pending_proposal_areas(&tx, &repo_group, old, new, chunk)?;
     report.swept = swept;
 
     // Full-row payloads (Task 7 shape) for exactly the renamed set. Skipped
     // when no committed entries were renamed (T1.5-r2 MINOR: the sweep-only
     // path has nothing to push).
     if !ids.is_empty() {
-        let placeholders2 = in_placeholders(&ids);
-        let sql = format!(
-            "SELECT id, entity_id, title, body, tags, confidence, source_type, source_hash,
+        let temporals = crate::db::commit::FactTemporal::load_many(&tx, &ids)?;
+        for group in ids.chunks(chunk) {
+            let placeholders2 = in_placeholders(group);
+            let sql = format!(
+                "SELECT id, entity_id, title, body, tags, confidence, source_type, source_hash,
                     source_ref, okf_type, okf_sources, okf_verified, okf_usage_window,
                     created_at, updated_at, deleted_at, lifecycle_status, stale_after,
                     generated_by, last_verified_at, last_verified_by, area,
                     stale_after_raw, okf_extra, last_accessed_at, access_count
                FROM llm_wiki_entries
               WHERE area = ?1 AND id IN ({placeholders2})"
-        );
-        let mut stmt = tx.prepare(&sql)?;
-        let params: Vec<&str> = std::iter::once(new)
-            .chain(ids.iter().map(String::as_str))
-            .collect();
-        let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
-        let temporals = crate::db::commit::FactTemporal::load_many(&tx, &ids)?;
-        // Re-SELECT iterating the SAME renamed set (§12.2): the payload is
-        // the FULL row (`reassert_entries`, restore_sync.rs, is the shape
-        // precedent), carrying area = new.
-        while let Some(r) = rows.next()? {
-            let id: String = r.get(0)?;
-            let entity_id: String = r.get(1)?;
-            let tags_raw: String = r.get(4)?;
-            let okf_v03 = crate::db::commit::OkfV03Cols::from_row(r, 22)?;
-            let payload = wiki_fact_outbox_payload(
-                &id,
-                &entity_id,
-                &r.get::<_, String>(2)?,
-                &r.get::<_, String>(3)?,
-                &serde_json::from_str::<Vec<String>>(&tags_raw).unwrap_or_default(),
-                &r.get::<_, String>(5)?,
-                &r.get::<_, String>(6)?,
-                r.get::<_, Option<String>>(7)?.as_deref(),
-                &r.get::<_, Option<String>>(8)?.unwrap_or_default(),
-                r.get::<_, Option<String>>(9)?.as_deref(),
-                r.get::<_, Option<String>>(10)?.as_deref(),
-                r.get::<_, Option<String>>(11)?.as_deref(),
-                r.get::<_, Option<String>>(12)?.as_deref(),
-                r.get::<_, i64>(13)?,
-                r.get::<_, i64>(14)?,
-                r.get::<_, Option<i64>>(15)?,
-                r.get::<_, Option<String>>(16)?.as_deref(),
-                r.get::<_, Option<i64>>(17)?,
-                r.get::<_, Option<String>>(18)?.as_deref(),
-                r.get::<_, Option<i64>>(19)?,
-                r.get::<_, Option<String>>(20)?.as_deref(),
-                Some(new),
-                temporals
-                    .get(&id)
-                    .ok_or(rusqlite::Error::QueryReturnedNoRows)?,
-                &okf_v03,
             );
-            push_entries_outbox(
-                &tx,
-                &entity_id,
-                &id,
-                OutboxOperation::Update,
-                payload,
-                // Issue #452: the enqueue timestamp stays on WALL-CLOCK —
-                // `bump_ms` is the ROW-version token only. Reusing the bump
-                // here let a far-future stored `updated_at` push this Update
-                // PAST a later wall-clock forget-Delete in the drain order
-                // (`ORDER BY created_at ASC, rowid ASC` in the outbox drain
-                // query), inverting the deletion-order requirement
-                // (`restore_sync::sync` step 1). Same fix shape as
-                // `kind_retag` (PR #450).
-                wall_now,
-            )?;
+            let mut stmt = tx.prepare(&sql)?;
+            let params: Vec<&str> = std::iter::once(new)
+                .chain(group.iter().map(String::as_str))
+                .collect();
+            let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+            // Re-SELECT iterating the SAME renamed set (§12.2): the payload is
+            // the FULL row (`reassert_entries`, restore_sync.rs, is the shape
+            // precedent), carrying area = new.
+            while let Some(r) = rows.next()? {
+                let id: String = r.get(0)?;
+                let entity_id: String = r.get(1)?;
+                let tags_raw: String = r.get(4)?;
+                let okf_v03 = crate::db::commit::OkfV03Cols::from_row(r, 22)?;
+                let payload = wiki_fact_outbox_payload(
+                    &id,
+                    &entity_id,
+                    &r.get::<_, String>(2)?,
+                    &r.get::<_, String>(3)?,
+                    &serde_json::from_str::<Vec<String>>(&tags_raw).unwrap_or_default(),
+                    &r.get::<_, String>(5)?,
+                    &r.get::<_, String>(6)?,
+                    r.get::<_, Option<String>>(7)?.as_deref(),
+                    &r.get::<_, Option<String>>(8)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(9)?.as_deref(),
+                    r.get::<_, Option<String>>(10)?.as_deref(),
+                    r.get::<_, Option<String>>(11)?.as_deref(),
+                    r.get::<_, Option<String>>(12)?.as_deref(),
+                    r.get::<_, i64>(13)?,
+                    r.get::<_, i64>(14)?,
+                    r.get::<_, Option<i64>>(15)?,
+                    r.get::<_, Option<String>>(16)?.as_deref(),
+                    r.get::<_, Option<i64>>(17)?,
+                    r.get::<_, Option<String>>(18)?.as_deref(),
+                    r.get::<_, Option<i64>>(19)?,
+                    r.get::<_, Option<String>>(20)?.as_deref(),
+                    Some(new),
+                    temporals
+                        .get(&id)
+                        .ok_or(rusqlite::Error::QueryReturnedNoRows)?,
+                    &okf_v03,
+                );
+                push_entries_outbox(
+                    &tx,
+                    &entity_id,
+                    &id,
+                    OutboxOperation::Update,
+                    payload,
+                    // Issue #452: the enqueue timestamp stays on WALL-CLOCK —
+                    // `bump_ms` is the ROW-version token only. Reusing the bump
+                    // here let a far-future stored `updated_at` push this Update
+                    // PAST a later wall-clock forget-Delete in the drain order
+                    // (`ORDER BY created_at ASC, rowid ASC` in the outbox drain
+                    // query), inverting the deletion-order requirement
+                    // (`restore_sync::sync` step 1). Same fix shape as
+                    // `kind_retag` (PR #450).
+                    wall_now,
+                )?;
+            }
         }
     }
 
@@ -478,29 +536,34 @@ fn probe_pending_area_sweep(
     repo_group: &[String],
     old: &str,
     new: &str,
+    chunk: usize,
 ) -> Result<usize> {
     let old_token = format!("\"area\":{}", serde_json::to_string(old)?);
     let new_token = format!("\"area\":{}", serde_json::to_string(new)?);
-    let placeholders = in_placeholders(repo_group);
-    let sql = format!(
-        "SELECT i.rowid, i.payload, i.edited_payload FROM curated_proposal_items i
-          JOIN curated_proposals p ON p.id = i.proposal_id
-         WHERE p.status = 'pending' AND i.status = 'pending'
-           AND p.entity_id IN ({placeholders})"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map(
-            rusqlite::params_from_iter(repo_group.iter().map(String::as_str)),
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            },
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut rows: Vec<(i64, String, Option<String>)> = Vec::new();
+    for group in repo_group.chunks(chunk) {
+        let placeholders = in_placeholders(group);
+        let sql = format!(
+            "SELECT i.rowid, i.payload, i.edited_payload FROM curated_proposal_items i
+              JOIN curated_proposals p ON p.id = i.proposal_id
+             WHERE p.status = 'pending' AND i.status = 'pending'
+               AND p.entity_id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let part = stmt
+            .query_map(
+                rusqlite::params_from_iter(group.iter().map(String::as_str)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.extend(part);
+    }
     let mut count = 0usize;
     for (rowid, payload, edited) in rows {
         if sweep_rewrite_payload(
@@ -543,21 +606,23 @@ fn sweep_pending_proposal_areas(
     repo_group: &[String],
     old: &str,
     new: &str,
+    chunk: usize,
 ) -> Result<usize> {
     let old_token = format!("\"area\":{}", serde_json::to_string(old)?);
     let new_token = format!("\"area\":{}", serde_json::to_string(new)?);
     let mut swept_count = 0usize;
-    let rows: Vec<(i64, String, Option<String>)> = {
-        let placeholders = in_placeholders(repo_group);
+    let mut rows: Vec<(i64, String, Option<String>)> = Vec::new();
+    for group in repo_group.chunks(chunk) {
+        let placeholders = in_placeholders(group);
         let mut stmt = tx.prepare(&format!(
             "SELECT i.rowid, i.payload, i.edited_payload FROM curated_proposal_items i
               JOIN curated_proposals p ON p.id = i.proposal_id
              WHERE p.status = 'pending' AND i.status = 'pending'
                AND p.entity_id IN ({placeholders})"
         ))?;
-        let rows = stmt
+        let part = stmt
             .query_map(
-                rusqlite::params_from_iter(repo_group.iter().map(String::as_str)),
+                rusqlite::params_from_iter(group.iter().map(String::as_str)),
                 |r| {
                     Ok((
                         r.get(0)?,
@@ -567,8 +632,8 @@ fn sweep_pending_proposal_areas(
                 },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
-    };
+        rows.extend(part);
+    }
     for (rowid, payload, edited) in rows {
         let Some(updated) = sweep_rewrite_payload(
             rowid,
@@ -1405,5 +1470,120 @@ mod tests {
             )
             .unwrap();
         assert_eq!(area, "old", "row untouched");
+    }
+
+    /// #367 item 3: chunk size 2 must give the same result as the default.
+    #[test]
+    fn chunked_rename_matches_unchunked() {
+        /// Everything one fixture run produces that must not depend on the
+        /// chunk size.
+        #[derive(Debug, PartialEq)]
+        struct ChunkRun {
+            report: AreasRenameReport,
+            /// `(id, area)` for every fact, ordered by id.
+            rows: Vec<(String, Option<String>)>,
+            outbox_updates: usize,
+            item_payload: String,
+        }
+
+        fn run(chunk: usize) -> ChunkRun {
+            let conn = open_in_memory().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let (cfg, _) = cfg_with_hub(dir.path(), AREAS_YAML);
+            for id in ["ent-hub", "ent-l1", "ent-l2"] {
+                seed_entity(&conn, id);
+            }
+            merge(&conn, "ent-l1", "ent-hub");
+            merge(&conn, "ent-l2", "ent-hub");
+            for (fact, ent) in [
+                ("f1", "ent-hub"),
+                ("f2", "ent-hub"),
+                ("f3", "ent-l1"),
+                ("f4", "ent-l1"),
+                ("f5", "ent-l2"),
+            ] {
+                seed_fact(&conn, fact, ent, Some("old"), 100);
+            }
+            seed_proposal_with_area_payload(
+                &conn, "ent-l2", "p1", "i1", "pending", "pending", "old",
+            );
+            let report =
+                areas_rename_with_chunk(&conn, &cfg, "ent-hub", "old", "new", true, chunk).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT id, area FROM llm_wiki_entries ORDER BY id")
+                .unwrap();
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            ChunkRun {
+                report,
+                rows,
+                outbox_updates: outbox_updates(&conn).len(),
+                item_payload: item_payload(&conn, "i1"),
+            }
+        }
+        let small = run(2);
+        let default = run(crate::db::edge_purge::BATCH_PURGE_CHUNK);
+        assert_eq!(small, default);
+        assert_eq!(small.report.rows, 5);
+        assert_eq!(small.report.swept, 1);
+        assert_eq!(small.outbox_updates, 5);
+    }
+
+    /// #367 item 3: a repeated group id across a chunk boundary must not
+    /// capture a fact twice (chunk size 1).
+    #[test]
+    fn duplicate_repo_group_ids_do_not_double_capture() {
+        let conn = open_in_memory().unwrap();
+        seed_entity(&conn, "ent-hub");
+        for fact in ["d1", "d2", "d3"] {
+            seed_fact(&conn, fact, "ent-hub", Some("old"), 100);
+        }
+        let tx = open_write_tx(&conn, true).unwrap();
+        let group = vec!["ent-hub".to_string(), "ent-hub".to_string()];
+        let report = rename_group(&conn, tx, "ent-hub", "old", "new", group, 1).unwrap();
+        assert_eq!(report.rows, 3, "rows must equal the distinct fact count");
+        // Full no-double-capture contract (T5 review NIT 1): each fact
+        // carries the new area exactly once, with one outbox Update each.
+        let renamed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM llm_wiki_entries WHERE area = 'new'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            renamed, 3,
+            "every fact must carry the new area exactly once"
+        );
+        assert_eq!(outbox_updates(&conn).len(), 3, "one outbox Update per fact");
+    }
+
+    /// #367 item 3: a rename above SQLITE_MAX_VARIABLE_NUMBER (32766 on the
+    /// bundled build) must succeed. Pre-fix: "too many SQL variables".
+    #[test]
+    fn rename_over_the_variable_limit() {
+        let conn = open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, _) = cfg_with_hub(dir.path(), AREAS_YAML);
+        seed_entity(&conn, "ent-hub");
+        conn.execute_batch("BEGIN").unwrap();
+        for i in 0..33_000 {
+            seed_fact(&conn, &format!("fact-{i:05}"), "ent-hub", Some("old"), 100);
+        }
+        conn.execute_batch("COMMIT").unwrap();
+
+        let report = areas_rename(&conn, &cfg, "ent-hub", "old", "new", true).unwrap();
+        assert_eq!(report.rows, 33_000);
+        let renamed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM llm_wiki_entries WHERE area = 'new'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(renamed, 33_000);
     }
 }

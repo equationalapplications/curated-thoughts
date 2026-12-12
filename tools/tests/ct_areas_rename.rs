@@ -231,3 +231,50 @@ fn zero_matching_rows_refuses() {
         assert!(stderr(&out).contains("zero"), "stderr={}", stderr(&out));
     });
 }
+
+/// #367 item 2: a wisdom block that fails to load must refuse with its
+/// real reason, not the false "not configured" text.
+#[test]
+fn malformed_wisdom_block_refuses_with_its_reason() {
+    with_seeded_brain(|| {
+        let brain_dir = std::env::var("CURATED_BRAIN_DIR").expect("with_seeded_brain sets it");
+        std::fs::write(
+            PathBuf::from(&brain_dir).join("config.json"),
+            serde_json::json!({ "vault_path": null, "wisdom": { "areas_paths": 7 } }).to_string(),
+        )
+        .unwrap();
+        let out = run_ct(&[
+            "wisdom", "areas", "rename", "--hub", "ent-hub", "old", "new",
+        ]);
+        let se = stderr(&out);
+        assert_ne!(out.status.code(), Some(0), "stderr={se}");
+        assert!(
+            se.contains("config: wisdom block unparseable:"),
+            "stderr={se}"
+        );
+        assert!(se.contains("did not load"), "stderr={se}");
+        assert!(!se.contains("not configured"), "stderr={se}");
+    });
+}
+
+/// #367 item 2: a config with no wisdom key keeps today's refusal text.
+#[test]
+fn absent_wisdom_block_keeps_not_configured_text() {
+    with_seeded_brain(|| {
+        let brain_dir = std::env::var("CURATED_BRAIN_DIR").expect("with_seeded_brain sets it");
+        std::fs::write(
+            PathBuf::from(&brain_dir).join("config.json"),
+            serde_json::json!({ "vault_path": null }).to_string(),
+        )
+        .unwrap();
+        let out = run_ct(&[
+            "wisdom", "areas", "rename", "--hub", "ent-hub", "old", "new",
+        ]);
+        let se = stderr(&out);
+        assert_ne!(out.status.code(), Some(0), "stderr={se}");
+        assert!(
+            se.contains("wisdom.areas_paths is not configured"),
+            "stderr={se}"
+        );
+    });
+}
