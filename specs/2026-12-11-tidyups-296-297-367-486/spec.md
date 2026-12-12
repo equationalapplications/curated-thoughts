@@ -1113,5 +1113,16 @@ record carries them at close.
   `src/__tests__/MigrationDisclosureModal.test.tsx`, loop script with a
   trap on EXIT/INT/TERM, `ps -p` on the six recorded PIDs confirmed
   zero survivors. Spinner cleanup verified.
-- Manual-check results (WI-C): due at implementation time.
-- Full-suite result (T10): due at implementation time.
+- Manual-check results (WI-C): pending — controller-side; needs the app
+  launched against a test vault (never the owner's live brain without
+  owner approval).
+- **Full-suite result (WI-B, T10, 2026-12-12):** `pnpm test` on the
+  final tree: 107 files passed (107), 718 passed + 1 skipped (719).
+  Both wrapped modal tests passed under full-suite parallelism.
+- T10 battery: all 16 legs RC=0 (5 focused, fmt ×2, clippy ×2, full
+  serial src-tauri **2930 passed / 0 failed**, full serial tools **576
+  passed / 0 failed**, 5 Node gates); lane-constraint checks pass
+  (forbidden diffstat empty; hunk anchors lib 177-326 within 126-341,
+  cmds 2741-2743 within 2713-2790, ct 903 within 891-925; 21 changed
+  files all in spec §4); sweep: shared cache 24G, no per-worktree
+  target dirs, 61G free.

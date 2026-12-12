@@ -101,6 +101,18 @@ Plan: `plan.md` (v1, T0-T10 + T8b).
   with the feature per the canonical core-gates form. The T10 battery's
   commands already carry the feature.
 
+- 2026-12-12 T10 COMPLETE: all 16 battery legs RC=0 (details in spec §9
+  errata). Commit pending: WI-B full-suite result recorded in spec §9.
+  Files-diff matches spec §4 exactly (21 files). Whole-branch review
+  queued next.
+
+- 2026-12-12 T9 ACCEPTED. Commit 0f95c911 (ROADMAP two Outside-steps
+  bullets + three done lines dated 2026-12-14 + two #465 corrections;
+  working-memory status line, one physical line). Controller verify: all
+  six plan checks pass (count=2, numstat 1/1, stale phrase 0, push
+  readback clean). Merge day 2026-12-14 to be confirmed with the owner
+  before gh pr ready.
+
 - 2026-12-12 T3 ACCEPTED (code, gates, review). Review (Opus, $0.47):
   VERDICT APPROVE, 4 NITs — NITs 1-2 (weak schedule pins) discharged by
   controller test hardening commit 7efaf838 (gap-table test +
