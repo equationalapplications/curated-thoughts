@@ -75,6 +75,23 @@ fn padded_repo_path_refuses() {
     });
 }
 
+/// T8 review NIT 1: the trailing-space shape is the one spec §3.8 names
+/// as the reason to refuse rather than trim. It shares the padded branch.
+#[test]
+fn trailing_whitespace_repo_path_refuses() {
+    with_seeded_brain(|| {
+        let vault = vault_config();
+        let out = deposit("/tmp/x ");
+        let se = stderr(&out);
+        assert_ne!(out.status.code(), Some(0), "stderr={se}");
+        assert!(
+            se.contains("--repo-path has leading or trailing whitespace"),
+            "stderr={se}"
+        );
+        assert!(deposit_files(vault.path()).is_empty());
+    });
+}
+
 #[test]
 fn whitespace_only_repo_path_refuses() {
     with_seeded_brain(|| {
