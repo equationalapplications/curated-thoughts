@@ -24,6 +24,18 @@ pub(crate) struct MatchedChunk {
     pub(crate) content_hash: String,
     pub(crate) start_line: i64,
     pub(crate) end_line: i64,
+    pub(crate) tier: MatchTier,
+}
+
+/// Which tier resolved a quote (#410 spec §3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MatchTier {
+    /// Tier 1: the full normalized quote sits inside one chunk; the anchor is
+    /// the containing chunk's own span.
+    FullQuote,
+    /// Tier 2: only the ≥60-char normalized prefix matched — the quote
+    /// straddles a chunk seam, and the anchor is the prefix chunk.
+    Prefix,
 }
 
 pub(crate) enum QuoteMatch {
@@ -219,7 +231,7 @@ pub(crate) fn match_quote_prefix(
         .filter(|r| scope.admits(r.doc_id) && r.norm.contains(padded_qn.as_str()))
         .collect();
     if full.len() == 1 {
-        return drift_checked(conn, full.remove(0));
+        return drift_checked(conn, full.remove(0), MatchTier::FullQuote);
     }
     if full.len() > 1 {
         // Every full-match also contains any prefix/suffix of the quote, so
@@ -280,7 +292,7 @@ pub(crate) fn match_quote_prefix(
             None => return Ok(QuoteMatch::Ambiguous),
         }
     };
-    drift_checked(conn, survivor)
+    drift_checked(conn, survivor, MatchTier::Prefix)
 }
 
 /// The drift gate on a single surviving candidate: the stored hash must
@@ -289,6 +301,7 @@ pub(crate) fn match_quote_prefix(
 pub(crate) fn drift_checked(
     conn: &Connection,
     row: &ChunkIndexRow,
+    tier: MatchTier,
 ) -> rusqlite::Result<QuoteMatch> {
     let Some((text, position, path)) = chunk_hash_inputs(conn, row.id)? else {
         return Ok(QuoteMatch::None);
@@ -305,6 +318,7 @@ pub(crate) fn drift_checked(
         content_hash: recomputed,
         start_line,
         end_line,
+        tier,
     }))
 }
 

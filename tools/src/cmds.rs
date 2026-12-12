@@ -2394,7 +2394,7 @@ pub fn evidence_reanchor_cmd(yes: bool) -> Result<i32> {
         eprintln!(
             "refusing: `ct evidence re-anchor` would rewrite evidence hashes in {} \
              (a brain write). Dry-run: examined={} already_anchored={} dead_items={} \
-             reanchored={} ambiguous={} unresolved={} hash_mismatch={} \
+             reanchored={} straddle_rescued={} ambiguous={} unresolved={} hash_mismatch={} \
              regrounded={} still_unanchored={} \
              flag_writes: {} handoff(s), {} clear(s); hold_writes: {} set(s), {} clear(s). \
              Pass --yes to apply.",
@@ -2403,6 +2403,7 @@ pub fn evidence_reanchor_cmd(yes: bool) -> Result<i32> {
             report.entries_already_anchored,
             report.items_dead,
             report.items_reanchored,
+            report.items_straddle_rescued,
             report.items_ambiguous,
             report.items_unresolved,
             report.items_hash_mismatch,
@@ -2417,6 +2418,14 @@ pub fn evidence_reanchor_cmd(yes: bool) -> Result<i32> {
             eprintln!("[ct::reanchor] dry-run adjudication queue (entry_id kind #item):");
             for (entry_id, kind, item_idx) in &report.items_flagged_detail {
                 eprintln!("  {} {} #{}", entry_id, kind, item_idx);
+            }
+        }
+        if !report.items_straddle_detail.is_empty() {
+            eprintln!(
+                "[ct::reanchor] straddle rescues (entry_id #item) — anchored to the prefix chunk:"
+            );
+            for (entry_id, item_idx) in &report.items_straddle_detail {
+                eprintln!("  {} #{}", entry_id, item_idx);
             }
         }
         return Ok(1);
@@ -2434,11 +2443,12 @@ pub fn evidence_reanchor_cmd(yes: bool) -> Result<i32> {
     }
     println!(
         "[ct::reanchor] entries_examined={} already_anchored={} reanchored_items={} \
-         ambiguous={} unresolved={} hash_mismatch={} regrounded={} still_unanchored={} \
+         straddle_rescued={} ambiguous={} unresolved={} hash_mismatch={} regrounded={} still_unanchored={} \
          race_skipped={} flag_handoffs={} flag_clears={} hold_sets={} hold_clears={}",
         report.entries_examined,
         report.entries_already_anchored,
         report.items_reanchored,
+        report.items_straddle_rescued,
         report.items_ambiguous,
         report.items_unresolved,
         report.items_hash_mismatch,
@@ -2454,6 +2464,14 @@ pub fn evidence_reanchor_cmd(yes: bool) -> Result<i32> {
         eprintln!("[ct::reanchor] items left flagged (entry_id kind #item) — adjudication queue:");
         for (entry_id, kind, item_idx) in &report.items_flagged_detail {
             eprintln!("  {} {} #{}", entry_id, kind, item_idx);
+        }
+    }
+    if !report.items_straddle_detail.is_empty() {
+        eprintln!(
+            "[ct::reanchor] straddle rescues (entry_id #item) — anchored to the prefix chunk:"
+        );
+        for (entry_id, item_idx) in &report.items_straddle_detail {
+            eprintln!("  {} #{}", entry_id, item_idx);
         }
     }
     Ok(0)

@@ -66,7 +66,9 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 
 use crate::db::commit::evidence_has_live_chunk;
-use crate::db::quote_match::{doc_scope_for, load_chunk_index, match_quote_prefix, QuoteMatch};
+use crate::db::quote_match::{
+    doc_scope_for, load_chunk_index, match_quote_prefix, MatchTier, QuoteMatch,
+};
 
 /// Outcome of one `re_anchor` pass.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -90,6 +92,12 @@ pub struct ReanchorReport {
     pub items_unresolved: usize,
     /// Dead items whose unique match failed the recomputed-hash check.
     pub items_hash_mismatch: usize,
+    /// Dead items re-anchored by the tier-2 prefix match: the quote straddles
+    /// a chunk seam, and the anchor is the prefix chunk (#410 spec §3.3). A
+    /// subset of `items_reanchored`, rolled back the same way on a race-skip.
+    pub items_straddle_rescued: usize,
+    /// The straddle rescues as `(entry_id, item_index)`.
+    pub items_straddle_detail: Vec<(String, usize)>,
     /// Entries that went from ungrounded to grounded — flag cleared.
     pub entries_regrounded: usize,
     /// Entries that remain ungrounded after the pass.
@@ -144,6 +152,9 @@ struct Candidate {
     /// Items this pass rewrote — rolled back if the row is race-skipped, so
     /// `items_reanchored` counts only WRITTEN re-anchors.
     items_reanchored: usize,
+    /// Straddle rescues this pass queued for the row — rolled back with
+    /// `items_reanchored` on a race-skip.
+    items_straddle: usize,
 }
 
 /// Count one row's predicted FLAG write (T4 delta-3 m1), keyed on the row's
@@ -288,6 +299,7 @@ pub fn re_anchor(
 
         let mut changed = false;
         let mut items_reanchored = 0usize;
+        let mut items_straddle = 0usize;
         // True when at least one DEAD item is ambiguous or hash_mismatch —
         // the recoverable-later / adjudication classes. Takes PRECEDENCE for
         // the row's disposition: a mixed row (unresolved + ambiguous) HOLDS,
@@ -374,6 +386,13 @@ pub fn re_anchor(
                     report.items_reanchored += 1;
                     items_reanchored += 1;
                     changed = true;
+                    if chunk.tier == MatchTier::Prefix {
+                        report.items_straddle_rescued += 1;
+                        report
+                            .items_straddle_detail
+                            .push((entry_id.clone(), item_idx));
+                        items_straddle += 1;
+                    }
                 }
             }
         }
@@ -471,6 +490,7 @@ pub fn re_anchor(
             held,
             unanchored_flag,
             items_reanchored,
+            items_straddle,
         });
     }
 
@@ -613,6 +633,12 @@ pub fn re_anchor(
                     report.items_reanchored = report
                         .items_reanchored
                         .saturating_sub(cand.items_reanchored);
+                    report.items_straddle_rescued = report
+                        .items_straddle_rescued
+                        .saturating_sub(cand.items_straddle);
+                    report
+                        .items_straddle_detail
+                        .retain(|(id, _)| id != &cand.entry_id);
                     // Undo the PREDICTED hold + flag counting queued for
                     // this row (T4 delta-2 m2 / delta-3 m1): a race-skip
                     // writes nothing.
@@ -682,6 +708,12 @@ pub fn re_anchor(
                 report.items_reanchored = report
                     .items_reanchored
                     .saturating_sub(cand.items_reanchored);
+                report.items_straddle_rescued = report
+                    .items_straddle_rescued
+                    .saturating_sub(cand.items_straddle);
+                report
+                    .items_straddle_detail
+                    .retain(|(id, _)| id != &cand.entry_id);
                 // Undo the PREDICTED hold + flag counting (T4 delta-2 m2 /
                 // delta-3 m1) — a race-skip writes nothing.
                 undo_hold_prediction(&mut report, *would_ground, cand.has_hold, cand.held);
@@ -1817,5 +1849,90 @@ mod tests {
         assert_eq!(item["start_line"], Value::from(1));
         assert_eq!(item["end_line"], Value::from(99));
         assert_eq!(stored_unanchored(&conn, "fact_own"), 0);
+    }
+
+    /// #410 spec §3.3 (RED before Task 4): a tier-2 rescue is a straddle
+    /// rescue — anchored to the prefix chunk and named in the report.
+    #[test]
+    fn tier2_rescue_is_reported_as_straddle() {
+        let conn = open_in_memory().unwrap();
+        let mut quote = String::new();
+        for i in 0..40 {
+            quote.push_str(&format!(
+                "Word number {} in the long, decisive quote text. ",
+                i
+            ));
+        }
+        let mut chunk_text = String::new();
+        for i in 0..12 {
+            chunk_text.push_str(&format!(
+                "WORD  NUMBER {} IN THE long decisive\nquote text,\n",
+                i
+            ));
+        }
+        let live_hash = compute_chunk_hash(&chunk_text, DOC_PATH, 3usize);
+        seed_chunk(&conn, &chunk_text, 3, &live_hash);
+        seed_flagged(
+            &conn,
+            "fact_straddle",
+            &format!(
+                r#"{{"evidence":[{}],"proposal_id":"prop_straddle"}}"#,
+                dead_item(
+                    "dead0000000000000000000000000000000000000000000000000000000000",
+                    &quote
+                )
+            ),
+            None,
+        );
+
+        let report = re_anchor(&conn, true, None).unwrap();
+        assert_eq!(report.items_reanchored, 1);
+        assert_eq!(report.items_straddle_rescued, 1);
+        assert_eq!(
+            report.items_straddle_detail,
+            vec![("fact_straddle".to_string(), 0usize)]
+        );
+        assert!(stored_json(&conn, "fact_straddle").contains(&live_hash));
+    }
+
+    /// #410 spec §6 test 4 (RED before Task 4): a unique full-quote match
+    /// wins at tier 1 and anchors to the containing chunk's own span, even
+    /// when another chunk shares the quote's 60-char prefix.
+    #[test]
+    fn tier1_full_quote_anchors_containing_chunk_span() {
+        let conn = open_in_memory().unwrap();
+        let quote = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november";
+        let a_text = format!("{quote} oscar papa");
+        let b_text = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo different ending words";
+        let h_a = compute_chunk_hash(&a_text, DOC_PATH, 0usize);
+        let h_b = compute_chunk_hash(b_text, DOC_PATH, 1usize);
+        let id_a = seed_chunk(&conn, &a_text, 0, &h_a);
+        seed_chunk(&conn, b_text, 1, &h_b);
+        seed_flagged(
+            &conn,
+            "fact_tier1",
+            &format!(
+                r#"{{"evidence":[{}],"proposal_id":"prop_tier1"}}"#,
+                dead_item(
+                    "dead0000000000000000000000000000000000000000000000000000000000",
+                    quote
+                )
+            ),
+            None,
+        );
+
+        let report = re_anchor(&conn, true, None).unwrap();
+        assert_eq!(report.items_reanchored, 1);
+        assert_eq!(report.items_ambiguous, 0);
+        assert_eq!(
+            report.items_straddle_rescued, 0,
+            "a tier-1 match is not a straddle rescue"
+        );
+        let v: Value = serde_json::from_str(&stored_json(&conn, "fact_tier1")).unwrap();
+        let item = &v["evidence"][0];
+        assert_eq!(item["chunk_id"], Value::from(id_a));
+        assert_eq!(item["content_hash"], Value::from(h_a.as_str()));
+        assert_eq!(item["start_line"], Value::from(1));
+        assert_eq!(item["end_line"], Value::from(99));
     }
 }
