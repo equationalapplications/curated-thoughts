@@ -1,3 +1,15 @@
+## [3.38.1](https://github.com/equationalapplications/curated-thoughts/compare/v3.38.0...v3.38.1) (2026-12-12)
+
+### Bug Fixes
+
+* **areas:** chunk the rename IN lists below the SQLite variable limit ([#367](https://github.com/equationalapplications/curated-thoughts/issues/367) item 3) ([ea4e1cc](https://github.com/equationalapplications/curated-thoughts/commit/ea4e1cc8f6b317089dcaec9d603296f96e5ee92a))
+* **css:** regenerate docs/a11y/index.css payload for the queue-modal widening ([#296](https://github.com/equationalapplications/curated-thoughts/issues/296)) ([5555e49](https://github.com/equationalapplications/curated-thoughts/commit/5555e49ce80c71d050af68143412da0d0c7a4d7b))
+* **ct:** refuse a padded or empty --repo-path on wisdom deposit ([#367](https://github.com/equationalapplications/curated-thoughts/issues/367) item 7) ([32876de](https://github.com/equationalapplications/curated-thoughts/commit/32876de5a29203a81039b4b856f262221b3527c2))
+* **ct:** rename names the real reason when the wisdom block fails to load ([#367](https://github.com/equationalapplications/curated-thoughts/issues/367) item 2) ([b4599c6](https://github.com/equationalapplications/curated-thoughts/commit/b4599c6decc7e9619622c75653e8cdca2bec218f))
+* **lib:** T4 Fable cycle-1 fold — m1 exhausted-message advice, m4 logging-claim precision; m3 deferred to ROADMAP ([fd61305](https://github.com/equationalapplications/curated-thoughts/commit/fd61305112068dff3125bb86b427ed9c3cf32f97))
+* **ui:** widen the queue modal to 48rem and wrap long tokens ([#296](https://github.com/equationalapplications/curated-thoughts/issues/296)) ([2cb5a1f](https://github.com/equationalapplications/curated-thoughts/commit/2cb5a1f574b6bd3e39d7b1428699a920f27760e4))
+* **watcher:** re-arm a missing watcher on a bounded backoff ([#297](https://github.com/equationalapplications/curated-thoughts/issues/297)) ([5477d39](https://github.com/equationalapplications/curated-thoughts/commit/5477d3995739e4c834b73cd1691c9a19f7e42405))
+
 ## [3.38.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.37.0...v3.38.0) (2026-12-11)
 
 ### Features
