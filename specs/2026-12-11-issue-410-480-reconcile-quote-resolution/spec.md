@@ -1,4 +1,4 @@
-# Spec — reconcile quote-resolution: doc-scoped hash probes + quote-resolution fallback (#410 + #480)
+# Spec — reconcile quote-resolution: global hash probes kept + doc-set quote fallback (#410 + #480)
 
 **Date:** 2026-12-11
 **Status:** Reviewed
@@ -20,10 +20,10 @@
 
 ## Terms
 
-- **Live chunk** — a `chunks` row whose `content_hash` matches an evidence item's hash (after this spec: within the entry's own document, or resolved by quote).
+- **Live chunk** — a `chunks` row whose `content_hash` matches an evidence item's hash (after this spec: live anywhere under the global probe, or resolved by quote in the entry's own document set).
 - **Verdict projection** — the reconcile sweep's per-entry decision that soft-deletes an entry whose source reference is "demonstrably" ungrounded.
-- **Quote resolution** — resolving an evidence item's minted `quote` against the live chunk set of its own document via the `match_quote_prefix` tiers.
-- **Tier 1 / tier 2** — the existing match tiers: tier 1 = the full normalized quote in exactly one same-doc chunk; tier 2 = a ≥60-char normalized prefix match, narrowed by suffix.
+- **Quote resolution** — resolving an evidence item's minted `quote` against the live chunk set of the entry's own document set (§3.2) via the `match_quote_prefix` tiers.
+- **Tier 1 / tier 2** — the existing match tiers, run over the entry's own document set (§3.2): tier 1 = the full normalized quote in exactly one chunk of that set; tier 2 = a ≥60-char normalized prefix match, narrowed by suffix.
 - **Straddle rescue** — a tier-2 match whose quote spans a chunk seam; the prefix chunk holds the anchor.
 
 ## 1. Problem
@@ -79,17 +79,17 @@ All cites below were re-verified on this checkout after the rename (pre-rename c
 
 ## 3. Proposed change (fix shape (b) — no schema change)
 
-### 3.1 Doc-scope the hash probes
+### 3.1 Hash probes stay global (owner ruling 2026-12-12, superseding the Reviewed rev)
 
-`evidence_has_live_chunk` must probe `content_hash` within the entry's own document, not globally. The entry's document is derived through `librarian_evidence.proposal_id` → `curated_proposal_sources.doc_id`. The probe becomes `SELECT 1 FROM chunks WHERE content_hash = ?1 AND doc_id = ?2`. The re-anchor EXISTS probes (`evidence_reanchor.rs:303`, `:593`) gain the same doc scoping, derived from the row's own document. `idx_chunks_doc_hash` (`schema.rs:163-166`) already serves this shape.
+`evidence_has_live_chunk` keeps today's global `content_hash` probe (`SELECT 1 FROM chunks WHERE content_hash = ?1`), and the re-anchor EXISTS probes (`evidence_reanchor.rs:303`, `:593`) keep today's global shape. Superseding ruling (owner, 2026-12-12, option 1 of the doc-scope question): the chunk hash already binds the document path — `sha256(text || doc_path || position_le64)` (`chunk_hash.rs:16-26`) — and `documents.path` is UNIQUE (`schema.rs:33`), so two LIVE documents can never share a hash; the Tier-3 plan review (MAJOR-1, controller-verified 2026-12-12) showed the doc-scoped probe protects nothing and can newly doom entries when a document's `doc_id` changes (watcher Remove → `delete_document`, `queue.rs:128-133`; sources cascade, `okf_ddl.rs:273`). The reverse Step-0 count (read-only scratch copy, 2026-12-12) measured **0 reverse-doomed entries** on the live corpus either way; the global probe carries no doc-id-churn risk and less code. `idx_chunks_doc_hash` (`schema.rs:163-166`) is not consumed by this fix.
 
 ### 3.2 Quote-resolution fallback in `evidence_has_live_chunk`
 
-When no evidence item's `content_hash` is live in the entry's document, `evidence_has_live_chunk` must attempt quote resolution before returning false:
+When no evidence item's `content_hash` is live under the global probe, `evidence_has_live_chunk` must attempt quote resolution before returning false. The quote search space is the entry's own document SET, derived through `librarian_evidence.proposal_id` → `curated_proposal_sources.doc_id` (a set: one `trigger` row plus zero or more `evidence` rows, `okf_ddl.rs:271-276`). An entry with no `proposal_id`, or whose proposal has no `curated_proposal_sources` rows, runs no fallback: it keeps today's global-probe-only behavior (adds no new soft-delete).
 
 1. Extract the shared matcher (`normalize_for_match`, `ChunkIndex`/`load_chunk_index`, `match_quote_prefix`, `drift_checked`) so the verdict path and the re-anchor path cannot drift.
-2. Tier 1: the full normalized quote appears in exactly one same-doc chunk.
-3. Tier 2: a ≥60-char normalized prefix appears in one same-doc chunk, narrowed by suffix.
+2. Tier 1: the full normalized quote appears in exactly one chunk of the entry's document set.
+3. Tier 2: a ≥60-char normalized prefix appears in one chunk of the entry's document set, narrowed by suffix.
 4. An entry with a resolving quote is GROUNDED, not soft-deleted.
 5. Adjudication holds keep blocking exactly as today; ambiguous or drifted matches never silently rescue.
 
@@ -99,14 +99,14 @@ When no evidence item's `content_hash` is live in the entry's document, `evidenc
 - Tier 2 straddle → the prefix chunk, flagged as a straddle rescue in the report.
 - Q5 default (owner-approved 2026-11-28): a verbatim quote anywhere in the same document counts as live; the re-anchor points at the surviving copy. Position-neighborhood scoping is deferred.
 
-### 3.4 Doc-scope rationale
+### 3.4 Scope rationale (corrected 2026-12-12)
 
-`idx_chunks_content_hash` is global, so a hash that survives anywhere grounds an entry — including a different document that re-chunked to the same bytes. Doc scoping plus quote resolution confines both the probe and the rescue to the entry's own document.
+The global hash probe is safe by construction: the hash binds the document path (`chunk_hash.rs:16-26`) and `documents.path` is UNIQUE (`schema.rs:33`), so a hash can never survive in a different live document — the Reviewed rev's "a different document that re-chunked to the same bytes" scenario cannot occur (Tier-3 review MAJOR-1, verified 2026-12-12). Quote resolution alone confines the rescue to the entry's own document set; the probe needs no confinement. The superseded rationale is recorded in the Errata.
 
 ## 4. Files touched
 
-- `src-tauri/src/db/commit.rs` — doc-scoped probe + quote-resolution fallback in `evidence_has_live_chunk`; shared matcher extraction; RED tests.
-- `src-tauri/src/db/evidence_reanchor.rs` — doc-scoped EXISTS probes (`:303`, `:593`); consume the extracted matcher; straddle-rescue flag.
+- `src-tauri/src/db/commit.rs` — global probe kept unchanged; quote-resolution fallback with a doc-set-scoped search; shared matcher extraction; RED tests.
+- `src-tauri/src/db/evidence_reanchor.rs` — EXISTS probes (`:303`, `:593`) stay global; consume the extracted matcher (quote match scoped to the row's own document set for linked rows); straddle-rescue flag.
 - `src-tauri/src/db/reconcile.rs` — no logic change expected; the projection consumes the fixed `source_ref_is_still_grounded` unchanged; touched only if tests require.
 - New shared module for the extracted matcher (location pinned in plan.md) — or the matcher stays in `evidence_reanchor.rs` and `commit.rs` imports it; the plan pins the choice.
 - `pipeline/mod.rs` — ACTIVE per §8(b) owner ruling (2026-12-11): the rechunk re-entry (`requeue_unembedded_docs` → `PipelineJob::rechunk` → `generate_summary`) gains the §7.5.6 transient-watermark ledger-state guard.
@@ -127,7 +127,7 @@ Commit `0151a5d2` fixed the reconcile wording. The PR must not regress it; any t
 Every change lands as a RED test first (in-memory SQLite), then the fix, run and read before the next change. New failing tests pin:
 
 1. **Re-chunked same-doc rescue:** an entry whose hash died but whose quote tier-2-resolves in its own document must stay grounded and must re-anchor with a recomputed hash (rewritten `chunk_id`/`content_hash`/lines asserted, not just a true verdict).
-2. **Cross-doc collision pin:** a hash match in a DIFFERENT document must NOT ground the entry (doc-scoping pin).
+2. **Hash-probe scope pin:** the hash probe is global — an entry whose evidence hash is live in any document stays grounded even when its own document set misses that document; the doc set can never narrow the hash probe (owner ruling 2026-12-12). A cross-document hash match is unreachable in live data (the hash binds the path), so no cross-doc test is written.
 3. **Adjudication hold unchanged:** an entry under an adjudication hold stays blocked.
 4. **Tier-1 preference:** a unique full-quote match re-anchors to the containing chunk's own span.
 5. **Edited-text entry:** a quote that resolves nowhere still soft-deletes.
@@ -187,3 +187,5 @@ The rechunk path (`requeue_unembedded_docs` → `PipelineJob::rechunk` → `gene
   - **The 2026-11-24 audit's 249/1427/43 counts are stale.** The corpus shrank because post-audit reconcile/supersede work HARD-deleted entries (zero soft-deleted rows exist), not because any fix landed. Do not cite 249/1427/43 as current.
 - **Discovery, 2026-12-11 (zero-new-issues freeze):** the `Cmd::Reconcile` doc comment in `tools/src/bin/ct.rs` (~:102-103) reads "`ct reconcile` remains as a deprecated non-breaking alias" — the alias is `ct heal`; the comment names the wrong command (a `0151a5d2` wording slip). RESOLVED: fixed comment-only in `4d4b587d` (this PR's commit 3).
 - **Cite drift:** all issue-body cites were re-verified at HEAD `0151a5d2` (§2). The issue's `heal.rs:50,97,142` → now `reconcile.rs:97,142` (the `:50` predicate moved into the doc block at `reconcile.rs:48-50`); `commit.rs:694/707-711/780/844` → now `:713/:728/:799/:863`; `synthesis.rs:911-921` → now `:1038`; `schema.rs:160-166` → now `:163-166`.
+- **OWNER RULING — doc scope, 2026-12-12 (Kurt VanDusen, delivered in-thread; supersedes §3.1/§3.4 of the Reviewed rev): option 1 — drop hash-probe `doc_id` scoping; scope only the quote-fallback search space.** Basis verified 2026-12-12: the chunk hash binds the document path (`chunk_hash.rs:16-26`) and `documents.path` is UNIQUE (`schema.rs:33`), so a cross-document hash match is impossible among live documents (Tier-3 plan review MAJOR-1, controller-verified; the Reviewed rev's §3.4 rationale was factually wrong). The review-required reverse Step-0 count (`step0_reverse.py`, read-only scratch copy, 2026-12-12) measured **0 reverse-doomed entries** on the live corpus — all 23 differently-treated entries are the forward rescues of the original Step-0. Residual doc-id-churn risk is eliminated by keeping the probe global.
+- **OWNER WAIVED (2026-12-12) — G2 two-machine benchmark/test.** Waived on the same precedent as `#396` (2026-12-05) and PR `#477` (2026-12-10): PR #491 changes local reconcile grounding resolution (strictly reducing false retirements) and the local `#480` ledger-watermark guard, with zero changes to outbox payload schema or peer-replication transport. Recorded here and in the PR #491 body per CONTRIBUTING.md §Benchmark gates G2 ("Ingest and reconcile changes must pass the two-machine test").
