@@ -701,21 +701,24 @@ pub fn proposal_id_from_evidence_json(evidence_json: &str) -> Option<String> {
 /// this to a boolean; commit-time deposit-tier classification (§3.3) needs
 /// more — #491 CodeRabbit major: a fact admitted through the quote fallback
 /// must still carry `wiki.deposit_default_tier`, so the fallback's matched
-/// chunk identity has to survive the gate instead of being discarded at a
-/// bare `Ok(true)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// chunk identities have to survive the gate instead of being discarded at
+/// a bare `Ok(true)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EvidenceAnchor {
     /// Nothing live — the Phase-1 `unanchored` condition.
     None,
     /// An original entry's own `content_hash` or `chunk_id` resolved.
     Original,
-    /// The quote fallback matched exactly one chunk; carries the chunk rowid.
-    QuoteChunk(i64),
+    /// The quote fallback matched at least one chunk uniquely; carries every
+    /// matched chunk's rowid (round 2: ALL uniquely grounded quotes, so an
+    /// ordinary-document match resolving first cannot mask a later
+    /// deposit-document match during tier classification).
+    QuoteChunks(Vec<i64>),
 }
 
 impl EvidenceAnchor {
     /// The [`evidence_has_live_chunk`] reading of this verdict.
-    pub fn is_grounded(self) -> bool {
+    pub fn is_grounded(&self) -> bool {
         !matches!(self, EvidenceAnchor::None)
     }
 }
@@ -797,12 +800,19 @@ pub fn evidence_live_anchor(
             .collect();
         if !quotes.is_empty() {
             let index = crate::db::quote_match::load_chunk_index_for_docs(conn, doc_ids)?;
+            let mut matched = Vec::new();
             for quote in quotes {
                 if let crate::db::quote_match::QuoteMatch::One(m) =
                     crate::db::quote_match::match_quote_prefix(conn, &index, quote, &scope)?
                 {
-                    return Ok(EvidenceAnchor::QuoteChunk(m.chunk_id));
+                    // Collect EVERY unique match (#491 round 2): the gate is
+                    // satisfied by any grounded quote, but tier
+                    // classification below must see all of them.
+                    matched.push(m.chunk_id);
                 }
+            }
+            if !matched.is_empty() {
+                return Ok(EvidenceAnchor::QuoteChunks(matched));
             }
         }
     }
@@ -2137,13 +2147,21 @@ fn commit_fact_add(
     // heuristics for.
     let mut tier = deposit_origin_tier(conn, &item.evidence, &ctx.deposit_default_tier)?;
     if tier.is_none() {
-        // #491 CodeRabbit major: a fact admitted through the quote fallback
-        // has no live ORIGINAL anchor for `deposit_origin_tier` to resolve —
-        // classify it from the chunk the fallback matched instead, so an
-        // admitted deposit fact carries `wiki.deposit_default_tier` rather
-        // than landing unclassified.
-        if let EvidenceAnchor::QuoteChunk(chunk_id) = anchor {
-            tier = quote_chunk_deposit_tier(conn, chunk_id, &ctx.deposit_default_tier)?;
+        // #491 CodeRabbit major + round 2: a fact admitted through the quote
+        // fallback has no live ORIGINAL anchor for `deposit_origin_tier` to
+        // resolve — classify it from the chunks the fallback matched. Every
+        // grounded quote is inspected (parity with `deposit_origin_tier`'s
+        // any-deposit-item rule): the first match must not mask a later
+        // deposit-document match.
+        if let EvidenceAnchor::QuoteChunks(chunk_ids) = &anchor {
+            for chunk_id in chunk_ids {
+                if let Some(t) =
+                    quote_chunk_deposit_tier(conn, *chunk_id, &ctx.deposit_default_tier)?
+                {
+                    tier = Some(t);
+                    break;
+                }
+            }
         }
     }
 
@@ -12284,6 +12302,66 @@ mod source_ref_grounded_tests {
             tier.as_deref(),
             Some(crate::config::DEFAULT_DEPOSIT_TIER),
             "a fact admitted via the quote fallback on a deposit document carries the deposit default tier (#491)"
+        );
+    }
+
+    /// #491 CodeRabbit round 2 (RED before the all-quotes fix): with every
+    /// original anchor dead, classification must see ALL uniquely grounded
+    /// quote matches — an ordinary-document quote resolving first must not
+    /// mask a deposit-document quote that also grounds the fact. Parity
+    /// with `deposit_origin_tier`, which classifies from any deposit
+    /// evidence item.
+    #[test]
+    fn commit_fact_add_quote_fallback_deposit_tier_checks_all_quotes() {
+        let conn = open_in_memory().unwrap();
+        seed_entity(&conn, "ent-qtd2", "Quote Tier Entity 2", "summary", 100);
+        let ordinary_path = "/v/ordinary-qtd.md";
+        let deposit_path = "immutable-source-files/agents/deposit-note.md";
+        let ordinary_doc = doc_410(&conn, ordinary_path);
+        let deposit_doc = doc_410(&conn, deposit_path);
+        let ordinary_text = "Ordinary document body sentence one. Ordinary document body sentence two. \
+                             Ordinary document body sentence three. Ordinary document body sentence four.";
+        chunk_410(&conn, ordinary_doc, ordinary_path, ordinary_text, 0);
+        let (deposit_quote, deposit_chunk_text) = resplit_410();
+        chunk_410(&conn, deposit_doc, deposit_path, &deposit_chunk_text, 0);
+        link_proposal_410(&conn, "prop-test", &[ordinary_doc, deposit_doc]);
+        let evidence = vec![
+            StoredEvidenceChunk {
+                chunk_id: None,
+                content_hash: "dead_hash_ord".into(),
+                quote: ordinary_text.to_string(),
+                start_line: Some(1),
+                end_line: Some(4),
+                source_kind: None,
+            },
+            StoredEvidenceChunk {
+                chunk_id: None,
+                content_hash: "dead_hash_dep".into(),
+                quote: deposit_quote,
+                start_line: Some(10),
+                end_line: Some(20),
+                source_kind: None,
+            },
+        ];
+        let mut ctx = test_ctx("ent-qtd2");
+        let item = fact_add_item_with_payload("Mixed-origin deposit fact.", None, evidence);
+        let outcome = commit_fact_add(&conn, &mut ctx, &item, &item.payload).unwrap();
+        assert!(
+            matches!(outcome, FactAddOutcome::Applied),
+            "the deposit-document quote grounds the evidence"
+        );
+        let entry_id = ctx.committed.last().unwrap().record_id.clone();
+        let tier: Option<String> = conn
+            .query_row(
+                "SELECT tier FROM llm_wiki_entries WHERE id = ?1",
+                [&entry_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            tier.as_deref(),
+            Some(crate::config::DEFAULT_DEPOSIT_TIER),
+            "an ordinary quote resolving first must not mask the deposit quote (#491 round 2)"
         );
     }
 }
