@@ -1,3 +1,17 @@
+## [3.38.2](https://github.com/equationalapplications/curated-thoughts/compare/v3.38.1...v3.38.2) (2026-12-13)
+
+### Bug Fixes
+
+* align rebased-in [#493](https://github.com/equationalapplications/curated-thoughts/issues/493) rearm state lookup with the ReconcileScheduler rename ([940dedb](https://github.com/equationalapplications/curated-thoughts/commit/940dedbc34ee21bc10b3d14b73d3bcba6d4b8586))
+* **cli:** fold Tier-4 cycle-1 review — 8 of 10 minors, 3 new verdict pins (PR [#491](https://github.com/equationalapplications/curated-thoughts/issues/491)) ([8281c57](https://github.com/equationalapplications/curated-thoughts/commit/8281c57ad07a39059825080c2ed7e90fb386dd8f))
+* **db:** carry quote-fallback chunk into deposit-tier classification (fold CodeRabbit round 1, [#491](https://github.com/equationalapplications/curated-thoughts/issues/491)) ([e04dec8](https://github.com/equationalapplications/curated-thoughts/commit/e04dec8eec3ee1a0e15fe1a67f8f7c4b0e313def))
+* **db:** quote-fallback tier classification inspects ALL grounded quotes (fold CodeRabbit round 2, [#491](https://github.com/equationalapplications/curated-thoughts/issues/491)) ([1516caa](https://github.com/equationalapplications/curated-thoughts/commit/1516caa61634904a2fdb6866516d7a130fe8bb30))
+* flag tier-2 straddle rescues in the re-anchor report ([#410](https://github.com/equationalapplications/curated-thoughts/issues/410)) ([2340791](https://github.com/equationalapplications/curated-thoughts/commit/2340791a51a5aa3eeb8f4a28efc34e50c5bd05c5))
+* gate embed-recovery synthesis on a current watermark ([#480](https://github.com/equationalapplications/curated-thoughts/issues/480)) ([8087263](https://github.com/equationalapplications/curated-thoughts/commit/80872636ee865422a1257253d199759baead60dc))
+* ground evidence by doc-scoped quote resolution when no anchor hash is live ([#410](https://github.com/equationalapplications/curated-thoughts/issues/410)) ([70b9860](https://github.com/equationalapplications/curated-thoughts/commit/70b9860270dfb4614099168d06bb7c25e39a386a))
+* regenerate docs/a11y/index.css mirror — rename commit updated the src/index.css comment but not the mirror (CI payload check) ([b1916fb](https://github.com/equationalapplications/curated-thoughts/commit/b1916fb862e2ca1d32382939b3095c3ba29d671b))
+* scope the re-anchor quote match to the proposal's source documents ([#410](https://github.com/equationalapplications/curated-thoughts/issues/410); hash probes stay global) ([79e2ee1](https://github.com/equationalapplications/curated-thoughts/commit/79e2ee16c4bf10ac2c6012b28cc602309a9cb194))
+
 ## [3.38.1](https://github.com/equationalapplications/curated-thoughts/compare/v3.38.0...v3.38.1) (2026-12-12)
 
 ### Bug Fixes
