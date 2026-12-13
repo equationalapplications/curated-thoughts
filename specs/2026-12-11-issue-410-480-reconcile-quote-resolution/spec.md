@@ -1,7 +1,7 @@
 # Spec — reconcile quote-resolution: global hash probes kept + doc-set quote fallback (#410 + #480)
 
 **Date:** 2026-12-11
-**Status:** Reviewed
+**Status:** Implemented (2026-12-13 — merge commit a6ec6240, PR #491, closes #410 + #480; full gate battery green, Tier-4 cycle converged APPROVE-with-nits, receipts in reviews/ledger.md)
 **Branch:** lane/410-reconcile-quote-resolution
 **Priority:** P1 — the reconcile sweep re-arms a mass soft-delete on every tick; hash-first anchors die under re-chunk churn while the quoted text survives. One PR closes two open issues.
 **Closes:** #410, #480 (owner ruling 2026-12-11: fold #480 into this spec; this PR closes both).
