@@ -218,7 +218,7 @@ fn run(
         report.skipped_reason = Some("alias_remap_not_run".into());
         eprintln!(
             "merge-duplicates: the signed-alias remap has not run for this vault — \
-             run `ct reconcile --yes` once first (R2.7.1), else pre-remap groups queue as \
+             run `ct ontology-repair --yes` once first (R2.7.1), else pre-remap groups queue as \
              false type conflicts"
         );
         return Ok(());

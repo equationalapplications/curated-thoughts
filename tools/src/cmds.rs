@@ -1330,7 +1330,7 @@ pub fn merge_duplicates_run(
     if !yes {
         eprintln!(
             "refusing: `ct wiki merge-duplicates` without --yes is the read-only \
-             report above; pass --yes (after `ct reconcile --yes` has run the alias \
+             report above; pass --yes (after `ct ontology-repair --yes` has run the alias \
              remap, and with --confirm-drift/--waive-drift if drift is echoed) \
              to apply"
         );

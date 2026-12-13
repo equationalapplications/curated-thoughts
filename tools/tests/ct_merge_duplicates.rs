@@ -124,7 +124,7 @@ fn yes_without_remap_marker_refuses() {
         assert_eq!(report["skipped_reason"], "alias_remap_not_run", "{report}");
         assert_eq!(redirect_count(dir), 0);
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(err.contains("reconcile --yes"), "{err}");
+        assert!(err.contains("ontology-repair --yes"), "{err}");
     });
 }
 

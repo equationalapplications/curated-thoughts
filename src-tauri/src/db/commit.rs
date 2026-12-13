@@ -697,33 +697,59 @@ pub fn proposal_id_from_evidence_json(evidence_json: &str) -> Option<String> {
     }
 }
 
-/// True iff the evidence blob anchors at least one chunk that still exists.
+/// How an evidence blob is grounded. [`evidence_has_live_chunk`] collapses
+/// this to a boolean; commit-time deposit-tier classification (§3.3) needs
+/// more — #491 CodeRabbit major: a fact admitted through the quote fallback
+/// must still carry `wiki.deposit_default_tier`, so the fallback's matched
+/// chunk identity has to survive the gate instead of being discarded at a
+/// bare `Ok(true)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceAnchor {
+    /// Nothing live — the Phase-1 `unanchored` condition.
+    None,
+    /// An original entry's own `content_hash` or `chunk_id` resolved.
+    Original,
+    /// The quote fallback matched exactly one chunk; carries the chunk rowid.
+    QuoteChunk(i64),
+}
+
+impl EvidenceAnchor {
+    /// The [`evidence_has_live_chunk`] reading of this verdict.
+    pub fn is_grounded(self) -> bool {
+        !matches!(self, EvidenceAnchor::None)
+    }
+}
+
+/// The grounding verdict behind [`evidence_has_live_chunk`], keeping the
+/// quote fallback's matched chunk identity for the caller.
 ///
-/// Prefers `content_hash` (stable across re-chunks) and falls back to the
-/// legacy `chunk_id` rowid **only when the entry carries no usable hash** —
-/// a hash lookup that merely finds no row means the content is gone, and
-/// falling through to the rowid there would false-positive on rowid reuse.
-/// Empty evidence is **not** anchored — that is the Phase-1 `unanchored`
-/// condition, not an error. Spec §2.4.
+/// True grounding rules (unchanged): prefers `content_hash` (stable across
+/// re-chunks) and falls back to the legacy `chunk_id` rowid **only when the
+/// entry carries no usable hash** — a hash lookup that merely finds no row
+/// means the content is gone, and falling through to the rowid there would
+/// false-positive on rowid reuse. Empty evidence is **not** anchored — that
+/// is the Phase-1 `unanchored` condition, not an error. Spec §2.4.
 ///
 /// SQLite errors propagate: callers on destructive paths (the V18 repair)
 /// must halt on a DB fault rather than read it as "no live chunk", and the
-/// reconcile path in `source_ref_is_still_grounded` downgrades the error to its
-/// own fail-safe policy.
+/// reconcile path in `source_ref_is_still_grounded` downgrades the error to
+/// its own fail-safe policy.
 ///
 /// When no anchor is live and the scope is known, a unique quote match inside
-/// the scope grounds the blob (#410, spec §3.2).
-pub fn evidence_has_live_chunk(conn: &Connection, evidence_json: &str) -> rusqlite::Result<bool> {
+/// the scope grounds the blob (#410, spec §3.2) and carries the matched
+/// chunk's rowid. #491 CodeRabbit quick win: the doc-scope lookup happens
+/// only AFTER the anchor probes miss — a scope-query fault must not fail a
+/// blob the global hash probe already grounds.
+pub fn evidence_live_anchor(
+    conn: &Connection,
+    evidence_json: &str,
+) -> rusqlite::Result<EvidenceAnchor> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(evidence_json) else {
-        return Ok(false);
+        return Ok(EvidenceAnchor::None);
     };
     let Some(evidence) = value.get("evidence").and_then(|v| v.as_array()) else {
-        return Ok(false);
+        return Ok(EvidenceAnchor::None);
     };
-    // #410 spec §3.2 (owner ruling 2026-12-12): the scope feeds ONLY the
-    // quote fallback below. The hash probe above stays global (spec §3.1
-    // as amended).
-    let scope = crate::db::quote_match::doc_scope_for(conn, &value)?;
     for entry in evidence {
         let hash = entry
             .get("content_hash")
@@ -738,7 +764,7 @@ pub fn evidence_has_live_chunk(conn: &Connection, evidence_json: &str) -> rusqli
                 )
                 .optional()?;
             if found.is_some() {
-                return Ok(true);
+                return Ok(EvidenceAnchor::Original);
             }
         } else if let Some(cid) = entry.get("chunk_id").and_then(|v| v.as_i64()) {
             let found: Option<i64> = conn
@@ -747,10 +773,13 @@ pub fn evidence_has_live_chunk(conn: &Connection, evidence_json: &str) -> rusqli
                 })
                 .optional()?;
             if found.is_some() {
-                return Ok(true);
+                return Ok(EvidenceAnchor::Original);
             }
         }
     }
+    // #410 spec §3.2 (owner ruling 2026-12-12): the scope feeds ONLY the
+    // quote fallback below. The hash probe above stays global (spec §3.1
+    // as amended).
     // #410 spec §3.2: no hash is live under the global probe — try quote
     // resolution against the entry's own document set (never the whole
     // brain: global quote resolution is rejected, spec §7). A unique tier-1
@@ -758,6 +787,7 @@ pub fn evidence_has_live_chunk(conn: &Connection, evidence_json: &str) -> rusqli
     // quotes do not (never a silent rescue). An unlinked blob
     // (DocScope::Global) gets no fallback and keeps the global-probe-only
     // behavior.
+    let scope = crate::db::quote_match::doc_scope_for(conn, &value)?;
     if let crate::db::quote_match::DocScope::Docs(doc_ids) = &scope {
         let quotes: Vec<&str> = evidence
             .iter()
@@ -768,15 +798,22 @@ pub fn evidence_has_live_chunk(conn: &Connection, evidence_json: &str) -> rusqli
         if !quotes.is_empty() {
             let index = crate::db::quote_match::load_chunk_index_for_docs(conn, doc_ids)?;
             for quote in quotes {
-                if let crate::db::quote_match::QuoteMatch::One(_) =
+                if let crate::db::quote_match::QuoteMatch::One(m) =
                     crate::db::quote_match::match_quote_prefix(conn, &index, quote, &scope)?
                 {
-                    return Ok(true);
+                    return Ok(EvidenceAnchor::QuoteChunk(m.chunk_id));
                 }
             }
         }
     }
-    Ok(false)
+    Ok(EvidenceAnchor::None)
+}
+
+/// True iff the evidence blob anchors at least one chunk that still exists.
+/// The boolean collapse of [`evidence_live_anchor`]; commit-time tier
+/// classification calls the richer verdict directly.
+pub fn evidence_has_live_chunk(conn: &Connection, evidence_json: &str) -> rusqlite::Result<bool> {
+    Ok(evidence_live_anchor(conn, evidence_json)?.is_grounded())
 }
 
 pub(crate) fn now_timestamps() -> (i64, i64) {
@@ -1316,6 +1353,34 @@ fn deposit_origin_tier(
         }
     }
     Ok(None)
+}
+
+/// #491 CodeRabbit major: deposit-tier classification for a fact admitted
+/// through the quote fallback. The fallback's matched chunk is the only live
+/// anchor such a fact has — its document decides the deposit classification
+/// by the same rule [`deposit_origin_tier`] applies to original anchors.
+fn quote_chunk_deposit_tier(
+    conn: &Connection,
+    chunk_id: i64,
+    deposit_tier: &str,
+) -> Result<Option<String>> {
+    let path: Option<String> = conn
+        .query_row(
+            "SELECT d.path FROM chunks c
+               JOIN documents d ON d.id = c.doc_id
+              WHERE c.id = ?1",
+            [chunk_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if path
+        .as_deref()
+        .is_some_and(crate::vault::safe_path::is_deposit_path)
+    {
+        Ok(Some(deposit_tier.to_string()))
+    } else {
+        Ok(None)
+    }
 }
 
 fn evidence_json_with_hashes(
@@ -2047,8 +2112,8 @@ fn commit_fact_add(
     // rate. Fail-closed: an unreadable evidence payload counts as unanchored.
     // Computed once here and reused for the evidence-row flag below (plan
     // Task 1 Step 3: no duplicate evaluation).
-    let unanchored = !evidence_has_live_chunk(conn, &evidence_json)?;
-    if unanchored {
+    let anchor = evidence_live_anchor(conn, &evidence_json)?;
+    if !anchor.is_grounded() {
         warn_unanchored_fact_skipped(&ctx.proposal_id, &title);
         ctx.skipped_unanchored += 1;
         ctx.skipped_unanchored_ids.push(item.id.clone());
@@ -2070,7 +2135,17 @@ fn commit_fact_add(
     // deposit default; everything else stays NULL, which is the
     // working/unclassified posture the librarian falls back to chunk
     // heuristics for.
-    let tier = deposit_origin_tier(conn, &item.evidence, &ctx.deposit_default_tier)?;
+    let mut tier = deposit_origin_tier(conn, &item.evidence, &ctx.deposit_default_tier)?;
+    if tier.is_none() {
+        // #491 CodeRabbit major: a fact admitted through the quote fallback
+        // has no live ORIGINAL anchor for `deposit_origin_tier` to resolve —
+        // classify it from the chunk the fallback matched instead, so an
+        // admitted deposit fact carries `wiki.deposit_default_tier` rather
+        // than landing unclassified.
+        if let EvidenceAnchor::QuoteChunk(chunk_id) = anchor {
+            tier = quote_chunk_deposit_tier(conn, chunk_id, &ctx.deposit_default_tier)?;
+        }
+    }
 
     // V30 (PR #352 Task 1, spec 2026-11-14-areas §5): the INSERT carries the
     // `area` scope column. Task 6 (§6): the value rides the fact_add payload —
@@ -2132,7 +2207,7 @@ fn commit_fact_add(
         &fact_id,
         &ctx.proposal_id,
         &evidence_json,
-        unanchored,
+        !anchor.is_grounded(),
         ctx.now_ms,
     )?;
 
@@ -4425,7 +4500,13 @@ mod tests {
         insert_chunk(conn, doc_id, &chunk, 0, "tier_fact", "").unwrap()
     }
 
-    fn seed_entity(conn: &Connection, id: &str, name: &str, summary: &str, updated_at: i64) {
+    pub(super) fn seed_entity(
+        conn: &Connection,
+        id: &str,
+        name: &str,
+        summary: &str,
+        updated_at: i64,
+    ) {
         conn.execute(
             "INSERT INTO curated_entities (id, name, entity_type, summary, created_at, updated_at)
              VALUES (?1, ?2, 'concept', ?3, ?4, ?4)",
@@ -4459,7 +4540,7 @@ mod tests {
 
     /// A minimal `CommitContext` for exercising a single commit_* function
     /// directly, without going through a whole proposal.
-    fn test_ctx(entity_id: &str) -> CommitContext {
+    pub(super) fn test_ctx(entity_id: &str) -> CommitContext {
         CommitContext {
             deposit_default_tier: crate::config::DEFAULT_DEPOSIT_TIER.to_string(),
             edge_endpoint_strict: std::collections::HashMap::new(),
@@ -4529,7 +4610,7 @@ mod tests {
     /// area rides the fact_add payload; NO re-validation against the areas
     /// file happens at commit time (the validate pass owns the vocabulary
     /// check).
-    fn fact_add_item_with_payload(
+    pub(super) fn fact_add_item_with_payload(
         body: &str,
         area: Option<&str>,
         evidence: Vec<StoredEvidenceChunk>,
@@ -11485,6 +11566,7 @@ mod tests {
 /// Bug A's spec review called out.
 #[cfg(test)]
 mod source_ref_grounded_tests {
+    use super::tests::{fact_add_item_with_payload, seed_entity, test_ctx};
     use super::*;
     use crate::db::connection::open_in_memory;
 
@@ -12158,5 +12240,50 @@ mod source_ref_grounded_tests {
             &dead_hash_evidence_410("prop_twice", "the decisive quote here"),
         );
         assert!(!source_ref_is_still_grounded(&conn, &token));
+    }
+
+    /// #491 CodeRabbit major (RED before the tier-carry fix): a deposit
+    /// fact whose evidence hash died in a re-chunk passes the commit gate
+    /// through the quote fallback — and the admitted entry must still carry
+    /// `wiki.deposit_default_tier`, not land unclassified (NULL tier). The
+    /// fallback resolves the quote to a live chunk in the deposit document;
+    /// the tier lookup previously saw only the dead original anchor.
+    #[test]
+    fn commit_fact_add_quote_fallback_carries_deposit_tier() {
+        let conn = open_in_memory().unwrap();
+        seed_entity(&conn, "ent-qtd", "Quote Tier Entity", "summary", 100);
+        let path = "immutable-source-files/agents/deposit-note.md";
+        let doc_id = doc_410(&conn, path);
+        let (quote, chunk_text) = resplit_410();
+        chunk_410(&conn, doc_id, path, &chunk_text, 3);
+        link_proposal_410(&conn, "prop-test", &[doc_id]);
+        let evidence = vec![StoredEvidenceChunk {
+            chunk_id: None,
+            content_hash: "dead_hash_qtd".into(),
+            quote,
+            start_line: Some(10),
+            end_line: Some(20),
+            source_kind: None,
+        }];
+        let mut ctx = test_ctx("ent-qtd");
+        let item = fact_add_item_with_payload("Deposit fact via quote fallback.", None, evidence);
+        let outcome = commit_fact_add(&conn, &mut ctx, &item, &item.payload).unwrap();
+        assert!(
+            matches!(outcome, FactAddOutcome::Applied),
+            "the quote fallback grounds the evidence, so the fact must be applied, not skipped"
+        );
+        let entry_id = ctx.committed.last().unwrap().record_id.clone();
+        let tier: Option<String> = conn
+            .query_row(
+                "SELECT tier FROM llm_wiki_entries WHERE id = ?1",
+                [&entry_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            tier.as_deref(),
+            Some(crate::config::DEFAULT_DEPOSIT_TIER),
+            "a fact admitted via the quote fallback on a deposit document carries the deposit default tier (#491)"
+        );
     }
 }

@@ -1,8 +1,9 @@
 //! Ontology reconcile pass (plan Task 5, spec r21 §2.6 + §2.2.8 + the §2.3
 //! reconcile side).
 //!
-//! Runs ONLY from `ct reconcile` (`cmds.rs::reconcile_run`) AFTER the existing
-//! source-reconcile (`db::reconcile::reconcile_invalid_sources_conn`) — the GUI path
+//! Runs from `ct ontology-repair` (`cmds.rs::ontology_repair_run`, the D14
+//! split) and, combined after the source sweep, from the deprecated `ct heal`
+//! alias (`cmds.rs::reconcile_alias_run`); the GUI path
 //! (`run_wiki_reconcile`) and the scheduler path (`reconcile_invalid_sources`) are
 //! deliberately untouched (plan-p4-MAJOR-3).
 //!
@@ -22,8 +23,8 @@
 //!      SOLE watermark writer (R2.2.8 writer rule).
 //!
 //! STDOUT CONTRACT: this module never prints to stdout — human-readable
-//! drift/census/queue text goes to STDERR so `ct reconcile --yes | jq` sees
-//! exactly one JSON object (built by `tools/src/cmds.rs::CtReconcileOutput`).
+//! drift/census/queue text goes to STDERR so `ct ontology-repair --yes | jq`
+//! sees exactly one JSON object (built by `tools/src/cmds.rs::ontology_repair_run`).
 //!
 //! FAULT HANDLING (plan-p8-m1): a census DB fault propagates out of the
 //! remap scan (R2.3.2a "Any DB fault → propagate / stop reconcile") but is
@@ -143,7 +144,7 @@ pub fn ontology_repair_pass(
 /// manifest rows AS THEY ARE. On a pre-wave-1 manifest the ensure has not
 /// yet declared `document`/`process`, so alias targets onto those types are
 /// undeclared and those rows conservatively QUEUE (r2-M1) until
-/// `ct reconcile --yes` runs the ensure — the sweep reports them queued rather
+/// `ct ontology-repair --yes` runs the ensure — the sweep reports them queued rather
 /// than writing the manifest extension itself.
 pub fn ontology_retype_pass(conn: &mut Connection) -> OntologyRepairReport {
     let mut report = OntologyRepairReport::default();
@@ -195,7 +196,7 @@ fn run(
 /// by a brain where no real reconcile remap ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PassScope {
-    /// `ct reconcile`: the full pass — §2.4.4 ensure, remap, then the
+    /// `ct ontology-repair`: the full pass — §2.4.4 ensure, remap, then the
     /// `alias_remap_completed` marker + watermark (reconcile is the sole
     /// watermark writer, R2.2.8).
     Reconcile,
@@ -214,10 +215,10 @@ fn run_inner(
 ) -> Result<()> {
     if !table_exists(conn, "llm_wiki_meta")? || !table_exists(conn, "entity_type_origin")? {
         // Old-schema database on a read-only path (plan-p9-M3): report,
-        // never fail — `ct reconcile --yes` is the path that migrates.
+        // never fail — `ct ontology-repair --yes` is the path that migrates.
         eprintln!(
             "ontology reconcile: schema pending (read-only) — new-table census unavailable; \
-             run `ct reconcile --yes` once to migrate"
+             run `ct ontology-repair --yes` once to migrate"
         );
         return Ok(());
     }
@@ -244,8 +245,8 @@ fn run_inner(
         eprintln!(
             "ontology drift: config hash changed since the last recorded state \
              (old {old} stamped_at {ts} vs live {new}); \
-             confirm with `ct reconcile --yes --confirm-drift {old}` or \
-             acknowledge with `ct reconcile --yes --waive-drift {old}`",
+             confirm with `ct ontology-repair --yes --confirm-drift {old}` or \
+             acknowledge with `ct ontology-repair --yes --waive-drift {old}`",
             old = d.old_hash,
             ts = d.old_stamped_at,
             new = d.new_hash,
@@ -266,7 +267,7 @@ fn run_inner(
 
     // 3. Manifest ensure (§2.4.4, plan-p7-m2) — BEFORE the drift gate
     //    deliberately: the gate's SKIP message and `ct ontology set`'s
-    //    warning both prescribe `ct reconcile --yes` as the recovery for a
+    //    warning both prescribe `ct ontology-repair --yes` as the recovery for a
     //    missing `tier_fact` row, so an apply run must perform the ensure
     //    even under unconfirmed drift (drift blocks retypes/remaps only,
     //    R2.2.8 — never the ensure that unblocks the gate). The
@@ -405,7 +406,7 @@ fn run_inner(
     //    watermark — reconcile is the sole watermark writer (R2.2.8). Waive
     //    returned above, so reaching here means confirmed-or-no-drift. The
     //    retyping-only surface (`PassScope::RetypeOnly`) writes NEITHER — a
-    //    sweep must not change what the next `ct reconcile` drift report compares
+    //    sweep must not change what the next `ct ontology-repair` drift report compares
     //    against, nor claim the remap marker.
     if scope == PassScope::RetypeOnly {
         return Ok(());
@@ -1478,7 +1479,7 @@ mod tests {
     }
 
     /// The gate's §2.4.5 Held message and `ct ontology set`'s warning both
-    /// prescribe `ct reconcile --yes` as the recovery — so an apply run under
+    /// prescribe `ct ontology-repair --yes` as the recovery — so an apply run under
     /// unconfirmed drift must still run the §2.4.4 ensure even though it
     /// skips the retypes/remaps and the watermark. Otherwise the two gates
     /// point at each other in a loop (review finding): here a strict

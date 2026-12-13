@@ -284,9 +284,9 @@ enum WikiCmd {
     },
     /// ONE-TIME duplicate merge sweep (spec §2.7): group live entities by
     /// punctuation-normalized name, demote losers behind `merged_into`
-    /// redirects. Report-only without `--yes`; refuses until `ct reconcile --yes`
+    /// redirects. Report-only without `--yes`; refuses until `ct ontology-repair --yes`
     /// has run the signed-alias remap. Same `--confirm-drift`/`--waive-drift`
-    /// FINAL-RULE flags as `ct reconcile`; the merge never writes the watermark.
+    /// FINAL-RULE flags as `ct ontology-repair`; the merge never writes the watermark.
     MergeDuplicates {
         /// Confirm the destructive merge.
         #[arg(long)]
@@ -1466,7 +1466,7 @@ fn run(cmd: Cmd, matches: &clap::ArgMatches) -> Result<i32> {
             // D14 deprecation notice: the alias keeps the pre-split combined
             // behavior so scripts keep working, but points operators at the
             // real commands.
-            eprintln!("ct heal is deprecated; use ct reconcile — behavior identical");
+            eprintln!("ct heal is deprecated; use ct reconcile for the source sweep and ct ontology-repair for the ontology pass");
             if !yes {
                 reconcile_refuse()
             } else {

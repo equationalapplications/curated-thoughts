@@ -3319,19 +3319,19 @@ fn log_ensure_failure(e: &anyhow::Error) {
 /// failure used to be discarded by the production `let _ = run_okf_migration(...)`
 /// call in `AppDb::open_with_config`; now the cause is logged to stderr AND
 /// written into the `okf_migration_diagnostic` `llm_wiki_meta` row so the
-/// next reconcile pass can surface it. The line carries the spec-referenced
+/// next ontology-repair pass can surface it. The line carries the spec-referenced
 /// phrases a grep-friendly tool can pick up.
 fn log_okf_migration_failure(e: &anyhow::Error) {
     #[cfg(feature = "mcp-server")]
     tracing::error!(
         error = %e,
-        "okf_migration aborted at open — see `ct reconcile` for the diagnostic; \
+        "okf_migration aborted at open — see `ct ontology-repair` for the diagnostic; \
          retry once the cause named in the error is fixed (spec §2.5 r6-M2)"
     );
     #[cfg(not(feature = "mcp-server"))]
     eprintln!(
         "[curated-thoughts] ERROR: okf_migration aborted at open: {e:#}\n  \
-         next reconcile run will surface the diagnostic under `ontology.okf_migration_diagnostic`;\n  \
+         next ontology-repair run will surface the diagnostic under `ontology.okf_migration_diagnostic`;\n  \
          retry succeeds once the cause named above is fixed (spec §2.5 r6-M2)"
     );
 }
