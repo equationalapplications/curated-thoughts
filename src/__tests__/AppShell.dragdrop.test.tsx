@@ -48,7 +48,7 @@ vi.mock('../lib/tauri', () => ({
     Promise.resolve({
       ingest: { state: 'idle' },
       librarian: false,
-      healing: false,
+      reconciling: false,
       pruning: false,
       forgetting: false,
     }),

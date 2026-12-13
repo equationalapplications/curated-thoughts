@@ -586,7 +586,7 @@ export interface WikiStatusPayload {
   ingestStage?: string | null;
   ingestSubject?: string | null;
   librarian: boolean;
-  healing: boolean;
+  reconciling: boolean;
   pruning: boolean;
   forgetting: boolean;
   diagnosticErrors?: number;
@@ -612,7 +612,7 @@ export const subscribeEntityStatus = (
 /// accumulated during `setupWiki`, before the listener was installed.
 export const getWikiStatus = (): Promise<WikiStatusPayload> => invoke<WikiStatusPayload>('get_wiki_status');
 
-export const runWikiHeal = (): Promise<void> => invoke('run_wiki_heal');
+export const runWikiReconcile = (): Promise<void> => invoke('run_wiki_reconcile');
 export const runWikiPrune = (): Promise<void> => invoke('run_wiki_prune');
 export const runWikiReembed = (): Promise<number> => invoke('run_wiki_reembed');
 export const forgetWikiSource = (sourcePath: string): Promise<void> =>

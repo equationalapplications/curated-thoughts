@@ -57,7 +57,7 @@ export function EmbeddingPanel() {
         <p className="settings-hint" role="alert">
           {status.profile_kind === "local"
             ? `Your embed profile points at an Ollama endpoint that is not loopback (required while Strict is on). Strict privacy mode blocks it, so semantic search is degraded: ${status.unembedded_chunks} document chunks and ${status.unembedded_entries} facts have no embedding. Point OLLAMA_HOST at a loopback address (127.0.0.1 or localhost) or change the privacy mode in Settings.`
-            : `Search is running degraded. Strict privacy mode blocks the external embedding service in your configuration. ${status.unembedded_chunks} document chunks and ${status.unembedded_entries} facts have no embedding. To restore semantic search, choose a local embedding model or change the privacy mode. Then run Maintenance → Re-embed — or simply keep using the app: once the block is removed, the heal ticks re-queue the affected documents in bounded batches and the sweeps backfill every fact automatically.`}
+            : `Search is running degraded. Strict privacy mode blocks the external embedding service in your configuration. ${status.unembedded_chunks} document chunks and ${status.unembedded_entries} facts have no embedding. To restore semantic search, choose a local embedding model or change the privacy mode. Then run Maintenance → Re-embed — or simply keep using the app: once the block is removed, the reconcile ticks re-queue the affected documents in bounded batches and the sweeps backfill every fact automatically.`}
         </p>
       )}
     </div>

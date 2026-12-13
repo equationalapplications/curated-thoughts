@@ -697,25 +697,61 @@ pub fn proposal_id_from_evidence_json(evidence_json: &str) -> Option<String> {
     }
 }
 
-/// True iff the evidence blob anchors at least one chunk that still exists.
+/// How an evidence blob is grounded. [`evidence_has_live_chunk`] collapses
+/// this to a boolean; commit-time deposit-tier classification (§3.3) needs
+/// more — #491 CodeRabbit major: a fact admitted through the quote fallback
+/// must still carry `wiki.deposit_default_tier`, so the fallback's matched
+/// chunk identities have to survive the gate instead of being discarded at
+/// a bare `Ok(true)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvidenceAnchor {
+    /// Nothing live — the Phase-1 `unanchored` condition.
+    None,
+    /// An original entry's own `content_hash` or `chunk_id` resolved.
+    Original,
+    /// The quote fallback matched at least one chunk uniquely; carries every
+    /// matched chunk's rowid (round 2: ALL uniquely grounded quotes, so an
+    /// ordinary-document match resolving first cannot mask a later
+    /// deposit-document match during tier classification).
+    QuoteChunks(Vec<i64>),
+}
+
+impl EvidenceAnchor {
+    /// The [`evidence_has_live_chunk`] reading of this verdict.
+    pub fn is_grounded(&self) -> bool {
+        !matches!(self, EvidenceAnchor::None)
+    }
+}
+
+/// The grounding verdict behind [`evidence_has_live_chunk`], keeping the
+/// quote fallback's matched chunk identity for the caller.
 ///
-/// Prefers `content_hash` (stable across re-chunks) and falls back to the
-/// legacy `chunk_id` rowid **only when the entry carries no usable hash** —
-/// a hash lookup that merely finds no row means the content is gone, and
-/// falling through to the rowid there would false-positive on rowid reuse.
-/// Empty evidence is **not** anchored — that is the Phase-1 `unanchored`
-/// condition, not an error. Spec §2.4.
+/// True grounding rules (unchanged): prefers `content_hash` (stable across
+/// re-chunks) and falls back to the legacy `chunk_id` rowid **only when the
+/// entry carries no usable hash** — a hash lookup that merely finds no row
+/// means the content is gone, and falling through to the rowid there would
+/// false-positive on rowid reuse. Empty evidence is **not** anchored — that
+/// is the Phase-1 `unanchored` condition, not an error. Spec §2.4.
 ///
 /// SQLite errors propagate: callers on destructive paths (the V18 repair)
 /// must halt on a DB fault rather than read it as "no live chunk", and the
-/// heal path in `source_ref_is_still_grounded` downgrades the error to its
-/// own fail-safe policy.
-pub fn evidence_has_live_chunk(conn: &Connection, evidence_json: &str) -> rusqlite::Result<bool> {
+/// reconcile path in `source_ref_is_still_grounded` downgrades the error to
+/// its own fail-safe policy.
+///
+/// When no anchor is live and the scope is known, a unique quote match inside
+/// the scope grounds the blob (#410, spec §3.2) and carries the matched
+/// chunk's rowid. #491 CodeRabbit quick win: the doc-scope lookup happens
+/// only AFTER the anchor probes miss — a scope-query fault must not fail a
+/// blob the global hash probe already grounds.
+pub fn evidence_live_anchor(
+    conn: &Connection,
+    evidence_json: &str,
+) -> rusqlite::Result<EvidenceAnchor> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(evidence_json) else {
-        return Ok(false);
+        return Ok(EvidenceAnchor::None);
     };
     let Some(evidence) = value.get("evidence").and_then(|v| v.as_array()) else {
-        return Ok(false);
+        return Ok(EvidenceAnchor::None);
     };
     for entry in evidence {
         let hash = entry
@@ -731,7 +767,7 @@ pub fn evidence_has_live_chunk(conn: &Connection, evidence_json: &str) -> rusqli
                 )
                 .optional()?;
             if found.is_some() {
-                return Ok(true);
+                return Ok(EvidenceAnchor::Original);
             }
         } else if let Some(cid) = entry.get("chunk_id").and_then(|v| v.as_i64()) {
             let found: Option<i64> = conn
@@ -740,11 +776,54 @@ pub fn evidence_has_live_chunk(conn: &Connection, evidence_json: &str) -> rusqli
                 })
                 .optional()?;
             if found.is_some() {
-                return Ok(true);
+                return Ok(EvidenceAnchor::Original);
             }
         }
     }
-    Ok(false)
+    // #410 spec §3.2 (owner ruling 2026-12-12): the scope feeds ONLY the
+    // quote fallback below. The hash probe above stays global (spec §3.1
+    // as amended).
+    // #410 spec §3.2: no hash is live under the global probe — try quote
+    // resolution against the entry's own document set (never the whole
+    // brain: global quote resolution is rejected, spec §7). A unique tier-1
+    // or tier-2 match grounds the entry; ambiguous, drifted and unmatched
+    // quotes do not (never a silent rescue). An unlinked blob
+    // (DocScope::Global) gets no fallback and keeps the global-probe-only
+    // behavior.
+    let scope = crate::db::quote_match::doc_scope_for(conn, &value)?;
+    if let crate::db::quote_match::DocScope::Docs(doc_ids) = &scope {
+        let quotes: Vec<&str> = evidence
+            .iter()
+            .filter_map(|e| e.get("quote").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .collect();
+        if !quotes.is_empty() {
+            let index = crate::db::quote_match::load_chunk_index_for_docs(conn, doc_ids)?;
+            let mut matched = Vec::new();
+            for quote in quotes {
+                if let crate::db::quote_match::QuoteMatch::One(m) =
+                    crate::db::quote_match::match_quote_prefix(conn, &index, quote, &scope)?
+                {
+                    // Collect EVERY unique match (#491 round 2): the gate is
+                    // satisfied by any grounded quote, but tier
+                    // classification below must see all of them.
+                    matched.push(m.chunk_id);
+                }
+            }
+            if !matched.is_empty() {
+                return Ok(EvidenceAnchor::QuoteChunks(matched));
+            }
+        }
+    }
+    Ok(EvidenceAnchor::None)
+}
+
+/// True iff the evidence blob anchors at least one chunk that still exists.
+/// The boolean collapse of [`evidence_live_anchor`]; commit-time tier
+/// classification calls the richer verdict directly.
+pub fn evidence_has_live_chunk(conn: &Connection, evidence_json: &str) -> rusqlite::Result<bool> {
+    Ok(evidence_live_anchor(conn, evidence_json)?.is_grounded())
 }
 
 pub(crate) fn now_timestamps() -> (i64, i64) {
@@ -755,7 +834,7 @@ pub(crate) fn now_timestamps() -> (i64, i64) {
 }
 
 /// Millisecond-precision "now" used by the two `llm_wiki_entries.deleted_at`
-/// heal writers (`lib.rs:400` and `lib.rs:1414`) so they match the convention
+/// reconcile writers (`lib.rs:400` and `lib.rs:1414`) so they match the convention
 /// every other writer in the schema uses for this column. Returns `0` if the
 /// system clock is somehow before the Unix epoch (would only happen on a
 /// pathological test harness).
@@ -771,7 +850,7 @@ pub fn ms_now() -> i64 {
 /// producer contract) or the JSON `{"proposal_id":..., "evidence":[...]}`
 /// shape produced by `evidence_json_with_hashes` since commit c30f141.
 ///
-/// Empty / null / parse-error → returns `true` (no-op). The heal policy is
+/// Empty / null / parse-error → returns `true` (no-op). The reconcile policy is
 /// "soft-delete if the reference is *demonstrably* stale", and a row that
 /// can't be parsed isn't demonstrably stale — it's a legacy path or a future
 /// producer we don't know about yet. Logging is the right response, not
@@ -784,7 +863,7 @@ pub fn ms_now() -> i64 {
 /// `migrate()` deliberately leaves version 20 unstamped when the re-grade
 /// skips its destructive phase (blocked export dir, brain-incomplete), so
 /// `MAX(version) < 20` doubles as the durable "recovery pending" marker the
-/// heal path defers to. A failing lookup is treated as pending — a broken
+/// reconcile path defers to. A failing lookup is treated as pending — a broken
 /// read is not a demonstrably-stale reference (the same defensive policy as
 /// every other DB-error branch in `source_ref_is_still_grounded`).
 fn v20_regrade_pending(conn: &Connection) -> bool {
@@ -848,10 +927,10 @@ pub fn source_ref_is_still_grounded(conn: &Connection, source_ref: &str) -> bool
             // ground strictly again, exactly as §2.3 specifies — EXCEPT rows
             // under adjudication hold (PR #336 T3 M1): `ct evidence re-anchor`
             // marks ambiguous/hash_mismatch-class rows that must not take ANY
-            // destructive path (regrade's purge OR this heal's soft-delete)
+            // destructive path (regrade's purge OR this reconcile's soft-delete)
             // until a person adjudicates them.
             Some((json, unanchored, hold)) => {
-                // CodeRabbit #336 thread 4539690136: the hold blocks the heal
+                // CodeRabbit #336 thread 4539690136: the hold blocks the reconcile
                 // INDEPENDENTLY of the flag — regrade's hold-blind re-grounding
                 // clear plus the scan/re-anchor race can leave hold = 1 with
                 // unanchored = 0 (D7 pins it). The V20 exception stays
@@ -864,7 +943,7 @@ pub fn source_ref_is_still_grounded(conn: &Connection, source_ref: &str) -> bool
                     Ok(live) => live,
                     // Same defensive policy as every other DB-error branch in
                     // this function: a failing lookup is not a demonstrably-stale
-                    // reference, so the heal path treats it as still-grounded.
+                    // reference, so the reconcile path treats it as still-grounded.
                     Err(err) => {
                         warn_source_ref_db_error(trimmed, "librarian_evidence", &err);
                         true
@@ -881,7 +960,7 @@ pub fn source_ref_is_still_grounded(conn: &Connection, source_ref: &str) -> bool
     // corrupted schema, lock contention), we treat the reference as
     // *still-grounded* — same policy as the parse-error branch below. A DB
     // failure is not the same thing as a demonstrably-stale reference; the
-    // heal policy is "soft-delete iff the reference is *demonstrably*
+    // reconcile policy is "soft-delete iff the reference is *demonstrably*
     // stale", and silently soft-deleting on a broken DB would amplify
     // outages. `unwrap_or(None)` previously collapsed the two cases
     // (NoRows vs Err) and could over-delete during DB faults. The operator
@@ -945,7 +1024,7 @@ pub fn source_ref_is_still_grounded(conn: &Connection, source_ref: &str) -> bool
 #[cfg(feature = "mcp-server")]
 fn warn_source_ref_parse_error(source_ref: &str, err: &serde_json::Error) {
     tracing::warn!(
-        target: "ct::heal",
+        target: "ct::reconcile",
         source_ref = %source_ref,
         error = %err,
         "source_ref is JSON-looking but unparseable; treating as still-grounded (defensive)"
@@ -955,14 +1034,14 @@ fn warn_source_ref_parse_error(source_ref: &str, err: &serde_json::Error) {
 #[cfg(not(feature = "mcp-server"))]
 fn warn_source_ref_parse_error(source_ref: &str, err: &serde_json::Error) {
     eprintln!(
-        "[ct::heal WARN] source_ref is JSON-looking but unparseable; treating as still-grounded: source_ref={source_ref:?} error={err}"
+        "[ct::reconcile WARN] source_ref is JSON-looking but unparseable; treating as still-grounded: source_ref={source_ref:?} error={err}"
     );
 }
 
 #[cfg(feature = "mcp-server")]
 fn warn_source_ref_missing_evidence(source_ref: &str, reason: &str) {
     tracing::warn!(
-        target: "ct::heal",
+        target: "ct::reconcile",
         source_ref = %source_ref,
         reason = %reason,
         "librarian token has no evidence row; treating as still-grounded (defensive)"
@@ -972,19 +1051,19 @@ fn warn_source_ref_missing_evidence(source_ref: &str, reason: &str) {
 #[cfg(not(feature = "mcp-server"))]
 fn warn_source_ref_missing_evidence(source_ref: &str, reason: &str) {
     eprintln!(
-        "[ct::heal WARN] librarian token has no evidence row; treating as still-grounded: \
+        "[ct::reconcile WARN] librarian token has no evidence row; treating as still-grounded: \
          source_ref={source_ref:?} reason={reason}"
     );
 }
 
-/// Logs a heal-path DB lookup failure so operators can see when the
+/// Logs a reconcile-path DB lookup failure so operators can see when the
 /// grounding check ran into an error (vs. a definitive NoRows). Same
 /// defensive "still-grounded" policy as the parse-error branch — we
 /// refuse to soft-delete when the lookup itself didn't succeed.
 #[cfg(feature = "mcp-server")]
 fn warn_source_ref_db_error(source_ref: &str, lookup: &str, err: &rusqlite::Error) {
     tracing::warn!(
-        target: "ct::heal",
+        target: "ct::reconcile",
         source_ref = %source_ref,
         lookup = %lookup,
         error = %err,
@@ -995,7 +1074,7 @@ fn warn_source_ref_db_error(source_ref: &str, lookup: &str, err: &rusqlite::Erro
 #[cfg(not(feature = "mcp-server"))]
 fn warn_source_ref_db_error(source_ref: &str, lookup: &str, err: &rusqlite::Error) {
     eprintln!(
-        "[ct::heal WARN] source_ref DB lookup failed; treating as still-grounded: source_ref={source_ref:?} lookup={lookup:?} error={err}"
+        "[ct::reconcile WARN] source_ref DB lookup failed; treating as still-grounded: source_ref={source_ref:?} lookup={lookup:?} error={err}"
     );
 }
 
@@ -1284,6 +1363,34 @@ fn deposit_origin_tier(
         }
     }
     Ok(None)
+}
+
+/// #491 CodeRabbit major: deposit-tier classification for a fact admitted
+/// through the quote fallback. The fallback's matched chunk is the only live
+/// anchor such a fact has — its document decides the deposit classification
+/// by the same rule [`deposit_origin_tier`] applies to original anchors.
+fn quote_chunk_deposit_tier(
+    conn: &Connection,
+    chunk_id: i64,
+    deposit_tier: &str,
+) -> Result<Option<String>> {
+    let path: Option<String> = conn
+        .query_row(
+            "SELECT d.path FROM chunks c
+               JOIN documents d ON d.id = c.doc_id
+              WHERE c.id = ?1",
+            [chunk_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if path
+        .as_deref()
+        .is_some_and(crate::vault::safe_path::is_deposit_path)
+    {
+        Ok(Some(deposit_tier.to_string()))
+    } else {
+        Ok(None)
+    }
 }
 
 fn evidence_json_with_hashes(
@@ -2015,8 +2122,8 @@ fn commit_fact_add(
     // rate. Fail-closed: an unreadable evidence payload counts as unanchored.
     // Computed once here and reused for the evidence-row flag below (plan
     // Task 1 Step 3: no duplicate evaluation).
-    let unanchored = !evidence_has_live_chunk(conn, &evidence_json)?;
-    if unanchored {
+    let anchor = evidence_live_anchor(conn, &evidence_json)?;
+    if !anchor.is_grounded() {
         warn_unanchored_fact_skipped(&ctx.proposal_id, &title);
         ctx.skipped_unanchored += 1;
         ctx.skipped_unanchored_ids.push(item.id.clone());
@@ -2038,7 +2145,25 @@ fn commit_fact_add(
     // deposit default; everything else stays NULL, which is the
     // working/unclassified posture the librarian falls back to chunk
     // heuristics for.
-    let tier = deposit_origin_tier(conn, &item.evidence, &ctx.deposit_default_tier)?;
+    let mut tier = deposit_origin_tier(conn, &item.evidence, &ctx.deposit_default_tier)?;
+    if tier.is_none() {
+        // #491 CodeRabbit major + round 2: a fact admitted through the quote
+        // fallback has no live ORIGINAL anchor for `deposit_origin_tier` to
+        // resolve — classify it from the chunks the fallback matched. Every
+        // grounded quote is inspected (parity with `deposit_origin_tier`'s
+        // any-deposit-item rule): the first match must not mask a later
+        // deposit-document match.
+        if let EvidenceAnchor::QuoteChunks(chunk_ids) = &anchor {
+            for chunk_id in chunk_ids {
+                if let Some(t) =
+                    quote_chunk_deposit_tier(conn, *chunk_id, &ctx.deposit_default_tier)?
+                {
+                    tier = Some(t);
+                    break;
+                }
+            }
+        }
+    }
 
     // V30 (PR #352 Task 1, spec 2026-11-14-areas §5): the INSERT carries the
     // `area` scope column. Task 6 (§6): the value rides the fact_add payload —
@@ -2100,7 +2225,7 @@ fn commit_fact_add(
         &fact_id,
         &ctx.proposal_id,
         &evidence_json,
-        unanchored,
+        !anchor.is_grounded(),
         ctx.now_ms,
     )?;
 
@@ -3126,7 +3251,7 @@ fn endpoint_edge_vocabulary_for(
 ///     per §2.1's warn-and-disarm; `ontology_leg` owns the warning). An
 ///     unmarked row climbs; an UNREADABLE row falls through WITHOUT a
 ///     warning — §2.3 rung 1(c) keeps today's edge behavior (only nodes
-///     and heal get report-or-hold).
+///     and reconcile get report-or-hold).
 ///   * rungs 2–3 — the endpoint's source directories. The vocabulary comes
 ///     from `tier_fact` (the mode-vs-vocabulary rule). Strict-wins across
 ///     paths; an `off` path loses to any strict path, but when EVERY
@@ -3162,7 +3287,7 @@ fn resolve_endpoint_ladder(
 
     // Rungs 2–3 — the endpoint's source directories. For an EXISTING
     // entity these are its live facts' resolved document paths (the same
-    // shared core, `resolve_source_core`, the heal pass walks). The
+    // shared core, `resolve_source_core`, the reconcile pass walks). The
     // proposal's OWN entity is mid-commit — its facts may not have landed
     // yet — so when it has no resolvable fact sources its rung-2 inputs
     // are the proposal's TRIGGER document paths, the same paths the mint
@@ -3263,7 +3388,7 @@ fn endpoint_owner_entity(conn: &Connection, endpoint_id: &str) -> Result<Option<
 /// here turned a transient fault (e.g. SQLITE_BUSY) into empty rung-2
 /// source paths and silently disarmed the strict edge gate. An unresolvable
 /// SOURCE still contributes no path — that is a data state, not a fault (the
-/// R2.3.2 report-only rule scopes to heal; for a write-time edge gate an
+/// R2.3.2 report-only rule scopes to reconcile; for a write-time edge gate an
 /// unresolvable source can only ever REMOVE a checkable strict folder — the
 /// direction that drops a visible `dropped_edges` item, never a silent
 /// mutation).
@@ -4123,7 +4248,7 @@ pub(crate) fn resolve_proposal_with(
             // Review finding: the gate ledger row written inside this
             // resolution (`gate_skipped` / `degraded` / `unlabeled_landing`)
             // must die with the entity — otherwise `entity_type_origin`
-            // keeps a row for an entity that no longer exists and heal /
+            // keeps a row for an entity that no longer exists and reconcile /
             // census count ghosts.
             tx.execute("DELETE FROM entity_type_origin WHERE entity_id = ?1", [eid])?;
             tx.execute(
@@ -4393,7 +4518,13 @@ mod tests {
         insert_chunk(conn, doc_id, &chunk, 0, "tier_fact", "").unwrap()
     }
 
-    fn seed_entity(conn: &Connection, id: &str, name: &str, summary: &str, updated_at: i64) {
+    pub(super) fn seed_entity(
+        conn: &Connection,
+        id: &str,
+        name: &str,
+        summary: &str,
+        updated_at: i64,
+    ) {
         conn.execute(
             "INSERT INTO curated_entities (id, name, entity_type, summary, created_at, updated_at)
              VALUES (?1, ?2, 'concept', ?3, ?4, ?4)",
@@ -4427,7 +4558,7 @@ mod tests {
 
     /// A minimal `CommitContext` for exercising a single commit_* function
     /// directly, without going through a whole proposal.
-    fn test_ctx(entity_id: &str) -> CommitContext {
+    pub(super) fn test_ctx(entity_id: &str) -> CommitContext {
         CommitContext {
             deposit_default_tier: crate::config::DEFAULT_DEPOSIT_TIER.to_string(),
             edge_endpoint_strict: std::collections::HashMap::new(),
@@ -4497,7 +4628,7 @@ mod tests {
     /// area rides the fact_add payload; NO re-validation against the areas
     /// file happens at commit time (the validate pass owns the vocabulary
     /// check).
-    fn fact_add_item_with_payload(
+    pub(super) fn fact_add_item_with_payload(
         body: &str,
         area: Option<&str>,
         evidence: Vec<StoredEvidenceChunk>,
@@ -10446,7 +10577,7 @@ mod tests {
     }
 
     /// A `GateResolutionContext` over a locally owned `IngestConfig` — the
-    /// same injection shape the heal-ontology tests use, so the per-endpoint
+    /// same injection shape the reconcile-ontology tests use, so the per-endpoint
     /// edge ladder can be exercised without touching the filesystem policy
     /// cache.
     fn edge_gate_ctx<'a>(
@@ -11453,6 +11584,7 @@ mod tests {
 /// Bug A's spec review called out.
 #[cfg(test)]
 mod source_ref_grounded_tests {
+    use super::tests::{fact_add_item_with_payload, seed_entity, test_ctx};
     use super::*;
     use crate::db::connection::open_in_memory;
 
@@ -11546,7 +11678,7 @@ mod source_ref_grounded_tests {
     }
 
     /// D4 — Empty evidence array → still-grounded. The MANUAL_SOURCE_REF
-    /// sentinel has `evidence:[]`; those rows are user_stated and the heal
+    /// sentinel has `evidence:[]`; those rows are user_stated and the reconcile
     /// must never delete them based on the source_ref shape.
     #[test]
     fn json_with_empty_evidence_returns_true() {
@@ -11558,12 +11690,12 @@ mod source_ref_grounded_tests {
     }
 
     /// D6 — Adjudication hold keep-rule (PR #336 T3 M1): a flagged, fully
-    /// ungrounded row under `adjudication_hold = 1` is KEPT from the heal's
+    /// ungrounded row under `adjudication_hold = 1` is KEPT from the reconcile's
     /// soft-delete even on a settled (V20-stamped) brain — the hold is the
     /// durable "no destructive path until adjudicated" marker, unlike the
     /// V20 pending gate which expires once regrade settles.
     #[test]
-    fn adjudication_hold_keeps_ungrounded_row_from_heal() {
+    fn adjudication_hold_keeps_ungrounded_row_from_reconcile() {
         let conn = open_in_memory().unwrap();
         // Settle the brain so `v20_regrade_pending` is false — the hold must
         // carry the keep-rule ON ITS OWN.
@@ -11596,13 +11728,13 @@ mod source_ref_grounded_tests {
         )
         .unwrap();
 
-        // Held + flagged + fully ungrounded → the heal must NOT soft-delete.
+        // Held + flagged + fully ungrounded → the reconcile must NOT soft-delete.
         assert!(
             source_ref_is_still_grounded(&conn, &token),
-            "held row must be kept from the heal's soft-delete on a settled brain"
+            "held row must be kept from the reconcile's soft-delete on a settled brain"
         );
 
-        // Control: the same row WITHOUT the hold falls (heal owns it).
+        // Control: the same row WITHOUT the hold falls (reconcile owns it).
         conn.execute(
             "UPDATE librarian_evidence SET adjudication_hold = 0 WHERE entry_id = 'fact_hold'",
             [],
@@ -11610,19 +11742,19 @@ mod source_ref_grounded_tests {
         .unwrap();
         assert!(
             !source_ref_is_still_grounded(&conn, &token),
-            "the same row without the hold must fall to the heal (grounding decides)"
+            "the same row without the hold must fall to the reconcile (grounding decides)"
         );
     }
 
-    /// D7 — CodeRabbit #336 thread 4539690136: hold blocks the heal
+    /// D7 — CodeRabbit #336 thread 4539690136: hold blocks the reconcile
     /// INDEPENDENTLY of the flag. Regrade's re-grounding clear is hold-blind
     /// (`SET unanchored = 0`), and the scan/re-anchor swap race can leave a
     /// row at `hold = 1, unanchored = 0`. Grounding may then lapse (chunk
     /// resplit) before the next re-anchor pass clears the stale hold — the
-    /// heal must still not soft-delete it. The V20 exception stays
+    /// reconcile must still not soft-delete it. The V20 exception stays
     /// conditional on the flag (an UNheld unflagged row grounds strictly).
     #[test]
-    fn hold_keeps_unflagged_row_from_heal_independently_of_flag() {
+    fn hold_keeps_unflagged_row_from_reconcile_independently_of_flag() {
         let conn = open_in_memory().unwrap();
         // Settle the brain so `v20_regrade_pending` is false — the hold must
         // carry the keep-rule ON ITS OWN, flag or no flag.
@@ -11657,10 +11789,10 @@ mod source_ref_grounded_tests {
         )
         .unwrap();
 
-        // Held + unflagged + fully ungrounded → the heal must NOT soft-delete.
+        // Held + unflagged + fully ungrounded → the reconcile must NOT soft-delete.
         assert!(
             source_ref_is_still_grounded(&conn, &token),
-            "held-but-unflagged row must be kept from the heal's soft-delete"
+            "held-but-unflagged row must be kept from the reconcile's soft-delete"
         );
 
         // Control: same row WITHOUT the hold falls (grounding decides).
@@ -11672,7 +11804,7 @@ mod source_ref_grounded_tests {
         .unwrap();
         assert!(
             !source_ref_is_still_grounded(&conn, &token),
-            "the same unheld unflagged row must fall to the heal (grounding decides)"
+            "the same unheld unflagged row must fall to the reconcile (grounding decides)"
         );
     }
 
@@ -11749,7 +11881,7 @@ mod source_ref_grounded_tests {
     }
 
     /// A token row whose evidence row exists and anchors no live chunk is
-    /// demonstrably stale — the heal soft-deletes it.
+    /// demonstrably stale — the reconcile soft-deletes it.
     #[test]
     fn token_row_with_dangling_evidence_is_not_grounded() {
         let conn = open_in_memory().unwrap();
@@ -11777,7 +11909,7 @@ mod source_ref_grounded_tests {
 
     /// Phase-2 revert (spec §2.3): grounding for token rows is strictly
     /// evidence-based. A flagged row whose evidence anchors no live chunk is
-    /// NOT grounded — heal soft-deletes it, prune finishes it.
+    /// NOT grounded — reconcile soft-deletes it, prune finishes it.
     #[test]
     fn phase2_unanchored_rows_with_no_live_chunk_are_not_grounded() {
         let conn = open_in_memory().unwrap();
@@ -11804,7 +11936,7 @@ mod source_ref_grounded_tests {
     }
 
     /// Flagged-but-actually-anchored rows ARE grounded (the re-grade clears
-    /// them, but heal must also be correct on the flagged value itself).
+    /// them, but reconcile must also be correct on the flagged value itself).
     #[test]
     fn phase2_flagged_but_anchored_rows_are_grounded() {
         let conn = open_in_memory().unwrap();
@@ -11840,5 +11972,468 @@ mod source_ref_grounded_tests {
             &conn,
             &librarian_source_ref_token("fact_a")
         ));
+    }
+
+    // ── #410 doc scope + quote resolution (spec 2026-12-11 §3, §6) ──────────
+
+    /// #410 fixture: one document row; returns its id.
+    fn doc_410(conn: &Connection, path: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO documents (path, hash, tier, status)
+             VALUES (?1, 'h', 'user_doc', 'indexed')",
+            [path],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    /// #410 fixture: one chunk carrying the REAL position-bound hash
+    /// (text || path || position); returns (chunk_id, hash).
+    fn chunk_410(
+        conn: &Connection,
+        doc_id: i64,
+        path: &str,
+        text: &str,
+        position: usize,
+    ) -> (i64, String) {
+        let hash = crate::db::chunk_hash::compute_chunk_hash(text, path, position);
+        conn.execute(
+            "INSERT INTO chunks (doc_id, chunk_text, position, start_line, end_line,
+                                 entity_id, content_hash)
+             VALUES (?1, ?2, ?3, 1, 9, 'ent', ?4)",
+            rusqlite::params![doc_id, text, position as i64, hash],
+        )
+        .unwrap();
+        (conn.last_insert_rowid(), hash)
+    }
+
+    /// #410 fixture: a proposal whose source documents are `doc_ids`
+    /// (first = trigger, rest = evidence).
+    fn link_proposal_410(conn: &Connection, proposal_id: &str, doc_ids: &[i64]) {
+        conn.execute(
+            "INSERT INTO curated_proposals (id, kind, model, created_at)
+             VALUES (?1, 'new_entity', 'test-model', 1)",
+            [proposal_id],
+        )
+        .unwrap();
+        for (i, doc_id) in doc_ids.iter().enumerate() {
+            let role = if i == 0 { "trigger" } else { "evidence" };
+            conn.execute(
+                "INSERT INTO curated_proposal_sources (proposal_id, doc_id, role)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![proposal_id, doc_id, role],
+            )
+            .unwrap();
+        }
+    }
+
+    /// #410 fixture: a live librarian_inferred entry plus its evidence row on
+    /// a settled (V20-stamped) brain; returns the entry's source_ref token.
+    fn fact_410(
+        conn: &Connection,
+        entry_id: &str,
+        proposal_id: &str,
+        evidence_json: &str,
+    ) -> String {
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_version (version) VALUES (20)",
+            [],
+        )
+        .unwrap();
+        let token = librarian_source_ref_token(entry_id);
+        conn.execute(
+            "INSERT INTO llm_wiki_entries (id, entity_id, title, body, tags, confidence,
+                 source_type, source_ref, created_at, updated_at, access_count)
+             VALUES (?1,'ent','t','b','[]','inferred','librarian_inferred',?2,1,1,0)",
+            rusqlite::params![entry_id, token],
+        )
+        .unwrap();
+        insert_librarian_evidence(conn, entry_id, proposal_id, evidence_json, false, 1).unwrap();
+        token
+    }
+
+    /// #410 spec §6 test 2 — the "Hash-probe scope pin" (pin, green before
+    /// and after; owner ruling 2026-12-12): the hash probe is GLOBAL — an
+    /// entry whose evidence hash is live in ANY document stays grounded even
+    /// when its own document set misses that document; the doc set can never
+    /// narrow the hash probe. A cross-document hash match is unreachable in
+    /// live data (the hash binds the path, `chunk_hash.rs:16-26`;
+    /// `documents.path` UNIQUE, `schema.rs:33`), so this pin uses a synthetic
+    /// shared hash string.
+    #[test]
+    fn hash_probe_is_global_when_own_doc_set_misses_the_document() {
+        let conn = open_in_memory().unwrap();
+        let doc_a = doc_410(&conn, "/v/a.md");
+        let doc_b = doc_410(&conn, "/v/b.md");
+        conn.execute(
+            "INSERT INTO chunks (doc_id, chunk_text, position, start_line, end_line,
+                                 entity_id, content_hash)
+             VALUES (?1, 'unrelated text in another document', 0, 1, 1, 'ent', 'h_shared')",
+            [doc_b],
+        )
+        .unwrap();
+        link_proposal_410(&conn, "prop_cross", &[doc_a]);
+        let token = fact_410(
+            &conn,
+            "fact_cross",
+            "prop_cross",
+            r#"{"evidence":[{"chunk_id":999,"content_hash":"h_shared","quote":"","start_line":1,"end_line":1}],"proposal_id":"prop_cross"}"#,
+        );
+        assert!(
+            source_ref_is_still_grounded(&conn, &token),
+            "the hash probe is global: a hash live in any document grounds the entry even when its own document set misses that document (spec §3.1/§6 test 2, owner ruling 2026-12-12)"
+        );
+    }
+
+    /// #410 pin (green before and after): a hash live in the proposal's own
+    /// document still grounds the entry.
+    #[test]
+    fn same_doc_hash_still_grounds_linked_entry() {
+        let conn = open_in_memory().unwrap();
+        let doc_a = doc_410(&conn, "/v/a.md");
+        let (chunk_id, hash) = chunk_410(&conn, doc_a, "/v/a.md", "kept text", 0);
+        link_proposal_410(&conn, "prop_same", &[doc_a]);
+        let evidence = serde_json::json!({
+            "proposal_id": "prop_same",
+            "evidence": [{"chunk_id": chunk_id, "content_hash": hash, "quote": "kept text",
+                          "start_line": 1, "end_line": 9}],
+        })
+        .to_string();
+        let token = fact_410(&conn, "fact_same", "prop_same", &evidence);
+        assert!(source_ref_is_still_grounded(&conn, &token));
+    }
+
+    /// #410 pin (green before and after; spec §3.2 as amended): a blob whose
+    /// proposal has no source rows runs no quote fallback and keeps the
+    /// global probe.
+    #[test]
+    fn unlinked_proposal_keeps_global_hash_probe() {
+        let conn = open_in_memory().unwrap();
+        let doc_b = doc_410(&conn, "/v/b.md");
+        conn.execute(
+            "INSERT INTO chunks (doc_id, chunk_text, position, start_line, end_line,
+                                 entity_id, content_hash)
+             VALUES (?1, 'text', 0, 1, 1, 'ent', 'h_global')",
+            [doc_b],
+        )
+        .unwrap();
+        let token = fact_410(
+            &conn,
+            "fact_unlinked",
+            "prop_unlinked",
+            r#"{"evidence":[{"chunk_id":999,"content_hash":"h_global","quote":"","start_line":1,"end_line":1}],"proposal_id":"prop_unlinked"}"#,
+        );
+        assert!(source_ref_is_still_grounded(&conn, &token));
+    }
+
+    /// The #410 resplit fixture: a long quote (the librarian quotes the WHOLE
+    /// old chunk) and a current chunk that holds only its first twelve
+    /// sentences, re-cased and re-wrapped. The full quote fits no chunk, so
+    /// only tier 2 (the normalized 60-char prefix) can resolve it.
+    fn resplit_410() -> (String, String) {
+        let mut quote = String::new();
+        for i in 0..40 {
+            quote.push_str(&format!(
+                "Word number {i} in the long, decisive quote text. "
+            ));
+        }
+        let mut chunk_text = String::new();
+        for i in 0..12 {
+            chunk_text.push_str(&format!(
+                "WORD  NUMBER {i} IN THE long decisive\nquote text,\n"
+            ));
+        }
+        (quote, chunk_text)
+    }
+
+    fn dead_hash_evidence_410(proposal_id: &str, quote: &str) -> String {
+        serde_json::json!({
+            "proposal_id": proposal_id,
+            "evidence": [{"chunk_id": 999, "content_hash": "dead_hash_410", "quote": quote,
+                          "start_line": 10, "end_line": 20}],
+        })
+        .to_string()
+    }
+
+    /// #410 spec §6 test 1, verdict half (RED before Task 3): a re-chunked
+    /// entry whose hash died but whose quote tier-2-resolves in its own
+    /// document stays grounded.
+    #[test]
+    fn rechunked_same_doc_quote_keeps_entry_grounded() {
+        let conn = open_in_memory().unwrap();
+        let path = "/v/rechunked.md";
+        let doc = doc_410(&conn, path);
+        let (quote, chunk_text) = resplit_410();
+        chunk_410(&conn, doc, path, &chunk_text, 3);
+        link_proposal_410(&conn, "prop_rechunk", &[doc]);
+        let token = fact_410(
+            &conn,
+            "fact_rechunk",
+            "prop_rechunk",
+            &dead_hash_evidence_410("prop_rechunk", &quote),
+        );
+        assert!(
+            source_ref_is_still_grounded(&conn, &token),
+            "a hash-dead entry whose quote resolves in its own document must stay grounded (spec §3.2)"
+        );
+    }
+
+    /// #410 end to end (RED before Task 3): the reconcile sweep keeps the
+    /// quote-resolvable entry. `allow_bulk` is set because a one-row
+    /// selection whose only row is doomed trips the breaker
+    /// (doomed == selection), which would hide the pre-fix soft-delete.
+    #[test]
+    fn reconcile_sweep_keeps_quote_resolvable_entry() {
+        let mut conn = open_in_memory().unwrap();
+        let path = "/v/sweep.md";
+        let doc = doc_410(&conn, path);
+        let (quote, chunk_text) = resplit_410();
+        chunk_410(&conn, doc, path, &chunk_text, 3);
+        link_proposal_410(&conn, "prop_sweep", &[doc]);
+        fact_410(
+            &conn,
+            "fact_sweep",
+            "prop_sweep",
+            &dead_hash_evidence_410("prop_sweep", &quote),
+        );
+        let summary = crate::db::reconcile::reconcile_invalid_sources_conn_opts(
+            &mut conn,
+            std::path::PathBuf::new(),
+            crate::db::reconcile::ReconcileOpts { allow_bulk: true },
+        )
+        .unwrap();
+        assert_eq!(summary.evaluated, 1);
+        assert_eq!(
+            summary.soft_deleted, 0,
+            "the sweep must keep an entry whose quote resolves in its own document (#410)"
+        );
+        let deleted_at: Option<i64> = conn
+            .query_row(
+                "SELECT deleted_at FROM llm_wiki_entries WHERE id = 'fact_sweep'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(deleted_at.is_none());
+    }
+
+    /// #410 spec §6 test 5 (pin, green before and after): a quote that
+    /// resolves nowhere in the entry's documents still falls.
+    #[test]
+    fn quote_resolving_nowhere_still_falls() {
+        let conn = open_in_memory().unwrap();
+        let path = "/v/edited.md";
+        let doc = doc_410(&conn, path);
+        chunk_410(
+            &conn,
+            doc,
+            path,
+            "completely rewritten words with nothing in common",
+            0,
+        );
+        link_proposal_410(&conn, "prop_edited", &[doc]);
+        let token = fact_410(
+            &conn,
+            "fact_edited",
+            "prop_edited",
+            &dead_hash_evidence_410("prop_edited", "the decisive quote here"),
+        );
+        assert!(!source_ref_is_still_grounded(&conn, &token));
+    }
+
+    /// #410 spec §3.2 step 5 (pin, green before and after): an ambiguous
+    /// same-doc match never silently rescues.
+    #[test]
+    fn ambiguous_same_doc_quote_does_not_rescue() {
+        let conn = open_in_memory().unwrap();
+        let path = "/v/twice.md";
+        let doc = doc_410(&conn, path);
+        chunk_410(&conn, doc, path, "intro the decisive quote here", 0);
+        chunk_410(&conn, doc, path, "the decisive quote here again", 1);
+        link_proposal_410(&conn, "prop_twice", &[doc]);
+        let token = fact_410(
+            &conn,
+            "fact_twice",
+            "prop_twice",
+            &dead_hash_evidence_410("prop_twice", "the decisive quote here"),
+        );
+        assert!(!source_ref_is_still_grounded(&conn, &token));
+    }
+
+    /// #491 CodeRabbit major (RED before the tier-carry fix): a deposit
+    /// fact whose evidence hash died in a re-chunk passes the commit gate
+    /// through the quote fallback — and the admitted entry must still carry
+    /// `wiki.deposit_default_tier`, not land unclassified (NULL tier). The
+    /// fallback resolves the quote to a live chunk in the deposit document;
+    /// the tier lookup previously saw only the dead original anchor.
+    #[test]
+    fn commit_fact_add_quote_fallback_carries_deposit_tier() {
+        let conn = open_in_memory().unwrap();
+        seed_entity(&conn, "ent-qtd", "Quote Tier Entity", "summary", 100);
+        let path = "immutable-source-files/agents/deposit-note.md";
+        let doc_id = doc_410(&conn, path);
+        let (quote, chunk_text) = resplit_410();
+        chunk_410(&conn, doc_id, path, &chunk_text, 3);
+        link_proposal_410(&conn, "prop-test", &[doc_id]);
+        let evidence = vec![StoredEvidenceChunk {
+            chunk_id: None,
+            content_hash: "dead_hash_qtd".into(),
+            quote,
+            start_line: Some(10),
+            end_line: Some(20),
+            source_kind: None,
+        }];
+        let mut ctx = test_ctx("ent-qtd");
+        let item = fact_add_item_with_payload("Deposit fact via quote fallback.", None, evidence);
+        let outcome = commit_fact_add(&conn, &mut ctx, &item, &item.payload).unwrap();
+        assert!(
+            matches!(outcome, FactAddOutcome::Applied),
+            "the quote fallback grounds the evidence, so the fact must be applied, not skipped"
+        );
+        let entry_id = ctx.committed.last().unwrap().record_id.clone();
+        let tier: Option<String> = conn
+            .query_row(
+                "SELECT tier FROM llm_wiki_entries WHERE id = ?1",
+                [&entry_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            tier.as_deref(),
+            Some(crate::config::DEFAULT_DEPOSIT_TIER),
+            "a fact admitted via the quote fallback on a deposit document carries the deposit default tier (#491)"
+        );
+    }
+
+    /// #491 CodeRabbit round 2 (RED before the all-quotes fix): with every
+    /// original anchor dead, classification must see ALL uniquely grounded
+    /// quote matches — an ordinary-document quote resolving first must not
+    /// mask a deposit-document quote that also grounds the fact. Parity
+    /// with `deposit_origin_tier`, which classifies from any deposit
+    /// evidence item.
+    #[test]
+    fn commit_fact_add_quote_fallback_deposit_tier_checks_all_quotes() {
+        let conn = open_in_memory().unwrap();
+        seed_entity(&conn, "ent-qtd2", "Quote Tier Entity 2", "summary", 100);
+        let ordinary_path = "/v/ordinary-qtd.md";
+        let deposit_path = "immutable-source-files/agents/deposit-note.md";
+        let ordinary_doc = doc_410(&conn, ordinary_path);
+        let deposit_doc = doc_410(&conn, deposit_path);
+        let ordinary_text = "Ordinary document body sentence one. Ordinary document body sentence two. \
+                             Ordinary document body sentence three. Ordinary document body sentence four.";
+        chunk_410(&conn, ordinary_doc, ordinary_path, ordinary_text, 0);
+        let (deposit_quote, deposit_chunk_text) = resplit_410();
+        chunk_410(&conn, deposit_doc, deposit_path, &deposit_chunk_text, 0);
+        link_proposal_410(&conn, "prop-test", &[ordinary_doc, deposit_doc]);
+        let evidence = vec![
+            StoredEvidenceChunk {
+                chunk_id: None,
+                content_hash: "dead_hash_ord".into(),
+                quote: ordinary_text.to_string(),
+                start_line: Some(1),
+                end_line: Some(4),
+                source_kind: None,
+            },
+            StoredEvidenceChunk {
+                chunk_id: None,
+                content_hash: "dead_hash_dep".into(),
+                quote: deposit_quote,
+                start_line: Some(10),
+                end_line: Some(20),
+                source_kind: None,
+            },
+        ];
+        let mut ctx = test_ctx("ent-qtd2");
+        let item = fact_add_item_with_payload("Mixed-origin deposit fact.", None, evidence);
+        let outcome = commit_fact_add(&conn, &mut ctx, &item, &item.payload).unwrap();
+        assert!(
+            matches!(outcome, FactAddOutcome::Applied),
+            "the deposit-document quote grounds the evidence"
+        );
+        let entry_id = ctx.committed.last().unwrap().record_id.clone();
+        let tier: Option<String> = conn
+            .query_row(
+                "SELECT tier FROM llm_wiki_entries WHERE id = ?1",
+                [&entry_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            tier.as_deref(),
+            Some(crate::config::DEFAULT_DEPOSIT_TIER),
+            "an ordinary quote resolving first must not mask the deposit quote (#491 round 2)"
+        );
+    }
+
+    /// T4 cycle-1 item 6a (pin): an UNLINKED proposal (no
+    /// `curated_proposal_sources` rows → `DocScope::Global`) gets NO quote
+    /// fallback even when the quote is nonempty and matches a live chunk
+    /// brain-wide — global quote resolution is rejected (spec §7). The
+    /// pre-existing unlinked pin used an empty quote, so only this guard
+    /// carried the nonempty case; this test pins the guard itself.
+    #[test]
+    fn unlinked_proposal_with_quote_gets_no_fallback() {
+        let conn = open_in_memory().unwrap();
+        let doc = doc_410(&conn, "/v/unlinked-qtd.md");
+        let text = "Unlinked proposal body sentence one. Unlinked proposal body sentence two. \
+                    Unlinked proposal body sentence three. Unlinked proposal body sentence four.";
+        chunk_410(&conn, doc, "/v/unlinked-qtd.md", text, 0);
+        let token = fact_410(
+            &conn,
+            "fact_unlinked_qtd",
+            "prop_never_linked",
+            &dead_hash_evidence_410("prop_never_linked", text),
+        );
+        assert!(!source_ref_is_still_grounded(&conn, &token));
+    }
+
+    /// T4 cycle-1 item 6b (pin): the fallback searches ONLY the proposal's
+    /// source documents — a quote that survives in a document OUTSIDE the
+    /// proposal's doc set does not ground (spec §3.2/§7).
+    #[test]
+    fn quote_outside_doc_set_does_not_ground() {
+        let conn = open_in_memory().unwrap();
+        let doc_a = doc_410(&conn, "/v/in-scope.md");
+        let doc_b = doc_410(&conn, "/v/out-of-scope.md");
+        let text = "Out-of-scope body sentence one. Out-of-scope body sentence two. \
+                    Out-of-scope body sentence three. Out-of-scope body sentence four.";
+        chunk_410(&conn, doc_b, "/v/out-of-scope.md", text, 0);
+        link_proposal_410(&conn, "prop_scope", &[doc_a]);
+        let token = fact_410(
+            &conn,
+            "fact_scope",
+            "prop_scope",
+            &dead_hash_evidence_410("prop_scope", text),
+        );
+        assert!(!source_ref_is_still_grounded(&conn, &token));
+    }
+
+    /// T4 cycle-1 item 6c (pin): a unique quote match whose stored chunk
+    /// hash no longer reproduces from the chunk's CURRENT inputs is drift
+    /// (`QuoteMatch::HashMismatch`) and never rescues — drifted content is
+    /// never admitted by the fallback (spec §3.2, never a silent rescue).
+    /// Only the ambiguous case was pinned before; this pins the drift
+    /// verdict on the grounding path.
+    #[test]
+    fn drifted_quote_match_does_not_rescue() {
+        let conn = open_in_memory().unwrap();
+        let path = "/v/drifted.md";
+        let doc = doc_410(&conn, path);
+        let text = "Drifted body sentence one. Drifted body sentence two. \
+                    Drifted body sentence three. Drifted body sentence four.";
+        chunk_410(&conn, doc, path, text, 0);
+        // Move the chunk's position: the stored hash no longer reproduces
+        // from the current (text, path, position) inputs, while the quote
+        // still uniquely matches the chunk's normalized text.
+        conn.execute("UPDATE chunks SET position = position + 7", [])
+            .unwrap();
+        link_proposal_410(&conn, "prop_drift", &[doc]);
+        let token = fact_410(
+            &conn,
+            "fact_drift",
+            "prop_drift",
+            &dead_hash_evidence_410("prop_drift", text),
+        );
+        assert!(!source_ref_is_still_grounded(&conn, &token));
     }
 }

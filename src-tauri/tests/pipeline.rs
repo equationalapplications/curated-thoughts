@@ -469,6 +469,27 @@ fn run_vault_ingest(db_path: &std::path::Path, vault: &std::path::Path, doc: &st
     handle.join().expect("pipeline worker panicked");
 }
 
+/// Same as [`run_vault_ingest`], but sends `PipelineJob::embed_recovery`
+/// (#480, owner ruling (b) 2026-12-11): the job `requeue_unembedded_docs`
+/// sends on the reconcile tick. Job-parameterized twin of [`run_vault_ingest`].
+fn run_vault_embed_recovery_job(db_path: &std::path::Path, vault: &std::path::Path, doc: &str) {
+    let (tx, rx) = mpsc::sync_channel::<PipelineJob>(1);
+    let (status_tx, _status_rx) = mpsc::channel();
+    let worker = PipelineWorker::new_with_vault(
+        db_path.to_path_buf(),
+        rx,
+        Arc::new(AtomicUsize::new(0)),
+        Some(vault.to_path_buf()),
+        status_tx,
+        Arc::new(Heartbeat::new()),
+    );
+    let handle = std::thread::spawn(move || worker.run());
+    tx.send(PipelineJob::embed_recovery(doc.to_string()))
+        .unwrap();
+    drop(tx);
+    handle.join().expect("pipeline worker panicked");
+}
+
 const WIRING_MODEL: &str = "ledger-wiring-model";
 
 /// What the second worker pass left behind.
@@ -491,7 +512,7 @@ struct WiringOutcome {
 /// that must never be contacted. Its `model_name` is also the model string
 /// the worker resolves, which pins the watermark's `synth_model`.
 fn run_wiring_case(synth_model: Option<&str>, with_provider: bool) -> WiringOutcome {
-    run_wiring_case_with(synth_model, with_provider, None, None, false)
+    run_wiring_case_with(synth_model, with_provider, None, None, false, false)
 }
 
 /// The LLM stimulus for [`run_wiring_case_with`]: a 200 JSON body, or a
@@ -517,6 +538,11 @@ fn run_wiring_case_with(
     llm: Option<MockLlm>,
     doc_content: Option<&str>,
     drop_kick_table: bool,
+    // #480 (owner ruling (b) 2026-12-11): when `true`, the SECOND worker pass
+    // sends `PipelineJob::embed_recovery` instead of `PipelineJob::ingest` —
+    // the job the reconcile tick's recovery queue sends. The first pass is
+    // always a plain ingest so the deposit row exists.
+    embed_recovery_job: bool,
 ) -> WiringOutcome {
     // The ledger keys deposits by the vault-relative handle.
     const REL: &str = "immutable-source-files/agents/wiring.md";
@@ -664,7 +690,11 @@ fn run_wiring_case_with(
     let log_path = vault.join(".brain").join("errors.log");
     let _ = std::fs::remove_file(&log_path);
 
-    run_vault_ingest(&db_path, &vault, &doc_path);
+    if embed_recovery_job {
+        run_vault_embed_recovery_job(&db_path, &vault, &doc_path);
+    } else {
+        run_vault_ingest(&db_path, &vault, &doc_path);
+    }
 
     // With the fault injected the ledger table is gone: the outcome cannot
     // be read and none is asserted (the stderr line IS the evidence).
@@ -710,6 +740,44 @@ fn deposit_watcher_lane_kick_with_stale_watermark_calls_provider_and_fails() {
     assert_eq!(out.contact, Ok(()), "a stale watermark must reach the LLM");
     assert_eq!(out.state, "failed", "got: {:?}", out.error);
     assert!(out.error.is_some(), "the failure reason must ride along");
+}
+
+/// `run_wiring_case_with`'s fixture with the #480 embedding-recovery job as
+/// the second pass's stimulus (owner ruling (b) 2026-12-11): the job the
+/// reconcile tick's `requeue_unembedded_docs` sends.
+fn run_vault_embed_recovery_case(synth_model: Option<&str>, with_provider: bool) -> WiringOutcome {
+    run_wiring_case_with(synth_model, with_provider, None, None, false, true)
+}
+
+/// #480 (owner ruling (b) 2026-12-11; synthesis-ledger-honesty §7.5.6): the
+/// embedding-recovery job must never start a synthesis attempt on a stale or
+/// missing watermark — the worker guard short-circuits before any LLM call.
+#[test]
+fn embed_recovery_job_never_synthesizes_without_a_current_watermark() {
+    // Stale watermark: the fixture stamps the document's watermark
+    // `synth_model` to "stale-model" (the first argument is the stamped
+    // watermark, not the config `model_name`, which stays WIRING_MODEL —
+    // that is the model string the worker resolves). Same setup as the
+    // #396 negative control (`tests/pipeline.rs:708`), but here the #480
+    // guard must short-circuit BEFORE the provider call, so expect NO
+    // provider contact and NO ledger state advance: the deposit row keeps
+    // its pre-synthesis state.
+    let out = run_vault_embed_recovery_case(Some("stale-model"), true);
+    assert_eq!(
+        out.contact,
+        Err(std::io::ErrorKind::WouldBlock),
+        "the #480 guard must short-circuit before any LLM call"
+    );
+    assert_eq!(out.state, "queued_watcher", "got: {:?}", out.error);
+}
+
+#[test]
+fn embed_recovery_job_synthesizes_on_a_current_watermark() {
+    // Current watermark (config model_name = WIRING_MODEL, the string the
+    // worker resolves): the guard passes and the librarian leg runs to
+    // `ingested` exactly like the ingest path (tests/pipeline.rs:693).
+    let out = run_vault_embed_recovery_case(Some(WIRING_MODEL), true);
+    assert_eq!((out.state.as_str(), out.error), ("ingested", None));
 }
 
 /// #396 §7.1 pin, FLIPPED by OQ-2 ruling A (T4): the no-provider librarian
@@ -768,6 +836,7 @@ fn ledger442_worker_case_a_all_dropped_watcher_lane_ledger_failed() {
         Some(MockLlm::Json(llm)),
         None,
         false,
+        false,
     );
     assert_eq!(
         out.state, "failed",
@@ -794,6 +863,7 @@ fn ledger442_worker_wisdom_false_deposit_ends_skipped() {
         None,
         Some("---\nwisdom: false\n---\n# Wiring\n\nThe exporter ships with retry budgets disabled.\n"),
         false,
+        false,
     );
     assert_eq!(
         out.state, "skipped",
@@ -815,7 +885,7 @@ fn ledger442_worker_wisdom_false_deposit_ends_skipped() {
 /// — the flip is recorded in the LEDGER for the Errata.
 #[test]
 fn ledger442_worker_untyped_error_lands_failed_with_text() {
-    let out = run_wiring_case_with(Some("stale-model"), false, None, None, false);
+    let out = run_wiring_case_with(Some("stale-model"), false, None, None, false, false);
     assert_eq!(
         out.state, "failed",
         "RED (OQ-2 A): an untyped librarian error must land `failed`, got: {:?}",
@@ -851,6 +921,7 @@ fn ledger442_worker_ledger_fault_prints_one_stderr_line_and_continues() {
             Some(MockLlm::Status(500)),
             None,
             true,
+            false,
         );
         let _ = out;
         return;

@@ -199,10 +199,10 @@ fn test_app_open_runs_v7_schema() {
         .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
         .unwrap();
     // Bumped from 11 to 12 by MIGRATION_V12 (see
-    // docs/superpowers/specs/2026-08-26-fix-run-wiki-heal-source-ref-contract.md
+    // docs/superpowers/specs/2026-08-26-fix-run-wiki-reconcile-source-ref-contract.md
     // §4 / §6 — V12 idempotently multiplies seconds-valued
     // `llm_wiki_entries.deleted_at` by 1000 to lock the timestamp-unit
-    // contract for the heal writers).
+    // contract for the reconcile writers).
     //
     // Bumped from 12 to 14 by the ingest drain-stall watchdog (see
     // docs/superpowers/specs/2026-08-31-ingest-drain-stall-watchdog-design.md):
@@ -803,7 +803,7 @@ fn okf_migration_aborts_without_fallback_records_diagnostic_and_retries_succeeds
                 "the abort message must name the recovery action, got: {message}"
             );
 
-            // Spec §2.5 r6-M2: the diagnostic is recorded for heal to
+            // Spec §2.5 r6-M2: the diagnostic is recorded for reconcile to
             // surface.
             let diag = read_okf_migration_diagnostic(&conn)
                 .expect("read diagnostic")

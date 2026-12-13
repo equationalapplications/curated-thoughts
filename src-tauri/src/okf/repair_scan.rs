@@ -8,8 +8,8 @@
 //! Classification reuses the write path's `read_existing_token` (strict-first,
 //! tolerant fallback): a note is reported only when BOTH the strict parse and
 //! the tolerant fallback fail, i.e. it would yield `existing_unparsable:*` on
-//! a write. Notes that strict-parse fail but heal via the fallback are NOT
-//! reported — they are exactly what the healing path fixes.
+//! a write. Notes that strict-parse fail but reconcile via the fallback are NOT
+//! reported — they are exactly what the reconciling path fixes.
 
 use std::path::Path;
 
@@ -159,7 +159,7 @@ mod tests {
         let broken = "---\nokf_version: 0.1\nprofile: llm-wiki/1\ntitle: Broken\nentity_type: fact\ncreated_at: 2026-09-25T00:00:00Z\n---\n";
         // NOTE (controller, after initially "correcting" this): a colon-title
         // fixture would NOT be reported here — it fails strict parse but the
-        // tolerant fallback recovers its token, i.e. it heals on the next
+        // tolerant fallback recovers its token, i.e. it reconciles on the next
         // edit. This scan reports only notes that fail BOTH paths. That is
         // the designed semantics (see module doc), verified with a serde_yaml
         // probe before restoring the child's original fixture.

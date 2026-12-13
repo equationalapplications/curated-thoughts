@@ -6,7 +6,7 @@ vi.mock('@equationalapplications/react-llm-wiki', () => ({
   createWiki: vi.fn().mockReturnValue({
     setup: vi.fn().mockResolvedValue(undefined),
     read: vi.fn().mockResolvedValue({ facts: [] }),
-    runHeal: vi.fn().mockResolvedValue(undefined),
+    runReconcile: vi.fn().mockResolvedValue(undefined),
   }),
   WikiBusyError: class WikiBusyError extends Error {},
 }));
@@ -32,7 +32,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useWikiStatus } from '../hooks/useWikiStatus';
 import { VaultPanel } from '../components/settings/VaultPanel';
-import { initWorkspaceId, getWorkspaceId, tieredRead, startAutoHeal, getEntityRoutingForPath, wiki, setupWiki, forwardWikiDiagnostic, makeWikiOptions } from '../lib/wiki';
+import { initWorkspaceId, getWorkspaceId, tieredRead, startAutoReconcile, getEntityRoutingForPath, wiki, setupWiki, forwardWikiDiagnostic, makeWikiOptions } from '../lib/wiki';
 import { runWikiReindex } from '../lib/tauri';
 
 describe('initWorkspaceId', () => {
@@ -100,7 +100,7 @@ describe('tieredRead', () => {
     vi.mocked(createWiki).mockReturnValue({
       setup: vi.fn().mockResolvedValue(undefined),
       read: vi.fn().mockResolvedValue({ facts: [] }),
-      runHeal: vi.fn().mockResolvedValue(undefined),
+      runReconcile: vi.fn().mockResolvedValue(undefined),
     });
     vi.mocked(listen).mockResolvedValue(() => {});
     vi.mocked(invoke).mockResolvedValue(true);
@@ -122,7 +122,7 @@ describe('tieredRead', () => {
     vi.mocked(createWiki).mockReturnValue({
       setup: vi.fn().mockResolvedValue(undefined),
       read: vi.fn().mockResolvedValue({ facts: [] }),
-      runHeal: vi.fn().mockResolvedValue(undefined),
+      runReconcile: vi.fn().mockResolvedValue(undefined),
     });
     vi.mocked(listen).mockResolvedValue(() => {});
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
@@ -148,7 +148,7 @@ describe('tieredRead', () => {
     vi.mocked(createWiki).mockImplementation(() => ({
       setup: setupMock,
       read: vi.fn().mockResolvedValue({ facts: [] }),
-      runHeal: vi.fn().mockResolvedValue(undefined),
+      runReconcile: vi.fn().mockResolvedValue(undefined),
     }));
     vi.mocked(listen).mockResolvedValue(() => {});
     vi.mocked(invoke).mockResolvedValue(false);
@@ -188,7 +188,7 @@ describe('tieredRead', () => {
     vi.mocked(createWiki).mockImplementation(() => ({
       setup: setupMock,
       read: vi.fn().mockResolvedValue({ facts: [] }),
-      runHeal: vi.fn().mockResolvedValue(undefined),
+      runReconcile: vi.fn().mockResolvedValue(undefined),
     }));
     vi.mocked(listen).mockResolvedValue(() => {});
     vi.mocked(invoke).mockResolvedValue(true);
@@ -273,20 +273,20 @@ describe('tieredRead', () => {
   });
 });
 
-describe('startAutoHeal', () => {
+describe('startAutoReconcile', () => {
   beforeEach(() => vi.clearAllMocks());
 
   it('subscribes to vault-event and returns cleanup', () => {
-    const cleanup = startAutoHeal();
+    const cleanup = startAutoReconcile();
     expect(listen).toHaveBeenCalledWith('vault-event', expect.any(Function));
     expect(typeof cleanup).toBe('function');
   });
 
-  it('invokes the Rust auto-heal command only on Deleted events', async () => {
+  it('invokes the Rust auto-reconcile command only on Deleted events', async () => {
     vi.useFakeTimers();
     vi.mocked(invoke).mockResolvedValue(undefined);
 
-    const cleanup = startAutoHeal();
+    const cleanup = startAutoReconcile();
     const callback = vi.mocked(listen).mock.calls[0][1] as (event: { payload: { kind: string; path: string } }) => void;
 
     callback({ payload: { kind: 'Added', path: '/Users/foo/documents/note.md' } });
@@ -295,7 +295,7 @@ describe('startAutoHeal', () => {
 
     callback({ payload: { kind: 'Deleted', path: '/Users/foo/documents/note.md' } });
     await vi.advanceTimersByTimeAsync(3000);
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith('run_wiki_heal');
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith('run_wiki_reconcile');
 
     cleanup();
     vi.useRealTimers();
@@ -310,7 +310,7 @@ describe('VaultPanel', () => {
       ingestStage: null,
       ingestSubject: null,
       librarian: false,
-      healing: false,
+      reconciling: false,
       pruning: true,
       forgetting: false,
       busy: true,
@@ -408,7 +408,7 @@ describe('makeWikiOptions engine-default pins (llm-wiki 8.0.2 bump)', () => {
   it('pins librarian and maintenance so the 8.0.0 default flip cannot leak in', () => {
     // spec 2026-11-10-llm-wiki-8-bump: engine 8.0.0 changed the defaults to
     // librarian 'ops' and maintenance 'deferred'. An unpinned config would
-    // silently stop write()-time extraction and heal — this assertion is
+    // silently stop write()-time extraction and reconcile — this assertion is
     // the tripwire; remove it only when the ops/deferred adoption spec lands.
     const opts = makeWikiOptions(false, 'schema-org');
     expect(opts.config?.librarian).toEqual({ strategy: 'legacy' });
@@ -423,7 +423,7 @@ describe('setupWiki boot gate', () => {
     vi.mocked(createWiki).mockReturnValue({
       setup: vi.fn().mockResolvedValue(undefined),
       read: vi.fn().mockResolvedValue({ facts: [] }),
-      runHeal: vi.fn().mockResolvedValue(undefined),
+      runReconcile: vi.fn().mockResolvedValue(undefined),
     });
     vi.mocked(listen).mockImplementation((async (event: string) => {
       if (event === 'outbox-worker-started') {

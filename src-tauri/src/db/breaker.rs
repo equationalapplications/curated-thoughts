@@ -1,8 +1,8 @@
 //! Cross-process bulk-deletion circuit breaker (issue #271 spec §8(b) + §10).
 //!
-//! Three heal/destructive writers share ONE budget in `llm_wiki_meta`:
-//! the scheduler + `ct heal` (via `db::heal::heal_invalid_sources_conn`),
-//! the GUI "Heal Database" button (`lib.rs::heal_lost_librarian_inferred`),
+//! Three reconcile/destructive writers share ONE budget in `llm_wiki_meta`:
+//! the scheduler + `ct reconcile` (via `db::reconcile::reconcile_invalid_sources_conn`),
+//! the GUI "Reconcile Database" button (`lib.rs::reconcile_lost_librarian_inferred`),
 //! and regrade's hard-delete purge (`db::evidence_regrade::purge_doomed_rows`).
 //! The counter lives in the database, so concurrent processes (desktop app,
 //! `ct` CLI, MCP sidecar) share the same spent budget with no TOCTOU —
@@ -22,13 +22,13 @@
 //!
 //! Threshold math is `max(⌈0.05·L⌉, 10)` for BOTH writers (plan Global
 //! Constraints pin), each computed from its OWN denominator:
-//! heal's selection (`source_type='librarian_inferred' AND source_ref IS NOT
+//! reconcile's selection (`source_type='librarian_inferred' AND source_ref IS NOT
 //! NULL AND deleted_at IS NULL`) and regrade's `librarian_evidence JOIN live
 //! entries` count. Denominators stay separate per writer exactly as pinned.
 //!
 //! Refusal rules, in order:
 //! 1. **Tripped epoch** — `spent >= own_threshold` refuses everything until
-//!    an operator resets (`ct heal --reset-breaker`).
+//!    an operator resets (`ct reconcile --reset-breaker`).
 //! 2. **Full population (rev-34 Small-L rule)** — `|doomed| >= L` refuses
 //!    outright whatever the budget says: a batch that would remove the
 //!    ENTIRE selected population is the brain-wipe shape this breaker exists
@@ -49,7 +49,7 @@
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 
-/// Meta key holding heal's snapshotted denominator L.
+/// Meta key holding reconcile's snapshotted denominator L.
 pub const BREAKER_L_HEAL: &str = "breaker_L_heal";
 /// Meta key holding regrade's snapshotted denominator L.
 pub const BREAKER_L_REGRADE: &str = "breaker_L_regrade";
@@ -106,9 +106,9 @@ fn threshold_for(l: i64) -> i64 {
     five_pct.max(THRESHOLD_FLOOR)
 }
 
-/// Heal's denominator L: the pass's own selection — live
+/// Reconcile's denominator L: the pass's own selection — live
 /// `librarian_inferred` rows carrying a source_ref (spec §10 pins the SQL).
-pub fn heal_denominator(conn: &Connection) -> Result<i64> {
+pub fn reconcile_denominator(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row(
         "SELECT COUNT(*) FROM llm_wiki_entries
           WHERE deleted_at IS NULL
@@ -119,13 +119,13 @@ pub fn heal_denominator(conn: &Connection) -> Result<i64> {
     )?)
 }
 
-/// Heal's threshold from ITS denominator.
-pub fn heal_threshold(conn: &Connection) -> Result<i64> {
-    Ok(threshold_for(heal_denominator(conn)?))
+/// Reconcile's threshold from ITS denominator.
+pub fn reconcile_threshold(conn: &Connection) -> Result<i64> {
+    Ok(threshold_for(reconcile_denominator(conn)?))
 }
 
 /// Regrade's denominator L: `librarian_evidence` rows joined to LIVE entries
-/// (a different table than heal's — spec §10 pins the SQL verbatim).
+/// (a different table than reconcile's — spec §10 pins the SQL verbatim).
 pub fn regrade_denominator(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row(
         "SELECT COUNT(*) FROM librarian_evidence le
@@ -221,7 +221,7 @@ pub fn breaker_check(
         write_meta(conn, BREAKER_TRIPPED_KEY, 1)?;
         return Ok(BreakerVerdict::Refuse {
             reason: format!(
-                "bulk-deletion breaker TRIPPED: shared spent {spent} / this writer's threshold {own_threshold} (a tripped epoch does NOT roll over — investigate, then `ct heal --reset-breaker`)"
+                "bulk-deletion breaker TRIPPED: shared spent {spent} / this writer's threshold {own_threshold} (a tripped epoch does NOT roll over — investigate, then `ct reconcile --reset-breaker`)"
             ),
         });
     }
@@ -255,7 +255,7 @@ pub fn breaker_check(
     Ok(BreakerVerdict::Allow)
 }
 
-/// `ct heal --reset-breaker`: delete the epoch timestamp, the shared spent
+/// `ct reconcile --reset-breaker`: delete the epoch timestamp, the shared spent
 /// counter, the tripped marker and both `breaker_L_*` keys in ONE IMMEDIATE
 /// transaction (the transaction is opened HERE so no caller can reset
 /// partially — spec §10 pins the single-txn shape).

@@ -2073,9 +2073,9 @@ pub(crate) fn run_synthesis_areas_with_completer(
     }
 
     // Issue #299: the delete-event pass can remove the note's `documents`
-    // row while synthesis sits in its LLM leg (nightly heal-trigger dotfiles
+    // row while synthesis sits in its LLM leg (nightly reconcile-trigger dotfiles
     // live only ~3s). The DB correctly refuses writes that reference the
-    // deleted note, and the delete+heal pass already owns that state — so
+    // deleted note, and the delete+reconcile pass already owns that state — so
     // before writing anything, skip quietly when the trigger row is gone.
     if !trigger_document_exists(conn, trigger_doc_id)? {
         eprintln!("[synthesis] source vanished mid-synthesis, skipping writes: {source_path}");
@@ -2190,7 +2190,7 @@ fn trigger_document_exists(conn: &Connection, doc_id: i64) -> Result<bool> {
 /// #298 honesty: that is a FAILURE, not a quiet success, so the deposit kick
 /// records `failed` with this message (typed so the pipeline worker adds no
 /// journal write of its own). The issue-#299 exception still holds: when the
-/// trigger document is gone the delete+heal pass owns the state, so the run
+/// trigger document is gone the delete+reconcile pass owns the state, so the run
 /// stays a benign skip. `Ok(false)` (not `?`) keeps a failed existence probe
 /// from masking the synthesis failure.
 fn finish_failed_synthesis(
@@ -3364,7 +3364,7 @@ mod tests {
     }
 
     /// #298 / #299 boundary: a failing LLM leg on a document that was deleted
-    /// meanwhile stays a benign skip, because delete+heal owns that state.
+    /// meanwhile stays a benign skip, because delete+reconcile owns that state.
     #[test]
     fn source_deleted_while_llm_fails_is_a_benign_skip() {
         struct DeleteThenFail {
@@ -3444,10 +3444,10 @@ mod tests {
     }
 
     /// Issue #299: the delete-event pass can remove the note's `documents`
-    /// row while synthesis sits in its LLM leg (the nightly heal-trigger
+    /// row while synthesis sits in its LLM leg (the nightly reconcile-trigger
     /// dotfiles live only ~3s). The write loop then hits the
     /// `curated_proposal_sources.doc_id` FK — the DB correctly refuses to
-    /// reference the already-deleted note, and the delete+heal pass already
+    /// reference the already-deleted note, and the delete+reconcile pass already
     /// resolves the state, so synthesis must treat "source vanished" as a
     /// BENIGN skip: Ok, no proposal, and nothing for the pipeline to mirror
     /// into errors.log as a `librarian error ... FOREIGN KEY constraint
