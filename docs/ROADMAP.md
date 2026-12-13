@@ -203,6 +203,8 @@ residual ask; closed as not planned by owner ruling 2026-12-11), and
 
 #410, #480 — Done — merged 2026-12-12, PR #491, spec specs/2026-12-11-issue-410-480-reconcile-quote-resolution/spec.md (#480 folded into the #410 spec by owner ruling 2026-12-11; #341 stays parked)
 
+Residual (PR #491, spec Errata): split `ct reconcile` silently discards `--confirm-drift`/`--waive-drift`; Wave B's #341 lane should fold or pin those flags on the same surface.
+
 *Why here:* **reconcile** is the Librarian's upkeep job (part of it was
 formerly called "heal"). Today its sweep can retire many facts at once even though
 the text they quote still exists in their source file. That is the
