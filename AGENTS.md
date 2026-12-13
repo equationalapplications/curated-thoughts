@@ -73,10 +73,13 @@ inconsistently-set `CARGO_TARGET_DIR`. Follow these rules exactly.
   open handles (`lsof +D`) and remove it.
 - **Worktrees**: Rust/cargo work runs SERIAL — never inside a parallel wave
   (2 concurrent cargo worktrees max machine-wide). Wave done includes
-  `git worktree remove` + build-dir cleanup; verify `df -h /` before the next
-  stage.
-- **Post-session sweep**: `du -sh .cargo-shared-target` and check for stray
-  `target/` dirs before ending a session that ran Rust gates.
+  `git worktree remove` + build-dir cleanup; verify the filesystem that holds
+  `$CARGO_TARGET_DIR` before the next stage (`df -h /mnt/kv-work` for
+  worktree lanes, `df -h /` for primary-clone runs) — never just `/`.
+- **Post-session sweep**: `du -sh "$CARGO_TARGET_DIR"` (resolves to the
+  shared cache from a worktree, `.cargo-shared-target` from the primary
+  clone) and check for stray `target/` dirs before ending a session that ran
+  Rust gates.
 - **HARD BAN — never wipe the warm cargo cache** (owner ruling 2026-12-13,
   card t_2c1d9357): agents and closeout scripts are strictly forbidden from
   running `cargo clean` or deleting/resetting the shared `CARGO_TARGET_DIR` —
@@ -115,7 +118,9 @@ inconsistently-set `CARGO_TARGET_DIR`. Follow these rules exactly.
 - **Build-hygiene profiles**: the workspace `[profile.dev]` and
   `[profile.test]` sections in the root `Cargo.toml` carry
   `debug = "line-tables-only"` (owner-directed 2026-12-12). They MUST stay
-  identical to each other — `cargo check`, `--lib`, and `--tests` then share
-  one unified `.rlib` graph; changing one alone mints new artifact hashes and
-  strands dead artifacts beside the warm cache. Do not remove these to
-  "speed up a build"; the profile IS the disk-space fix.
+  identical to each other — every artifact then lands under ONE profile
+  hash: `cargo check` emits `.rmeta` metadata only (no codegen), and later
+  `--lib`/`--tests` builds reuse that metadata while sharing one compiled
+  `.rlib` graph among themselves; changing one profile alone mints new
+  artifact hashes and strands dead artifacts beside the warm cache. Do not
+  remove these to "speed up a build"; the profile IS the disk-space fix.

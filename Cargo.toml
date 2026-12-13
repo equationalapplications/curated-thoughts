@@ -40,8 +40,10 @@ rmcp = { version = "3.1" }
 # per full battery run (the #491 lane twice breached the /mnt/kv-work 30G
 # floor this way). `line-tables-only` keeps symbolized file:line panic
 # backtraces while shrinking that footprint ~80%. dev and test MUST stay
-# identical so `cargo check`, `--lib`, and `--tests` share one unified
-# `.rlib` graph; changing either one alone mints new artifact hashes and
+# identical so every artifact lands under ONE profile hash: `cargo check`
+# emits `.rmeta` metadata only (no codegen), and later `--lib`/`--tests`
+# builds reuse that metadata while sharing one compiled `.rlib` graph among
+# themselves; changing either one alone mints new artifact hashes and
 # strands dead artifacts beside the warm cache.
 [profile.dev]
 debug = "line-tables-only"
