@@ -130,7 +130,7 @@ enum Cmd {
         allow_bulk: bool,
     },
     /// Run the ontology repair pass ALONE (D14 split): census + drift gate +
-    /// ontology writes, exactly the section the former combined `ct reconcile`
+    /// ontology writes, exactly the section the former combined `ct heal`
     /// ran after the source sweep (write; requires --yes).
     OntologyRepair {
         /// Confirm the write.
@@ -147,7 +147,7 @@ enum Cmd {
     },
     /// DEPRECATED alias for `ct reconcile` (D14): prints a deprecation
     /// notice on stderr, then runs the pre-split combined behavior (source
-    /// sweep + ontology repair section, the exact former `ct reconcile` output)
+    /// sweep + ontology repair section, the exact former `ct heal` output)
     /// so existing scripts keep working.
     #[command(name = "heal")]
     ReconcileAlias {
@@ -1439,7 +1439,7 @@ fn run(cmd: Cmd, matches: &clap::ArgMatches) -> Result<i32> {
             allow_bulk,
         } => {
             if !yes {
-                reconcile_refuse()
+                reconcile_refuse(false)
             } else {
                 // plan-p6-m1: the --yes arm returns the sweep's own exit code.
                 cli_common::reconcile_run(confirm_drift, waive_drift, reset_breaker, allow_bulk)
@@ -1468,7 +1468,7 @@ fn run(cmd: Cmd, matches: &clap::ArgMatches) -> Result<i32> {
             // real commands.
             eprintln!("ct heal is deprecated; use ct reconcile for the source sweep and ct ontology-repair for the ontology pass");
             if !yes {
-                reconcile_refuse()
+                reconcile_refuse(true)
             } else {
                 cli_common::reconcile_alias_run(
                     confirm_drift,
@@ -1748,6 +1748,11 @@ fn librarian_run_cmd(yes: bool, force: bool) -> Result<i32> {
 }
 
 /// The `ct reconcile` / `ct heal` (alias) no-`--yes` refusal (write gate).
+/// The read-only ontology census below runs ONLY on the alias path: the
+/// split `ct reconcile --yes` no longer performs the ontology writes, so
+/// reporting them as pending from the split command's refusal would
+/// misdirect the operator (T4 cycle-1 item 3) — `ct ontology-repair` has
+/// its own refusal (`ontology_repair_refuse`) that prints the same census.
 /// Path-only resolution so a fresh brain (no brain.db yet) can still print
 /// the refusal with the planned db path (same gate shape as `Ingest`,
 /// ct.rs:303-318). Spec §6 also asks for the live-row count the pass WOULD
@@ -1758,7 +1763,7 @@ fn librarian_run_cmd(yes: bool, force: bool) -> Result<i32> {
 /// is missing or unwritable, the read-only open itself can fail — the count
 /// then shows "?" on a populated brain, which is the documented fallback,
 /// not a bug (round-3 m4).
-fn reconcile_refuse() -> Result<i32> {
+fn reconcile_refuse(alias: bool) -> Result<i32> {
     let db_path = tauri_app_lib::retrieval::resolve_brain_paths().db_path;
     let live = tauri_app_lib::retrieval::open_brain_readonly(&db_path)
         .ok()
@@ -1779,25 +1784,29 @@ fn reconcile_refuse() -> Result<i32> {
         "refusing: `ct reconcile` would evaluate {live} live librarian_inferred row(s) and soft-delete the ungrounded ones in {} (a write). Pass --yes to proceed.",
         db_path.display()
     );
-    // Read-only ontology census + drift section (plan-p3-M1): the SAME
-    // computation as the --yes pass but strictly read-only — the manifest
-    // ensure is computed in memory and reported as "ensure pending
-    // (read-only)" (R2.4.4 r12-m4), NO watermark stamp, NO brain.db
-    // creation. All census and drift text goes to STDERR; stdout stays
-    // empty so scripts reading stdout keep working (plan-p10-m8). On an
-    // old-schema database the census reports "schema pending (read-only)"
-    // instead of failing (plan-p9-M3).
-    if let Ok(mut ro) = tauri_app_lib::retrieval::open_brain_readonly(&db_path) {
-        let report = tauri_app_lib::db::ontology_repair::ontology_repair_pass(
-            &mut ro,
-            tauri_app_lib::db::ontology_repair::DriftFlag::None,
-            false,
-        );
-        // Final-review folded minor: the refusal arm used to discard the
-        // report (`let _ =`), swallowing a census fault the operator needs
-        // to see before --yes.
-        if let Some(err) = &report.error {
-            eprintln!("ontology census: error: {err}");
+    // Read-only ontology census + drift section (plan-p3-M1), ALIAS PATH
+    // ONLY (T4 cycle-1 item 3): the SAME computation as the --yes pass but
+    // strictly read-only — the manifest ensure is computed in memory and
+    // reported as "ensure pending (read-only)" (R2.4.4 r12-m4), NO
+    // watermark stamp, NO brain.db creation. All census and drift text goes
+    // to STDERR; stdout stays empty so scripts reading stdout keep working
+    // (plan-p10-m8). On an old-schema database the census reports "schema
+    // pending (read-only)" instead of failing (plan-p9-M3). The split
+    // `ct reconcile` skips this block: its --yes pass performs no ontology
+    // writes, and `ct ontology-repair --yes` is the operator's recovery.
+    if alias {
+        if let Ok(mut ro) = tauri_app_lib::retrieval::open_brain_readonly(&db_path) {
+            let report = tauri_app_lib::db::ontology_repair::ontology_repair_pass(
+                &mut ro,
+                tauri_app_lib::db::ontology_repair::DriftFlag::None,
+                false,
+            );
+            // Final-review folded minor: the refusal arm used to discard the
+            // report (`let _ =`), swallowing a census fault the operator needs
+            // to see before --yes.
+            if let Some(err) = &report.error {
+                eprintln!("ontology census: error: {err}");
+            }
         }
     }
     Ok(1)

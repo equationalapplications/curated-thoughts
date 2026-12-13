@@ -227,7 +227,7 @@ INSERT OR IGNORE INTO schema_version (version) VALUES (11);
 /// all candidates above the threshold.
 pub const MIGRATION_V12: &str = "
 -- Promote seconds-valued soft-deletes to milliseconds so the timestamp-unit
--- audit (curated-thoughts-runwikireconcile-bug-2026-08-26 §C) sees a single
+-- audit (curated-thoughts-runwikiheal-bug-2026-08-26 §C) sees a single
 -- convention across the column.
 UPDATE llm_wiki_entries
    SET deleted_at = deleted_at * 1000
@@ -485,7 +485,7 @@ CREATE INDEX IF NOT EXISTS idx_curated_proposal_deleted_sources_hash
 ";
 
 /// V26 — ontology node-type gate wave-1 tables (spec
-/// `2026-10-03-ontology-node-type-gate-and-reconcile-design.md` §2.9.1/§3).
+/// `2026-10-03-ontology-node-type-gate-and-heal-design.md` §2.9.1/§3).
 ///
 /// Three CT-owned tables, one per wave-1 concern:
 ///

@@ -201,7 +201,7 @@ residual ask; closed as not planned by owner ruling 2026-12-11), and
 
 ### Step 4 — Reconcile never throws away good facts
 
-#410, #480 — Done — merged 2026-12-12, PR #491, spec specs/2026-12-11-issue-410-480-reconcile-quote-resolution/spec.md (#480 folded into the #410 spec by owner ruling 2026-12-11; #341 stays parked)
+#410, #480 — Done — merging via PR #491 (spec specs/2026-12-11-issue-410-480-reconcile-quote-resolution/spec.md; #480 folded into the #410 spec by owner ruling 2026-12-11; #341 stays parked)
 
 Residual (PR #491, spec Errata): split `ct reconcile` silently discards `--confirm-drift`/`--waive-drift` (recorded in the spec Errata).
 

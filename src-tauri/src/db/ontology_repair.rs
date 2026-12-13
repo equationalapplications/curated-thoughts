@@ -115,7 +115,7 @@ pub struct OntologyRepairReport {
     pub unusable_manifests: Vec<String>,
 }
 
-/// Run the ontology reconcile pass. `apply == false` is the read-only
+/// Run the ontology repair pass. `apply == false` is the read-only
 /// (non-`--yes`) census: everything computed, NOTHING written (the ensure
 /// is computed in memory and reported as "ensure pending (read-only)",
 /// no watermark stamp). Errors are caught into [`OntologyRepairReport::error`].
@@ -217,7 +217,7 @@ fn run_inner(
         // Old-schema database on a read-only path (plan-p9-M3): report,
         // never fail — `ct ontology-repair --yes` is the path that migrates.
         eprintln!(
-            "ontology reconcile: schema pending (read-only) — new-table census unavailable; \
+            "ontology-repair: schema pending (read-only) — new-table census unavailable; \
              run `ct ontology-repair --yes` once to migrate"
         );
         return Ok(());
@@ -257,7 +257,7 @@ fn run_inner(
     //    refused (plan-p7-m3); source-reconcile above already ran.
     if degraded.is_degraded() || !ties.is_empty() {
         eprintln!(
-            "ontology reconcile: ingest config is degraded or tied — destructive ontology \
+            "ontology-repair: ingest config is degraded or tied — destructive ontology \
              actions REFUSED (the source reconcile above was not blocked); fix config.json \
              and re-run"
         );
@@ -314,11 +314,11 @@ fn run_inner(
     //    run under unconfirmed drift likewise still runs the census (the
     //    operator sees the state the drift hides) but skips the remap pass
     //    and the watermark below.
-    match check_drift_flag(&mut report.drift, &flag, "ontology reconcile") {
+    match check_drift_flag(&mut report.drift, &flag, "ontology-repair") {
         DriftCheck::Unconfirmed => {
             report.skipped_reason = Some("unconfirmed_drift".into());
             eprintln!(
-                "ontology reconcile: unconfirmed drift report — ontology retypes/remaps \
+                "ontology-repair: unconfirmed drift report — ontology retypes/remaps \
                  skipped this run"
             );
             drift_unconfirmed_apply = apply;
@@ -328,7 +328,7 @@ fn run_inner(
             // storage; the waive event lives in this output only.
             report.skipped_reason = Some("drift_waived".into());
             eprintln!(
-                "ontology reconcile: drift waived — no retypes, remaps, or watermark \
+                "ontology-repair: drift waived — no retypes, remaps, or watermark \
                  storage this run"
             );
             return Ok(());
@@ -356,7 +356,7 @@ fn run_inner(
         };
         if pending > 0 || foreign > 0 || !unusable.is_empty() {
             eprintln!(
-                "ontology reconcile: ensure pending (read-only): {pending} manifest(s) would \
+                "ontology-repair: ensure pending (read-only): {pending} manifest(s) would \
                  be extended/ensured, {foreign} foreign manifest(s) lack a preferred \
                  fallback, {} manifest(s) carry a vocabulary that cannot gate (every \
                  new-entity mint on them is held)",
@@ -367,7 +367,7 @@ fn run_inner(
         // finding: one generic `--fallback` prescription dead-ended on an
         // empty declared set and targeted `tier_fact` for entity rows).
         for (entity_id, reason) in &unusable {
-            eprintln!("ontology reconcile: manifest `{entity_id}` cannot gate: {reason}");
+            eprintln!("ontology-repair: manifest `{entity_id}` cannot gate: {reason}");
         }
         report.unusable_manifests = unusable.into_iter().map(|(id, _)| id).collect();
         report.census = census(conn)?;
@@ -391,7 +391,7 @@ fn run_inner(
         // report's counts stay zero because nothing was retyped.
         let would = remap_pass(conn, &ctx, true)?;
         eprintln!(
-            "ontology reconcile: confirming drift would retype {} entit(ies), queue {}, \
+            "ontology-repair: confirming drift would retype {} entit(ies), queue {}, \
              report-only {}",
             would.retyped, would.queued, would.report_only
         );
@@ -557,7 +557,7 @@ fn remap_pass(
         if any_unresolved && (map_has_off || ledger_source_dir.is_some()) {
             counts.report_only += 1;
             eprintln!(
-                "ontology reconcile: {id} ({entity_type}) report-only — a source no longer \
+                "ontology-repair: {id} ({entity_type}) report-only — a source no longer \
                  resolves on an off-scoped brain (R2.3.2/R2.3.5)"
             );
             continue;
@@ -571,7 +571,7 @@ fn remap_pass(
         if crate::wiki_graph::wiki_get_ontology(conn, &id).is_err() {
             counts.queued += 1;
             eprintln!(
-                "ontology reconcile: {id} ({entity_type}) has an UNREADABLE entity manifest \
+                "ontology-repair: {id} ({entity_type}) has an UNREADABLE entity manifest \
                  row — report-or-hold (r4-m4); queued, not retyped"
             );
             continue;
@@ -616,7 +616,7 @@ fn remap_pass(
             ) {
                 counts.queued += 1;
                 eprintln!(
-                    "ontology reconcile: {id} ({entity_type}) surfaced via origin ledger \
+                    "ontology-repair: {id} ({entity_type}) surfaced via origin ledger \
                      reason={reason} — queued for ruling"
                 );
                 continue;
@@ -626,7 +626,7 @@ fn remap_pass(
         if any_off_source {
             counts.queued += 1;
             eprintln!(
-                "ontology reconcile: {id} ({entity_type}) has an off-directory source — \
+                "ontology-repair: {id} ({entity_type}) has an off-directory source — \
                  report-or-queue, never auto-retyped (R2.3.6)"
             );
             continue;
@@ -670,8 +670,8 @@ fn remap_pass(
                     // (concurrent retype/archive). Nothing was written; say
                     // so rather than let a previewed retype vanish silently.
                     eprintln!(
-                        "ontology reconcile: {id} changed concurrently (was '{entity_type}') — \
-                         alias retype skipped; re-run reconcile to re-evaluate it"
+                        "ontology-repair: {id} changed concurrently (was '{entity_type}') — \
+                         alias retype skipped; re-run `ct ontology-repair` to re-evaluate it"
                     );
                 }
                 tx.commit()?;
@@ -679,7 +679,7 @@ fn remap_pass(
             None => {
                 counts.queued += 1;
                 eprintln!(
-                    "ontology reconcile: {id} drifted type '{entity_type}' has no applicable \
+                    "ontology-repair: {id} drifted type '{entity_type}' has no applicable \
                      signed alias — queued for a Kurt ruling (R2.6.3)"
                 );
             }
@@ -708,7 +708,7 @@ fn census(conn: &Connection) -> Result<CensusReport> {
     )?;
     if off > 0 {
         eprintln!(
-            "ontology reconcile census (R2.9.3): {off} entity manifest row(s) carry \
+            "ontology-repair census (R2.9.3): {off} entity manifest row(s) carry \
              mode='off' — reported, not migrated; only deliberate \
              ct_entity_optouts rows skip the gate"
         );
@@ -723,7 +723,7 @@ fn census(conn: &Connection) -> Result<CensusReport> {
     };
     if unmarked {
         eprintln!(
-            "ontology reconcile census: the tier_fact manifest row is absent, not \
+            "ontology-repair census: the tier_fact manifest row is absent, not \
              strict, or unreadable — the gate SKIPs or holds (§2.3.1); only a \
              deliberate opt-out differs"
         );

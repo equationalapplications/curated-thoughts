@@ -141,7 +141,7 @@ pub(crate) fn read_existing_token(content: &str) -> Result<String, TokenReadErro
         }
         return Err(TokenReadError::NoToken);
     }
-    // Tolerant fallback (issue #231 reconciling path) over the SAME buffer the
+    // Tolerant fallback (issue #231 healing path) over the SAME buffer the
     // strict parse saw.
     let mut hits: Vec<&str> = Vec::new();
     for line in inner.lines() {

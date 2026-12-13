@@ -527,7 +527,7 @@ fn migrate(conn: &Connection, vault_root: Option<VaultRoots>, db_dir: Option<&Pa
         // keeps `MAX(version) < 20` a durable "recovery pending" marker that
         // reconcile defers to (see `source_ref_is_still_grounded`), makes every
         // open retry the (idempotent) re-grade, and gates V21 below until
-        // the brain settles — an exceptional, loudly-WARNed, self-reconciling
+        // the brain settles — an exceptional, loudly-WARNed, self-healing
         // state rather than an availability outage.
         let mut v20_settled = true;
         let now_ms = crate::db::commit::ms_now();
@@ -841,7 +841,7 @@ fn migrate(conn: &Connection, vault_root: Option<VaultRoots>, db_dir: Option<&Pa
     }
 
     // V26 — ontology node-type gate wave-1 tables
-    // (spec docs/superpowers/specs/2026-10-03-ontology-node-type-gate-and-reconcile-design.md
+    // (spec docs/superpowers/specs/2026-10-03-ontology-node-type-gate-and-heal-design.md
     // §2.9.1/§3): `entity_type_origin` (type-origin ledger),
     // `entity_redirects` (merge loser→survivor), `ct_entity_optouts`
     // (entity-level opt-out marker).

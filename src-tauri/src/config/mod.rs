@@ -99,7 +99,7 @@ impl IngestTier {
 }
 
 /// Directory-level gate mode for the node/edge ontology gate (spec
-/// 2026-10-03-ontology-node-type-gate-and-reconcile §2.2, R2.2.1/R2.2.3).
+/// 2026-10-03-ontology-node-type-gate-and-heal §2.2, R2.2.1/R2.2.3).
 /// Values are LOWERCASE and case-sensitive: a hand-edited `"Off"` is a bad
 /// value — dropped by salvage with `ingest_ontology_degraded` set, never
 /// silently parsed into a legal value.

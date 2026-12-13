@@ -12364,4 +12364,76 @@ mod source_ref_grounded_tests {
             "an ordinary quote resolving first must not mask the deposit quote (#491 round 2)"
         );
     }
+
+    /// T4 cycle-1 item 6a (pin): an UNLINKED proposal (no
+    /// `curated_proposal_sources` rows → `DocScope::Global`) gets NO quote
+    /// fallback even when the quote is nonempty and matches a live chunk
+    /// brain-wide — global quote resolution is rejected (spec §7). The
+    /// pre-existing unlinked pin used an empty quote, so only this guard
+    /// carried the nonempty case; this test pins the guard itself.
+    #[test]
+    fn unlinked_proposal_with_quote_gets_no_fallback() {
+        let conn = open_in_memory().unwrap();
+        let doc = doc_410(&conn, "/v/unlinked-qtd.md");
+        let text = "Unlinked proposal body sentence one. Unlinked proposal body sentence two. \
+                    Unlinked proposal body sentence three. Unlinked proposal body sentence four.";
+        chunk_410(&conn, doc, "/v/unlinked-qtd.md", text, 0);
+        let token = fact_410(
+            &conn,
+            "fact_unlinked_qtd",
+            "prop_never_linked",
+            &dead_hash_evidence_410("prop_never_linked", text),
+        );
+        assert!(!source_ref_is_still_grounded(&conn, &token));
+    }
+
+    /// T4 cycle-1 item 6b (pin): the fallback searches ONLY the proposal's
+    /// source documents — a quote that survives in a document OUTSIDE the
+    /// proposal's doc set does not ground (spec §3.2/§7).
+    #[test]
+    fn quote_outside_doc_set_does_not_ground() {
+        let conn = open_in_memory().unwrap();
+        let doc_a = doc_410(&conn, "/v/in-scope.md");
+        let doc_b = doc_410(&conn, "/v/out-of-scope.md");
+        let text = "Out-of-scope body sentence one. Out-of-scope body sentence two. \
+                    Out-of-scope body sentence three. Out-of-scope body sentence four.";
+        chunk_410(&conn, doc_b, "/v/out-of-scope.md", text, 0);
+        link_proposal_410(&conn, "prop_scope", &[doc_a]);
+        let token = fact_410(
+            &conn,
+            "fact_scope",
+            "prop_scope",
+            &dead_hash_evidence_410("prop_scope", text),
+        );
+        assert!(!source_ref_is_still_grounded(&conn, &token));
+    }
+
+    /// T4 cycle-1 item 6c (pin): a unique quote match whose stored chunk
+    /// hash no longer reproduces from the chunk's CURRENT inputs is drift
+    /// (`QuoteMatch::HashMismatch`) and never rescues — drifted content is
+    /// never admitted by the fallback (spec §3.2, never a silent rescue).
+    /// Only the ambiguous case was pinned before; this pins the drift
+    /// verdict on the grounding path.
+    #[test]
+    fn drifted_quote_match_does_not_rescue() {
+        let conn = open_in_memory().unwrap();
+        let path = "/v/drifted.md";
+        let doc = doc_410(&conn, path);
+        let text = "Drifted body sentence one. Drifted body sentence two. \
+                    Drifted body sentence three. Drifted body sentence four.";
+        chunk_410(&conn, doc, path, text, 0);
+        // Move the chunk's position: the stored hash no longer reproduces
+        // from the current (text, path, position) inputs, while the quote
+        // still uniquely matches the chunk's normalized text.
+        conn.execute("UPDATE chunks SET position = position + 7", [])
+            .unwrap();
+        link_proposal_410(&conn, "prop_drift", &[doc]);
+        let token = fact_410(
+            &conn,
+            "fact_drift",
+            "prop_drift",
+            &dead_hash_evidence_410("prop_drift", text),
+        );
+        assert!(!source_ref_is_still_grounded(&conn, &token));
+    }
 }

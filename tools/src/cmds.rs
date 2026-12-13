@@ -136,7 +136,7 @@ pub fn ingest_run(trust_new_links: bool) -> Result<()> {
             }
         }
         Err(e) => {
-            // Reconciliation is a reconciling pass, not a precondition for
+            // Reconciliation is a healing pass, not a precondition for
             // ingesting. Report and continue.
             eprintln!("warn: reconciliation failed: {e}");
         }
@@ -261,8 +261,8 @@ pub fn ingest_run(trust_new_links: bool) -> Result<()> {
 /// `db::reconcile::reconcile_invalid_sources_conn` the GUI scheduler uses, then print
 /// ONE JSON object on stdout — the flattened `ReconcileSummary`
 /// (`evaluated`/`soft_deleted`/`edges_purged`, keys byte-compatible with the
-/// former combined `ct reconcile` output). The ontology repair section lives on
-/// its own subcommand (`ct ontology-repair`, D14 split); `ct reconcile` remains a
+/// former combined `ct heal` output). The ontology repair section lives on
+/// its own subcommand (`ct ontology-repair`, D14 split); `ct heal` remains a
 /// deprecated alias that runs BOTH sections for script compatibility.
 /// Human-readable drift/census text goes to STDERR from inside the pass; a
 /// stray `println!` here would break every `ct reconcile --yes | jq` script.
@@ -336,7 +336,7 @@ pub fn reconcile_run(
 
 /// `ct ontology-repair` body (D14 split): run the ontology repair pass ALONE
 /// — census + drift gate + ontology writes, exactly the section the former
-/// combined `ct reconcile` ran after the source sweep. Prints ONE JSON object on
+/// combined `ct heal` ran after the source sweep. Prints ONE JSON object on
 /// stdout — `{"ontology": <OntologyRepairReport>}`, the same `ontology`
 /// section shape (and key) the combined output used. Human-readable
 /// drift/census text goes to STDERR from inside the pass. The write gate
@@ -377,9 +377,9 @@ pub fn ontology_repair_run(
     Ok(exit)
 }
 
-/// DEPRECATED `ct reconcile` alias body (D14): the pre-split combined behavior —
+/// DEPRECATED `ct heal` alias body (D14): the pre-split combined behavior —
 /// source sweep, then the ontology repair pass, then ONE JSON object on
-/// stdout with the exact former `ct reconcile` shape (flattened `ReconcileSummary` +
+/// stdout with the exact former `ct heal` shape (flattened `ReconcileSummary` +
 /// `ontology` section, keys byte-compatible). The deprecation notice itself
 /// is printed by the caller (bin/ct.rs) BEFORE the write gate so it reaches
 /// stderr even on the refusal path.

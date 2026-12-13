@@ -476,7 +476,10 @@ fn schema_writes_ontology_schema_watermark_and_drift() {
         );
 
         // Drift report fires on the next pass: stamp the pre-change hash as
-        // the recorded watermark, then run `ct reconcile` (report arm).
+        // the recorded watermark, then run `ct ontology-repair` (report
+        // arm) — the census/drift-carrying refusal (T4 cycle-1 item 3: the
+        // split `ct reconcile` refusal no longer runs the ontology census;
+        // the drift report is ontology-repair work).
         {
             let conn = rusqlite::Connection::open(dir.join("brain.db")).unwrap();
             conn.execute(
@@ -486,7 +489,7 @@ fn schema_writes_ontology_schema_watermark_and_drift() {
             )
             .unwrap();
         }
-        let out = run_ct(dir, &["reconcile"]);
+        let out = run_ct(dir, &["ontology-repair"]);
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
             err.contains("ontology drift"),

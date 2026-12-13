@@ -27,11 +27,9 @@ Reviewer: this fence governs what is SETTLED. Do not re-raise adjudicated ground
 - `1516caa6` — CodeRabbit round-2 fold (all-quotes tier classification).
 - (This fence commit itself is docs-only.)
 
-## 4. Live state at fence-write time (controller-verified via `gh` CLI, 2026-12-13 ~12:40 EST)
+## 4. Live state at fence-write time
 
-- PR #491: OPEN, not draft, MERGEABLE; reviewDecision CHANGES_REQUESTED is a STALE CodeRabbit review from the pre-fold push — all 10 review threads (9 + 1) are RESOLVED.
-- Head at fence write: `1516caa6` + fence commit. CI on `1516caa6`: CodeRabbit/CodeQL/check/frontend/release-config/tauri-alignment/Analyze(js) PASS; rust-ubuntu, rust-macos, Analyze(rust) pending at fence time (full 10-check matrix runs on every push).
-- CI has no Rustfmt gate failure pending: `cargo fmt --check` clean on all touched files, `cargo clippy --all-targets -- -D warnings` exit 0 on both crates (src-tauri WITH `--features test-utils,mcp-server`).
+Point-in-time CI/thread snapshot REMOVED at the T4 cycle-1 fold (T4 item 9): this file is committed pre-merge and would otherwise freeze transient PR state onto main. The durable ground is §1–§3 and §5; live state lives in the PR itself.
 
 ## 5. What this round is
 

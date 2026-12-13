@@ -579,10 +579,14 @@ fn heal_alias_yes_with_degraded_config_still_source_reconciles_but_refuses_ontol
     });
 }
 
-/// plan-p9-M3: read-only `ct reconcile` (no --yes) on an OLD-SCHEMA database
-/// reports "schema pending (read-only)" instead of failing; stdout empty.
+/// plan-p9-M3: read-only refusal on an OLD-SCHEMA database reports
+/// "schema pending (read-only)" instead of failing; stdout empty. The
+/// census-carrying refusal is now the `ct heal` ALIAS path (T4 cycle-1
+/// item 3: the split `ct reconcile` performs no ontology writes, so its
+/// refusal no longer reports the ontology census — `ct ontology-repair`
+/// keeps its own census refusal).
 #[test]
-fn reconcile_refusal_on_old_schema_db_reports_schema_pending_readonly() {
+fn heal_alias_refusal_on_old_schema_db_reports_schema_pending_readonly() {
     let brain = tempdir().unwrap();
     let dir = brain.path().to_path_buf();
     let dir_str = dir.to_str().unwrap().to_string();
@@ -601,13 +605,39 @@ fn reconcile_refusal_on_old_schema_db_reports_schema_pending_readonly() {
             )
             .unwrap();
         }
-        let out = run_ct(&dir, &["reconcile"]);
+        let out = run_ct(&dir, &["heal"]);
         assert_eq!(out.status.code(), Some(1));
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
             err.contains("schema pending (read-only)"),
             "census must degrade to a note: {err}"
         );
+        assert!(
+            out.stdout.is_empty(),
+            "refusal arm keeps stdout empty for scripts"
+        );
+    });
+}
+
+/// T4 cycle-1 item 3: the SPLIT `ct reconcile` (no --yes) refusal prints
+/// the live-row count but NO ontology census — the split --yes pass
+/// performs no ontology writes, and `ct ontology-repair --yes` is the
+/// operator's recovery path. stdout stays empty.
+#[test]
+fn split_reconcile_refusal_skips_the_ontology_census() {
+    let brain = tempdir().unwrap();
+    let dir = brain.path().to_path_buf();
+    let dir_str = dir.to_str().unwrap().to_string();
+    with_vars([("CURATED_BRAIN_DIR", Some(dir_str.as_str()))], move || {
+        init_brain_db(&dir);
+        let out = run_ct(&dir, &["reconcile"]);
+        assert_eq!(out.status.code(), Some(1));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !err.contains("ontology-repair census") && !err.contains("schema pending"),
+            "split reconcile refusal must not run the ontology census: {err}"
+        );
+        assert!(err.contains("refusing"), "still the write gate: {err}");
         assert!(
             out.stdout.is_empty(),
             "refusal arm keeps stdout empty for scripts"
