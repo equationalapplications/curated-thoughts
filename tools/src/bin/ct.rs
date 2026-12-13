@@ -1747,7 +1747,7 @@ fn librarian_run_cmd(yes: bool, force: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// The `ct reconcile` / `ct reconcile` (alias) no-`--yes` refusal (write gate).
+/// The `ct reconcile` / `ct heal` (alias) no-`--yes` refusal (write gate).
 /// Path-only resolution so a fresh brain (no brain.db yet) can still print
 /// the refusal with the planned db path (same gate shape as `Ingest`,
 /// ct.rs:303-318). Spec §6 also asks for the live-row count the pass WOULD
