@@ -1498,6 +1498,12 @@ fn write_synthesized_event(conn: &Connection, entity_id: &str, summary: &str) ->
     )?;
     Ok(())
 }
+/// WI-B (#481): `parse_and_validate`'s result — (validated proposals,
+/// predicate `dropped` reasons, reported-only `reported_drops`, eligible
+/// count). Type alias keeps the signature clippy-`type_complexity` clean
+/// without `#[allow]`.
+type ParsedSynthesisOutput = (Vec<ValidatedProposal>, Vec<String>, Vec<String>, usize);
+
 #[allow(clippy::too_many_arguments)]
 fn parse_and_validate(
     raw_json: &str,
@@ -1508,7 +1514,7 @@ fn parse_and_validate(
     trigger_doc_id: i64,
     areas: &AreasVocab,
     areas_configured: bool,
-) -> Result<(Vec<ValidatedProposal>, Vec<String>, Vec<String>, usize)> {
+) -> Result<ParsedSynthesisOutput> {
     let stripped = strip_json_fences(raw_json);
     let parsed: LlmSynthesisOutput =
         serde_json::from_str(&stripped).context("invalid synthesis JSON")?;
@@ -4974,7 +4980,10 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(validated.is_empty(), "the unknown target still drops the proposal");
+        assert!(
+            validated.is_empty(),
+            "the unknown target still drops the proposal"
+        );
         assert!(
             dropped.is_empty(),
             "a designed empty must NOT carry a predicate drop: {dropped:?}"
@@ -5073,7 +5082,10 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(validated.is_empty(), "the unknown target still drops the proposal");
+        assert!(
+            validated.is_empty(),
+            "the unknown target still drops the proposal"
+        );
         assert!(
             dropped.is_empty(),
             "RED (r1 M5): a designed empty must NOT carry a predicate drop even without `area`: {dropped:?}"
