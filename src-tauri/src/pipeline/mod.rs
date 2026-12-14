@@ -2179,13 +2179,25 @@ mod watchdog_integration_tests {
                 let vault = tmp.path().join("vault");
                 let rel = "immutable-source-files/agents/wi-d-nohost.md";
                 std::fs::create_dir_all(vault.join("immutable-source-files/agents")).unwrap();
-                std::fs::write(vault.join(rel), "The exporter ships with retry budgets disabled.\n")
-                    .unwrap();
+                std::fs::write(
+                    vault.join(rel),
+                    "The exporter ships with retry budgets disabled.\n",
+                )
+                .unwrap();
                 let db_path = tmp.path().join("brain.db");
-                crate::db::connection::open_app_db(&db_path, None).unwrap();
                 {
-                    let conn = rusqlite::Connection::open(&db_path).unwrap();
-                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+                    let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+                    // Rooted-brain simulation: the in-test env is rootless, so
+                    // V22 defers and the V25 deposit_kick_state table is never
+                    // created (v29 precedent; a real kick lane runs rooted).
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+                        [],
+                    )
+                    .unwrap();
+                    crate::db::connection::migrate_open_db(&conn, None).unwrap();
+                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None)
+                        .unwrap();
                 }
 
                 let (tx, rx) = sync_channel::<PipelineJob>(8);
@@ -2200,8 +2212,10 @@ mod watchdog_integration_tests {
                     status_tx,
                     heartbeat,
                 );
-                tx.send(PipelineJob::ingest_counted(vault.join(rel).to_string_lossy().into_owned()))
-                    .unwrap();
+                tx.send(PipelineJob::ingest_counted(
+                    vault.join(rel).to_string_lossy().into_owned(),
+                ))
+                .unwrap();
                 drop(tx);
                 let join = std::thread::spawn(move || worker.run());
                 join.join().unwrap();
@@ -2227,7 +2241,10 @@ mod watchdog_integration_tests {
                         |r| r.get(0),
                     )
                     .unwrap_or(None);
-                assert!(synth.is_none(), "no synthesis attempt may stamp a watermark");
+                assert!(
+                    synth.is_none(),
+                    "no synthesis attempt may stamp a watermark"
+                );
             },
         );
     }
@@ -2263,13 +2280,25 @@ mod watchdog_integration_tests {
                 let vault = tmp.path().join("vault");
                 let rel = "immutable-source-files/agents/wi-d-configured-error.md";
                 std::fs::create_dir_all(vault.join("immutable-source-files/agents")).unwrap();
-                std::fs::write(vault.join(rel), "The exporter ships with retry budgets disabled.\n")
-                    .unwrap();
+                std::fs::write(
+                    vault.join(rel),
+                    "The exporter ships with retry budgets disabled.\n",
+                )
+                .unwrap();
                 let db_path = tmp.path().join("brain.db");
-                crate::db::connection::open_app_db(&db_path, None).unwrap();
                 {
-                    let conn = rusqlite::Connection::open(&db_path).unwrap();
-                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+                    let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+                    // Rooted-brain simulation: the in-test env is rootless, so
+                    // V22 defers and the V25 deposit_kick_state table is never
+                    // created (v29 precedent; a real kick lane runs rooted).
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+                        [],
+                    )
+                    .unwrap();
+                    crate::db::connection::migrate_open_db(&conn, None).unwrap();
+                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None)
+                        .unwrap();
                 }
                 // Configured provider pointing at a CLOSED port (127.0.0.1:1 —
                 // the well-known refused port; nothing can listen there without
@@ -2286,11 +2315,7 @@ mod watchdog_integration_tests {
                     },
                     "privacy": { "mode": "connected", "chosen": true }
                 });
-                std::fs::write(
-                    brain_tmp.path().join("config.json"),
-                    config.to_string(),
-                )
-                .unwrap();
+                std::fs::write(brain_tmp.path().join("config.json"), config.to_string()).unwrap();
 
                 let (tx, rx) = sync_channel::<PipelineJob>(8);
                 let heartbeat = Arc::new(Heartbeat::new());
@@ -2304,8 +2329,10 @@ mod watchdog_integration_tests {
                     status_tx,
                     heartbeat,
                 );
-                tx.send(PipelineJob::ingest_counted(vault.join(rel).to_string_lossy().into_owned()))
-                    .unwrap();
+                tx.send(PipelineJob::ingest_counted(
+                    vault.join(rel).to_string_lossy().into_owned(),
+                ))
+                .unwrap();
                 drop(tx);
                 let join = std::thread::spawn(move || worker.run());
                 join.join().unwrap();
@@ -2356,13 +2383,25 @@ mod watchdog_integration_tests {
                 let vault = tmp.path().join("vault");
                 let rel = "immutable-source-files/agents/wi-d-parity.md";
                 std::fs::create_dir_all(vault.join("immutable-source-files/agents")).unwrap();
-                std::fs::write(vault.join(rel), "The exporter ships with retry budgets disabled.\n")
-                    .unwrap();
+                std::fs::write(
+                    vault.join(rel),
+                    "The exporter ships with retry budgets disabled.\n",
+                )
+                .unwrap();
                 let db_path = tmp.path().join("brain.db");
-                crate::db::connection::open_app_db(&db_path, None).unwrap();
                 {
-                    let conn = rusqlite::Connection::open(&db_path).unwrap();
-                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+                    let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+                    // Rooted-brain simulation: the in-test env is rootless, so
+                    // V22 defers and the V25 deposit_kick_state table is never
+                    // created (v29 precedent; a real kick lane runs rooted).
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+                        [],
+                    )
+                    .unwrap();
+                    crate::db::connection::migrate_open_db(&conn, None).unwrap();
+                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None)
+                        .unwrap();
                 }
                 let (tx, rx) = sync_channel::<PipelineJob>(8);
                 let heartbeat = Arc::new(Heartbeat::new());
@@ -2376,8 +2415,10 @@ mod watchdog_integration_tests {
                     status_tx,
                     heartbeat,
                 );
-                tx.send(PipelineJob::ingest_counted(vault.join(rel).to_string_lossy().into_owned()))
-                    .unwrap();
+                tx.send(PipelineJob::ingest_counted(
+                    vault.join(rel).to_string_lossy().into_owned(),
+                ))
+                .unwrap();
                 drop(tx);
                 let join = std::thread::spawn(move || worker.run());
                 join.join().unwrap();
@@ -2412,13 +2453,25 @@ mod watchdog_integration_tests {
                 let vault = tmp.path().join("vault");
                 let rel = "immutable-source-files/agents/wi-d-parity.md";
                 std::fs::create_dir_all(vault.join("immutable-source-files/agents")).unwrap();
-                std::fs::write(vault.join(rel), "The exporter ships with retry budgets disabled.\n")
-                    .unwrap();
+                std::fs::write(
+                    vault.join(rel),
+                    "The exporter ships with retry budgets disabled.\n",
+                )
+                .unwrap();
                 let db_path = tmp.path().join("brain.db");
-                crate::db::connection::open_app_db(&db_path, None).unwrap();
                 {
-                    let conn = rusqlite::Connection::open(&db_path).unwrap();
-                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+                    let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+                    // Rooted-brain simulation: the in-test env is rootless, so
+                    // V22 defers and the V25 deposit_kick_state table is never
+                    // created (v29 precedent; a real kick lane runs rooted).
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+                        [],
+                    )
+                    .unwrap();
+                    crate::db::connection::migrate_open_db(&conn, None).unwrap();
+                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None)
+                        .unwrap();
                 }
                 crate::wisdom_deposit::run_kick_with(
                     db_path.clone(),
@@ -2469,8 +2522,11 @@ mod watchdog_integration_tests {
                 let rel = "immutable-source-files/agents/supersessions/wi-d-super.md";
                 std::fs::create_dir_all(vault.join("immutable-source-files/agents/supersessions"))
                     .unwrap();
-                std::fs::write(vault.join(rel), "# Supersession\n\nSupersedes the old note.\n")
-                    .unwrap();
+                std::fs::write(
+                    vault.join(rel),
+                    "# Supersession\n\nSupersedes the old note.\n",
+                )
+                .unwrap();
                 // (r2 disposition 2) `is_supersession_deposit` relativizes the
                 // worker's ABSOLUTE path via the vault root in the config.json
                 // BESIDE the connection's own brain.db (`librarian/mod.rs:190-207`:
@@ -2485,10 +2541,19 @@ mod watchdog_integration_tests {
                 )
                 .unwrap();
                 let db_path = tmp.path().join("brain.db");
-                crate::db::connection::open_app_db(&db_path, None).unwrap();
                 {
-                    let conn = rusqlite::Connection::open(&db_path).unwrap();
-                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+                    let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+                    // Rooted-brain simulation: the in-test env is rootless, so
+                    // V22 defers and the V25 deposit_kick_state table is never
+                    // created (v29 precedent; a real kick lane runs rooted).
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+                        [],
+                    )
+                    .unwrap();
+                    crate::db::connection::migrate_open_db(&conn, None).unwrap();
+                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None)
+                        .unwrap();
                 }
                 let (tx, rx) = sync_channel::<PipelineJob>(8);
                 let heartbeat = Arc::new(Heartbeat::new());
@@ -2513,7 +2578,7 @@ mod watchdog_integration_tests {
                     // symlink spellings; this is about env-independent determinism.)
                     vault_canon.join(rel).to_string_lossy().into_owned(),
                 ))
-                    .unwrap();
+                .unwrap();
                 drop(tx);
                 let join = std::thread::spawn(move || worker.run());
                 join.join().unwrap();
