@@ -808,7 +808,8 @@ fn migrate(conn: &Connection, vault_root: Option<VaultRoots>, db_dir: Option<&Pa
             --                  pipeline worker owns the outcome, and it advances
             --                  to ingested, skipped or failed — with OQ-2 ruling
             --                  A there is NO untyped-error exception: every
-            --                  synthesis error ends failed.
+            --                  synthesis error ends failed, and so does an
+            --                  ingest-leg error (WI-E, #484).
             --   ingested       TERMINAL: a synthesis attempt completed and the
             --                  watermark certifies the bytes on disk. Only a
             --                  kick-owned outcome write may replace a terminal
@@ -924,6 +925,8 @@ fn migrate(conn: &Connection, vault_root: Option<VaultRoots>, db_dir: Option<&Pa
     // the BODY runs on every open, ungated, per the V27/V30 pattern —
     // gating the body would break the schema guard on rootless opens.
     apply_events_skipped_ids(conn)?;
+    // V37 WI-A (#479) staging table + on-open reaper; see the fn doc.
+    apply_deposit_pending_watcher_outcome(conn)?;
 
     // Deposit-time attribution index (user-confirmation-queue Task 1, spec
     // rev 4.1 §1/D4): the deposit file's frontmatter is authoritative; this
@@ -1512,6 +1515,10 @@ pub(crate) const DEPOSIT_LEDGER_SKIPPED_VERSION: i64 = 35;
 /// CT-local `skipped_item_ids` column on `llm_wiki_events` (nullable TEXT
 /// JSON array of `{"id","reason"}` objects). New tail, post-V35.
 pub(crate) const EVENTS_SKIPPED_IDS_VERSION: i64 = 36;
+/// V37 (#479, WI-A): `deposit_pending_watcher_outcome` staging table for
+/// watcher outcomes that land before the deposit's kick row is seeded. New
+/// tail, post-V36.
+pub(crate) const DEPOSIT_PENDING_OUTCOME_VERSION: i64 = 37;
 
 /// Columns the 9.18.0 engine adds by `ALTER TABLE` in migrations v16/v18/v19
 /// — `(table, column, declared type)`, the type copied verbatim from the
@@ -2001,6 +2008,50 @@ fn apply_events_skipped_ids(conn: &Connection) -> Result<()> {
             [EVENTS_SKIPPED_IDS_VERSION],
         )?;
     }
+    Ok(())
+}
+
+/// V37 (#479, WI-A): NEW migration, never the V25 batch — every real brain
+/// is already past V25 (r1 B1). The table DDL is idempotent and runs on every
+/// open (the V27/V30 body-ungated pattern). The STAMP keeps the tail
+/// predicate: it fires only when the fresh stamp equals the immediately
+/// preceding tail ([`EVENTS_SKIPPED_IDS_VERSION`]), so a rootless open with
+/// V22 deferred never stamps past it. The bounded reaper (r1 B2) also runs on
+/// EVERY open, outside any stamp gate: without it, staged rows would sit
+/// unconsumed forever (an outcome whose file never re-deposits — e.g. after
+/// `clear_vault_tables` — is never applied; the 7-day TTL bounds that waste).
+/// The mtime token itself compares the OUTCOME's record time against the
+/// file's CURRENT mtime, so an old-but-newer-than-the-file outcome can still
+/// win — age alone never disqualifies a row.
+fn apply_deposit_pending_watcher_outcome(conn: &Connection) -> Result<()> {
+    static MIGRATION_V37: &str = "
+        CREATE TABLE IF NOT EXISTS deposit_pending_watcher_outcome (
+             path       TEXT PRIMARY KEY,
+             state      TEXT NOT NULL
+                        CHECK(state IN ('ingested','skipped','failed','no_ingest_host')),
+             error      TEXT,
+             outcome_ms INTEGER NOT NULL
+        );";
+    conn.execute_batch(MIGRATION_V37)?;
+    let stamped_now: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+        [],
+        |r| r.get(0),
+    )?;
+    if stamped_now == EVENTS_SKIPPED_IDS_VERSION {
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_version (version) VALUES (?1)",
+            [DEPOSIT_PENDING_OUTCOME_VERSION],
+        )?;
+    }
+    let cutoff = crate::db::commit::ms_now() - 7 * 24 * 60 * 60 * 1000;
+    conn.execute(
+        "DELETE FROM deposit_pending_watcher_outcome
+          WHERE outcome_ms < ?1
+            AND rowid IN (SELECT rowid FROM deposit_pending_watcher_outcome
+                           WHERE outcome_ms < ?1 LIMIT 1000)",
+        [cutoff],
+    )?;
     Ok(())
 }
 
@@ -3720,6 +3771,116 @@ mod tests {
         );
     }
 
+    /// r1 B1 upgrade test: a database stamped V36 (i.e. every pre-WI-A brain)
+    /// gains `deposit_pending_watcher_outcome` on the next open.
+    #[test]
+    fn v37_upgrade_gives_a_v36_database_the_staging_table() {
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        // Simulate a rooted brain that settled V22 (the in-memory test env is
+        // rootless, so V22 defers and the tail sits at 21 otherwise — the
+        // v29_stamp_lands_after_the_ladder_settles precedent). A real brain
+        // is rooted and past V22, which is the upgrade path r1 B1 pins.
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+            [],
+        )
+        .unwrap();
+        // Migrate through the FULL rooted ladder first: the upgrade-under-test
+        // must start from a GENUINE V36 state, not from a V22 ladder entry
+        // (open_in_memory caps at 21 and the manual V22 stamp above leaves the
+        // ladder unrun — the old fixture's DROP+DELETE were effectively no-ops
+        // against a max of 22). A future guard running V37 only when the entry
+        // version is below 36 would pass against a V22 entry while real V36
+        // brains silently miss the staging table (CodeRabbit 4916473214).
+        crate::db::connection::migrate_open_db(&conn, None).unwrap();
+        // Roll the DB back to EXACTLY a V36 state: drop the V37 table and its
+        // stamp, then assert the entry version before re-running the ladder.
+        conn.execute("DROP TABLE deposit_pending_watcher_outcome", [])
+            .unwrap();
+        conn.execute("DELETE FROM schema_version WHERE version = 37", [])
+            .unwrap();
+        let entry: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            entry, 36,
+            "the fixture must enter the upgrade from EXACTLY V36 (pre-WI-A brain)"
+        );
+        crate::db::connection::migrate_open_db(&conn, None).unwrap();
+        let v: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert!(v >= 37, "the ladder must stamp V37");
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'deposit_pending_watcher_outcome'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            exists, 1,
+            "RED (r1 B1): a V36 brain must gain the staging table on upgrade"
+        );
+    }
+
+    /// T4 r1 nit 5 (re-landed in the T4 r2 folds — the first copy was lost in
+    /// a controller restore, caught by the r2 delta as M1): the upgrade test
+    /// above passes on the UNGATED DDL alone (`CREATE TABLE IF NOT EXISTS`
+    /// runs on every open) — the STAMP gate is what needs its own exercise: a
+    /// rootless open with V22 deferred (tail below 36) must never stamp V37,
+    /// exactly like the V25 masking invariant.
+    #[test]
+    fn v37_never_stamps_past_a_deferred_v22() {
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        // NO version 22 insert: the in-memory env is rootless by
+        // construction, V22 defers, and the tail sits at 21.
+        crate::db::connection::migrate_open_db(&conn, None).unwrap();
+        let v: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            v < 22,
+            "the stamp gate must keep V37 unstamped past a deferred V22 — the \
+             deferral invariant caps the whole ladder at 21 (got {v})"
+        );
+        // The ungated DDL still creates the table so a LATER rooted open can
+        // stamp and use it — only the stamp is masked.
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'deposit_pending_watcher_outcome'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 1, "the ungated DDL must still create the table");
+    }
+
+    /// r1 B2 reaper test: a staged row older than 7 days is swept on open.
+    #[test]
+    fn v37_reaper_sweeps_stale_staged_rows_on_open() {
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        let old = 0i64; // UNIX_EPOCH: always older than 7 days
+        conn.execute(
+            "INSERT INTO deposit_pending_watcher_outcome (path, state, error, outcome_ms)
+             VALUES ('/v/old.md', 'failed', NULL, ?1)",
+            [old],
+        )
+        .unwrap();
+        crate::db::connection::migrate_open_db(&conn, None).unwrap();
+        let left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM deposit_pending_watcher_outcome",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            left, 0,
+            "the on-open reaper must delete staged rows older than 7 days"
+        );
+    }
+
     /// `--mcp` has no other migration point: its read connection is read-only
     /// and its lazy RW connection opens the file bare, so without an explicit
     /// migration a brain.db left at an older version keeps failing every write
@@ -4272,7 +4433,7 @@ mod tests {
         let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, EVENTS_SKIPPED_IDS_VERSION, "V36 is the stamp tail");
+        assert_eq!(v, DEPOSIT_PENDING_OUTCOME_VERSION, "V37 is the stamp tail");
 
         // One-shot backfill semantics: an indexed row was backfilled from `hash`;
         // embed_key got NO migration backfill (NULL until a writer stamps it).
@@ -6309,8 +6470,8 @@ mod tests {
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            v, EVENTS_SKIPPED_IDS_VERSION,
-            "V36 is the tail: V22 then V23 then V24 then V25 then V26 then V27 then V28 then V29 \
+            v, DEPOSIT_PENDING_OUTCOME_VERSION,
+            "V37 is the tail (V36 below it): V22 then V23 then V24 then V25 then V26 then V27 then V28 then V29 \
              then V30 then V33 (engine9 mirror) then V34 (OKF v0.3 mirror) then V35 (deposit \
              ledger `skipped`) then V36 (events `skipped_item_ids`; stamp V22-gated, body \
              ungated per the V27/V30 pattern; sso9 31/32 skip \
@@ -6358,7 +6519,7 @@ mod tests {
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            version, EVENTS_SKIPPED_IDS_VERSION,
+            version, DEPOSIT_PENDING_OUTCOME_VERSION,
             "rooted open stamps 26 (ontology gate wave), 27 (embed scheme), \
              28 (two-stage columns), 29 (adjudication hold), 30 (area), \
              33 (engine9 mirror; sso9 31/32 skip in-memory), \
@@ -6485,6 +6646,62 @@ mod tests {
             ("synthesize", true),
             "RED (F2): an absolute documents.path no longer matches V25's \
              vault-relative folder rules — the kick lane loses synthesize+auto"
+        );
+    }
+
+    /// RED (WI-B follow-up, rust-macos CI 2026-12-14): the pipeline fixtures
+    /// — and any caller handed a NON-canonical absolute path (macOS TempDir
+    /// spellings `/var/...` under the `/private/var` symlink, symlinked
+    /// vault roots, CLI-supplied paths) — pass `source_path` under a
+    /// spelling that does NOT prefix-match the CANONICALIZED vault root, so
+    /// `source_path_candidates` relativizes nothing and the V25
+    /// `immutable-source-files/agents` synthesize lane degrades to the
+    /// default `summarize`. Since WI-B's mode gate the §7.2 all-dropped
+    /// classification is mode-dependent, so on macOS this silently landed
+    /// `ingested` in the ledger where the rule-matched lane lands `failed`
+    /// (3 rust-macos `--test pipeline` failures at e703ebec). The
+    /// relativization must also try the CANONICAL spelling of the source
+    /// path — the same derivation family `documents.path` keys come from.
+    #[test]
+    #[cfg(unix)]
+    fn get_folder_mode_matches_v25_rules_for_non_canonical_absolute_paths() {
+        use crate::librarian::get_folder_mode;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real = tmp.path().join("real-vault");
+        let agents = real.join("immutable-source-files/agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("note.md"), "# Note\n").unwrap();
+        // The vault is ALSO reachable under a different absolute spelling (a
+        // symlink — the macOS /var -> /private/var situation, reproducible on
+        // any Unix). The configured root's CANONICAL form is `real`, while
+        // the source path below walks the symlink spelling: exactly the
+        // prefix mismatch that defeats `strip_prefix` against the
+        // canonicalized root.
+        let link = tmp.path().join("linked-vault");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let brain = tmp.path().join("brain");
+        std::fs::create_dir_all(&brain).unwrap();
+        std::fs::write(
+            brain.join("config.json"),
+            serde_json::json!({ "vault_path": real.to_string_lossy() }).to_string(),
+        )
+        .unwrap();
+        let db = crate::db::connection::AppDb::open_with_config(
+            &brain.join("brain.db"),
+            brain.join("config.json"),
+        )
+        .unwrap();
+        let conn = db.0;
+        // The NON-canonical spelling the fixtures (and macOS production
+        // callers) hand the librarian: the file's path THROUGH the symlink.
+        let src = link.join("immutable-source-files/agents/note.md");
+        let (mode, auto) = get_folder_mode(&conn, &src.to_string_lossy());
+        assert_eq!(
+            (mode.as_str(), auto),
+            ("synthesize", true),
+            "RED: a non-canonical absolute source path must still match V25's \
+             vault-relative folder rules — the synthesize lane silently \
+             degrades to the summarize default"
         );
     }
 
@@ -6635,7 +6852,7 @@ mod tests {
         );
         assert_eq!(
             max_version(&conn),
-            EVENTS_SKIPPED_IDS_VERSION,
+            DEPOSIT_PENDING_OUTCOME_VERSION,
             "rooted open stamps 22..29, V30, V33, V34, V35 and V36 (the tail; \
              the last five gated on V22)"
         );
@@ -8858,7 +9075,7 @@ mod tests {
         let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 36, "V36 is the stamp tail after the upgrade open");
+        assert_eq!(v, 37, "V37 is the stamp tail after the upgrade open");
         assert_eq!(
             v35_stamp_rows(&conn, 34),
             1,
@@ -8894,7 +9111,7 @@ mod tests {
         let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 36, "V36 is the stamp tail after the upgrade open");
+        assert_eq!(v, 37, "V37 is the stamp tail after the upgrade open");
         v35_assert_ledger_rows_survive(&conn);
 
         conn.execute(
@@ -8922,8 +9139,8 @@ mod tests {
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            v, 36,
-            "a fresh rooted brain stamps V36 as the tail (V35 landed; V36 rides the same open)"
+            v, 37,
+            "a fresh rooted brain stamps V37 as the tail (V35 landed; V36 rides the same open)"
         );
 
         let sql: String = conn
@@ -8985,8 +9202,8 @@ mod tests {
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            v, 36,
-            "the stamp stays 36 across the re-open (V36 is the tail)"
+            v, DEPOSIT_PENDING_OUTCOME_VERSION,
+            "the stamp lands on the current tail across the re-open (V37, WI-A #479); the ROWS stay identical — the re-open of an already-current brain is the no-op"
         );
     }
 

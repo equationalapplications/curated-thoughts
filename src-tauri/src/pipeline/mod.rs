@@ -347,6 +347,11 @@ impl PipelineWorker {
                             &self.heartbeat,
                             self.my_epoch,
                         );
+                        // WI-E (c) test seam (cfg(test)-only).
+                        #[cfg(test)]
+                        if crate::pipeline::test_only::take_injected_ingest_panic(&path) {
+                            panic!("injected ingest-leg panic (WI-E test seam)");
+                        }
                         match ingest_file(&conn, &profile, &path, force, vault_root_str, &reporter)
                         {
                             Ok(()) => {
@@ -385,6 +390,51 @@ impl PipelineWorker {
                                         }
                                     }
                                 }
+                                // WI-D (#483, owner ruling a): harmonize with
+                                // the kick lane's config gate — with no
+                                // usable generation host the watcher attempt
+                                // is a NON-outcome: row → `no_ingest_host`
+                                // (non-terminal), no synthesis attempt.
+                                // Supersession lane files need no generation
+                                // host (same exemption the kick applies).
+                                // r1 M4: check the supersession exemption
+                                // through librarian::is_supersession_deposit,
+                                // which STRIPS the configured root before the
+                                // prefix check — the worker's `path` is
+                                // absolute and a raw starts_with against the
+                                // vault-relative SUPERSESSIONS_PREFIX never
+                                // matches.
+                                // ONE config load for both the gate and the
+                                // ledger mark (B1: a second read could
+                                // transiently misattribute `PrivacyBlocked`).
+                                let readiness = crate::librarian::llm_generation_configured();
+                                if !crate::librarian::is_supersession_deposit(&conn, &path)
+                                    && !matches!(
+                                        readiness,
+                                        crate::librarian::LlmGenerationReadiness::Usable
+                                    )
+                                {
+                                    if let Some(root) = worker_vault_root.as_deref() {
+                                        if let Err(ledger_err) =
+                                            crate::wisdom_deposit::mark_watcher_lane_no_ingest_host(
+                                                &conn, root, &path, readiness,
+                                            )
+                                        {
+                                            eprintln!(
+                                                "[pipeline] kick ledger write failed: {ledger_err:#}"
+                                            );
+                                        }
+                                    }
+                                    // m1 (T4 r1): a silent skip hides why no
+                                    // synthesis ran — journal the gate decision
+                                    // and the ACTUAL readiness variant (T4 r2
+                                    // nit: the cause is in scope; print it).
+                                    eprintln!(
+                                        "[pipeline] generation host not usable ({readiness:?}); \
+                                         synthesis skipped for {path}"
+                                    );
+                                    return;
+                                }
                                 match crate::librarian::generate_summary(
                                     &mut conn, &path, &model, false,
                                 ) {
@@ -419,7 +469,22 @@ impl PipelineWorker {
                                         // the heuristic parent-of-parent root
                                         // above is wrong for the deposit lane's
                                         // deeper nesting.
-                                        if let Some(root) = worker_vault_root.as_deref() {
+                                        // CodeRabbit 4918288340: respawn_worker
+                                        // bumps the epoch and does NOT stop this
+                                        // worker — it exits at its next stage
+                                        // transition. A superseded worker must
+                                        // not write `failed` onto a row the
+                                        // replacement is still processing (the
+                                        // success marker cannot overwrite a
+                                        // terminal `failed`). Same epoch guard
+                                        // as the stage transitions.
+                                        if self.heartbeat.epoch() != self.my_epoch {
+                                            eprintln!(
+                                                "[pipeline] superseded (epoch {} != {}): synthesis-failure marker skipped for {path}",
+                                                self.my_epoch,
+                                                self.heartbeat.epoch()
+                                            );
+                                        } else if let Some(root) = worker_vault_root.as_deref() {
                                             let reason = format!("{e:#}");
                                             if let Err(ledger_err) =
                                                 crate::wisdom_deposit::mark_watcher_lane_synthesis_failed(
@@ -457,6 +522,34 @@ impl PipelineWorker {
                                 let msg = format!("ingest error {}: {:#}", path, e);
                                 eprintln!("[pipeline] {}", msg);
                                 write_error_log(vault_root.as_deref(), &msg);
+                                // WI-E (#484, owner ruling a): an ingest-leg
+                                // error must advance `queued_watcher` — the
+                                // description promises it is transient. Same
+                                // best-effort marker the synthesis side uses,
+                                // with an honest reason. Refusals returned
+                                // above and never reach this arm.
+                                // CodeRabbit 4918288340: epoch guard — a
+                                // superseded worker must not mark the row the
+                                // replacement is still processing (see the
+                                // synthesis arm above).
+                                if self.heartbeat.epoch() != self.my_epoch {
+                                    eprintln!(
+                                        "[pipeline] superseded (epoch {} != {}): ingest-failure marker skipped for {path}",
+                                        self.my_epoch,
+                                        self.heartbeat.epoch()
+                                    );
+                                } else if let Some(root) = worker_vault_root.as_deref() {
+                                    let reason = format!("ingest_failed: {e:#}");
+                                    if let Err(ledger_err) =
+                                        crate::wisdom_deposit::mark_watcher_lane_synthesis_failed(
+                                            &conn, root, &path, &reason,
+                                        )
+                                    {
+                                        eprintln!(
+                                            "[pipeline] kick ledger write failed: {ledger_err:#}"
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -465,6 +558,30 @@ impl PipelineWorker {
             if let Err(e) = result {
                 let msg = format!("panic processing {}: {:?}", job_path, e);
                 eprintln!("[pipeline] {}", msg);
+                // WI-E (#484): a panic here must also advance
+                // `queued_watcher` (best-effort). r1 m3: this arm catches a
+                // panic in EITHER leg (ingest or synthesis), so the reason
+                // prefix is the neutral `worker_panic:` — never
+                // `ingest_failed:`, which would name the wrong cause.
+                // CodeRabbit 4918288340: epoch guard — a superseded worker
+                // must not mark the row the replacement is still processing
+                // (see the synthesis arm above).
+                if self.heartbeat.epoch() != self.my_epoch {
+                    eprintln!(
+                        "[pipeline] superseded (epoch {} != {}): panic-failure marker skipped for {job_path}",
+                        self.my_epoch,
+                        self.heartbeat.epoch()
+                    );
+                } else if let Some(root) = worker_vault_root.as_deref() {
+                    let reason = format!("worker_panic: {msg}");
+                    if let Err(ledger_err) =
+                        crate::wisdom_deposit::mark_watcher_lane_synthesis_failed(
+                            &conn, root, &job_path, &reason,
+                        )
+                    {
+                        eprintln!("[pipeline] kick ledger write failed: {ledger_err:#}");
+                    }
+                }
             }
             if count_pending {
                 // CAS loop instead of `fetch_update`: the newer Rust
@@ -647,6 +764,34 @@ fn xml_text_content(xml: &str) -> String {
         }
     }
     result
+}
+
+/// WI-E (c) test seam (cfg(test)-only): when armed for a path, the next
+/// ingest leg that processes that path panics ONCE (the slot is taken on
+/// read) before ingest, exercising the
+/// worker's panic arm deterministically. Production never compiles this.
+#[cfg(test)]
+pub(crate) mod test_only {
+    use std::sync::Mutex;
+
+    static INJECT_INGEST_PANIC: Mutex<Option<String>> = Mutex::new(None);
+
+    /// Arm the seam: the ingest leg panics when it processes `path`.
+    pub(crate) fn arm_ingest_panic(path: &str) {
+        *INJECT_INGEST_PANIC.lock().unwrap() = Some(path.to_string());
+    }
+
+    /// (worker-internal) True when the ingest leg must panic for `path`.
+    /// Takes the slot when it matches, so an armed path panics exactly ONCE.
+    pub(crate) fn take_injected_ingest_panic(path: &str) -> bool {
+        let mut slot = INJECT_INGEST_PANIC.lock().unwrap();
+        if slot.as_deref() == Some(path) {
+            slot.take();
+            true
+        } else {
+            false
+        }
+    }
 }
 
 pub(crate) fn write_error_log(vault_path: Option<&std::path::Path>, msg: &str) {
@@ -2127,6 +2272,562 @@ mod watchdog_integration_tests {
         );
     }
 
+    /// (a) Watcher, no host configured → row lands `no_ingest_host`, no attempt
+    /// recorded (no watermark, no entries). RED (pre-WI-D): the attempt errors
+    /// untyped and the row lands terminal `failed`.
+    #[test]
+    fn wi_d_watcher_no_host_routes_no_ingest_host() {
+        let brain_tmp = tempfile::TempDir::new().unwrap();
+        let brain = brain_tmp.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+                ("CURATED_EMBED_STUB", Some("constant8")),
+            ],
+            || {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let vault = tmp.path().join("vault");
+                let rel = "immutable-source-files/agents/wi-d-nohost.md";
+                std::fs::create_dir_all(vault.join("immutable-source-files/agents")).unwrap();
+                std::fs::write(
+                    vault.join(rel),
+                    "The exporter ships with retry budgets disabled.\n",
+                )
+                .unwrap();
+                let db_path = tmp.path().join("brain.db");
+                {
+                    let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+                    // Rooted-brain simulation: the in-test env is rootless, so
+                    // V22 defers and the V25 deposit_kick_state table is never
+                    // created (v29 precedent; a real kick lane runs rooted).
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+                        [],
+                    )
+                    .unwrap();
+                    crate::db::connection::migrate_open_db(&conn, None).unwrap();
+                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None)
+                        .unwrap();
+                }
+
+                let (tx, rx) = sync_channel::<PipelineJob>(8);
+                let heartbeat = Arc::new(Heartbeat::new());
+                let pending = Arc::new(AtomicUsize::new(0));
+                let (status_tx, _status_rx) = mpsc::channel();
+                let worker = PipelineWorker::new_with_vault(
+                    db_path.clone(),
+                    rx,
+                    pending,
+                    Some(vault.clone()),
+                    status_tx,
+                    heartbeat,
+                );
+                tx.send(PipelineJob::ingest_counted(
+                    vault.join(rel).to_string_lossy().into_owned(),
+                ))
+                .unwrap();
+                drop(tx);
+                let join = std::thread::spawn(move || worker.run());
+                join.join().unwrap();
+
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                let (state, error): (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                        [rel],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    (state.as_str(), error.as_deref()),
+                    ("no_ingest_host", None),
+                    "RED (WI-D): no-host watcher attempt must be a non-outcome, got {state} ({error:?})"
+                );
+                // No attempt: no watermark, no entries.
+                let synth: Option<String> = conn
+                    .query_row(
+                        "SELECT synth_hash FROM documents WHERE path = ?1",
+                        [crate::db::queue::virtual_path_key(&vault.join(rel)).unwrap()],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(None);
+                assert!(
+                    synth.is_none(),
+                    "no synthesis attempt may stamp a watermark"
+                );
+            },
+        );
+    }
+
+    /// (T4 r1 M1) Watcher, STRICT privacy + a configured External
+    /// provider → readiness is `PrivacyBlocked`, which takes the SAME no-host
+    /// gate as `Unconfigured` (anything non-`Usable`). The deposit seeded
+    /// `(no_ingest_host, blocked_by_privacy_mode)` via `kick_error_marker`;
+    /// the watcher's non-outcome flip must CARRY that cause through (T4 r1
+    /// M1: the marker was overwritten with NULL, erasing the privacy-block
+    /// cause the ledger exists to record). Config shape follows the repo's
+    /// strict-privacy test (`wisdom_deposit.rs:3358`): config.json in
+    /// `CURATED_BRAIN_DIR` (the brain dir `llm_generation_configured` reads —
+    /// the r2 disposition 2b note on test (b) applies verbatim).
+    #[test]
+    fn wi_d_watcher_privacy_blocked_keeps_the_privacy_marker() {
+        let brain_tmp = tempfile::TempDir::new().unwrap();
+        let brain = brain_tmp.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+                ("CURATED_EMBED_STUB", Some("constant8")),
+            ],
+            || {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let vault = tmp.path().join("vault");
+                let rel = "immutable-source-files/agents/wi-d-privacy.md";
+                std::fs::create_dir_all(vault.join("immutable-source-files/agents")).unwrap();
+                std::fs::write(
+                    vault.join(rel),
+                    "The exporter ships with retry budgets disabled.\n",
+                )
+                .unwrap();
+                // Strict privacy + configured External provider: the readiness
+                // the gate reads is `PrivacyBlocked` (not `Unconfigured`).
+                let config = serde_json::json!({
+                    "vault_path": vault.to_string_lossy(),
+                    "generation": {
+                        "provider": "external",
+                        "external_url": "http://unit.test/v1",
+                        "api_key": "k",
+                        "model_name": "m"
+                    },
+                    "privacy": { "mode": "strict", "chosen": true }
+                });
+                std::fs::write(brain_tmp.path().join("config.json"), config.to_string()).unwrap();
+                let db_path = tmp.path().join("brain.db");
+                {
+                    let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+                    // Rooted-brain simulation (v29 precedent, test (a)).
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+                        [],
+                    )
+                    .unwrap();
+                    crate::db::connection::migrate_open_db(&conn, None).unwrap();
+                    // The deposit seeded the cause the way `kick_error_marker`
+                    // does: strict privacy under an External provider.
+                    crate::wisdom_deposit::set_kick_state(
+                        &conn,
+                        rel,
+                        "no_ingest_host",
+                        Some("blocked_by_privacy_mode"),
+                    )
+                    .unwrap();
+                }
+
+                let (tx, rx) = sync_channel::<PipelineJob>(8);
+                let heartbeat = Arc::new(Heartbeat::new());
+                let pending = Arc::new(AtomicUsize::new(0));
+                let (status_tx, _status_rx) = mpsc::channel();
+                let worker = PipelineWorker::new_with_vault(
+                    db_path.clone(),
+                    rx,
+                    pending,
+                    Some(vault.clone()),
+                    status_tx,
+                    heartbeat,
+                );
+                tx.send(PipelineJob::ingest_counted(
+                    vault.join(rel).to_string_lossy().into_owned(),
+                ))
+                .unwrap();
+                drop(tx);
+                let join = std::thread::spawn(move || worker.run());
+                join.join().unwrap();
+
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                let (state, error): (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                        [rel],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    (state.as_str(), error.as_deref()),
+                    ("no_ingest_host", Some("blocked_by_privacy_mode")),
+                    "T4 r1 M1: the watcher's non-outcome flip must carry the \
+                     seeded privacy cause, got {state} ({error:?})"
+                );
+            },
+        );
+    }
+
+    /// (b, r1 M6) Watcher, CONFIGURED host whose URL refuses → `failed` with the
+    /// provider error (unchanged). Config shape mirrored from the repo's
+    /// configured-provider tests (`wisdom_deposit.rs:3358`
+    /// `strict_privacy_blocked_deposit_seeds_privacy_marker_in_kick_error`,
+    /// `librarian/synthesis.rs:13178`): `config.json` BESIDE brain.db (the
+    /// brain-dir config the env-redirected worker reads, via
+    /// `retrieval::brain_paths_for(dir).config_path`), generation provider
+    /// `external` with `external_url` on a closed port, privacy `connected` +
+    /// `chosen: true` (strict would block BEFORE the attempt and land
+    /// `no_ingest_host`, which is not this test's stimulus).
+    /// (r2 disposition 2b, verified: `llm_generation_configured` reads via
+    /// `get_brain_dir_inner()` = the `CURATED_BRAIN_DIR` env, so the config
+    /// belongs in `brain_tmp/` — NOT beside the worker's `db_path`, which is a
+    /// different brain. The beside-db `config.json` is only needed by
+    /// `is_supersession_deposit` (test (e), which is this test's sibling below).)
+    #[test]
+    fn wi_d_watcher_configured_host_error_still_lands_failed() {
+        let brain_tmp = tempfile::TempDir::new().unwrap();
+        let brain = brain_tmp.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+                ("CURATED_EMBED_STUB", Some("constant8")),
+            ],
+            || {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let vault = tmp.path().join("vault");
+                let rel = "immutable-source-files/agents/wi-d-configured-error.md";
+                std::fs::create_dir_all(vault.join("immutable-source-files/agents")).unwrap();
+                std::fs::write(
+                    vault.join(rel),
+                    "The exporter ships with retry budgets disabled.\n",
+                )
+                .unwrap();
+                let db_path = tmp.path().join("brain.db");
+                {
+                    let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+                    // Rooted-brain simulation: the in-test env is rootless, so
+                    // V22 defers and the V25 deposit_kick_state table is never
+                    // created (v29 precedent; a real kick lane runs rooted).
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+                        [],
+                    )
+                    .unwrap();
+                    crate::db::connection::migrate_open_db(&conn, None).unwrap();
+                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None)
+                        .unwrap();
+                }
+                // Configured provider pointing at a CLOSED port (127.0.0.1:1 —
+                // the well-known refused port; nothing can listen there without
+                // root). Same shape as the repo's configured-provider tests
+                // (`external_url` grep: wisdom_deposit.rs:3358,
+                // synthesis.rs:13178).
+                let config = serde_json::json!({
+                    "vault_path": vault.to_string_lossy(),
+                    "generation": {
+                        "provider": "external",
+                        "external_url": "http://127.0.0.1:1/v1",
+                        "api_key": "FAKE-KEY-NOT-REAL",
+                        "model_name": "m"
+                    },
+                    "privacy": { "mode": "connected", "chosen": true }
+                });
+                std::fs::write(brain_tmp.path().join("config.json"), config.to_string()).unwrap();
+
+                let (tx, rx) = sync_channel::<PipelineJob>(8);
+                let heartbeat = Arc::new(Heartbeat::new());
+                let pending = Arc::new(AtomicUsize::new(0));
+                let (status_tx, _status_rx) = mpsc::channel();
+                let worker = PipelineWorker::new_with_vault(
+                    db_path.clone(),
+                    rx,
+                    pending,
+                    Some(vault.clone()),
+                    status_tx,
+                    heartbeat,
+                );
+                tx.send(PipelineJob::ingest_counted(
+                    vault.join(rel).to_string_lossy().into_owned(),
+                ))
+                .unwrap();
+                drop(tx);
+                let join = std::thread::spawn(move || worker.run());
+                join.join().unwrap();
+
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                let (state, error): (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                        [rel],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    state, "failed",
+                    "a CONFIGURED host's genuine provider error still lands terminal failed"
+                );
+                let msg = error.as_deref().unwrap_or_default();
+                assert!(
+                    !msg.is_empty(),
+                    "the provider error text must be journaled in the ledger row"
+                );
+                // CodeRabbit 4916473233: `failed` + nonempty error is also
+                // satisfied by an ingest-stage failure (`ingest_failed: …`)
+                // that never contacted the provider. The stimulus provider URL
+                // is `http://127.0.0.1:1/v1` — the librarian's provider error
+                // chain carries the attempted URL, so asserting its host:port
+                // proves the failure happened at the PROVIDER stage (an ingest
+                // read error cannot contain it).
+                assert!(
+                    msg.contains("127.0.0.1:1"),
+                    "the error must come from the PROVIDER attempt (expected the attempted URL in the librarian error chain), got: {msg}"
+                );
+            },
+        );
+    }
+
+    /// (c, r1 M6 written in full) Cross-lane parity: the same no-host input
+    /// through the kick and the watcher ends in the IDENTICAL row state
+    /// (`no_ingest_host`, NULL error). Watcher side: test (a)'s harness. Kick
+    /// side: `run_kick_with` with `EmbedProfile::default()` under the same
+    /// no-host env (the kick's `host_unavailable_exit` is pinned NULL-error by
+    /// `kick_ingests_from_vault_not_cwd`, wisdom_deposit.rs:3445). Each side
+    /// gets its own scratch brain; stimuli are identical: same rel path, same
+    /// file body, no generation host.
+    #[test]
+    fn wi_d_kick_and_watcher_parity_on_no_host() {
+        // ── WATCHER side: test (a)'s harness verbatim (different rel name). ──
+        let brain_tmp_w = tempfile::TempDir::new().unwrap();
+        let brain_w = brain_tmp_w.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain_w.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+                ("CURATED_EMBED_STUB", Some("constant8")),
+            ],
+            || {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let vault = tmp.path().join("vault");
+                let rel = "immutable-source-files/agents/wi-d-parity.md";
+                std::fs::create_dir_all(vault.join("immutable-source-files/agents")).unwrap();
+                std::fs::write(
+                    vault.join(rel),
+                    "The exporter ships with retry budgets disabled.\n",
+                )
+                .unwrap();
+                let db_path = tmp.path().join("brain.db");
+                {
+                    let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+                    // Rooted-brain simulation: the in-test env is rootless, so
+                    // V22 defers and the V25 deposit_kick_state table is never
+                    // created (v29 precedent; a real kick lane runs rooted).
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+                        [],
+                    )
+                    .unwrap();
+                    crate::db::connection::migrate_open_db(&conn, None).unwrap();
+                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None)
+                        .unwrap();
+                }
+                let (tx, rx) = sync_channel::<PipelineJob>(8);
+                let heartbeat = Arc::new(Heartbeat::new());
+                let pending = Arc::new(AtomicUsize::new(0));
+                let (status_tx, _status_rx) = mpsc::channel();
+                let worker = PipelineWorker::new_with_vault(
+                    db_path.clone(),
+                    rx,
+                    pending,
+                    Some(vault.clone()),
+                    status_tx,
+                    heartbeat,
+                );
+                tx.send(PipelineJob::ingest_counted(
+                    vault.join(rel).to_string_lossy().into_owned(),
+                ))
+                .unwrap();
+                drop(tx);
+                let join = std::thread::spawn(move || worker.run());
+                join.join().unwrap();
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                let (state, error): (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                        [rel],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    (state.as_str(), error.as_deref()),
+                    ("no_ingest_host", None),
+                    "watcher side must land the non-outcome"
+                );
+            },
+        );
+
+        // ── KICK side: same rel path, same body, no host, via run_kick_with. ──
+        let brain_tmp_k = tempfile::TempDir::new().unwrap();
+        let brain_k = brain_tmp_k.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain_k.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+                ("CURATED_EMBED_STUB", Some("constant8")),
+            ],
+            || {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let vault = tmp.path().join("vault");
+                let rel = "immutable-source-files/agents/wi-d-parity.md";
+                std::fs::create_dir_all(vault.join("immutable-source-files/agents")).unwrap();
+                std::fs::write(
+                    vault.join(rel),
+                    "The exporter ships with retry budgets disabled.\n",
+                )
+                .unwrap();
+                let db_path = tmp.path().join("brain.db");
+                {
+                    let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+                    // Rooted-brain simulation: the in-test env is rootless, so
+                    // V22 defers and the V25 deposit_kick_state table is never
+                    // created (v29 precedent; a real kick lane runs rooted).
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+                        [],
+                    )
+                    .unwrap();
+                    crate::db::connection::migrate_open_db(&conn, None).unwrap();
+                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None)
+                        .unwrap();
+                }
+                crate::wisdom_deposit::run_kick_with(
+                    db_path.clone(),
+                    vault.clone(),
+                    rel.to_string(),
+                    crate::embedder::EmbedProfile::default(),
+                    None,
+                );
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                let (state, error): (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                        [rel],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    (state.as_str(), error.as_deref()),
+                    ("no_ingest_host", None),
+                    "kick side must land the identical non-outcome"
+                );
+            },
+        );
+    }
+
+    /// (e, r1 M4) A SUPERSESSION-lane deposit with no host must NOT route to
+    /// `no_ingest_host` — the supersession lane needs no generation host (the
+    /// kick applies fixed rules there, and `librarian::is_supersession_deposit`
+    /// strips the configured root before the prefix check). RED (r1 M4): the
+    /// old gate checked the raw ABSOLUTE worker path against the vault-relative
+    /// `SUPERSESSIONS_PREFIX`, which never matches — the supersession deposit
+    /// wrongly landed `no_ingest_host` instead of being applied by the fixed
+    /// rules.
+    #[test]
+    fn wi_d_supersession_deposit_with_no_host_is_not_gated() {
+        let brain_tmp = tempfile::TempDir::new().unwrap();
+        let brain = brain_tmp.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+                ("CURATED_EMBED_STUB", Some("constant8")),
+            ],
+            || {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let vault = tmp.path().join("vault");
+                let rel = "immutable-source-files/agents/supersessions/wi-d-super.md";
+                std::fs::create_dir_all(vault.join("immutable-source-files/agents/supersessions"))
+                    .unwrap();
+                std::fs::write(
+                    vault.join(rel),
+                    "# Supersession\n\nSupersedes the old note.\n",
+                )
+                .unwrap();
+                // (r2 disposition 2) `is_supersession_deposit` relativizes the
+                // worker's ABSOLUTE path via the vault root in the config.json
+                // BESIDE the connection's own brain.db (`librarian/mod.rs:190-207`:
+                // `brain_paths_for(db.parent()).config_path` ->
+                // `VaultConfig::vault_root`). Without this file the absolute-only
+                // walk never matches `SUPERSESSIONS_PREFIX` and the test stays RED
+                // even with correct production code.
+                let vault_canon = vault.canonicalize().unwrap();
+                std::fs::write(
+                    tmp.path().join("config.json"),
+                    format!("{{\"vault_path\": \"{}\"}}", vault_canon.display()),
+                )
+                .unwrap();
+                let db_path = tmp.path().join("brain.db");
+                {
+                    let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+                    // Rooted-brain simulation: the in-test env is rootless, so
+                    // V22 defers and the V25 deposit_kick_state table is never
+                    // created (v29 precedent; a real kick lane runs rooted).
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+                        [],
+                    )
+                    .unwrap();
+                    crate::db::connection::migrate_open_db(&conn, None).unwrap();
+                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None)
+                        .unwrap();
+                }
+                let (tx, rx) = sync_channel::<PipelineJob>(8);
+                let heartbeat = Arc::new(Heartbeat::new());
+                let pending = Arc::new(AtomicUsize::new(0));
+                let (status_tx, _status_rx) = mpsc::channel();
+                let worker = PipelineWorker::new_with_vault(
+                    db_path.clone(),
+                    rx,
+                    pending,
+                    Some(vault.clone()),
+                    status_tx,
+                    heartbeat,
+                );
+                tx.send(PipelineJob::ingest_counted(
+                    // (r3 nit) send the CANONICALIZED vault spelling: the worker
+                    // receives this path as-is, while `source_path_candidates`
+                    // strips a CANONICALIZED root (`librarian/mod.rs:208-210`).
+                    // On hosts where the temp dir sits under a symlink (macOS
+                    // /var -> /private/var, symlinked $TMPDIR) the uncanonicalized
+                    // prefix strip fails and the test goes RED regardless of the
+                    // production code. (Test (g) covers the genuinely-differing
+                    // symlink spellings; this is about env-independent determinism.)
+                    vault_canon.join(rel).to_string_lossy().into_owned(),
+                ))
+                .unwrap();
+                drop(tx);
+                let join = std::thread::spawn(move || worker.run());
+                join.join().unwrap();
+
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                let (state, error): (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                        [rel],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    state, "skipped",
+                    "a supersession deposit needs no generation host, must NOT be gated to \
+                     no_ingest_host, and must land the fixed-rule verdict skipped — a `failed` \
+                     or unchanged `queued_watcher` would mean an unrelated early exit, not the \
+                     exemption (got {state}, {error:?})"
+                );
+            },
+        );
+    }
+
     /// Drive `n_jobs` counted ingests (all queued before the worker starts)
     /// with a hook installed; returns the document counts the hook observed
     /// on the worker's connection, one entry per invocation.
@@ -2628,6 +3329,331 @@ mod watchdog_integration_tests {
                     applies.load(Ordering::SeqCst),
                     1,
                     "the apply re-ran on an unchanged crossing — the skip branch is still dead"
+                );
+            },
+        );
+    }
+
+    // ── WI-E (#484): ingest-leg errors advance queued_watcher ──────────────
+
+    /// Shared body: brain + vault + `queued_watcher` row for `rel`, one ingest
+    /// job through a real worker with vault_root set. `deny_ledger_writes`
+    /// arms an ABORT trigger on the kick ledger (tests the journaled
+    /// double-failure path).
+    fn wie_run_ingest_failing_job(
+        db_path: &Path,
+        vault: &Path,
+        rel: &str,
+        deny_ledger_writes: bool,
+    ) {
+        if deny_ledger_writes {
+            let conn = rusqlite::Connection::open(db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER wie_abort_kick_update
+                 BEFORE UPDATE ON deposit_kick_state
+                 FOR EACH ROW BEGIN SELECT RAISE(ABORT, 'wi-e injected ledger failure'); END;",
+            )
+            .unwrap();
+        }
+        let (tx, rx) = sync_channel::<PipelineJob>(8);
+        let heartbeat = Arc::new(Heartbeat::new());
+        let pending = Arc::new(AtomicUsize::new(0));
+        let (status_tx, _status_rx) = mpsc::channel();
+        let worker = PipelineWorker::new_with_vault(
+            db_path.to_path_buf(),
+            rx,
+            pending,
+            Some(vault.to_path_buf()),
+            status_tx,
+            heartbeat,
+        );
+        tx.send(PipelineJob::ingest_counted(
+            vault.join(rel).to_string_lossy().into_owned(),
+        ))
+        .unwrap();
+        drop(tx);
+        let join = std::thread::spawn(move || worker.run());
+        join.join().unwrap();
+    }
+
+    /// (a, r1 m2) Ingest `Err` → the row lands terminal `failed` with an
+    /// `ingest_failed:` reason. Stimulus: the document file is DELETED before
+    /// the worker runs (missing-file stimulus — works for every user including
+    /// root; r1 m2). RED (pre-WI-E): the arm only journals; the row stays
+    /// `queued_watcher` forever.
+    #[test]
+    fn wi_e_ingest_err_lands_failed_with_ingest_reason() {
+        let brain_tmp = tempfile::TempDir::new().unwrap();
+        let brain = brain_tmp.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+                ("CURATED_EMBED_STUB", Some("constant8")),
+            ],
+            || {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let vault = tmp.path().join("vault");
+                let rel = "immutable-source-files/agents/wi-e-err.md";
+                std::fs::create_dir_all(vault.join("immutable-source-files/agents")).unwrap();
+                let file = vault.join(rel);
+                std::fs::write(&file, "The exporter ships.\n").unwrap();
+                let db_path = tmp.path().join("brain.db");
+                {
+                    let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+                    // Rooted-brain simulation: the in-test env is rootless, so
+                    // V22 defers and the V25 deposit_kick_state table is never
+                    // created (v29 precedent; a real kick lane runs rooted).
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+                        [],
+                    )
+                    .unwrap();
+                    crate::db::connection::migrate_open_db(&conn, None).unwrap();
+                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None)
+                        .unwrap();
+                }
+                // The ingest stimulus (r1 m2): the file is DELETED before the
+                // worker runs — ingest_file's read fails NotFound → Err arm.
+                std::fs::remove_file(&file).unwrap();
+
+                wie_run_ingest_failing_job(&db_path, &vault, rel, false);
+
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                let (state, error): (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                        [rel],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    state, "failed",
+                    "RED (WI-E): the row must not hang in queued_watcher"
+                );
+                assert!(
+                    error
+                        .as_deref()
+                        .unwrap_or_default()
+                        .starts_with("ingest_failed:"),
+                    "the reason must be honest, got: {error:?}"
+                );
+            },
+        );
+    }
+
+    /// (b, r1 M6 written in full) A panic OR an error on a DIRECTORY stimulus →
+    /// terminal `failed`. The deposit file is replaced by a DIRECTORY:
+    /// `ingest_file`'s read errors (Err arm) on most platforms; where the
+    /// platform's read panics instead, this exercises the panic arm. Both arms
+    /// must land `failed` with an honest reason and leave the worker alive.
+    #[test]
+    fn wi_e_panic_or_err_on_directory_stimulus_lands_failed() {
+        let brain_tmp = tempfile::TempDir::new().unwrap();
+        let brain = brain_tmp.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+                ("CURATED_EMBED_STUB", Some("constant8")),
+            ],
+            || {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let vault = tmp.path().join("vault");
+                let rel = "immutable-source-files/agents/wi-e-dir.md";
+                std::fs::create_dir_all(vault.join("immutable-source-files/agents")).unwrap();
+                let file = vault.join(rel);
+                std::fs::write(&file, "The exporter ships.\n").unwrap();
+                let db_path = tmp.path().join("brain.db");
+                {
+                    let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+                    // Rooted-brain simulation: the in-test env is rootless, so
+                    // V22 defers and the V25 deposit_kick_state table is never
+                    // created (v29 precedent; a real kick lane runs rooted).
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+                        [],
+                    )
+                    .unwrap();
+                    crate::db::connection::migrate_open_db(&conn, None).unwrap();
+                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None)
+                        .unwrap();
+                }
+                // The stimulus: the file becomes a DIRECTORY.
+                std::fs::remove_file(&file).unwrap();
+                std::fs::create_dir_all(&file).unwrap();
+
+                wie_run_ingest_failing_job(&db_path, &vault, rel, false);
+
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                let (state, error): (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                        [rel],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(state, "failed", "the row must not hang in queued_watcher");
+                let msg = error.as_deref().unwrap_or_default();
+                assert!(
+                    msg.starts_with("ingest_failed:") || msg.starts_with("worker_panic:"),
+                    "either leg's failure must be recorded honestly, got: {error:?}"
+                );
+            },
+        );
+    }
+
+    /// (c, r1 M6 written in full) A panic in the INGEST LEG → the panic arm
+    /// fires: the row lands terminal `failed` with a neutral `worker_panic:`
+    /// reason (r1 m3 — the arm cannot tell which leg panicked, so the reason
+    /// must not claim `ingest_failed:`), the worker does NOT die, and the job
+    /// queue drains. Stimulus: a `cfg(test)`-only injection seam (no
+    /// panic-on-ingest hook exists in the worker — verified); assertions are
+    /// OBSERVABLE STATE only, never stderr.
+    #[test]
+    fn wi_e_ingest_leg_panic_lands_failed_with_worker_panic_reason() {
+        let brain_tmp = tempfile::TempDir::new().unwrap();
+        let brain = brain_tmp.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+                ("CURATED_EMBED_STUB", Some("constant8")),
+            ],
+            || {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let vault = tmp.path().join("vault");
+                let rel = "immutable-source-files/agents/wi-e-panic.md";
+                std::fs::create_dir_all(vault.join("immutable-source-files/agents")).unwrap();
+                std::fs::write(vault.join(rel), "The exporter ships.\n").unwrap();
+                let db_path = tmp.path().join("brain.db");
+                {
+                    let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+                    // Rooted-brain simulation: the in-test env is rootless, so
+                    // V22 defers and the V25 deposit_kick_state table is never
+                    // created (v29 precedent; a real kick lane runs rooted).
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+                        [],
+                    )
+                    .unwrap();
+                    crate::db::connection::migrate_open_db(&conn, None).unwrap();
+                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None)
+                        .unwrap();
+                }
+                // Arm the cfg(test) injection seam for THIS path (Step 3c).
+                crate::pipeline::test_only::arm_ingest_panic(
+                    vault.join(rel).to_string_lossy().as_ref(),
+                );
+
+                let (tx, rx) = sync_channel::<PipelineJob>(8);
+                let heartbeat = Arc::new(Heartbeat::new());
+                let pending = Arc::new(AtomicUsize::new(0)); // (r2 disposition 3) seed 0:
+                                                             // `ingest_counted` makes the worker `fetch_add(1)` BEFORE the leg
+                                                             // and decrement after (`pipeline/mod.rs:319-321`), so a seed of 1
+                                                             // ends at 1 and the drained assert would fail regardless of the
+                                                             // panic arm. The existing harness seeds 0 (e.g. `:1287`).
+                let (status_tx, _status_rx) = mpsc::channel();
+                let worker = PipelineWorker::new_with_vault(
+                    db_path.clone(),
+                    rx,
+                    pending.clone(),
+                    Some(vault.clone()),
+                    status_tx,
+                    heartbeat,
+                );
+                tx.send(PipelineJob::ingest_counted(
+                    vault.join(rel).to_string_lossy().into_owned(),
+                ))
+                .unwrap();
+                drop(tx);
+                let join = std::thread::spawn(move || worker.run());
+                // Observable 1: the worker thread survives the panic.
+                join.join().unwrap();
+                // Observable 2: the queue drained (pending count returned to 0).
+                assert_eq!(
+                    pending.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "the worker must drain the queue after the panic"
+                );
+                // Observable 3: the row left queued_watcher via the panic arm.
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                let (state, error): (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                        [rel],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    state, "failed",
+                    "RED (r1 M6): the panic arm must advance the row, got {state}"
+                );
+                assert!(
+                    error
+                        .as_deref()
+                        .unwrap_or_default()
+                        .starts_with("worker_panic:"),
+                    "RED (r1 m3): the panic arm's reason must be neutral worker_panic:, got {error:?}"
+                );
+            },
+        );
+    }
+
+    /// (c′, r1 M6 written in full) The ledger write fails during the mark → the
+    /// error is journaled, the worker does NOT crash, and the row honestly stays
+    /// `queued_watcher` (the mark never landed — nothing may claim otherwise).
+    #[test]
+    fn wi_e_ledger_write_failure_is_journaled_not_fatal() {
+        let brain_tmp = tempfile::TempDir::new().unwrap();
+        let brain = brain_tmp.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+                ("CURATED_EMBED_STUB", Some("constant8")),
+            ],
+            || {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let vault = tmp.path().join("vault");
+                let rel = "immutable-source-files/agents/wi-e-ledger-fail.md";
+                std::fs::create_dir_all(vault.join("immutable-source-files/agents")).unwrap();
+                let file = vault.join(rel);
+                std::fs::write(&file, "The exporter ships.\n").unwrap();
+                let db_path = tmp.path().join("brain.db");
+                {
+                    let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+                    // Rooted-brain simulation: the in-test env is rootless, so
+                    // V22 defers and the V25 deposit_kick_state table is never
+                    // created (v29 precedent; a real kick lane runs rooted).
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+                        [],
+                    )
+                    .unwrap();
+                    crate::db::connection::migrate_open_db(&conn, None).unwrap();
+                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None)
+                        .unwrap();
+                }
+                std::fs::remove_file(&file).unwrap();
+
+                wie_run_ingest_failing_job(&db_path, &vault, rel, true);
+
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                let (state, _): (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                        [rel],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    state, "queued_watcher",
+                    "the mark's write failed: the row must honestly remain queued_watcher, not pretend failed"
                 );
             },
         );

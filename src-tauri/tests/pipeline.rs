@@ -780,30 +780,28 @@ fn embed_recovery_job_synthesizes_on_a_current_watermark() {
     assert_eq!((out.state.as_str(), out.error), ("ingested", None));
 }
 
-/// #396 §7.1 pin, FLIPPED by OQ-2 ruling A (T4): the no-provider librarian
-/// error is UNTYPED, and under "zero exceptions" it now lands `failed` with
-/// the error text — `queued_watcher` is strictly transient. The worker's
-/// journal/stderr line ("provider not configured") is unchanged.
+/// WI-D D2 row (waveA spec §3.4, owner ruling (a), 2026-12-12; #483): with
+/// no generation host configured the worker's readiness gate routes
+/// `no_ingest_host` in the watcher lane too — non-terminal, NULL error (the
+/// kick's `host_unavailable_exit` shape). No librarian attempt happens, so
+/// the old "provider not configured" error never occurs. Supersedes the
+/// #396 §7.1 / OQ-2-A no-provider stimulus; the OQ-2-A configured-attempt
+/// coverage moved to the re-stimulated
+/// `ledger442_worker_untyped_error_lands_failed_with_text`.
 #[test]
-fn deposit_watcher_lane_non_synthesis_error_lands_failed_under_oq2_a() {
+fn deposit_watcher_lane_no_host_routes_no_ingest_host_d2() {
     let out = run_wiring_case(None, false);
-    // Proof the worker really took the error arm. Match a stable marker,
-    // not the full sentence (round-1 MINOR: wording changes must not
-    // break this test).
-    assert!(
-        out.errors_log.contains("provider not configured"),
-        "got: {}",
-        out.errors_log
-    );
     assert_eq!(
-        out.state, "failed",
-        "OQ-2 A: an untyped error lands `failed` with the reason, got: {:?}",
+        out.state, "no_ingest_host",
+        "WI-D D2: no host is a non-terminal no_ingest_host, got: {:?}",
         out.error
     );
-    let error = out.error.as_deref().unwrap_or_default();
+    assert_eq!(out.error, None, "no_ingest_host carries a NULL error");
+    // Under the gate no attempt happens, so no provider error is journaled.
     assert!(
-        error.contains("provider not configured") || error.contains("privacy"),
-        "the error column carries the reason, got: {error}"
+        !out.errors_log.contains("provider not configured"),
+        "got: {}",
+        out.errors_log
     );
 }
 
@@ -859,7 +857,7 @@ fn ledger442_worker_case_a_all_dropped_watcher_lane_ledger_failed() {
 fn ledger442_worker_wisdom_false_deposit_ends_skipped() {
     let out = run_wiring_case_with(
         None,
-        false,
+        true,
         None,
         Some("---\nwisdom: false\n---\n# Wiring\n\nThe exporter ships with retry budgets disabled.\n"),
         false,
@@ -873,19 +871,24 @@ fn ledger442_worker_wisdom_false_deposit_ends_skipped() {
     assert_eq!(out.error, None, "the skip outcome carries a NULL error");
 }
 
-/// §7.3.8 (T4, OQ-2 ruling A): the librarian fails with an UNTYPED error —
-/// no generation provider configured ("provider not configured" is an
-/// anyhow error, not a `SynthesisFailure`; the completer itself never
-/// builds). The worker's Err arm must call the failure helper for EVERY
-/// error — `queued_watcher` is strictly transient with zero exceptions —
-/// so the row ends `failed` with the error text. RED (pre-T4): the arm
-/// gates on `SynthesisFailure` and the untyped error strands the row at
-/// `queued_watcher`. NOTE: this stimulus flips the #396 §7.1 pin
-/// (`deposit_watcher_lane_non_synthesis_error_leaves_ledger_untouched`)
-/// — the flip is recorded in the LEDGER for the Errata.
+/// §7.3.8 (T4, OQ-2 ruling A; re-stimulated by WI-D, #483): the librarian
+/// fails with an UNTYPED error DURING A CONFIGURED ATTEMPT — a configured
+/// host (stale watermark so the librarian leg runs) whose provider answers
+/// HTTP 500, which surfaces as an anyhow error, not a `SynthesisFailure`.
+/// The worker's Err arm must call the failure helper for EVERY error —
+/// `queued_watcher` is strictly transient — so the row ends `failed` with
+/// the error text. The no-host variant of this pin moved to
+/// `deposit_watcher_lane_no_host_routes_no_ingest_host_d2` (WI-D amendment).
 #[test]
 fn ledger442_worker_untyped_error_lands_failed_with_text() {
-    let out = run_wiring_case_with(Some("stale-model"), false, None, None, false, false);
+    let out = run_wiring_case_with(
+        Some("stale-model"),
+        true,
+        Some(MockLlm::Status(500)),
+        None,
+        false,
+        false,
+    );
     assert_eq!(
         out.state, "failed",
         "RED (OQ-2 A): an untyped librarian error must land `failed`, got: {:?}",
@@ -893,7 +896,7 @@ fn ledger442_worker_untyped_error_lands_failed_with_text() {
     );
     let error = out.error.as_deref().unwrap_or_default();
     assert!(
-        error.contains("provider not configured") || error.contains("privacy"),
+        error.contains("HTTP 500"),
         "the error column carries the untyped error text (OQ-2 A), got: {error}"
     );
 }

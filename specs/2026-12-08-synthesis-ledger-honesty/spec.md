@@ -369,6 +369,8 @@ Both lanes map a synthesis attempt to a state with one rule:
 | `Err` with a typed `SynthesisFailure` | not run | `failed`, `error` = the failure text |
 | `Err` of any other type (untyped) | not run | `failed`, `error` = the error text (OQ-2 ruling A) |
 
+Amendment (WI-D, #483, owner ruling a): no-host routes to `no_ingest_host` in BOTH lanes; genuinely untyped provider errors during a configured attempt still land `failed`.
+
 The watermark probe is the #396 probe without change. It hashes the disk
 bytes with `crate::hasher::hash_bytes`. It calls `any_document_clean`
 under the exact model string that the lane passed to `generate_summary`
@@ -537,6 +539,8 @@ outcome that arrives during the lock-retry window is lost, and the row
 stays `queued_watcher`. Ruling 1A forbids that result. A success outcome
 that reaches `pending` gives the same answer as the #396 D5 probe, so it
 adds no new behavior.
+
+Errata (20): the pre-seed window is now covered — see specs/2026-12-12-ledger-honesty-waveA/spec.md §3.1 (WI-A, owner ruling b).
 
 **D5.2 — The kick never replaces a terminal state.** After the lock-retry
 loop fails, the kick writes its lock-lost result. Today that result is
@@ -1100,6 +1104,8 @@ Drive `generate_summary_with` with a stub completer on a scratch brain.
 | h | `Summarize` mode: proposals that carry only fact items (designed empties) | `Ok`; watermark stamped; no drop reason; ledger `ingested` |
 | i | as case a, with an `existing_id` of 5,000 characters that contains newlines and tabs | `Err(SynthesisFailure)`; the value in the reason has at most 80 characters plus `...`, and no control character; the ledger `error` is the same cleaned text |
 
+Amendment (WI-B, #481, owner ruling a 2026-12-12): a designed empty may carry reported drops that are not eligible-item drops; such drops do not fail the leg.
+
 Cases a to d are RED on `fe772f21`: today each returns `Ok` and stamps the
 watermark. Case e also asserts that no empty-item reason is duplicated
 (D7). Case h guards the D6 mode rule: it must stay GREEN before and after
@@ -1650,7 +1656,9 @@ production drain; `InFlightClaims` gained `is_empty()` (clippy
 `kick_ingests_from_vault_not_cwd`) from `chunked` to `no_ingest_host`.
 (5) `run_kick_with`/`run_kick` return the D5.2 state string (Err
 outcome persists `failed` and returns `failed`; the dispatch handle
-stays `JoinHandle<()>`).
+stays `JoinHandle<()>`). Clarification (WI-C, #482, owner ruling a): the
+Err outcome persists `failed` and returns the state it reads back after
+that persist; a failed read-back returns `failed`.
 (6)-(13) The eight queued acceptance-pin flips recorded in the LEDGER
 (T2/T3/T4/T6 entries): `areas_write_path_candidate_gate_drop_is_reported`
 asserts the D7 reason; the areas_carrier no-prefix e2e admits `failed`

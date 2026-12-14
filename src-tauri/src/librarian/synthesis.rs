@@ -1109,7 +1109,7 @@ fn validate_llm_output(
     trigger_doc_id: i64,
     areas: &AreasVocab,
     areas_configured: bool,
-) -> Result<(Vec<ValidatedProposal>, Vec<String>)> {
+) -> Result<(Vec<ValidatedProposal>, Vec<String>, Vec<String>)> {
     let candidate_ids: HashSet<&str> = candidates.iter().map(|c| c.id.as_str()).collect();
     let injected_fact_ids: HashSet<&str> = candidates
         .iter()
@@ -1125,6 +1125,8 @@ fn validate_llm_output(
     // path logs these and the tests assert them. Legacy drops (unknown
     // non-hub target) stay silent, preserving today's behavior.
     let mut dropped: Vec<String> = Vec::new();
+    // WI-B (#481): D7 reasons REPORTED but outside the failure predicate.
+    let mut reported_drops: Vec<String> = Vec::new();
     // §6.5 union: all configured area names NOCASE, across every hub. A
     // new_name endpoint colliding with any of them would mint an entity that
     // shadows an area name.
@@ -1137,23 +1139,40 @@ fn validate_llm_output(
         let (kind, entity_id, proposed_name, proposed_type) = match &llm_prop.target {
             LlmTarget::Existing { existing_id } => {
                 if !candidate_ids.contains(existing_id.as_str()) {
-                    // §6.3(c): a target naming a CONFIGURED hub id, or any
-                    // proposal carrying `area`, is REPORTED before the drop —
-                    // still not committed, but never lost silently.
-                    if areas.contains_key(existing_id)
+                    // §6.3(c) + D7: ANY unknown target is REPORTED before the
+                    // drop — still not committed, but never lost silently.
+                    // WI-B (#481, owner ruling a) + r1 M5: the mode test runs
+                    // BEFORE BOTH branches — the area/hub branch AND the
+                    // plain "not a candidate entity" branch
+                    // (`synthesis.rs:1150-1156`). A fact-only proposal with
+                    // no `area` in Summarize mode is still a designed empty
+                    // and must not fail the leg. When the proposal is NOT
+                    // mode-eligible the drop goes to `reported_drops` —
+                    // reported, but outside the `!dropped.is_empty()` failure
+                    // predicate, so the leg completes AS a designed empty
+                    // (§7.2 amendment, ruling cited). A MODE-ELIGIBLE item's
+                    // unknown target still fails the leg (D7 mandates
+                    // reporting; the ruling covers the designed-empty case
+                    // only).
+                    let reason = if areas.contains_key(existing_id)
                         || llm_prop.facts.iter().any(|f| f.area.is_some())
                     {
-                        dropped.push(format!(
+                        format!(
                             "proposal target {} dropped: not in the batch's candidate set (candidate gate); its facts were not committed",
                             clean_reason_value(existing_id)
-                        ));
+                        )
                     } else {
                         // D7: an unknown non-hub target was previously a
                         // silent drop — report it with the D7 reason text.
-                        dropped.push(format!(
+                        format!(
                             "unknown existing_id {}: not a candidate entity",
                             clean_reason_value(existing_id)
-                        ));
+                        )
+                    };
+                    if has_mode_eligible_item(mode, llm_prop) {
+                        dropped.push(reason);
+                    } else {
+                        reported_drops.push(reason);
                     }
                     continue;
                 }
@@ -1398,7 +1417,7 @@ fn validate_llm_output(
             sources,
         });
     }
-    Ok((validated, dropped))
+    Ok((validated, dropped, reported_drops))
 }
 
 /// D7 mode test, shared with the item loop in [`validate_llm_output`]:
@@ -1479,6 +1498,12 @@ fn write_synthesized_event(conn: &Connection, entity_id: &str, summary: &str) ->
     )?;
     Ok(())
 }
+/// WI-B (#481): `parse_and_validate`'s result — (validated proposals,
+/// predicate `dropped` reasons, reported-only `reported_drops`, eligible
+/// count). Type alias keeps the signature clippy-`type_complexity` clean
+/// without `#[allow]`.
+type ParsedSynthesisOutput = (Vec<ValidatedProposal>, Vec<String>, Vec<String>, usize);
+
 #[allow(clippy::too_many_arguments)]
 fn parse_and_validate(
     raw_json: &str,
@@ -1489,7 +1514,7 @@ fn parse_and_validate(
     trigger_doc_id: i64,
     areas: &AreasVocab,
     areas_configured: bool,
-) -> Result<(Vec<ValidatedProposal>, Vec<String>, usize)> {
+) -> Result<ParsedSynthesisOutput> {
     let stripped = strip_json_fences(raw_json);
     let parsed: LlmSynthesisOutput =
         serde_json::from_str(&stripped).context("invalid synthesis JSON")?;
@@ -1501,7 +1526,7 @@ fn parse_and_validate(
         .iter()
         .filter(|p| has_mode_eligible_item(mode, p))
         .count();
-    let (validated, dropped) = validate_llm_output(
+    let (validated, dropped, reported_drops) = validate_llm_output(
         &parsed,
         mode,
         candidates,
@@ -1511,7 +1536,7 @@ fn parse_and_validate(
         areas,
         areas_configured,
     )?;
-    Ok((validated, dropped, eligible))
+    Ok((validated, dropped, reported_drops, eligible))
 }
 
 fn call_llm_with_retry(completer: &dyn LlmCompleter, system: &str, user: &str) -> Result<String> {
@@ -1979,7 +2004,7 @@ pub(crate) fn run_synthesis_areas_with_completer(
         }
     };
 
-    let (mut validated, dropped, eligible) = match parse_and_validate(
+    let (mut validated, dropped, reported_drops, eligible) = match parse_and_validate(
         &raw,
         mode,
         &candidates,
@@ -1998,7 +2023,7 @@ pub(crate) fn run_synthesis_areas_with_completer(
     // §6.3(c)/§6.5/§6.6: reported drops are journaled to stderr so a proposal
     // that names a ranked-out hub or collides with the area namespace is
     // never lost silently. Still not committed.
-    for reason in &dropped {
+    for reason in dropped.iter().chain(reported_drops.iter()) {
         eprintln!("[librarian] synthesis drop for {source_path}: {reason}");
     }
 
@@ -2046,6 +2071,8 @@ pub(crate) fn run_synthesis_areas_with_completer(
         // into a failed leg and re-pay the LLM call (§7.2 case h guards
         // this; a pure area-vocabulary output keeps today's message
         // byte-identical because the join shape below is unchanged).
+        // WI-B: `reported_drops` are journaled but never feed this predicate
+        // (§7.2 designed-empty amendment, owner ruling a).
         if !dropped.is_empty() || eligible > 0 {
             // House style for "no proposals because it failed" (#298):
             // typed SynthesisFailure → kick "failed" with the drop reasons.
@@ -3104,7 +3131,7 @@ mod tests {
                 tasks: vec![],
             }],
         };
-        let (validated, _dropped) = validate_llm_output(
+        let (validated, _dropped, _) = validate_llm_output(
             &raw,
             SynthesisMode::Synthesize,
             &candidates,
@@ -3154,7 +3181,7 @@ mod tests {
                 tasks: vec![],
             }],
         };
-        let (validated, _dropped) = validate_llm_output(
+        let (validated, _dropped, _) = validate_llm_output(
             &raw,
             SynthesisMode::Synthesize,
             &[],
@@ -3210,7 +3237,7 @@ mod tests {
                 }],
             }],
         };
-        let (validated, _dropped) = validate_llm_output(
+        let (validated, _dropped, _) = validate_llm_output(
             &raw,
             SynthesisMode::Summarize,
             &[],
@@ -4890,7 +4917,7 @@ mod tests {
                 tasks: vec![],
             }],
         };
-        let (validated, dropped) = validate_llm_output(
+        let (validated, dropped, _) = validate_llm_output(
             &raw,
             SynthesisMode::Synthesize,
             &candidates,
@@ -4910,6 +4937,164 @@ mod tests {
                 .iter()
                 .any(|d| d.contains("unknown existing_id ent-ghost: not a candidate entity")),
             "the silent drop must be reported with the D7 reason text: {dropped:?}"
+        );
+    }
+
+    // ── WI-B (#481): unknown-target designed empty completes as designed empty ──
+
+    /// (a) Summarize mode, single unknown-target area-carrying fact-only
+    /// proposal: the leg is a designed empty (`has_mode_eligible_item` = false),
+    /// so the candidate-gate drop goes to `reported_drops` — REPORTED, but not
+    /// part of the `dropped` failure predicate. RED (pre-WI-B): the reason lands
+    /// in `dropped` and the run path fails the leg.
+    #[test]
+    fn wi_b_unknown_target_designed_empty_reports_without_failing() {
+        let candidates = vec![CandidateEntity {
+            id: "ent-alpha".into(),
+            name: "Alpha".into(),
+            entity_type: "concept".into(),
+            summary_snippet: "alpha".into(),
+            facts: vec![],
+        }];
+        let areas = areas_vocab(&[("ent-hub", &["deploy"])]);
+        let raw = LlmSynthesisOutput {
+            proposals: vec![LlmProposal {
+                target: LlmTarget::Existing {
+                    existing_id: "ent-ghost".into(),
+                },
+                reasoning: "Because".into(),
+                summary_update: None,
+                facts: vec![mk_add_fact(Some("A fact with an area."), Some("deploy"))],
+                edges: vec![],
+                tasks: vec![],
+            }],
+        };
+        let (validated, dropped, reported) = validate_llm_output(
+            &raw,
+            SynthesisMode::Summarize,
+            &candidates,
+            &[],
+            "test",
+            10,
+            &areas,
+            true,
+        )
+        .unwrap();
+        assert!(
+            validated.is_empty(),
+            "the unknown target still drops the proposal"
+        );
+        assert!(
+            dropped.is_empty(),
+            "a designed empty must NOT carry a predicate drop: {dropped:?}"
+        );
+        assert!(
+            reported
+                .iter()
+                .any(|d| d.contains("not in the batch's candidate set")),
+            "the unknown-target drop must still be REPORTED (D7): {reported:?}"
+        );
+    }
+
+    /// (b) The same proposal in Synthesize mode (the item IS mode-eligible):
+    /// the drop stays in `dropped` — the leg still fails as today (the ruling
+    /// covers the designed-empty case only).
+    #[test]
+    fn wi_b_unknown_target_on_eligible_item_still_fails() {
+        let candidates = vec![CandidateEntity {
+            id: "ent-alpha".into(),
+            name: "Alpha".into(),
+            entity_type: "concept".into(),
+            summary_snippet: "alpha".into(),
+            facts: vec![],
+        }];
+        let areas = areas_vocab(&[("ent-hub", &["deploy"])]);
+        let raw = LlmSynthesisOutput {
+            proposals: vec![LlmProposal {
+                target: LlmTarget::Existing {
+                    existing_id: "ent-ghost".into(),
+                },
+                reasoning: "Because".into(),
+                summary_update: None,
+                facts: vec![mk_add_fact(Some("A fact with an area."), Some("deploy"))],
+                edges: vec![],
+                tasks: vec![],
+            }],
+        };
+        let (validated, dropped, reported) = validate_llm_output(
+            &raw,
+            SynthesisMode::Synthesize,
+            &candidates,
+            &[],
+            "test",
+            10,
+            &areas,
+            true,
+        )
+        .unwrap();
+        assert!(validated.is_empty());
+        assert!(
+            dropped
+                .iter()
+                .any(|d| d.contains("not in the batch's candidate set")),
+            "an eligible item's unknown-target drop stays a predicate drop: {dropped:?}"
+        );
+        assert!(reported.is_empty(), "no reported-only drop in this case");
+    }
+
+    /// (a′, r1 M5) Summarize mode, fact-only proposal with NO `area` and an
+    /// unknown non-hub target — the OTHER unknown-target branch
+    /// (`synthesis.rs:1150-1156`, "unknown existing_id … not a candidate
+    /// entity") must ALSO route through the mode-eligibility check. The leg is
+    /// a designed empty, so this is a REPORTED drop, not a predicate drop.
+    /// RED (r1 M5): pre-fix this branch pushes straight into `dropped` and the
+    /// leg fails — ruling (a) covers ANY unknown target in a designed empty.
+    #[test]
+    fn wi_b_unknown_target_without_area_designed_empty_reports_without_failing() {
+        let candidates = vec![CandidateEntity {
+            id: "ent-alpha".into(),
+            name: "Alpha".into(),
+            entity_type: "concept".into(),
+            summary_snippet: "alpha".into(),
+            facts: vec![],
+        }];
+        let areas = areas_vocab(&[("ent-hub", &["deploy"])]);
+        let raw = LlmSynthesisOutput {
+            proposals: vec![LlmProposal {
+                target: LlmTarget::Existing {
+                    existing_id: "ent-ghost".into(),
+                },
+                reasoning: "Because".into(),
+                summary_update: None,
+                facts: vec![mk_add_fact(Some("A fact with no area."), None)],
+                edges: vec![],
+                tasks: vec![],
+            }],
+        };
+        let (validated, dropped, reported) = validate_llm_output(
+            &raw,
+            SynthesisMode::Summarize,
+            &candidates,
+            &[],
+            "test",
+            10,
+            &areas,
+            true,
+        )
+        .unwrap();
+        assert!(
+            validated.is_empty(),
+            "the unknown target still drops the proposal"
+        );
+        assert!(
+            dropped.is_empty(),
+            "RED (r1 M5): a designed empty must NOT carry a predicate drop even without `area`: {dropped:?}"
+        );
+        assert!(
+            reported
+                .iter()
+                .any(|d| d.contains("not a candidate entity")),
+            "the no-area unknown-target drop must still be REPORTED (D7): {reported:?}"
         );
     }
 
@@ -4946,7 +5131,7 @@ mod tests {
                 tasks: vec![],
             }],
         };
-        let (validated, dropped) = validate_llm_output(
+        let (validated, dropped, _) = validate_llm_output(
             &raw,
             SynthesisMode::Synthesize,
             &candidates,
@@ -5003,7 +5188,7 @@ mod tests {
                 tasks: vec![],
             }],
         };
-        let (validated, dropped) = validate_llm_output(
+        let (validated, dropped, _) = validate_llm_output(
             &raw,
             SynthesisMode::Synthesize,
             &candidates,
@@ -5035,7 +5220,7 @@ mod tests {
                 tasks: vec![],
             }],
         };
-        let (_, dropped) = validate_llm_output(
+        let (_, dropped, _) = validate_llm_output(
             &raw,
             SynthesisMode::Synthesize,
             &candidates,
@@ -5069,7 +5254,7 @@ mod tests {
                 tasks: vec![],
             }],
         };
-        let (_, dropped) = validate_llm_output(
+        let (_, dropped, _) = validate_llm_output(
             &raw,
             SynthesisMode::Summarize,
             &candidates,
@@ -5101,7 +5286,7 @@ mod tests {
                 tasks: vec![],
             }],
         };
-        let (_, dropped) = validate_llm_output(
+        let (_, dropped, _) = validate_llm_output(
             &raw,
             SynthesisMode::Synthesize,
             &candidates,
@@ -5563,7 +5748,7 @@ mod tests {
             ),
         ];
         for (label, raw) in classes {
-            let (_, dropped) = validate_llm_output(
+            let (_, dropped, _) = validate_llm_output(
                 &raw,
                 SynthesisMode::Synthesize,
                 &candidates,
@@ -6104,7 +6289,7 @@ mod tests {
                 tasks: vec![],
             }],
         };
-        let (validated, dropped) = validate_llm_output(
+        let (validated, dropped, _) = validate_llm_output(
             &raw,
             SynthesisMode::Synthesize,
             &candidates,
@@ -6911,7 +7096,7 @@ mod tests {
                 tasks: vec![],
             }],
         };
-        let (validated, dropped) = validate_llm_output(
+        let (validated, dropped, _) = validate_llm_output(
             &raw,
             SynthesisMode::Synthesize,
             &candidates,
@@ -6994,7 +7179,7 @@ mod tests {
                 },
             ],
         };
-        let (validated, dropped) = validate_llm_output(
+        let (validated, dropped, _) = validate_llm_output(
             &raw,
             SynthesisMode::Synthesize,
             &candidates,
@@ -7054,7 +7239,7 @@ mod tests {
                 tasks: vec![],
             }],
         };
-        let (validated, dropped) = validate_llm_output(
+        let (validated, dropped, _) = validate_llm_output(
             &raw,
             SynthesisMode::Synthesize,
             &candidates,
@@ -7127,7 +7312,7 @@ mod tests {
                 tasks: vec![],
             }],
         };
-        let (validated, dropped) = validate_llm_output(
+        let (validated, dropped, _) = validate_llm_output(
             &raw,
             SynthesisMode::Synthesize,
             &candidates,
@@ -7190,7 +7375,7 @@ mod tests {
                 tasks: vec![],
             }],
         };
-        let (validated, dropped) = validate_llm_output(
+        let (validated, dropped, _) = validate_llm_output(
             &raw,
             SynthesisMode::Synthesize,
             &candidates,
@@ -7242,7 +7427,7 @@ mod tests {
                 tasks: vec![],
             }],
         };
-        let (validated, dropped) = validate_llm_output(
+        let (validated, dropped, _) = validate_llm_output(
             &raw,
             SynthesisMode::Synthesize,
             &candidates,
@@ -8356,7 +8541,7 @@ mod tests {
             }],
         };
         // Hub id ranked out of the candidate set: MUST be reported.
-        let (validated, dropped) = validate_llm_output(
+        let (validated, dropped, _) = validate_llm_output(
             &mk_prop("ent-hub", None),
             SynthesisMode::Synthesize,
             &[],
@@ -8378,7 +8563,7 @@ mod tests {
         );
         // Plain unknown target, no area, not configured: D7 reports the
         // drop (supersedes the #396-era legacy silent behavior).
-        let (validated, dropped) = validate_llm_output(
+        let (validated, dropped, _) = validate_llm_output(
             &mk_prop("ent-nowhere", None),
             SynthesisMode::Synthesize,
             &[],
