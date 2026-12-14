@@ -3809,6 +3809,37 @@ mod tests {
         );
     }
 
+    /// T4 r1 nit 5 (re-landed in the T4 r2 folds — the first copy was lost in
+    /// a controller restore, caught by the r2 delta as M1): the upgrade test
+    /// above passes on the UNGATED DDL alone (`CREATE TABLE IF NOT EXISTS`
+    /// runs on every open) — the STAMP gate is what needs its own exercise: a
+    /// rootless open with V22 deferred (tail below 36) must never stamp V37,
+    /// exactly like the V25 masking invariant.
+    #[test]
+    fn v37_never_stamps_past_a_deferred_v22() {
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        // NO version 22 insert: the in-memory env is rootless by
+        // construction, V22 defers, and the tail sits at 21.
+        crate::db::connection::migrate_open_db(&conn, None).unwrap();
+        let v: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            v < 37,
+            "the stamp gate must keep V37 unstamped past a deferred V22 (got {v})"
+        );
+        // The ungated DDL still creates the table so a LATER rooted open can
+        // stamp and use it — only the stamp is masked.
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'deposit_pending_watcher_outcome'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 1, "the ungated DDL must still create the table");
+    }
+
     /// r1 B2 reaper test: a staged row older than 7 days is swept on open.
     #[test]
     fn v37_reaper_sweeps_stale_staged_rows_on_open() {

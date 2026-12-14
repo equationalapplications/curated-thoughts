@@ -5847,6 +5847,71 @@ mod tests {
         });
     }
 
+    /// (T4 r2 m1) The STAGING half of the privacy-marker carry (T4 r1 M1's
+    /// second arm): a `PrivacyBlocked` non-outcome landing in the PRE-SEED
+    /// window stages the cause, and the seed-time apply writes it onto the
+    /// freshly seeded row — the marker must survive the whole staging round
+    /// trip, not just the direct flip (which
+    /// `wi_d_watcher_privacy_blocked_keeps_the_privacy_marker` pins
+    /// pipeline-side). The T4 r2 reviewer's alternative ("do not stage
+    /// non-outcomes") is REJECTED: dropping the stage would lose the
+    /// non-outcome entirely — carrying the marker through it is what
+    /// preserves the cause.
+    #[test]
+    fn wi_a_staged_privacy_blocked_outcome_keeps_the_marker() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/wi-a-privacy-window.md";
+            write_deposit(&root, rel, LEDGER_BODY);
+            let doc_path = root.join(rel).to_string_lossy().into_owned();
+            let want = crate::db::queue::virtual_path_key(std::path::Path::new(&doc_path)).unwrap();
+
+            // No ledger row exists yet: the strict-privacy non-outcome stages
+            // WITH its cause.
+            let n = mark_watcher_lane_no_ingest_host(
+                &ctx.conn.lock().unwrap(),
+                &root,
+                &doc_path,
+                crate::librarian::LlmGenerationReadiness::PrivacyBlocked,
+            )
+            .unwrap();
+            assert_eq!(n, 0, "no row to flip in the pre-seed window");
+            {
+                let conn = ctx.conn.lock().unwrap();
+                let staged: (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT state, error FROM deposit_pending_watcher_outcome WHERE path = ?1",
+                        [&want],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .expect("the pre-seed non-outcome must be staged");
+                assert_eq!(
+                    (staged.0.as_str(), staged.1.as_deref()),
+                    ("no_ingest_host", Some("blocked_by_privacy_mode"),),
+                    "T4 r2 m1: the staged non-outcome must carry the privacy cause"
+                );
+
+                // Seed the row the way audit_and_seed_kick does, then apply:
+                // the marker must reach the freshly seeded row.
+                set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+                apply_staged_watcher_outcome(&conn, &root, rel).unwrap();
+                assert_eq!(
+                    ledger_row(&conn, rel),
+                    (
+                        "no_ingest_host".to_string(),
+                        Some("blocked_by_privacy_mode".into())
+                    ),
+                    "the staged privacy cause must reach the freshly seeded row"
+                );
+            }
+        });
+    }
+
     /// (b) No outcome in the window → unchanged lifecycle: seed, no staging row,
     /// the row stays `queued_watcher` for the post-seed flip.
     #[test]

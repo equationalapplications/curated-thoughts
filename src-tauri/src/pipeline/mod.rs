@@ -427,9 +427,10 @@ impl PipelineWorker {
                                     }
                                     // m1 (T4 r1): a silent skip hides why no
                                     // synthesis ran — journal the gate decision
-                                    // the way the embed-recovery skip does.
+                                    // and the ACTUAL readiness variant (T4 r2
+                                    // nit: the cause is in scope; print it).
                                     eprintln!(
-                                        "[pipeline] no usable generation host (privacy/unconfigured); \
+                                        "[pipeline] generation host not usable ({readiness:?}); \
                                          synthesis skipped for {path}"
                                     );
                                     return;
@@ -2326,7 +2327,7 @@ mod watchdog_integration_tests {
         );
     }
 
-    /// (b, r1 M6 / T4 r1 M1) Watcher, STRICT privacy + a configured External
+    /// (T4 r1 M1) Watcher, STRICT privacy + a configured External
     /// provider → readiness is `PrivacyBlocked`, which takes the SAME no-host
     /// gate as `Unconfigured` (anything non-`Usable`). The deposit seeded
     /// `(no_ingest_host, blocked_by_privacy_mode)` via `kick_error_marker`;

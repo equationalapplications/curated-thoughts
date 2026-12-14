@@ -2,12 +2,17 @@
 
 Status: Reviewed (2026-12-14) — plan-review Opus ladder r1-r4 converged APPROVE WITH NITS (all
 folds applied); whole-branch review r1 APPROVE WITH NITS (2 MINOR + 5 NIT, all folded in
-`ae4c3c31`); T4 Fable r1 REQUEST CHANGES (1 MAJOR + 4 minors + 5 nits) — MAJOR + minors folded
-in-lane in this commit (M1 privacy-marker carry, Errata (21)-(23) below, nits 1/2/3/5; nit 4
-rejected with evidence in §9), gates re-run GREEN at this commit (lib suite 0 failed, tests
-target 20/0, fmt, clippy src+tools; frontend untouched by the folds, last full vitest run
-green at `3e038885`; rust-macos CI confirmed green on the fix at `56c0abf7`). Merge held for
-owner word. — owner rulings locked (Kurt, Discord msg
+`ae4c3c31`); T4 Fable r1 REQUEST CHANGES (1 MAJOR + 4 minors + 5 nits) — MAJOR + m1/m2/m4
+folded in `4cf8f96f`, m3 DEFERRED with reason (Errata disposition note below); nits 1/2/3/5
+folded, nit 4 rejected with evidence in §9. T4 Fable r2 delta REQUEST CHANGES (0 blockers,
+1 MAJOR, 3 minors, 5 nits) — ALL folded in the T4-r2 fold commit (M1: the r1 nit-5 test had
+been lost in a controller restore — re-landed as `v37_never_stamps_past_a_deferred_v22`;
+m1 staged-marker test; m2/m3 receipt repairs). Full battery re-run GREEN at the T4-r2 fold
+head (lib suite 0 failed incl. the two new tests, ALL integration targets 0 failed, fmt,
+clippy src+tools; frontend untouched by the folds, last full vitest run green at
+`3e038885`; rust-macos CI confirmed green at `56c0abf7`). Errata (21)/(22) need owner
+acknowledgement before merge. Merge held for owner word. — owner rulings locked (Kurt,
+Discord msg
 1581425941190807725); implementation GATED on PR #491 merge (this wave's
 files overlap #491's diff territory). Every pinned site below was verified
 against main `97e81325` (v3.38.1) by function anchor; line numbers drift
@@ -337,7 +342,7 @@ ALL SIX RESOLVE. Per-item results:
     this third re-stimulation was unrecorded: the gate now precedes
     skip-class detection. The affected test
     (`ledger442_worker_wisdom_false_deposit_ends_skipped`) is re-stimulated
-    with a configured host at `aabfd5c8`'s predecessor `3e038885`.
+    with a configured host at `3e038885`.
   - **Errata (22) — WI-A × WI-E interaction (m2, owner ack owed):** a
     transient ingest failure in the PRE-SEED window is staged (WI-A) and
     applied at seed time as terminal `failed`; `kick_decision` then
