@@ -302,6 +302,10 @@ pub fn clear_vault_tables(conn: &mut Connection, now_ms: i64) -> anyhow::Result<
     if has_kick_state {
         tx.execute("DELETE FROM deposit_kick_state", [])?;
     }
+    // WI-A (#479): deposit_pending_watcher_outcome's V37 DDL runs ungated on
+    // every open (connection.rs), so the table always exists — sweep it
+    // unconditionally, like the batch above.
+    tx.execute("DELETE FROM deposit_pending_watcher_outcome", [])?;
 
     // ENTITY-LEVEL manifest clear (spec R2.9.2, plan-p2-M7): drop every
     // per-entity override but KEEP the tier vocabulary — `tier_fact`,
@@ -1373,6 +1377,10 @@ mod clear_vault_tables_tests {
             "queue_denials",
             "deposit_attribution",
             "deposit_kick_state",
+            // WI-A (#479): staged pre-seed watcher outcomes are keyed by vault
+            // path — a cleared vault leaves every staged row stale and
+            // unconsumable, so the table sweeps with its ledger siblings.
+            "deposit_pending_watcher_outcome",
             "llm_wiki_source_documents",
             "llm_wiki_source_passages",
         ];

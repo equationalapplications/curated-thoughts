@@ -9095,8 +9095,8 @@ mod tests {
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            v, 36,
-            "the stamp stays 36 across the re-open (V36 is the tail)"
+            v, DEPOSIT_PENDING_OUTCOME_VERSION,
+            "the stamp lands on the current tail across the re-open (V37, WI-A #479); the ROWS stay identical — the re-open of an already-current brain is the no-op"
         );
     }
 
