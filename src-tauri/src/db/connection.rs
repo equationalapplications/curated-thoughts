@@ -3787,8 +3787,10 @@ mod tests {
         .unwrap();
         // Roll the DB back to a V36 state: drop the V37 table and its stamp,
         // then re-run the migration ladder and assert the table returns.
-        conn.execute("DROP TABLE deposit_pending_watcher_outcome", []).unwrap();
-        conn.execute("DELETE FROM schema_version WHERE version = 37", []).unwrap();
+        conn.execute("DROP TABLE deposit_pending_watcher_outcome", [])
+            .unwrap();
+        conn.execute("DELETE FROM schema_version WHERE version = 37", [])
+            .unwrap();
         crate::db::connection::migrate_open_db(&conn, None).unwrap();
         let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
@@ -3801,7 +3803,10 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(exists, 1, "RED (r1 B1): a V36 brain must gain the staging table on upgrade");
+        assert_eq!(
+            exists, 1,
+            "RED (r1 B1): a V36 brain must gain the staging table on upgrade"
+        );
     }
 
     /// r1 B2 reaper test: a staged row older than 7 days is swept on open.
@@ -3817,9 +3822,16 @@ mod tests {
         .unwrap();
         crate::db::connection::migrate_open_db(&conn, None).unwrap();
         let left: i64 = conn
-            .query_row("SELECT COUNT(*) FROM deposit_pending_watcher_outcome", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM deposit_pending_watcher_outcome",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(left, 0, "the on-open reaper must delete staged rows older than 7 days");
+        assert_eq!(
+            left, 0,
+            "the on-open reaper must delete staged rows older than 7 days"
+        );
     }
 
     #[test]
