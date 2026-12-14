@@ -3776,6 +3776,15 @@ mod tests {
     #[test]
     fn v37_upgrade_gives_a_v36_database_the_staging_table() {
         let conn = crate::db::connection::open_in_memory().unwrap();
+        // Simulate a rooted brain that settled V22 (the in-memory test env is
+        // rootless, so V22 defers and the tail sits at 21 otherwise — the
+        // v29_stamp_lands_after_the_ladder_settles precedent). A real brain
+        // is rooted and past V22, which is the upgrade path r1 B1 pins.
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+            [],
+        )
+        .unwrap();
         // Roll the DB back to a V36 state: drop the V37 table and its stamp,
         // then re-run the migration ladder and assert the table returns.
         conn.execute("DROP TABLE deposit_pending_watcher_outcome", []).unwrap();
