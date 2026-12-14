@@ -5918,7 +5918,12 @@ mod tests {
                     "T4 r2 m1: the staged non-outcome must carry the privacy cause"
                 );
 
-                // Seed the row the way audit_and_seed_kick does, then apply:
+                // Seed a row the way the apply is exercised at seed time (the
+                // real seed under PrivacyBlocked would write
+                // (no_ingest_host, blocked_by_privacy_mode) itself via
+                // kick_error_marker; a queued_watcher/None row models the
+                // readiness-CHANGED case — see Errata (24) for the staged
+                // non-outcome staleness semantics, owner ack owed). The pin:
                 // the marker must reach the freshly seeded row.
                 set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
                 apply_staged_watcher_outcome(&conn, &root, rel).unwrap();

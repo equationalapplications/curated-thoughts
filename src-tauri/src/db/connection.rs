@@ -3840,8 +3840,9 @@ mod tests {
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
         assert!(
-            v < 37,
-            "the stamp gate must keep V37 unstamped past a deferred V22 (got {v})"
+            v < 22,
+            "the stamp gate must keep V37 unstamped past a deferred V22 — the \
+             deferral invariant caps the whole ladder at 21 (got {v})"
         );
         // The ungated DDL still creates the table so a LATER rooted open can
         // stamp and use it — only the stamp is masked.

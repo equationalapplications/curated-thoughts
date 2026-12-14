@@ -5,14 +5,17 @@ folds applied); whole-branch review r1 APPROVE WITH NITS (2 MINOR + 5 NIT, all f
 `ae4c3c31`); T4 Fable r1 REQUEST CHANGES (1 MAJOR + 4 minors + 5 nits) — MAJOR + m1/m2/m4
 folded in `4cf8f96f`, m3 DEFERRED with reason (Errata disposition note below); nits 1/2/3/5
 folded, nit 4 rejected with evidence in §9. T4 Fable r2 delta REQUEST CHANGES (0 blockers,
-1 MAJOR, 3 minors, 5 nits) — ALL folded in the T4-r2 fold commit (M1: the r1 nit-5 test had
-been lost in a controller restore — re-landed as `v37_never_stamps_past_a_deferred_v22`;
-m1 staged-marker test; m2/m3 receipt repairs). Full battery re-run GREEN at the T4-r2 fold
-head (lib suite 0 failed incl. the two new tests, ALL integration targets 0 failed, fmt,
-clippy src+tools; frontend untouched by the folds, last full vitest run green at
-`3e038885`; rust-macos CI confirmed green at `56c0abf7`). Errata (21)/(22) need owner
-acknowledgement before merge. Merge held for owner word. — owner rulings locked (Kurt,
-Discord msg
+1 MAJOR, 3 minors, 5 nits) — ALL folded in `9ff99e0d` (M1: the r1 nit-5 test had been lost in
+a controller restore — re-landed as `v37_never_stamps_past_a_deferred_v22`; m1 staged-marker
+test; m2/m3 receipt repairs). T4 Fable r3 delta REQUEST CHANGES (0 blockers, 1 MAJOR, 3
+minors, 6 nits) — ALL folded in the T4-r3 fold commit; **T4 cap reached 3/3**, lane returns
+to Tier-3 delta cycles with Fable outputs attached. Full battery receipts at the fold head:
+lib suite `test result: ok. 2498 passed; 0 failed; 2 ignored` (fresh run, real tool output),
+ALL integration targets 0 failed (pipeline 20/0), fmt src+tools 0, clippy `-D warnings`
+src+tools 0; frontend untouched by the folds, last full vitest run green at `3e038885`; CI
+SUCCESS at `65539347` (incl. rust-macos; the T4-r3 fold head's CI verifies on push). Errata
+(21)/(22)/(24) need owner acknowledgement before merge. Merge held for owner word. — owner
+rulings locked (Kurt, Discord msg
 1581425941190807725); implementation GATED on PR #491 merge (this wave's
 files overlap #491's diff territory). Every pinned site below was verified
 against main `97e81325` (v3.38.1) by function anchor; line numbers drift
@@ -331,7 +334,8 @@ ALL SIX RESOLVE. Per-item results:
   deliberately left to implementation-time verification — both keep the
   ledger crash-safe; the spec pins behavior, not storage.
 - 2026-12-14 (T4 r1 folds, verdict REQUEST CHANGES — 0 blockers, 1 MAJOR,
-  4 minors, 5 nits; MAJOR + minors folded in-lane):
+  4 minors, 5 nits; MAJOR + m1/m2/m4 folded in `4cf8f96f`, m3 DEFERRED with
+  the disposition note at the end of this section):
   - **Errata (21) — a THIRD §7.3.8-pinned behaviour changed (m1, owner ack
     owed):** WI-D's config gate also parks a `wisdom: false` deposit in the
     watcher lane at `no_ingest_host` when no generation host is configured —
@@ -369,3 +373,38 @@ ALL SIX RESOLVE. Per-item results:
     to the stranding-window fix); the source-text dispatcher pin stands as
     the chosen guard with behavioral equivalence held by the
     `kick_decision` unit test + both lanes' integration tests (T4 r1 nit).
+- 2026-12-14 (T4 r2 folds, verdict REQUEST CHANGES — 0 blockers, 1 MAJOR,
+  3 minors, 5 nits; ALL folded in `9ff99e0d`):
+  - **M1 — a controller receipt defect, not a reviewer error:** the r1
+    nit-5 test (`v37_never_stamps_past_a_deferred_v22`) was clobbered when
+    the controller restored fold files from a backup taken BEFORE that
+    patch landed; the r1 targeted-gate filter string was invalid cargo
+    syntax, so the loss went unnoticed. Re-landed in `9ff99e0d`; its
+    assertion tightened to the full deferral invariant (`v < 22`) per the
+    T4 r3 nit.
+  - **m1 — the STAGING half of the privacy-marker carry is pinned** by
+    `wi_a_staged_privacy_blocked_outcome_keeps_the_marker` (stage → seed →
+    apply, marker end-to-end).
+  - **m2/m3 — receipts repaired:** all LEDGER scratch paths repointed to
+    `reviews/…`; plan-dispositions.md rewritten with the ACTUAL r4
+    dispositions (its first draft copied the reviewer's suggested fix
+    instead of the folded reality — caught by T4 r3 M1) and the correct
+    plan commit (`d3dcfb37`; the previously cited `4659377e` was
+    pre-rebase, unreachable from any ref).
+- 2026-12-14 (T4 r3 folds, verdict REQUEST CHANGES — 0 blockers, 1 MAJOR,
+  3 minors, 6 nits; ALL folded in the T4-r3 fold commit; **T4 cap reached
+  3/3** — the lane returns to Tier-3 delta cycles with Fable outputs
+  attached):
+  - **Errata (24) — staged NON-OUTCOME staleness semantics (owner ack
+    owed):** a watcher non-outcome staged in the pre-seed window is
+    redundant when readiness is unchanged at seed time (the seed writes the
+    non-outcome itself via `initial_kick_state` + `kick_error_marker`) and
+    STALE when readiness CHANGED (a row seeded `pending` under a
+    now-usable host is flipped back to
+    `(no_ingest_host, blocked_by_privacy_mode)` by the apply,
+    `wisdom_deposit.rs:1169-1175`). The T4 r2 reviewer's "do not stage
+    non-outcomes" alternative was REJECTED on the (imprecise) ground that
+    dropping the stage loses the pre-seed record; the accurate framing is
+    this redundancy/staleness pair, and the keep-vs-drop choice is the
+    owner's. The staging test remains a valid pin of the marker carry
+    either way.

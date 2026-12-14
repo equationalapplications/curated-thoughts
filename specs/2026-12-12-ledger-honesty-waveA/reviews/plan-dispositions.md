@@ -8,28 +8,34 @@ In-repo archive note (T4 r2 m3): all verdict files live in THIS directory —
 The plan's reviewed working copy (`waveA-plan-review.md`, grew 1278 → 2177
 lines across the folds) was NOT archived — it is a scratch review artifact;
 the plan under review lives at `specs/2026-12-12-ledger-honesty-waveA/plan.md`
-and every r4-required fix is receipted in LEDGER.md's r4 section below.
+and every r4-required fix is receipted in LEDGER.md's r4 section.
 Spec: `specs/2026-12-12-ledger-honesty-waveA/spec.md`.
 
 ## r4 dispositions (the two REQUIRED fixes, both applied)
 
 r4 verdict: APPROVE WITH NITS — "Apply fixes 1 and 2, which are required; 3 is
-optional." All three were folded controller-side (LEDGER r4 section, commit
-`4659377e`):
+optional." All three were folded controller-side (dispositions copied from
+LEDGER.md's r4 section; plan commit `d3dcfb37` — T4 r3 M1: the previously
+cited `4659377e` was the PRE-REBASE plan commit, unreachable from any ref
+after the lane's rebases):
 
-1. **Test (i) expected the wrong result for `usable=false`** (plan expected
-   `(Some(_), "no_ingest_host")`; `spawn_kick_if` returns `None` when
-   `generation_configured` is false, `wisdom_deposit.rs:1391-1393`). FIXED:
-   test (i) expects `(None, "no_ingest_host")`.
+1. **Test (i) asserted the impossible `(Some(_), "no_ingest_host")` for
+   `usable=false`** (`spawn_kick_if` returns `None` when
+   `!generation_configured`, `:1391-1393`). ACTUAL FOLD (per LEDGER r4-1):
+   test (i) rewritten to `kick_decision(false, false)` →
+   `(true, "no_ingest_host")` — the spawn flag is TRUE; the `None` handle
+   comes from `spawn_kick_if` itself.
 2. **The "pure" helper wasn't pure** (`spawn_decision` called
-   `spawn_kick_if`, which spawns a tokio task; the snippet also named `Ctx`
-   and a nonexistent `kick_label_for`). FIXED: split out a truly pure
-   `kick_decision(applied_final, usable) -> (spawn: bool, &'static str)`
-   (plain `#[test]`, no runtime) and test THAT; call sites do
-   `if spawn { spawn_kick_if(..) } else { None }`.
-3. (optional, taken) **Spec test (e) "both call sites" had no per-site
-   check.** FIXED: Task 0/Step 6 code-search check added — no
-   `"kick": "started"` literal remains in `wisdom_deposit.rs`.
+   `spawn_kick_if` → tokio runtime; `Ctx` type wrong; `kick_label_for`
+   nonexistent). ACTUAL FOLD (per LEDGER r4-2): replaced with PURE
+   `kick_decision(applied_final, usable) -> (bool, &'static str)` mirroring
+   the `:1683` ternary; call-site wiring inline
+   (`let handle = if do_spawn { spawn_kick_if(..) } else { None }`); plain
+   `#[test]`.
+3. (optional, taken) **Nothing asserted the supersession site stopped
+   hard-coding `"kick": "started"`** (`:2005`). ACTUAL FOLD (per LEDGER
+   r4-3): Task 1 Step 6 gained the code-search check (zero
+   `"kick": "started"` literals; ≥3 `kick_decision` matches).
 
 ---
 
