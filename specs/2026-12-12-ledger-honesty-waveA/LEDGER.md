@@ -7,7 +7,7 @@ claim of work done until it carries a SHA or a real tool output.
 
 | # | Date | Task / rung | Result | Evidence (SHA, command, exit code) |
 |---|------|-------------|--------|-------------------------------------|
-|   |      |             |        |                                     |
+| 1 | 2026-12-14 | Task 0 (anchor re-verify + pinned-test locate + stimulus check) | DONE — zero anchor drift | Lane rebased onto post-#495 main `1ce34b76` (merge verified in history), tip `d3dcfb37`, force-pushed + `git ls-remote` readback. Task 0 Step 1 greps: every symbol resolves EXACTLY at its pinned line (wisdom_deposit.rs `:298/:339/:361/:786/:901/:1057/:1275`; synthesis.rs `:1103/:1415/:1483/:1645`; pipeline/mod.rs `:275/:329/:1396`). Step 3: missing-file `.md` stimulus passes all four early `return Ok(())` gates (extension, wiki-path, supersede, none-tier) and reaches `std::fs::read(read_path)?` at `pipeline/mod.rs:1002` — no stimulus adjustment |
 
 ## Spend
 
