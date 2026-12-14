@@ -1081,9 +1081,22 @@ fn clear_staged_watcher_outcome_best_effort(
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )
         .map_err(|e| anyhow!("cleanup open failed: {e}"))?;
+        // `validated` is canonicalized (macOS resolves /var → /private/var),
+        // so strip against the vault root in BOTH spellings: the configured
+        // form first, then the canonical form (`deposit_root_forms`'s two
+        // spellings — the same duality `deposit_doc_key_forms` documents).
         let rel = validated
             .strip_prefix(vault_root)
-            .map_err(|e| anyhow!("cleanup rel failed: {e}"))?
+            .map_or_else(
+                |_| {
+                    vault_root
+                        .canonicalize()
+                        .ok()
+                        .and_then(|c| validated.strip_prefix(&c).ok())
+                },
+                Some,
+            )
+            .ok_or_else(|| anyhow!("cleanup rel failed"))?
             .to_string_lossy()
             .replace('\\', "/");
         let (canonical_root, virtual_root) = deposit_root_forms(Some(vault_root));
@@ -6517,15 +6530,17 @@ mod tests {
                 .unwrap()
             };
             assert_eq!(staged_before, 1, "the outcome is staged for the path");
-            // Break the seed leg deterministically: the attribution INSERT is
-            // part of the seed transaction — a RAISE(ABORT) trigger fails the
-            // seed AFTER the deposit file was written, so the compensating
-            // cleanup runs (file removed + staged outcome cleared) while the
-            // brain connection stays usable for the cleanup itself.
+            // Break the seed leg deterministically: the FIRST statement of
+            // the seed transaction is `set_kick_state` (the kick row upsert)
+            // — a RAISE(ABORT) trigger on deposit_kick_state fails the seed
+            // BEFORE the staged-apply or attribution run, so neither the T11
+            // staleness discard nor any later statement can interfere; the
+            // compensating cleanup then runs (file removed + staged outcome
+            // cleared) while the brain connection stays usable.
             {
                 let conn = ctx.conn.lock().unwrap();
                 conn.execute_batch(
-                    "CREATE TRIGGER block_attribution BEFORE INSERT ON deposit_attribution
+                    "CREATE TRIGGER block_seed BEFORE INSERT ON deposit_kick_state
                      BEGIN SELECT RAISE(ABORT, 'blocked for test'); END;",
                 )
                 .unwrap();
