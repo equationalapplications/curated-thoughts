@@ -528,9 +528,11 @@ impl PipelineWorker {
                 // `ingest_failed:`, which would name the wrong cause.
                 if let Some(root) = worker_vault_root.as_deref() {
                     let reason = format!("worker_panic: {msg}");
-                    if let Err(ledger_err) = crate::wisdom_deposit::mark_watcher_lane_synthesis_failed(
-                        &conn, root, &job_path, &reason,
-                    ) {
+                    if let Err(ledger_err) =
+                        crate::wisdom_deposit::mark_watcher_lane_synthesis_failed(
+                            &conn, root, &job_path, &reason,
+                        )
+                    {
                         eprintln!("[pipeline] kick ledger write failed: {ledger_err:#}");
                     }
                 }
@@ -3227,9 +3229,17 @@ mod watchdog_integration_tests {
                 let file = vault.join(rel);
                 std::fs::write(&file, "The exporter ships.\n").unwrap();
                 let db_path = tmp.path().join("brain.db");
-                crate::db::connection::open_app_db(&db_path, None).unwrap();
                 {
-                    let conn = rusqlite::Connection::open(&db_path).unwrap();
+                    let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+                    // Rooted-brain simulation: the in-test env is rootless, so
+                    // V22 defers and the V25 deposit_kick_state table is never
+                    // created (v29 precedent; a real kick lane runs rooted).
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+                        [],
+                    )
+                    .unwrap();
+                    crate::db::connection::migrate_open_db(&conn, None).unwrap();
                     crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None)
                         .unwrap();
                 }
@@ -3286,9 +3296,17 @@ mod watchdog_integration_tests {
                 let file = vault.join(rel);
                 std::fs::write(&file, "The exporter ships.\n").unwrap();
                 let db_path = tmp.path().join("brain.db");
-                crate::db::connection::open_app_db(&db_path, None).unwrap();
                 {
-                    let conn = rusqlite::Connection::open(&db_path).unwrap();
+                    let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+                    // Rooted-brain simulation: the in-test env is rootless, so
+                    // V22 defers and the V25 deposit_kick_state table is never
+                    // created (v29 precedent; a real kick lane runs rooted).
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+                        [],
+                    )
+                    .unwrap();
+                    crate::db::connection::migrate_open_db(&conn, None).unwrap();
                     crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None)
                         .unwrap();
                 }
@@ -3341,9 +3359,17 @@ mod watchdog_integration_tests {
                 std::fs::create_dir_all(vault.join("immutable-source-files/agents")).unwrap();
                 std::fs::write(vault.join(rel), "The exporter ships.\n").unwrap();
                 let db_path = tmp.path().join("brain.db");
-                crate::db::connection::open_app_db(&db_path, None).unwrap();
                 {
-                    let conn = rusqlite::Connection::open(&db_path).unwrap();
+                    let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+                    // Rooted-brain simulation: the in-test env is rootless, so
+                    // V22 defers and the V25 deposit_kick_state table is never
+                    // created (v29 precedent; a real kick lane runs rooted).
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+                        [],
+                    )
+                    .unwrap();
+                    crate::db::connection::migrate_open_db(&conn, None).unwrap();
                     crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None)
                         .unwrap();
                 }
@@ -3355,10 +3381,10 @@ mod watchdog_integration_tests {
                 let (tx, rx) = sync_channel::<PipelineJob>(8);
                 let heartbeat = Arc::new(Heartbeat::new());
                 let pending = Arc::new(AtomicUsize::new(0)); // (r2 disposition 3) seed 0:
-                // `ingest_counted` makes the worker `fetch_add(1)` BEFORE the leg
-                // and decrement after (`pipeline/mod.rs:319-321`), so a seed of 1
-                // ends at 1 and the drained assert would fail regardless of the
-                // panic arm. The existing harness seeds 0 (e.g. `:1287`).
+                                                             // `ingest_counted` makes the worker `fetch_add(1)` BEFORE the leg
+                                                             // and decrement after (`pipeline/mod.rs:319-321`), so a seed of 1
+                                                             // ends at 1 and the drained assert would fail regardless of the
+                                                             // panic arm. The existing harness seeds 0 (e.g. `:1287`).
                 let (status_tx, _status_rx) = mpsc::channel();
                 let worker = PipelineWorker::new_with_vault(
                     db_path.clone(),
@@ -3428,9 +3454,17 @@ mod watchdog_integration_tests {
                 let file = vault.join(rel);
                 std::fs::write(&file, "The exporter ships.\n").unwrap();
                 let db_path = tmp.path().join("brain.db");
-                crate::db::connection::open_app_db(&db_path, None).unwrap();
                 {
-                    let conn = rusqlite::Connection::open(&db_path).unwrap();
+                    let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+                    // Rooted-brain simulation: the in-test env is rootless, so
+                    // V22 defers and the V25 deposit_kick_state table is never
+                    // created (v29 precedent; a real kick lane runs rooted).
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+                        [],
+                    )
+                    .unwrap();
+                    crate::db::connection::migrate_open_db(&conn, None).unwrap();
                     crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None)
                         .unwrap();
                 }
@@ -4926,5 +4960,4 @@ mod confirmations_gate_tests {
             "the changed-inputs trigger must survive a panicking apply"
         );
     }
-
 }
