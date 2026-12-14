@@ -919,6 +919,12 @@ fn flip_queued_watcher_row(
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| anyhow!("kick-state read failed: {e}"))?;
     if rows.is_empty() {
+        // WI-A (#479): guards BEFORE the gate (design note r1 m8): ordinary
+        // notes must not pay the gate's file/DB read or its stderr line.
+        if staging_eligible(conn, vault_root, doc_path, &want)? {
+            let state = gate(&[want.clone()])?;
+            stage_pending_watcher_outcome(conn, vault_root, doc_path, &want, state, error)?;
+        }
         return Ok(0);
     }
     // Roots resolved ONCE: the old loop canonicalized the root per ledger
@@ -929,6 +935,10 @@ fn flip_queued_watcher_row(
         keys.contains(&want).then_some((rel, keys))
     });
     let Some((rel, keys)) = matched else {
+        if staging_eligible(conn, vault_root, doc_path, &want)? {
+            let state = gate(&[want.clone()])?;
+            stage_pending_watcher_outcome(conn, vault_root, doc_path, &want, state, error)?;
+        }
         return Ok(0);
     };
     let state = gate(&keys)?;
@@ -939,6 +949,157 @@ fn flip_queued_watcher_row(
         rusqlite::params![rel, state, error, now_ms()],
     )
     .map_err(|e| anyhow!("kick-state write failed: {e}"))
+}
+
+/// WI-A (#479) r1 B2 guards, shared by the flip's pre-gate check and
+/// [`stage_pending_watcher_outcome`]: stage ONLY when (ii) the path sits in a
+/// DEPOSIT LANE — under `immutable-source-files/agents/` relative to the
+/// configured root, root-stripped both ways like
+/// `librarian::is_supersession_deposit` (`librarian/mod.rs:219-222`) — AND
+/// (i) NO `deposit_kick_state` row exists for ANY key form of the document,
+/// in ANY state (a tracked row's lifecycle owns the outcome; a staged record
+/// would never be consumed — rewrites are refused as `deposit_exists`).
+/// The lane check returns before any DB read, so ordinary notes pay nothing.
+fn staging_eligible(
+    conn: &rusqlite::Connection,
+    vault_root: &std::path::Path,
+    doc_path: &str,
+    doc_key: &str,
+) -> Result<bool> {
+    const DEPOSIT_LANE_PREFIX: &str = "immutable-source-files/agents/";
+    let (canonical_root, virtual_root) = deposit_root_forms(Some(vault_root));
+    let in_lane = [canonical_root.as_deref(), virtual_root.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|root| {
+            std::path::Path::new(doc_path)
+                .strip_prefix(root)
+                .map(|rel| rel.to_string_lossy().replace('\\', "/").starts_with(DEPOSIT_LANE_PREFIX))
+                .unwrap_or(false)
+        });
+    if !in_lane {
+        return Ok(false);
+    }
+    let mut stmt = conn
+        .prepare("SELECT path FROM deposit_kick_state")
+        .map_err(|e| anyhow!("kick-state read failed: {e}"))?;
+    let tracked = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| anyhow!("kick-state read failed: {e}"))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| anyhow!("kick-state read failed: {e}"))?
+        .into_iter()
+        .any(|rel| {
+            deposit_doc_key_forms(canonical_root.as_deref(), virtual_root.as_deref(), &rel)
+                .iter()
+                .any(|k| k == doc_key)
+        });
+    Ok(!tracked)
+}
+
+/// WI-A (#479): a watcher outcome landing in the PRE-SEED window (the deposit
+/// file exists but `audit_and_seed_kick` has not yet seeded the ledger row)
+/// used to vanish — `flip_queued_watcher_row` silently no-oped. The outcome
+/// is staged here instead, keyed by the watcher's virtual-absolute document
+/// key, and consumed by `apply_staged_watcher_outcome` at seed time. The
+/// table is durable in brain.db, so a restart between stage and seed loses
+/// nothing. `outcome_ms` is the comparison token: a NEWER deposit's seed
+/// (newer file mtime) drops a stale staged outcome instead of poisoning the
+/// fresh row (spec §3.1 design 4). Guards: [`staging_eligible`] (r1 B2). The
+/// V37 on-open reaper (connection.rs) deletes staged rows older than 7 days.
+fn stage_pending_watcher_outcome(
+    conn: &rusqlite::Connection,
+    vault_root: &std::path::Path,
+    doc_path: &str,
+    doc_key: &str,
+    state: &'static str,
+    error: Option<&str>,
+) -> Result<()> {
+    if !staging_eligible(conn, vault_root, doc_path, doc_key)? {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO deposit_pending_watcher_outcome (path, state, error, outcome_ms)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(path) DO UPDATE SET state = ?2, error = ?3, outcome_ms = ?4",
+        rusqlite::params![doc_key, state, error, now_ms()],
+    )
+    .map_err(|e| anyhow!("pending-watcher-outcome write failed: {e}"))?;
+    Ok(())
+}
+
+/// WI-A (#479) seed-time arm of the D5.1 flip: apply the staged outcome to
+/// the JUST-SEEDED row through the SAME guarded UPDATE the post-seed flip
+/// uses (terminal and `chunked` rows are never clobbered). The staged row is
+/// consumed (deleted) whether or not it applied — a newer deposit's seed
+/// always clears the stale record. Token rule: apply only when `outcome_ms`
+/// is not older than the deposit FILE's mtime (the seed's own token); an
+/// unreadable file counts as no token → apply.
+///
+/// r1 M2: the staged row was keyed by the WORKER's key spelling; the seed's
+/// spelling can differ under a symlinked configured root, so ALL key forms
+/// from `deposit_doc_key_forms` are matched via `WHERE path IN (...)`.
+///
+/// r1 M1: returns Ok(true) when the seeded row ended TERMINAL
+/// ('failed'/'ingested'/'skipped') after the apply — the dispatcher skips
+/// `spawn_kick_if` then (the kick's success write is unguarded).
+pub(crate) fn apply_staged_watcher_outcome(
+    conn: &rusqlite::Connection,
+    vault: &std::path::Path,
+    kick_rel: &str,
+) -> Result<bool> {
+    let (canonical_root, virtual_root) = deposit_root_forms(Some(vault));
+    let keys = deposit_doc_key_forms(canonical_root.as_deref(), virtual_root.as_deref(), kick_rel);
+    let keys_json =
+        serde_json::to_string(&keys).map_err(|e| anyhow!("pending-watcher-outcome keys: {e}"))?;
+    let mut staged: Option<(i64, String, Option<String>)> = None;
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT outcome_ms, state, error FROM deposit_pending_watcher_outcome
+                  WHERE path IN (SELECT value FROM json_each(?1))",
+            )
+            .map_err(|e| anyhow!("pending-watcher-outcome read failed: {e}"))?;
+        let mut rows = stmt
+            .query_map([&keys_json], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
+            })
+            .map_err(|e| anyhow!("pending-watcher-outcome read failed: {e}"))?;
+        if let Some(row) = rows.next() {
+            staged = Some(row.map_err(|e| anyhow!("pending-watcher-outcome read failed: {e}"))?);
+        }
+    }
+    conn.execute(
+        "DELETE FROM deposit_pending_watcher_outcome
+          WHERE path IN (SELECT value FROM json_each(?1))",
+        [&keys_json],
+    )
+    .map_err(|e| anyhow!("pending-watcher-outcome clear failed: {e}"))?;
+    let Some((outcome_ms, state, error)) = staged else {
+        return Ok(false);
+    };
+    let mtime_ms = std::fs::metadata(vault.join(kick_rel))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64);
+    if let Some(mtime) = mtime_ms {
+        if outcome_ms < mtime {
+            eprintln!(
+                "[wisdom_deposit] dropped stale staged watcher outcome for {kick_rel} (outcome predates a newer deposit)"
+            );
+            return Ok(false);
+        }
+    }
+    let updated = conn
+        .execute(
+            "UPDATE deposit_kick_state
+                SET state = ?2, error = ?3, updated_ms = ?4
+              WHERE path = ?1 AND state IN ('pending','queued_watcher','no_ingest_host')",
+            rusqlite::params![kick_rel, state, error, now_ms()],
+        )
+        .map_err(|e| anyhow!("kick-state write failed: {e}"))?;
+    Ok(updated > 0 && matches!(state.as_str(), "failed" | "ingested" | "skipped"))
 }
 
 /// D5 (#396): record the outcome of a kick that lost the vault lock. A fast
@@ -1280,8 +1441,9 @@ async fn audit_and_seed_kick(
     kick_error: Option<&'static str>,
     attribution: Option<DepositAttribution>,
     vault: &std::path::Path,
-) -> Result<()> {
+) -> Result<bool> {
     let client = ctx.client.clone();
+    let vault_owned = vault.to_path_buf();
     let audit_path = path.clone();
     let kick_rel = path;
     // Deposit-attribution TABLE KEY: the watcher's virtual-absolute
@@ -1319,6 +1481,21 @@ async fn audit_and_seed_kick(
         // `blocked_by_privacy_mode` when strict privacy mode is what blocks
         // the configured External provider, NULL for other causes.
         set_kick_state(&tx, &kick_rel, initial_state, kick_error)?;
+        // WI-A (#479): a watcher outcome that landed before this seed is
+        // staged in deposit_pending_watcher_outcome; apply it to the fresh
+        // row now (same D5.1 guard the post-seed flip uses) and clear it.
+        // BEST-EFFORT (r1 M3 adjudication): an apply error is logged and the
+        // seed proceeds — NEVER abort the deposit here; worst case degrades
+        // to today's fresh-kick behavior.
+        let applied_terminal = match apply_staged_watcher_outcome(&tx, &vault_owned, &kick_rel) {
+            Ok(applied) => applied,
+            Err(apply_err) => {
+                eprintln!(
+                    "[wisdom_deposit] staged watcher-outcome apply failed for {kick_rel} (best-effort, seed continues): {apply_err:#}"
+                );
+                false
+            }
+        };
         // Deposit-time attribution index (Task 1, spec rev 4.1 §1): the
         // frontmatter is parsed HERE — inside the same transaction as the
         // audit + kick-ledger writes — so file, audit, ledger, and index all
@@ -1341,10 +1518,36 @@ async fn audit_and_seed_kick(
             .map_err(|e| anyhow!("deposit_attribution insert failed: {e}"))?;
         }
         tx.commit()
-            .map_err(|e| anyhow!("kick ledger tx commit failed: {e}"))
+            .map_err(|e| anyhow!("kick ledger tx commit failed: {e}"))?;
+        Ok(applied_terminal)
     })
     .await
     .map_err(|e| anyhow!("kick-state write failed: {e:#}"))
+}
+
+/// (r3-1c) Owner-ruled reply label for "the seed applied a staged TERMINAL
+/// outcome; no kick spawned". Ruling: Kurt VanDusen, Discord msg
+/// `1581867429640806502` (2026-12-13): `"skipped"` — the reply's `kick`
+/// field reports kick-SPAWN action (`started | no_ingest_host | skipped`);
+/// ledger row state stays in `wisdom_deposit_status`.
+pub(crate) const KICK_LABEL_APPLIED_TERMINAL: &str = "skipped";
+
+/// (r3-1, r4 fix 2) PURE decision — no runtime, no context, unit-testable in
+/// a plain `#[test]`. Returns (spawn: bool, reply `kick` label). The label
+/// mapping mirrors the former inline ternary; the `applied_final` arm
+/// replaces it with the ruled value. `spawn_kick_if` itself returns `None`
+/// when `!generation_configured`, so `usable=false` yields
+/// `(true, "no_ingest_host")` -> `None` handle, as before.
+pub(crate) fn kick_decision(applied_final: bool, usable: bool) -> (bool, &'static str) {
+    if applied_final {
+        // r1 M1: the staged outcome already left the row terminal — spawning
+        // would overwrite it (the success write is unguarded).
+        (false, KICK_LABEL_APPLIED_TERMINAL)
+    } else if usable {
+        (true, "started")
+    } else {
+        (true, "no_ingest_host")
+    }
 }
 
 /// Kick-ledger error marker for the initial row. `Some` ONLY for
@@ -1661,7 +1864,7 @@ async fn deposit_inner(
     // Bound once (impl review r2 minor 4): the ledger state, the spawn
     // decision and the reply label read the SAME readiness verdict.
     let usable = matches!(readiness, crate::librarian::LlmGenerationReadiness::Usable);
-    if let Err(e) = audit_and_seed_kick(
+    let applied_final = match audit_and_seed_kick(
         ctx,
         "wisdom_deposit",
         rel.clone(),
@@ -1672,15 +1875,24 @@ async fn deposit_inner(
     )
     .await
     {
-        let _ = std::fs::remove_file(&validated);
-        return Err(e);
-    }
+        Ok(applied) => applied,
+        Err(e) => {
+            let _ = std::fs::remove_file(&validated);
+            return Err(e);
+        }
+    };
 
     // Kick (D3): full pipeline, lock-serialized. The ledger row is committed
     // above, before the spawn, so a crash in between leaves an honest trace.
-    // Reply label per spec D3: `started` when a kick spawned.
-    let handle = spawn_kick_if(usable, ctx, &vault, &rel);
-    let kick_label: &str = if usable { "started" } else { "no_ingest_host" };
+    // Reply label: `started` when a kick spawned; `skipped` when a staged
+    // terminal outcome applied at seed time (WI-A, owner-ruled) and no kick
+    // spawns — `kick_decision` owns the mapping.
+    let (do_spawn, kick_label) = kick_decision(applied_final, usable);
+    let handle = if do_spawn {
+        spawn_kick_if(usable, ctx, &vault, &rel)
+    } else {
+        None
+    };
 
     // Reply contract (§6.8.5): `hub` is always present; `hub_reason` carries
     // the four null-reasons ONLY when `hub` is null (success has no reason in
@@ -1976,7 +2188,7 @@ async fn supersession_inner(
     // the caller able to retry rather than wedged on a path it never chose.
     // #346 W3 (INTENT rule 6): applying a supersession needs no generation
     // host, so the ledger, the spawn and the reply label never consult one.
-    if let Err(e) = audit_and_seed_kick(
+    let applied_final = match audit_and_seed_kick(
         ctx,
         "wisdom_propose_supersession",
         rel.clone(),
@@ -1987,22 +2199,30 @@ async fn supersession_inner(
     )
     .await
     {
-        let _ = std::fs::remove_file(&validated);
-        return Err(e);
-    }
+        Ok(applied) => applied,
+        Err(e) => {
+            let _ = std::fs::remove_file(&validated);
+            return Err(e);
+        }
+    };
 
     // Kick: the file ingests, then the Librarian applies the supersession by
     // the fixed precedence rules instead of running synthesis
     // (`librarian::supersession`). The reply is `pending` because the apply
     // has not happened yet; `wisdom_deposit_status` reports the outcome.
-    let handle = spawn_kick_if(true, ctx, &vault, &rel);
+    let (do_spawn, kick_label) = kick_decision(applied_final, true);
+    let handle = if do_spawn {
+        spawn_kick_if(true, ctx, &vault, &rel)
+    } else {
+        None
+    };
 
     Ok((
         json!({
             "path": rel,
             "supersedes": target,
             "pending": true,
-            "kick": "started",
+            "kick": kick_label,
         }),
         handle,
     ))
@@ -5386,6 +5606,335 @@ mod tests {
             "the line names the deposit path: {}",
             lines[0]
         );
+    }
+
+    // ── WI-A (#479): pre-seed watcher outcomes are retained ────────────────
+
+    /// Seed-time helper: run the staging-table apply the way
+    /// `audit_and_seed_kick` does, against a seeded `queued_watcher` row.
+    fn seed_queued_row_and_apply_staged(ctx: &ToolDispatchContext, real: &std::path::Path, rel: &str) {
+        let conn = ctx.conn.lock().unwrap();
+        set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+        apply_staged_watcher_outcome(&conn, real, rel).unwrap();
+    }
+
+    /// (a) An outcome landing in the pre-seed window is staged, then applied to
+    /// the freshly seeded row — the row reaches the outcome state and no second
+    /// kick drives (the seeded row is terminal/consumed, so nothing re-flips it).
+    #[test]
+    fn wi_a_staged_outcome_applies_at_seed_time() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/wi-a-window.md";
+            write_deposit(&root, rel, LEDGER_BODY);
+            let doc_path = root.join(rel).to_string_lossy().into_owned();
+            let want = crate::db::queue::virtual_path_key(std::path::Path::new(&doc_path)).unwrap();
+
+            // No ledger row exists yet: the flip no-ops in the pre-seed window
+            // and stages the outcome instead (RED: today it silently no-ops).
+            let n = mark_watcher_lane_synthesis_failed(&ctx.conn.lock().unwrap(), &root, &doc_path, "early boom").unwrap();
+            assert_eq!(n, 0, "no row to flip in the pre-seed window");
+            {
+                let conn = ctx.conn.lock().unwrap();
+                let staged: (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT state, error FROM deposit_pending_watcher_outcome WHERE path = ?1",
+                        [&want],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .expect("RED (WI-A): the early outcome must be staged, not lost");
+                assert_eq!((staged.0.as_str(), staged.1.as_deref()), ("failed", Some("early boom")));
+
+                // Seed the row the way audit_and_seed_kick does, then apply.
+                set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+                apply_staged_watcher_outcome(&conn, &root, rel).unwrap();
+                assert_eq!(
+                    ledger_row(&conn, rel),
+                    ("failed".to_string(), Some("early boom".into())),
+                    "the staged outcome must reach the freshly seeded row"
+                );
+                let left: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM deposit_pending_watcher_outcome", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(left, 0, "the staging row is consumed at seed time");
+            }
+        });
+    }
+
+    /// (b) No outcome in the window → unchanged lifecycle: seed, no staging row,
+    /// the row stays `queued_watcher` for the post-seed flip.
+    #[test]
+    fn wi_a_no_staged_outcome_leaves_seed_lifecycle_unchanged() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/wi-a-quiet.md";
+            write_deposit(&root, rel, LEDGER_BODY);
+            seed_queued_row_and_apply_staged(&ctx, &root, rel);
+            let conn = ctx.conn.lock().unwrap();
+            assert_eq!(
+                ledger_row(&conn, rel),
+                ("queued_watcher".to_string(), None),
+                "no staged outcome: the seeded row keeps its state"
+            );
+        });
+    }
+
+    /// (c) A staged outcome older than a newer deposit's seed (the file was
+    /// rewritten after the outcome) is dropped: the new row's lifecycle proceeds.
+    #[test]
+    fn wi_a_stale_staged_outcome_is_dropped_by_a_newer_deposit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/wi-a-stale.md";
+            write_deposit(&root, rel, LEDGER_BODY);
+            let doc_path = root.join(rel).to_string_lossy().into_owned();
+            {
+                let conn = ctx.conn.lock().unwrap();
+                mark_watcher_lane_synthesis_failed(&conn, &root, &doc_path, "old boom").unwrap();
+            }
+            // Newer deposit: rewrite the file AFTER the outcome, so its mtime
+            // postdates outcome_ms.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            write_deposit(&root, rel, LEDGER_BODY);
+            seed_queued_row_and_apply_staged(&ctx, &root, rel);
+            let conn = ctx.conn.lock().unwrap();
+            assert_eq!(
+                ledger_row(&conn, rel),
+                ("queued_watcher".to_string(), None),
+                "stale staged outcome must be dropped, not applied"
+            );
+            let left: i64 = conn
+                .query_row("SELECT COUNT(*) FROM deposit_pending_watcher_outcome", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(left, 0, "the stale staging row is cleared either way");
+        });
+    }
+
+    /// (d) Restart between stage and seed (unit-level: a fresh connection reads
+    /// the staging table) — the staged outcome still applies.
+    #[test]
+    fn wi_a_staged_outcome_survives_a_restart() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/wi-a-restart.md";
+            write_deposit(&root, rel, LEDGER_BODY);
+            let doc_path = root.join(rel).to_string_lossy().into_owned();
+            {
+                let conn = ctx.conn.lock().unwrap();
+                mark_watcher_lane_synthesis_failed(&conn, &root, &doc_path, "crash boom").unwrap();
+            }
+            // Fresh connection = the restarted process's first open.
+            let fresh = rusqlite::Connection::open(&ctx.db_path).unwrap();
+            set_kick_state(&fresh, rel, "queued_watcher", None).unwrap();
+            apply_staged_watcher_outcome(&fresh, &root, rel).unwrap();
+            assert_eq!(
+                ledger_row(&fresh, rel),
+                ("failed".to_string(), Some("crash boom".into())),
+                "the staging table is durable: a fresh connection still applies it"
+            );
+        });
+    }
+
+    /// (e, r1 B2) An ordinary vault note (NOT in a deposit lane) produces NO
+    /// staging row — the flip still no-ops, and nothing is staged.
+    #[test]
+    fn wi_a_ordinary_vault_note_stages_no_row() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "notes/ordinary-research-note.md";
+            write_deposit(&root, rel, LEDGER_BODY);
+            let doc_path = root.join(rel).to_string_lossy().into_owned();
+            let n = mark_watcher_lane_synthesis_failed(&ctx.conn.lock().unwrap(), &root, &doc_path, "boom").unwrap();
+            assert_eq!(n, 0, "no row to flip");
+            let conn = ctx.conn.lock().unwrap();
+            let left: i64 = conn
+                .query_row("SELECT COUNT(*) FROM deposit_pending_watcher_outcome", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(left, 0, "RED (r1 B2): an ordinary note must stage NOTHING");
+        });
+    }
+
+    /// (f, r1 B2) A deposit whose kick row is ALREADY TRACKED (any state, here
+    /// terminal `failed`) never gains a staging row — its lifecycle owns the
+    /// outcome; staging would be a record nobody consumes.
+    #[test]
+    fn wi_a_tracked_deposit_stages_no_row() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/wi-a-tracked.md";
+            write_deposit(&root, rel, LEDGER_BODY);
+            {
+                let conn = ctx.conn.lock().unwrap();
+                set_kick_state(&conn, rel, "failed", Some("already resolved")).unwrap();
+            }
+            let doc_path = root.join(rel).to_string_lossy().into_owned();
+            let n = mark_watcher_lane_synthesis_failed(&ctx.conn.lock().unwrap(), &root, &doc_path, "late boom").unwrap();
+            assert_eq!(n, 0, "terminal rows are fenced from the flip");
+            let conn = ctx.conn.lock().unwrap();
+            let left: i64 = conn
+                .query_row("SELECT COUNT(*) FROM deposit_pending_watcher_outcome", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(left, 0, "RED (r1 B2): a tracked deposit must stage NOTHING");
+            let (state, error): (String, Option<String>) = conn
+                .query_row("SELECT state, error FROM deposit_kick_state WHERE path = ?1", [rel], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!((state.as_str(), error.as_deref()), ("failed", Some("already resolved")));
+        });
+    }
+
+    /// (g, r1 M2) The vault reached through a SYMLINKED configured root must
+    /// still apply: staging keys the row under the worker's canonical-absolute
+    /// form; apply builds ALL key forms via `deposit_doc_key_forms` and matches
+    /// `WHERE path IN (...)`. RED (r1 M2): a canonical-only match silently
+    /// never fires (the key-forms doc at `wisdom_deposit.rs:780-784` warns
+    /// exactly this).
+    #[test]
+    #[cfg(unix)]
+    fn wi_a_symlinked_vault_key_forms_still_apply() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault-real");
+        let link = dir.path().join("vault-link");
+        std::fs::create_dir_all(&real).unwrap();
+        symlink(&real, &link).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/wi-a-symlink.md";
+            write_deposit(&root, rel, LEDGER_BODY);
+            let doc_path = root.join(rel).to_string_lossy().into_owned();
+            {
+                let conn = ctx.conn.lock().unwrap();
+                mark_watcher_lane_synthesis_failed(&conn, &root, &doc_path, "symlink boom").unwrap();
+            }
+            // Apply through the SYMLINKED vault spelling: the derived key
+            // differs from the staged key unless every key form is matched.
+            let conn = ctx.conn.lock().unwrap();
+            set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
+            let applied = apply_staged_watcher_outcome(&conn, &link, rel).unwrap();
+            assert!(applied, "RED (r1 M2): the staged outcome must be found under the symlinked root spelling");
+            assert_eq!(
+                ledger_row(&conn, rel),
+                ("failed".to_string(), Some("symlink boom".into())),
+                "the staged outcome must reach the seeded row through any key form"
+            );
+        });
+    }
+
+    /// (h, r1 M1; reshaped per r2 disposition 1) SEED-LEVEL end-to-end: a staged
+    /// TERMINAL outcome (`failed`) is applied at seed time AND the dispatcher's
+    /// skip decision fires. Dispatch-level e2e is impossible here: dispatch
+    /// refuses an existing target (`wisdom_deposit.rs:1579-1580`,
+    /// `deposit_exists` bail) and would otherwise write the file AFTER staging,
+    /// making its mtime newer than `outcome_ms` (the token rule would then
+    /// rightly drop the staged row as stale — the real pre-seed window is
+    /// file-write → outcome → seed, so the file must exist before the outcome
+    /// stages, which is exactly the order below). RED (r1 M1): pre-fix,
+    /// `audit_and_seed_kick` returns no applied flag and the call sites run
+    /// `spawn_kick_if` unconditionally, so the kick's unguarded success write
+    /// (`set_kick_state :1231`) clobbers `failed` back to a fresh state.
+    #[test]
+    fn wi_a_seed_applies_staged_outcome_and_dispatcher_skips_second_kick() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let root = real.canonicalize().unwrap();
+            let rel = "immutable-source-files/agents/wi-a-no-second-kick.md";
+            write_deposit(&root, rel, LEDGER_BODY);
+            let doc_path = root.join(rel).to_string_lossy().into_owned();
+            // Pre-seed window: the watcher outcome lands AFTER the file write,
+            // BEFORE the seed. Stage a terminal `failed` outcome here.
+            {
+                let conn = ctx.conn.lock().unwrap();
+                mark_watcher_lane_synthesis_failed(&conn, &root, &doc_path, "early boom").unwrap();
+            }
+            // Mirror the dispatcher's seed leg directly (same call shape as the
+            // `:1664`/`:1979` call sites): readiness first, then the seed.
+            let readiness = crate::librarian::llm_generation_configured();
+            let usable = matches!(readiness, crate::librarian::LlmGenerationReadiness::Usable);
+            let kick_error = kick_error_marker(readiness);
+            let applied = audit_and_seed_kick(
+                &ctx,
+                "wisdom_deposit",
+                rel.to_string(),
+                initial_kick_state(usable),
+                kick_error,
+                None,
+                &root,
+            )
+            .await
+            .unwrap();
+            assert!(
+                applied,
+                "RED (r1 M1): the staged terminal outcome must apply at seed time"
+            );
+            let conn = ctx.conn.lock().unwrap();
+            let (state, error): (String, Option<String>) = conn
+                .query_row("SELECT state, error FROM deposit_kick_state WHERE path = ?1", [rel], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .expect("seeded row");
+            assert_eq!(
+                (state.as_str(), error.as_deref()),
+                ("failed", Some("early boom")),
+                "the applied `failed` outcome must survive the seed (got {state}, {error:?})"
+            );
+            // The dispatcher's skip decision: apply → NO spawn_kick_if. The call
+            // sites gate on the same `applied` flag this test just asserted;
+            // pre-fix the flag does not exist, so this compiles only GREEN.
+            if applied {
+                // seeded row is already terminal: dispatcher must NOT spawn.
+            } else {
+                let _ = spawn_kick_if(usable, &ctx, &root, rel);
+            }
+        });
+    }
+
+    /// (i, r3-1 + r4 fixes 1-2) The PURE spawn/label decision: an applied
+    /// terminal outcome skips the spawn and reports the owner-ruled `skipped`;
+    /// otherwise the spawn flag stays true (`spawn_kick_if` itself returns
+    /// `None` when unconfigured) and the label mirrors the old inline ternary.
+    #[test]
+    fn wi_a_kick_decision_maps_spawn_and_label() {
+        assert_eq!(kick_decision(true, true), (false, "skipped"));
+        assert_eq!(kick_decision(false, true), (true, "started"));
+        assert_eq!(kick_decision(false, false), (true, "no_ingest_host"));
     }
 
     /// #396 key-form mirrors: canonical, virtual, symlinked-root and legacy

@@ -538,6 +538,8 @@ stays `queued_watcher`. Ruling 1A forbids that result. A success outcome
 that reaches `pending` gives the same answer as the #396 D5 probe, so it
 adds no new behavior.
 
+Errata (17): the pre-seed window is now covered — see specs/2026-12-12-ledger-honesty-waveA/spec.md §3.1 (WI-A, owner ruling b).
+
 **D5.2 — The kick never replaces a terminal state.** After the lock-retry
 loop fails, the kick writes its lock-lost result. Today that result is
 `ingested` (current watermark) or `queued_watcher` (#396 D5). Under this

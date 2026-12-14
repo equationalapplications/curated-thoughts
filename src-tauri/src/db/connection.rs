@@ -924,6 +924,8 @@ fn migrate(conn: &Connection, vault_root: Option<VaultRoots>, db_dir: Option<&Pa
     // the BODY runs on every open, ungated, per the V27/V30 pattern —
     // gating the body would break the schema guard on rootless opens.
     apply_events_skipped_ids(conn)?;
+    // V37 WI-A (#479) staging table + on-open reaper; see the fn doc.
+    apply_deposit_pending_watcher_outcome(conn)?;
 
     // Deposit-time attribution index (user-confirmation-queue Task 1, spec
     // rev 4.1 §1/D4): the deposit file's frontmatter is authoritative; this
@@ -1512,6 +1514,10 @@ pub(crate) const DEPOSIT_LEDGER_SKIPPED_VERSION: i64 = 35;
 /// CT-local `skipped_item_ids` column on `llm_wiki_events` (nullable TEXT
 /// JSON array of `{"id","reason"}` objects). New tail, post-V35.
 pub(crate) const EVENTS_SKIPPED_IDS_VERSION: i64 = 36;
+/// V37 (#479, WI-A): `deposit_pending_watcher_outcome` staging table for
+/// watcher outcomes that land before the deposit's kick row is seeded. New
+/// tail, post-V36.
+pub(crate) const DEPOSIT_PENDING_OUTCOME_VERSION: i64 = 37;
 
 /// Columns the 9.18.0 engine adds by `ALTER TABLE` in migrations v16/v18/v19
 /// — `(table, column, declared type)`, the type copied verbatim from the
@@ -2001,6 +2007,46 @@ fn apply_events_skipped_ids(conn: &Connection) -> Result<()> {
             [EVENTS_SKIPPED_IDS_VERSION],
         )?;
     }
+    Ok(())
+}
+
+/// V37 (#479, WI-A): NEW migration, never the V25 batch — every real brain
+/// is already past V25 (r1 B1). The table DDL is idempotent and runs on every
+/// open (the V27/V30 body-ungated pattern). The STAMP keeps the tail
+/// predicate: it fires only when the fresh stamp equals the immediately
+/// preceding tail ([`EVENTS_SKIPPED_IDS_VERSION`]), so a rootless open with
+/// V22 deferred never stamps past it. The bounded reaper (r1 B2) also runs on
+/// EVERY open, outside any stamp gate: staged rows older than 7 days can no
+/// longer win the mtime-token comparison and would sit unconsumed forever.
+fn apply_deposit_pending_watcher_outcome(conn: &Connection) -> Result<()> {
+    static MIGRATION_V37: &str = "
+        CREATE TABLE IF NOT EXISTS deposit_pending_watcher_outcome (
+             path       TEXT PRIMARY KEY,
+             state      TEXT NOT NULL
+                        CHECK(state IN ('ingested','skipped','failed','no_ingest_host')),
+             error      TEXT,
+             outcome_ms INTEGER NOT NULL
+        );";
+    conn.execute_batch(MIGRATION_V37)?;
+    let stamped_now: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+        [],
+        |r| r.get(0),
+    )?;
+    if stamped_now == EVENTS_SKIPPED_IDS_VERSION {
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_version (version) VALUES (?1)",
+            [DEPOSIT_PENDING_OUTCOME_VERSION],
+        )?;
+    }
+    let cutoff = crate::db::commit::ms_now() - 7 * 24 * 60 * 60 * 1000;
+    conn.execute(
+        "DELETE FROM deposit_pending_watcher_outcome
+          WHERE outcome_ms < ?1
+            AND rowid IN (SELECT rowid FROM deposit_pending_watcher_outcome
+                           WHERE outcome_ms < ?1 LIMIT 1000)",
+        [cutoff],
+    )?;
     Ok(())
 }
 
@@ -3725,6 +3771,48 @@ mod tests {
     /// migration a brain.db left at an older version keeps failing every write
     /// that touches a migration-added column (V21 `reviewed_by` is the first).
     /// `migrate_open_db` is that point — it upgrades an already-open handle.
+    /// r1 B1 upgrade test: a database stamped V36 (i.e. every pre-WI-A brain)
+    /// gains `deposit_pending_watcher_outcome` on the next open.
+    #[test]
+    fn v37_upgrade_gives_a_v36_database_the_staging_table() {
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        // Roll the DB back to a V36 state: drop the V37 table and its stamp,
+        // then re-run the migration ladder and assert the table returns.
+        conn.execute("DROP TABLE deposit_pending_watcher_outcome", []).unwrap();
+        conn.execute("DELETE FROM schema_version WHERE version = 37", []).unwrap();
+        crate::db::connection::migrate_open_db(&conn, None).unwrap();
+        let v: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert!(v >= 37, "the ladder must stamp V37");
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'deposit_pending_watcher_outcome'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 1, "RED (r1 B1): a V36 brain must gain the staging table on upgrade");
+    }
+
+    /// r1 B2 reaper test: a staged row older than 7 days is swept on open.
+    #[test]
+    fn v37_reaper_sweeps_stale_staged_rows_on_open() {
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        let old = 0i64; // UNIX_EPOCH: always older than 7 days
+        conn.execute(
+            "INSERT INTO deposit_pending_watcher_outcome (path, state, error, outcome_ms)
+             VALUES ('/v/old.md', 'failed', NULL, ?1)",
+            [old],
+        )
+        .unwrap();
+        crate::db::connection::migrate_open_db(&conn, None).unwrap();
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM deposit_pending_watcher_outcome", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0, "the on-open reaper must delete staged rows older than 7 days");
+    }
+
     #[test]
     fn migrate_open_db_upgrades_an_already_open_connection() {
         let conn = open_in_memory().unwrap();
@@ -4272,7 +4360,7 @@ mod tests {
         let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, EVENTS_SKIPPED_IDS_VERSION, "V36 is the stamp tail");
+        assert_eq!(v, DEPOSIT_PENDING_OUTCOME_VERSION, "V37 is the stamp tail");
 
         // One-shot backfill semantics: an indexed row was backfilled from `hash`;
         // embed_key got NO migration backfill (NULL until a writer stamps it).
@@ -6309,8 +6397,8 @@ mod tests {
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            v, EVENTS_SKIPPED_IDS_VERSION,
-            "V36 is the tail: V22 then V23 then V24 then V25 then V26 then V27 then V28 then V29 \
+            v, DEPOSIT_PENDING_OUTCOME_VERSION,
+            "V37 is the tail (V36 below it): V22 then V23 then V24 then V25 then V26 then V27 then V28 then V29 \
              then V30 then V33 (engine9 mirror) then V34 (OKF v0.3 mirror) then V35 (deposit \
              ledger `skipped`) then V36 (events `skipped_item_ids`; stamp V22-gated, body \
              ungated per the V27/V30 pattern; sso9 31/32 skip \
@@ -6358,7 +6446,7 @@ mod tests {
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            version, EVENTS_SKIPPED_IDS_VERSION,
+            version, DEPOSIT_PENDING_OUTCOME_VERSION,
             "rooted open stamps 26 (ontology gate wave), 27 (embed scheme), \
              28 (two-stage columns), 29 (adjudication hold), 30 (area), \
              33 (engine9 mirror; sso9 31/32 skip in-memory), \
@@ -6635,7 +6723,7 @@ mod tests {
         );
         assert_eq!(
             max_version(&conn),
-            EVENTS_SKIPPED_IDS_VERSION,
+            DEPOSIT_PENDING_OUTCOME_VERSION,
             "rooted open stamps 22..29, V30, V33, V34, V35 and V36 (the tail; \
              the last five gated on V22)"
         );
@@ -8858,7 +8946,7 @@ mod tests {
         let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 36, "V36 is the stamp tail after the upgrade open");
+        assert_eq!(v, 37, "V37 is the stamp tail after the upgrade open");
         assert_eq!(
             v35_stamp_rows(&conn, 34),
             1,
@@ -8894,7 +8982,7 @@ mod tests {
         let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 36, "V36 is the stamp tail after the upgrade open");
+        assert_eq!(v, 37, "V37 is the stamp tail after the upgrade open");
         v35_assert_ledger_rows_survive(&conn);
 
         conn.execute(
@@ -8922,8 +9010,8 @@ mod tests {
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            v, 36,
-            "a fresh rooted brain stamps V36 as the tail (V35 landed; V36 rides the same open)"
+            v, 37,
+            "a fresh rooted brain stamps V37 as the tail (V35 landed; V36 rides the same open)"
         );
 
         let sql: String = conn
