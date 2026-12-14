@@ -35,11 +35,15 @@ rusqlite = { version = "0.32", features = ["bundled", "functions"] }
 # silently add the former to test builds that do not enable mcp-server.
 rmcp = { version = "3.1" }
 
-# --- Build-hygiene profiles (owner-directed 2026-12-12, post-#491) ---
+# --- Build-hygiene profiles (owner-directed 2026-12-12; cache re-seeded
+# 2026-12-13 after #491 merged) ---
 # Default debug info ("2") relinks tens of GB of debug-laden test binaries
 # per full battery run (the #491 lane twice breached the /mnt/kv-work 30G
 # floor this way). `line-tables-only` keeps symbolized file:line panic
-# backtraces while shrinking that footprint ~80%. dev and test MUST stay
+# backtraces while shrinking the relinked-test-binary footprint (owner
+# estimate ~80%; measured 2026-12-13: the first full cold battery under this
+# profile seeded a 31G shared cache vs ~60G of relinked debug binaries per
+# battery under `debug=2`). dev and test MUST stay
 # identical so every artifact lands under ONE profile hash: `cargo check`
 # emits `.rmeta` metadata only (no codegen), and later `--lib`/`--tests`
 # builds reuse that metadata while sharing one compiled `.rlib` graph among
