@@ -44,11 +44,15 @@ rmcp = { version = "3.1" }
 # estimate ~80%; measured 2026-12-13: the first full cold battery under this
 # profile seeded a 31G shared cache vs ~60G of relinked debug binaries per
 # battery under `debug=2`). dev and test MUST stay
-# identical so every artifact lands under ONE profile hash: `cargo check`
-# emits `.rmeta` metadata only (no codegen), and later `--lib`/`--tests`
-# builds reuse that metadata while sharing one compiled `.rlib` graph among
-# themselves; changing either one alone mints new artifact hashes and
-# strands dead artifacts beside the warm cache.
+# identical so `cargo build` and `cargo test` share one dependency `.rlib`
+# graph; changing either one alone mints new artifact hashes and
+# strands dead artifacts beside the warm cache. NOTE: `cargo check` metadata
+# is a separate unit set that build mode does NOT reuse (verified
+# empirically 2026-12-13: build after a fresh check recompiles; only build
+# scripts and proc-macros are shared across modes), so the saving comes from
+# the build/test pairing, not from check. The explicit [profile.test] stanza
+# is DELIBERATE (owner-directed) even though `test` inherits `dev`: keeping
+# both blocks side by side makes any drift visible in a single diff.
 [profile.dev]
 debug = "line-tables-only"
 
