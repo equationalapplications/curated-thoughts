@@ -1,3 +1,9 @@
+## [3.38.3](https://github.com/equationalapplications/curated-thoughts/compare/v3.38.2...v3.38.3) (2026-12-14)
+
+### Dependencies
+
+* **deps:** bump cross-spawn 7.0.6 -> 7.1.2 (alerts [#131](https://github.com/equationalapplications/curated-thoughts/issues/131) [#135](https://github.com/equationalapplications/curated-thoughts/issues/135) [#137](https://github.com/equationalapplications/curated-thoughts/issues/137)) ([59ab774](https://github.com/equationalapplications/curated-thoughts/commit/59ab7744d1092bc43372556bb8b59cc07110f30b)), closes [#416](https://github.com/equationalapplications/curated-thoughts/issues/416)
+
 ## [3.38.2](https://github.com/equationalapplications/curated-thoughts/compare/v3.38.1...v3.38.2) (2026-12-13)
 
 ### Bug Fixes
