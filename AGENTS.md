@@ -84,12 +84,14 @@ inconsistently-set `CARGO_TARGET_DIR`. Follow these rules exactly.
   code compile at `debug=2` and fork a second multi-GB artifact graph
   (~60G/battery) beside the warm cache.
 - **Shared-cache staleness guard (T4-c1 M2, option (a), owner-ruled
-  2026-12-13)**: cargo freshness is mtime-based and member artifact names
-  are identical across worktrees, so a lane that re-runs a gate battery
-  after ANOTHER lane has built can run that other lane's code. Before any
-  gate battery (and before a bench rerun), if another lane has built since
-  your last build, touch tracked member sources (`src-tauri/`, `tools/`) or
-  verify artifact freshness; never trust "Fresh" across a lane boundary.
+  2026-12-13; widened to EVERY cargo run 2026-12-14)**: cargo freshness is
+  mtime-based and member artifact names are identical across worktrees, so
+  a lane that runs ANY cargo command after ANOTHER lane has built can run
+  that other lane's code. Before ANY cargo run (gate battery, bench rerun,
+  focused `cargo test`, `cargo check`, clippy), if another lane has built
+  since your last build, touch tracked member sources (`src-tauri/`,
+  `tools/`) or verify artifact freshness; never trust "Fresh" across a
+  lane boundary.
 - **Post-session sweep**: `du -sh "$CARGO_TARGET_DIR"` (resolves to the
   shared cache from a worktree, `.cargo-shared-target` from the primary
   clone) and check for stray `target/` dirs before ending a session that ran
@@ -112,10 +114,15 @@ inconsistently-set `CARGO_TARGET_DIR`. Follow these rules exactly.
   100% intact): if `/mnt/kv-work` approaches the 30,720 MiB floor (after a
   full `--tests` gate battery, or after an `ENOSPC`/`Bus error` event), this
   prune is the SANCTIONED reclaim — the hard ban above still forbids any
-  full reset. Reclaim exclusively by pruning linked test executables, AFTER
-  verifying BOTH: no open handles on the prune dir (`lsof +D <dir>`,
-  `heavy-build.owner` released) AND zero `cargo`/`rustc` processes
-  machine-wide, and announce the prune on the lane's coordination card first:
+  full reset. Reclaim exclusively by pruning linked test executables:
+  CLAIM `heavy-build.owner` FIRST and hold it until the `find -delete`
+  finishes — other lanes queue behind this file before any cargo run, so
+  holding it through the deletion closes the window where a sibling lane
+  claims the file and starts cargo between the checks and the delete.
+  THEN verify BOTH: no open handles on the prune dir (`lsof +D <dir>`) AND
+  zero `cargo`/`rustc` processes machine-wide, and announce the prune on
+  the lane's coordination card first; release the owner file when the
+  delete completes:
   - ALLOWED to delete: top-level hashed ELF executables in
     `$CARGO_TARGET_DIR/debug/deps/` — dry-run first, inspect the list, then
     delete:
