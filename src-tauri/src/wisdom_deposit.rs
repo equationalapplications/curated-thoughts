@@ -4439,9 +4439,31 @@ mod tests {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .expect("kick ledger row keyed by the rel handle");
+            assert_eq!(
+                state, "ingested",
+                "RED (WI-B): a designed empty must complete INGESTED — `skipped` here would \
+                 mean synthesis never ran (no watermark → D3 not-current), so the \
+                 unknown-target drop was never exercised through the real completer \
+                 (got {state} ({error:?})) [CodeRabbit 4916473317]"
+            );
+            // The designed-empty path STAMPS the watermark: prove synthesis
+            // actually completed rather than an early return before it — a bare
+            // accepted-`skipped` assertion cannot tell the two apart.
+            let doc_path = std::fs::canonicalize(real.join(rel))
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let (synth_hash, synth_model): (Option<String>, Option<String>) = conn
+                .query_row(
+                    "SELECT synth_hash, synth_model FROM documents WHERE path = ?1",
+                    [&doc_path],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
             assert!(
-                matches!(state.as_str(), "ingested" | "skipped"),
-                "RED (WI-B): a designed empty must not fail the leg, got {state} ({error:?})"
+                synth_hash.is_some() && synth_model.is_some(),
+                "a designed empty must stamp the watermark (synth_hash/synth_model present on \
+                 the documents row), got {synth_hash:?}/{synth_model:?}"
             );
         });
     }

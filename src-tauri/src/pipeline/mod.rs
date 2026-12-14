@@ -2535,6 +2535,17 @@ mod watchdog_integration_tests {
                     !msg.is_empty(),
                     "the provider error text must be journaled in the ledger row"
                 );
+                // CodeRabbit 4916473233: `failed` + nonempty error is also
+                // satisfied by an ingest-stage failure (`ingest_failed: …`)
+                // that never contacted the provider. The stimulus provider URL
+                // is `http://127.0.0.1:1/v1` — the librarian's provider error
+                // chain carries the attempted URL, so asserting its host:port
+                // proves the failure happened at the PROVIDER stage (an ingest
+                // read error cannot contain it).
+                assert!(
+                    msg.contains("127.0.0.1:1"),
+                    "the error must come from the PROVIDER attempt (expected the attempted URL in the librarian error chain), got: {msg}"
+                );
             },
         );
     }
@@ -2772,9 +2783,12 @@ mod watchdog_integration_tests {
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .unwrap();
-                assert_ne!(
-                    state, "no_ingest_host",
-                    "RED (r1 M4): a supersession deposit needs no generation host and must NOT be gated to no_ingest_host (got {state}, {error:?})"
+                assert_eq!(
+                    state, "skipped",
+                    "a supersession deposit needs no generation host, must NOT be gated to \
+                     no_ingest_host, and must land the fixed-rule verdict skipped — a `failed` \
+                     or unchanged `queued_watcher` would mean an unrelated early exit, not the \
+                     exemption (got {state}, {error:?})"
                 );
             },
         );

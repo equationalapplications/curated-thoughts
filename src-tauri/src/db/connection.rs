@@ -3785,12 +3785,27 @@ mod tests {
             [],
         )
         .unwrap();
-        // Roll the DB back to a V36 state: drop the V37 table and its stamp,
-        // then re-run the migration ladder and assert the table returns.
+        // Migrate through the FULL rooted ladder first: the upgrade-under-test
+        // must start from a GENUINE V36 state, not from a V22 ladder entry
+        // (open_in_memory caps at 21 and the manual V22 stamp above leaves the
+        // ladder unrun — the old fixture's DROP+DELETE were effectively no-ops
+        // against a max of 22). A future guard running V37 only when the entry
+        // version is below 36 would pass against a V22 entry while real V36
+        // brains silently miss the staging table (CodeRabbit 4916473214).
+        crate::db::connection::migrate_open_db(&conn, None).unwrap();
+        // Roll the DB back to EXACTLY a V36 state: drop the V37 table and its
+        // stamp, then assert the entry version before re-running the ladder.
         conn.execute("DROP TABLE deposit_pending_watcher_outcome", [])
             .unwrap();
         conn.execute("DELETE FROM schema_version WHERE version = 37", [])
             .unwrap();
+        let entry: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            entry, 36,
+            "the fixture must enter the upgrade from EXACTLY V36 (pre-WI-A brain)"
+        );
         crate::db::connection::migrate_open_db(&conn, None).unwrap();
         let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
