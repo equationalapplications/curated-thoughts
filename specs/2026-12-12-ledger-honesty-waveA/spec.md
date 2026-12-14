@@ -88,12 +88,24 @@ in the #477 spec.
 4. Bound the staging table: rows are consumed only by seed-time application;
    a reaper (or seed of a NEWER deposit for the same path) clears stale
    staged outcomes so a crashed watcher cannot poison a later deposit.
+5. **Reply contract (owner ruling 2026-12-13, msg `1581867429640806502`).**
+   When the seed applies a staged TERMINAL outcome, NO kick spawns — the
+   deposit reply's `kick` field reports the spawn decision, not the ledger
+   row state: the `kick` vocabulary becomes `started | no_ingest_host |
+   skipped`, where `skipped` = "a staged terminal outcome already settled
+   the seed; no kick spawned". The applied row state (`ingested`/`failed`/
+   `skipped`) stays visible via `wisdom_deposit_status`, which reports
+   ledger row state. Both call sites (normal deposit `wisdom_deposit.rs:1682`,
+   supersession `:1998`) must route through the shared `spawn_decision`
+   helper so neither hard-codes `"started"` when a staged terminal outcome
+   applied. (Ruled value: `KICK_LABEL_APPLIED_TERMINAL = "skipped"`.)
 
 **Tests.** (a) outcome lands in the window → row reaches the outcome state
 after seed, no second kick; (b) no outcome in window → unchanged lifecycle;
 (c) staged outcome older than a newer deposit's seed → dropped, new row
 lifecycle proceeds; (d) restart between stage and seed (unit-level: staging
-row read by a fresh connection) → still applied.
+row read by a fresh connection) → still applied; (e, r3) seed applied a
+staged terminal outcome → reply `kick` is `skipped` (both call sites).
 
 ### 3.2 WI-B (#481) — unknown-target designed empty fails the leg
 
@@ -267,11 +279,13 @@ ALL SIX RESOLVE. Per-item results:
       call shape (WI-D): `catch_unwind` legs now `:275`/`:329`
       (pure +20 shift, see Errata); `llm_generation_configured`
       `synthesis.rs:1645`, signature unchanged — resolve.
-- [x] ingest `Err` arm + panic arm (WI-E): both arms in
-      `wisdom_deposit.rs` (untouched) — resolve; the `Err(e) =>` arm
-      #491 added sits inside the embed-recovery watermark guard in
-      the Ingest SYNTHESIS sub-leg, unrelated to the watcher-lane
-      ingest outcome arms.
+- [x] ingest `Err` arm + panic arm (WI-E): resolve — CORRECTED per the
+      Tier-3 r1 review (m7): these arms live in `pipeline/mod.rs`
+      (ingest `Err` arm `:448`, panic arm `:463-468` post-#491), NOT in
+      `wisdom_deposit.rs`; the "wisdom_deposit.rs untouched" claim
+      covers the WI-A/WI-C anchors only. Both arms are structurally
+      unchanged by the #491 delta (the nearby additions at `:380`/
+      `:407` are the embed-recovery watermark guard, a different leg).
 - [x] PR #477 spec errata targets still resolve (on r7, live on
       main): Errata (16) resolves — its deferred-exposure list cites
       #479 explicitly (`:1704`); Errata (5) at `:1651`; §7.2 case
