@@ -808,8 +808,9 @@ fn migrate(conn: &Connection, vault_root: Option<VaultRoots>, db_dir: Option<&Pa
             --                  pipeline worker owns the outcome, and it advances
             --                  to ingested, skipped or failed — with OQ-2 ruling
             --                  A there is NO untyped-error exception: every
-            --                  synthesis error ends failed.
-            --   ingested       TERMINAL: a synthesis attempt completed and the
+            --                  synthesis error ends failed, and so does an
+            --                  ingest-leg error (WI-E, #484).
+            --   ingested      TERMINAL: a synthesis attempt completed and the
             --                  watermark certifies the bytes on disk. Only a
             --                  kick-owned outcome write may replace a terminal
             --                  state (D3); other kick writes never do (D5.2/D5.3).

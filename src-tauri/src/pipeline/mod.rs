@@ -347,6 +347,11 @@ impl PipelineWorker {
                             &self.heartbeat,
                             self.my_epoch,
                         );
+                        // WI-E (c) test seam (cfg(test)-only).
+                        #[cfg(test)]
+                        if crate::pipeline::test_only::take_injected_ingest_panic(&path) {
+                            panic!("injected ingest-leg panic (WI-E test seam)");
+                        }
                         match ingest_file(&conn, &profile, &path, force, vault_root_str, &reporter)
                         {
                             Ok(()) => {
@@ -490,6 +495,24 @@ impl PipelineWorker {
                                 let msg = format!("ingest error {}: {:#}", path, e);
                                 eprintln!("[pipeline] {}", msg);
                                 write_error_log(vault_root.as_deref(), &msg);
+                                // WI-E (#484, owner ruling a): an ingest-leg
+                                // error must advance `queued_watcher` — the
+                                // description promises it is transient. Same
+                                // best-effort marker the synthesis side uses,
+                                // with an honest reason. Refusals returned
+                                // above and never reach this arm.
+                                if let Some(root) = worker_vault_root.as_deref() {
+                                    let reason = format!("ingest_failed: {e:#}");
+                                    if let Err(ledger_err) =
+                                        crate::wisdom_deposit::mark_watcher_lane_synthesis_failed(
+                                            &conn, root, &path, &reason,
+                                        )
+                                    {
+                                        eprintln!(
+                                            "[pipeline] kick ledger write failed: {ledger_err:#}"
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -498,6 +521,19 @@ impl PipelineWorker {
             if let Err(e) = result {
                 let msg = format!("panic processing {}: {:?}", job_path, e);
                 eprintln!("[pipeline] {}", msg);
+                // WI-E (#484): a panic here must also advance
+                // `queued_watcher` (best-effort). r1 m3: this arm catches a
+                // panic in EITHER leg (ingest or synthesis), so the reason
+                // prefix is the neutral `worker_panic:` — never
+                // `ingest_failed:`, which would name the wrong cause.
+                if let Some(root) = worker_vault_root.as_deref() {
+                    let reason = format!("worker_panic: {msg}");
+                    if let Err(ledger_err) = crate::wisdom_deposit::mark_watcher_lane_synthesis_failed(
+                        &conn, root, &job_path, &reason,
+                    ) {
+                        eprintln!("[pipeline] kick ledger write failed: {ledger_err:#}");
+                    }
+                }
             }
             if count_pending {
                 // CAS loop instead of `fetch_update`: the newer Rust
@@ -680,6 +716,26 @@ fn xml_text_content(xml: &str) -> String {
         }
     }
     result
+}
+
+/// WI-E (c) test seam (cfg(test)-only): when armed for a path, the next
+/// ingest leg that processes that path panics before ingest, exercising the
+/// worker's panic arm deterministically. Production never compiles this.
+#[cfg(test)]
+pub(crate) mod test_only {
+    use std::sync::Mutex;
+
+    static INJECT_INGEST_PANIC: Mutex<Option<String>> = Mutex::new(None);
+
+    /// Arm the seam: the ingest leg panics when it processes `path`.
+    pub(crate) fn arm_ingest_panic(path: &str) {
+        *INJECT_INGEST_PANIC.lock().unwrap() = Some(path.to_string());
+    }
+
+    /// (worker-internal) True when the ingest leg must panic for `path`.
+    pub(crate) fn take_injected_ingest_panic(path: &str) -> bool {
+        INJECT_INGEST_PANIC.lock().unwrap().as_deref() == Some(path)
+    }
 }
 
 pub(crate) fn write_error_log(vault_path: Option<&std::path::Path>, msg: &str) {
@@ -3104,6 +3160,299 @@ mod watchdog_integration_tests {
             },
         );
     }
+
+    // ── WI-E (#484): ingest-leg errors advance queued_watcher ──────────────
+
+    /// Shared body: brain + vault + `queued_watcher` row for `rel`, one ingest
+    /// job through a real worker with vault_root set. `deny_ledger_writes`
+    /// arms an ABORT trigger on the kick ledger (tests the journaled
+    /// double-failure path).
+    fn wie_run_ingest_failing_job(
+        db_path: &Path,
+        vault: &Path,
+        rel: &str,
+        deny_ledger_writes: bool,
+    ) {
+        if deny_ledger_writes {
+            let conn = rusqlite::Connection::open(db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER wie_abort_kick_update
+                 BEFORE UPDATE ON deposit_kick_state
+                 FOR EACH ROW BEGIN SELECT RAISE(ABORT, 'wi-e injected ledger failure'); END;",
+            )
+            .unwrap();
+        }
+        let (tx, rx) = sync_channel::<PipelineJob>(8);
+        let heartbeat = Arc::new(Heartbeat::new());
+        let pending = Arc::new(AtomicUsize::new(0));
+        let (status_tx, _status_rx) = mpsc::channel();
+        let worker = PipelineWorker::new_with_vault(
+            db_path.to_path_buf(),
+            rx,
+            pending,
+            Some(vault.to_path_buf()),
+            status_tx,
+            heartbeat,
+        );
+        tx.send(PipelineJob::ingest_counted(
+            vault.join(rel).to_string_lossy().into_owned(),
+        ))
+        .unwrap();
+        drop(tx);
+        let join = std::thread::spawn(move || worker.run());
+        join.join().unwrap();
+    }
+
+    /// (a, r1 m2) Ingest `Err` → the row lands terminal `failed` with an
+    /// `ingest_failed:` reason. Stimulus: the document file is DELETED before
+    /// the worker runs (missing-file stimulus — works for every user including
+    /// root; r1 m2). RED (pre-WI-E): the arm only journals; the row stays
+    /// `queued_watcher` forever.
+    #[test]
+    fn wi_e_ingest_err_lands_failed_with_ingest_reason() {
+        let brain_tmp = tempfile::TempDir::new().unwrap();
+        let brain = brain_tmp.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+                ("CURATED_EMBED_STUB", Some("constant8")),
+            ],
+            || {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let vault = tmp.path().join("vault");
+                let rel = "immutable-source-files/agents/wi-e-err.md";
+                std::fs::create_dir_all(vault.join("immutable-source-files/agents")).unwrap();
+                let file = vault.join(rel);
+                std::fs::write(&file, "The exporter ships.\n").unwrap();
+                let db_path = tmp.path().join("brain.db");
+                crate::db::connection::open_app_db(&db_path, None).unwrap();
+                {
+                    let conn = rusqlite::Connection::open(&db_path).unwrap();
+                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None)
+                        .unwrap();
+                }
+                // The ingest stimulus (r1 m2): the file is DELETED before the
+                // worker runs — ingest_file's read fails NotFound → Err arm.
+                std::fs::remove_file(&file).unwrap();
+
+                wie_run_ingest_failing_job(&db_path, &vault, rel, false);
+
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                let (state, error): (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                        [rel],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    state, "failed",
+                    "RED (WI-E): the row must not hang in queued_watcher"
+                );
+                assert!(
+                    error
+                        .as_deref()
+                        .unwrap_or_default()
+                        .starts_with("ingest_failed:"),
+                    "the reason must be honest, got: {error:?}"
+                );
+            },
+        );
+    }
+
+    /// (b, r1 M6 written in full) A panic OR an error on a DIRECTORY stimulus →
+    /// terminal `failed`. The deposit file is replaced by a DIRECTORY:
+    /// `ingest_file`'s read errors (Err arm) on most platforms; where the
+    /// platform's read panics instead, this exercises the panic arm. Both arms
+    /// must land `failed` with an honest reason and leave the worker alive.
+    #[test]
+    fn wi_e_panic_or_err_on_directory_stimulus_lands_failed() {
+        let brain_tmp = tempfile::TempDir::new().unwrap();
+        let brain = brain_tmp.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+                ("CURATED_EMBED_STUB", Some("constant8")),
+            ],
+            || {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let vault = tmp.path().join("vault");
+                let rel = "immutable-source-files/agents/wi-e-dir.md";
+                std::fs::create_dir_all(vault.join("immutable-source-files/agents")).unwrap();
+                let file = vault.join(rel);
+                std::fs::write(&file, "The exporter ships.\n").unwrap();
+                let db_path = tmp.path().join("brain.db");
+                crate::db::connection::open_app_db(&db_path, None).unwrap();
+                {
+                    let conn = rusqlite::Connection::open(&db_path).unwrap();
+                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None)
+                        .unwrap();
+                }
+                // The stimulus: the file becomes a DIRECTORY.
+                std::fs::remove_file(&file).unwrap();
+                std::fs::create_dir_all(&file).unwrap();
+
+                wie_run_ingest_failing_job(&db_path, &vault, rel, false);
+
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                let (state, error): (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                        [rel],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(state, "failed", "the row must not hang in queued_watcher");
+                let msg = error.as_deref().unwrap_or_default();
+                assert!(
+                    msg.starts_with("ingest_failed:") || msg.starts_with("worker_panic:"),
+                    "either leg's failure must be recorded honestly, got: {error:?}"
+                );
+            },
+        );
+    }
+
+    /// (c, r1 M6 written in full) A panic in the INGEST LEG → the panic arm
+    /// fires: the row lands terminal `failed` with a neutral `worker_panic:`
+    /// reason (r1 m3 — the arm cannot tell which leg panicked, so the reason
+    /// must not claim `ingest_failed:`), the worker does NOT die, and the job
+    /// queue drains. Stimulus: a `cfg(test)`-only injection seam (no
+    /// panic-on-ingest hook exists in the worker — verified); assertions are
+    /// OBSERVABLE STATE only, never stderr.
+    #[test]
+    fn wi_e_ingest_leg_panic_lands_failed_with_worker_panic_reason() {
+        let brain_tmp = tempfile::TempDir::new().unwrap();
+        let brain = brain_tmp.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+                ("CURATED_EMBED_STUB", Some("constant8")),
+            ],
+            || {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let vault = tmp.path().join("vault");
+                let rel = "immutable-source-files/agents/wi-e-panic.md";
+                std::fs::create_dir_all(vault.join("immutable-source-files/agents")).unwrap();
+                std::fs::write(vault.join(rel), "The exporter ships.\n").unwrap();
+                let db_path = tmp.path().join("brain.db");
+                crate::db::connection::open_app_db(&db_path, None).unwrap();
+                {
+                    let conn = rusqlite::Connection::open(&db_path).unwrap();
+                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None)
+                        .unwrap();
+                }
+                // Arm the cfg(test) injection seam for THIS path (Step 3c).
+                crate::pipeline::test_only::arm_ingest_panic(
+                    vault.join(rel).to_string_lossy().as_ref(),
+                );
+
+                let (tx, rx) = sync_channel::<PipelineJob>(8);
+                let heartbeat = Arc::new(Heartbeat::new());
+                let pending = Arc::new(AtomicUsize::new(0)); // (r2 disposition 3) seed 0:
+                // `ingest_counted` makes the worker `fetch_add(1)` BEFORE the leg
+                // and decrement after (`pipeline/mod.rs:319-321`), so a seed of 1
+                // ends at 1 and the drained assert would fail regardless of the
+                // panic arm. The existing harness seeds 0 (e.g. `:1287`).
+                let (status_tx, _status_rx) = mpsc::channel();
+                let worker = PipelineWorker::new_with_vault(
+                    db_path.clone(),
+                    rx,
+                    pending.clone(),
+                    Some(vault.clone()),
+                    status_tx,
+                    heartbeat,
+                );
+                tx.send(PipelineJob::ingest_counted(
+                    vault.join(rel).to_string_lossy().into_owned(),
+                ))
+                .unwrap();
+                drop(tx);
+                let join = std::thread::spawn(move || worker.run());
+                // Observable 1: the worker thread survives the panic.
+                join.join().unwrap();
+                // Observable 2: the queue drained (pending count returned to 0).
+                assert_eq!(
+                    pending.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "the worker must drain the queue after the panic"
+                );
+                // Observable 3: the row left queued_watcher via the panic arm.
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                let (state, error): (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                        [rel],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    state, "failed",
+                    "RED (r1 M6): the panic arm must advance the row, got {state}"
+                );
+                assert!(
+                    error
+                        .as_deref()
+                        .unwrap_or_default()
+                        .starts_with("worker_panic:"),
+                    "RED (r1 m3): the panic arm's reason must be neutral worker_panic:, got {error:?}"
+                );
+            },
+        );
+    }
+
+    /// (c′, r1 M6 written in full) The ledger write fails during the mark → the
+    /// error is journaled, the worker does NOT crash, and the row honestly stays
+    /// `queued_watcher` (the mark never landed — nothing may claim otherwise).
+    #[test]
+    fn wi_e_ledger_write_failure_is_journaled_not_fatal() {
+        let brain_tmp = tempfile::TempDir::new().unwrap();
+        let brain = brain_tmp.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+                ("CURATED_EMBED_STUB", Some("constant8")),
+            ],
+            || {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let vault = tmp.path().join("vault");
+                let rel = "immutable-source-files/agents/wi-e-ledger-fail.md";
+                std::fs::create_dir_all(vault.join("immutable-source-files/agents")).unwrap();
+                let file = vault.join(rel);
+                std::fs::write(&file, "The exporter ships.\n").unwrap();
+                let db_path = tmp.path().join("brain.db");
+                crate::db::connection::open_app_db(&db_path, None).unwrap();
+                {
+                    let conn = rusqlite::Connection::open(&db_path).unwrap();
+                    crate::wisdom_deposit::set_kick_state(&conn, rel, "queued_watcher", None)
+                        .unwrap();
+                }
+                std::fs::remove_file(&file).unwrap();
+
+                wie_run_ingest_failing_job(&db_path, &vault, rel, true);
+
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                let (state, _): (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                        [rel],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    state, "queued_watcher",
+                    "the mark's write failed: the row must honestly remain queued_watcher, not pretend failed"
+                );
+            },
+        );
+    }
 }
 
 /// Task 8 (issue #271 §8(a)/§8(c)): diff-swap transaction, four-row funnel
@@ -4577,4 +4926,5 @@ mod confirmations_gate_tests {
             "the changed-inputs trigger must survive a panicking apply"
         );
     }
+
 }
