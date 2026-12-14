@@ -330,6 +330,33 @@ fn read_kick_state(conn: &rusqlite::Connection, path: &str) -> Result<String> {
     .map_err(|e| anyhow!("kick-state read-back failed: {e}"))
 }
 
+/// WI-C (#482, owner ruling a): the outer Err arm's persist is best-effort;
+/// the kick reports the state it READS BACK after the persist attempt, not a
+/// hard-coded "failed". Persist → read back → return the read state. A
+/// read-back failure (double failure: the failure write AND the read both
+/// errored) returns "failed" — the last known intended state (D5.2 string
+/// contract, no Result churn across callers).
+fn persist_failure_and_read_back(
+    conn: &rusqlite::Connection,
+    rel_path: &str,
+    err: &anyhow::Error,
+) -> String {
+    if let Err(persist_err) = set_kick_state(conn, rel_path, "failed", Some(&format!("{err:#}"))) {
+        eprintln!(
+            "[wisdom_deposit] kick failure persist failed for {rel_path}: {persist_err:#}"
+        );
+    }
+    match read_kick_state(conn, rel_path) {
+        Ok(state) => state,
+        Err(read_err) => {
+            eprintln!(
+                "[wisdom_deposit] kick failure read-back failed for {rel_path}: {read_err:#} — reporting the intended state"
+            );
+            "failed".to_string()
+        }
+    }
+}
+
 /// D5.3 guarded kick write: an INSERT-or-conditional-UPDATE that never
 /// replaces a terminal state (`ingested`, `skipped`, `failed`). Covers every
 /// kick-owned `chunked` write (the intermediate write after the ingest leg)
@@ -1220,9 +1247,9 @@ fn run_kick(
 /// this kick ends — the lock-lost `record_contended_kick` return, the
 /// host-unavailable exit's read-back, the kick's own outcome write
 /// (`ingested`/`skipped`), or `failed` after a persisted failure. On any
-/// `Err` outcome the failure persist records `failed` and that is what this
-/// kick reports, even when the persist itself lost a race (D5.2 read-back
-/// rule, spec §7.4.1–4).
+/// `Err` outcome the kick persists `failed` and returns the state it reads
+/// back after the persist (WI-C, owner ruling a); when the read-back also
+/// fails it returns `failed`.
 pub(crate) fn run_kick_with(
     db_path: PathBuf,
     vault_dir: PathBuf,
@@ -1416,11 +1443,12 @@ pub(crate) fn run_kick_with(
             &db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         ) {
-            let _ = set_kick_state(&conn, &rel_path, "failed", Some(&format!("{err:#}")));
+            // WI-C: return the state READ BACK after the persist attempt —
+            // the row may keep a prior state when the persist lost its race
+            // (D5.2 read-back rule, spec §7.4.1–4; owner ruling a).
+            return persist_failure_and_read_back(&conn, &rel_path, &err);
         }
-        // The failure persist records `failed`; that is the state this kick
-        // reports even when the persist itself lost a race with a full disk
-        // (the row then keeps its prior state) — D5.2 read-back rule.
+        // No connection at all: the intended state is all we have.
         return "failed".to_string();
     }
     outcome.expect("Err outcome returned above")
@@ -7746,5 +7774,70 @@ mod tests {
                 );
             }
         });
+    }
+
+    // ── WI-C (#482): kick failure persist reads back before reporting ──────
+
+    /// Test seam: a trigger that aborts every INSERT/UPDATE on the kick ledger,
+    /// so the persist fails while reads keep working.
+    fn arm_ledger_write_abort_trigger(conn: &rusqlite::Connection) {
+        conn.execute_batch(
+            "CREATE TRIGGER wi_c_abort_kick_write
+             BEFORE INSERT ON deposit_kick_state
+             FOR EACH ROW BEGIN SELECT RAISE(ABORT, 'wi-c injected persist failure'); END;
+             CREATE TRIGGER wi_c_abort_kick_update
+             BEFORE UPDATE ON deposit_kick_state
+             FOR EACH ROW BEGIN SELECT RAISE(ABORT, 'wi-c injected persist failure'); END;",
+        )
+        .unwrap();
+    }
+
+    /// (a) Persist succeeds → the read-back returns "failed" (unchanged
+    /// observable behavior).
+    #[test]
+    fn wi_c_persist_success_reads_back_failed() {
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        let err = anyhow::anyhow!("synthesis exploded");
+        let reported = persist_failure_and_read_back(&conn, "immutable-source-files/agents/wi-c.md", &err);
+        assert_eq!(reported, "failed");
+        let (state, error): (String, Option<String>) = conn
+            .query_row(
+                "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                ["immutable-source-files/agents/wi-c.md"],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "failed");
+        assert!(error.as_deref().unwrap_or_default().contains("synthesis exploded"));
+    }
+
+    /// (b) Persist fails, read-back shows the prior state → returns the PRIOR
+    /// state, not a hard-coded "failed" (owner ruling a: return the state that
+    /// was read).
+    #[test]
+    fn wi_c_persist_failure_returns_the_read_state() {
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        set_kick_state(&conn, "immutable-source-files/agents/wi-c-prior.md", "queued_watcher", None).unwrap();
+        arm_ledger_write_abort_trigger(&conn);
+        let err = anyhow::anyhow!("synthesis exploded");
+        let reported =
+            persist_failure_and_read_back(&conn, "immutable-source-files/agents/wi-c-prior.md", &err);
+        assert_eq!(
+            reported, "queued_watcher",
+            "RED (WI-C): the kick must report the state it READ BACK, not hard-coded failed"
+        );
+    }
+
+    /// (c) The read-back itself errors → returns "failed" (the last known
+    /// intended state). The dropped table makes both the persist and the
+    /// read-back fail.
+    #[test]
+    fn wi_c_read_back_failure_returns_failed() {
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        conn.execute("DROP TABLE deposit_kick_state", []).unwrap();
+        let err = anyhow::anyhow!("synthesis exploded");
+        let reported =
+            persist_failure_and_read_back(&conn, "immutable-source-files/agents/wi-c-gone.md", &err);
+        assert_eq!(reported, "failed", "double failure degrades to the intended state");
     }
 }

@@ -1654,7 +1654,9 @@ production drain; `InFlightClaims` gained `is_empty()` (clippy
 `kick_ingests_from_vault_not_cwd`) from `chunked` to `no_ingest_host`.
 (5) `run_kick_with`/`run_kick` return the D5.2 state string (Err
 outcome persists `failed` and returns `failed`; the dispatch handle
-stays `JoinHandle<()>`).
+stays `JoinHandle<()>`). Clarification (WI-C, #482, owner ruling a): the
+Err outcome persists `failed` and returns the state it reads back after
+that persist; a failed read-back returns `failed`.
 (6)-(13) The eight queued acceptance-pin flips recorded in the LEDGER
 (T2/T3/T4/T6 entries): `areas_write_path_candidate_gate_drop_is_reported`
 asserts the D7 reason; the areas_carrier no-prefix e2e admits `failed`
