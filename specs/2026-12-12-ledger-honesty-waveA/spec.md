@@ -408,3 +408,21 @@ ALL SIX RESOLVE. Per-item results:
     this redundancy/staleness pair, and the keep-vs-drop choice is the
     owner's. The staging test remains a valid pin of the marker carry
     either way.
+- 2026-12-14 (CodeRabbit fold sweep, owner-directed): **Errata (25) — the
+  kick's final outcome writes stay PLAIN (D3), now live in the WI-A window
+  (owner awareness, no change):** a CodeRabbit thread proposed guarding the
+  kick's success/failure writes with `set_kick_state_if_non_terminal` so a
+  kick can never replace a terminal outcome the watcher applied after the
+  spawn decision. REJECTED: the predecessor spec's D3 normative section
+  rules the opposite ("Only the kick-owned outcome writes may replace a
+  terminal state... They stay plain writes. That lane ran the attempt
+  itself, so its result is the newest fact about the deposit",
+  `specs/2026-12-08-synthesis-ledger-honesty` §D3, owner-ruled via the
+  controller's MAJOR-1 disposition). The WI-A staging window makes D3's
+  replacement case REACHABLE where the original design assumed it could not
+  be (terminal lands between seed and the kick's final write): the kick
+  re-derives its verdict from the current bytes under the lock, so both
+  outcomes are honest and D3's freshness rationale applies. If the owner
+  prefers the guarded behavior for this window, it is a one-line change to
+  both final writes plus a test — say the word and it lands as its own
+  owner-ruled errata.
