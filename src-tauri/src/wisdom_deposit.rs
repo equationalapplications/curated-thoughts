@@ -4290,6 +4290,90 @@ mod tests {
         });
     }
 
+    /// WI-B (#481) end-to-end: Summarize mode + a single unknown-target
+    /// area-carrying fact-only proposal completes AS a designed empty — the kick
+    /// stamps the watermark and ends `ingested`/`skipped` per the D3 probe, NOT
+    /// `failed` — while the unknown-target drop is still reported. RED
+    /// (pre-WI-B): the leg fails with "synthesis dropped every item".
+    #[test]
+    fn wi_b_kick_lane_designed_empty_with_unknown_target_does_not_fail() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("vault");
+        std::fs::create_dir_all(&real).unwrap();
+        let real_for_env = real.clone();
+        with_brain(&real_for_env, || async move {
+            let ctx = wisdom_ctx(&real);
+            let rel = "immutable-source-files/agents/wi-b-summarize.md";
+            dispatch_wisdom_deposit_awaiting_kick(
+                &ctx,
+                WisdomDepositParams {
+                    repo_path: None,
+                    path: rel.into(),
+                    title: "WI-B designed empty".into(),
+                    body: "The exporter ships with retry budgets disabled.".into(),
+                    tags: None,
+                    attribution: None,
+                    kind: None,
+                },
+            )
+            .await
+            .unwrap();
+            // Summarize mode: fact-only proposals are designed empties there.
+            {
+                let conn = ctx.conn.lock().unwrap();
+                let agents = std::fs::canonicalize(real.join("immutable-source-files/agents"))
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                conn.execute(
+                    "INSERT OR REPLACE INTO folder_rules (folder_path, librarian_mode, auto_approve)
+                     VALUES (?1, 'summarize', 0)",
+                    rusqlite::params![agents],
+                )
+                .unwrap();
+            }
+            let llm = serde_json::json!({
+                "proposals": [{
+                    "target": { "existing_id": "ent-nowhere" },
+                    "reasoning": "Because",
+                    "facts": [{
+                        "op": "add",
+                        "body": "Never lands.",
+                        "tags": [],
+                        "area": "deploy",
+                        "evidence": ["C1"]
+                    }],
+                    "edges": [],
+                    "tasks": []
+                }]
+            })
+            .to_string();
+            let completer = WatcherLegCompleter { response: llm };
+            let kick_ctx = ctx.clone();
+            let kick_rel = rel.to_string();
+            let profile = kick_ctx.profile.clone();
+            let db_path = kick_ctx.db_path.clone();
+            let vault_dir = kick_ctx.vault_dir.clone().unwrap();
+            let handle = tokio::task::spawn_blocking(move || {
+                run_kick_with(db_path, vault_dir, kick_rel, profile, Some(&completer));
+            });
+            handle.await.unwrap();
+
+            let conn = ctx.conn.lock().unwrap();
+            let (state, error): (String, Option<String>) = conn
+                .query_row(
+                    "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                    [rel],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .expect("kick ledger row keyed by the rel handle");
+            assert!(
+                matches!(state.as_str(), "ingested" | "skipped"),
+                "RED (WI-B): a designed empty must not fail the leg, got {state} ({error:?})"
+            );
+        });
+    }
+
     // ── #442 §7.3.1 kick-owned lane tests (T5: D3 probe) ─────────────────
 
     /// §7.3.1: every skip class through the REAL kick (`run_kick_with`) ends

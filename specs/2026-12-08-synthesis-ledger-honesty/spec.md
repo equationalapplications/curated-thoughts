@@ -1102,6 +1102,8 @@ Drive `generate_summary_with` with a stub completer on a scratch brain.
 | h | `Summarize` mode: proposals that carry only fact items (designed empties) | `Ok`; watermark stamped; no drop reason; ledger `ingested` |
 | i | as case a, with an `existing_id` of 5,000 characters that contains newlines and tabs | `Err(SynthesisFailure)`; the value in the reason has at most 80 characters plus `...`, and no control character; the ledger `error` is the same cleaned text |
 
+Amendment (WI-B, #481, owner ruling a 2026-12-12): a designed empty may carry reported drops that are not eligible-item drops; such drops do not fail the leg.
+
 Cases a to d are RED on `fe772f21`: today each returns `Ok` and stamps the
 watermark. Case e also asserts that no empty-item reason is duplicated
 (D7). Case h guards the D6 mode rule: it must stay GREEN before and after
