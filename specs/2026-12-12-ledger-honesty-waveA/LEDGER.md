@@ -8,6 +8,7 @@ claim of work done until it carries a SHA or a real tool output.
 | # | Date | Task / rung | Result | Evidence (SHA, command, exit code) |
 |---|------|-------------|--------|-------------------------------------|
 | 1 | 2026-12-14 | Task 0 (anchor re-verify + pinned-test locate + stimulus check) | DONE — zero anchor drift | Lane rebased onto post-#495 main `1ce34b76` (merge verified in history), tip `d3dcfb37`, force-pushed + `git ls-remote` readback. Task 0 Step 1 greps: every symbol resolves EXACTLY at its pinned line (wisdom_deposit.rs `:298/:339/:361/:786/:901/:1057/:1275`; synthesis.rs `:1103/:1415/:1483/:1645`; pipeline/mod.rs `:275/:329/:1396`). Step 3: missing-file `.md` stimulus passes all four early `return Ok(())` gates (extension, wiki-path, supersede, none-tier) and reaches `std::fs::read(read_path)?` at `pipeline/mod.rs:1002` — no stimulus adjustment |
+| 2 | 2026-12-14 | Baseline gate battery at tip `73120282` (post-#495 rebase) | GREEN — all six stages exit 0 | Package-scoped clean per owner staleness rule (284 files/792.3MiB src + 1 file/73.0MiB tools). Lib: 2464 passed / 0 failed / 2 ignored (320.42s). Tools: lib 151 passed + ct 6 + curated_thoughts_mcp 1, all exit 0 (70.40s). FMT_SRC/TOOLS_EXIT=0, CLIPPY_SRC_EXIT=0 (1m04s), CLIPPY_TOOLS_EXIT=0 (43.97s). Env: CARGO_TARGET_DIR=/mnt/kv-work/build/cargo/curated-thoughts, zero CARGO_PROFILE_* overrides, heavy-build.owner claimed (TTL 12:00 EST). Logs: .superpowers/sdd/waveA/baseline-*.log |
 
 ## Spend
 
