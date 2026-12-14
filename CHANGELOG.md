@@ -1,3 +1,31 @@
+## [3.39.0](https://github.com/equationalapplications/curated-thoughts/compare/v3.38.3...v3.39.0) (2026-12-14)
+
+### Features
+
+* **deposit:** kick failure persist reads back before reporting ([#482](https://github.com/equationalapplications/curated-thoughts/issues/482)) ([5eb044b](https://github.com/equationalapplications/curated-thoughts/commit/5eb044b70a50d6bc0204f3a2be236c17f3650133))
+* **deposit:** stage pre-seed watcher outcomes and apply at seed time ([#479](https://github.com/equationalapplications/curated-thoughts/issues/479)) ([9424b0b](https://github.com/equationalapplications/curated-thoughts/commit/9424b0b1e563397a71635eb492b8be51fc2e8a62))
+* **librarian:** unknown-target designed empty completes as designed empty ([#481](https://github.com/equationalapplications/curated-thoughts/issues/481)) ([2bdc8d5](https://github.com/equationalapplications/curated-thoughts/commit/2bdc8d5f1d6d5700a5a5f482c5a1ed3ab67e11a8))
+* **pipeline:** ingest-leg errors advance queued_watcher to failed ([#484](https://github.com/equationalapplications/curated-thoughts/issues/484)) ([fd5b02a](https://github.com/equationalapplications/curated-thoughts/commit/fd5b02a1d74618a0ddb2de36ccbbfc1fb0dc18a1))
+* **pipeline:** watcher worker gains the kick lane's config gate ([#483](https://github.com/equationalapplications/curated-thoughts/issues/483)) ([8e91797](https://github.com/equationalapplications/curated-thoughts/commit/8e91797b305b1e52a516139d3f471c46d0530b87))
+
+### Bug Fixes
+
+* **deposit:** task-1 controller fmt/clippy fixup — gate-caught rustfmt wrapping + cloned_ref_to_slice_refs on the plan's verbatim no-match arms ([839bc15](https://github.com/equationalapplications/curated-thoughts/commit/839bc15333bcb728b66dac6949c836ce9702fd69))
+* **deposit:** task-3 controller gate fixup — wi_c test fixtures simulate a rooted V22-settled brain (v29 precedent: rootless in-memory opens defer V22 so the V25 deposit_kick_state table never exists) + rustfmt wrapping ([b79d8b2](https://github.com/equationalapplications/curated-thoughts/commit/b79d8b2ea88ad11c43f2b1676dc239e86585a38f))
+* **librarian:** relativize the canonical source spelling against the canonicalized vault root ([aabfd5c](https://github.com/equationalapplications/curated-thoughts/commit/aabfd5c84163a0c18ee839621259563a086aaaa3))
+* **librarian:** task-2 controller fmt/clippy fixup — ParsedSynthesisOutput type alias (clippy type_complexity on the 4-tuple return) + rustfmt wrapping ([5c7906f](https://github.com/equationalapplications/curated-thoughts/commit/5c7906fc9a9bee5b93498bed083d9d8237e50310))
+* **pipeline:** epoch-guard the failure markers — superseded worker must not mark a row the replacement owns (CodeRabbit 4918288340, MAJOR) ([ff1be52](https://github.com/equationalapplications/curated-thoughts/commit/ff1be52e748bed86d517e6210c1b5bb79abcd918))
+* **pipeline:** task-4 controller gate fixup — wi_d fixtures seed kick rows via a rooted V22-settled brain (3rd occurrence of the rootless-V22-deferral fixture pattern: the V25 deposit_kick_state table does not exist on rootless opens) + rustfmt wrapping ([9971516](https://github.com/equationalapplications/curated-thoughts/commit/997151621327808f377a8aa931f1fada8bc75c0b))
+* **pipeline:** task-5 controller gate fixup — wi_e fixtures seed kick rows via a rooted V22-settled brain (4th occurrence of the rootless-V22-deferral fixture pattern) + rustfmt wrapping ([0951710](https://github.com/equationalapplications/curated-thoughts/commit/0951710219296d2589a71984657c760d4d4a4c16))
+* **waveA:** battery-caught pin completions — v35_reopen_is_noop tail assert moves to V37 (plan Task 1 Step 3 tail-pin update, missed by the v35-named grep), deposit_pending_watcher_outcome gains its clear-vault SWEPT disposition + sweep DELETE (repo spec §2 S6 invariant) ([e3ddaff](https://github.com/equationalapplications/curated-thoughts/commit/e3ddaff2f1fdfdd012dd31eb23dcab13c1f18394))
+* **waveA:** CodeRabbit fold sweep — serialize the flip against the seed, stage the observed file revision, make the apply recoverable, clear staged outcomes on failed-deposit cleanup ([b5d75d5](https://github.com/equationalapplications/curated-thoughts/commit/b5d75d5592f0073d8c9b8185c3c67b1f97e33b1d))
+* **waveA:** CodeRabbit fold sweep CI repair — macOS symlink-root cleanup + deterministic T1 seed-abort trigger ([26b1e7e](https://github.com/equationalapplications/curated-thoughts/commit/26b1e7eacf074457d6dbc70aee4ed5ac9d147f72))
+* **waveA:** T4 r1 folds — carry the privacy cause through the watcher non-outcome flip ([4cf8f96](https://github.com/equationalapplications/curated-thoughts/commit/4cf8f96f554275127a7ac623cd127b11298f909e))
+* **waveA:** T4 r2 folds — re-land the lost V37 stamp-gate test, pin the staged privacy cause, repair receipts ([9ff99e0](https://github.com/equationalapplications/curated-thoughts/commit/9ff99e0d60ed24a2b37112d4f86a9562b1249f2f))
+* **waveA:** task-1 controller fmt fixup remainder — rustfmt wrapping in connection.rs v37 tests (missed by the 839bc153 single-file commit) ([5c85074](https://github.com/equationalapplications/curated-thoughts/commit/5c850745fe3abd02ffbb4f244876041673d639de))
+* **waveA:** task-1 controller gate fixup — v37 upgrade test fixture simulates a rooted V22-settled brain (plan-verbatim fixture contradicted the ladder's V22-deferral invariant; v29 precedent); errata renumber 17->20 (collision with existing Errata (17)) ([010bea0](https://github.com/equationalapplications/curated-thoughts/commit/010bea072634d72a2bea444e81a813cad54e2af4))
+* **waveA:** whole-branch review r1 folds — stage-vs-seed re-probe closes the stranding window, dispatcher source-text pin, AGENTS_DEPOSIT_PREFIX reuse, redundant eligibility check dropped, v37 test placement, V35 comment alignment, test_only take semantics (2 MINOR + 5 NIT, all reviewer-suggested) ([ae4c3c3](https://github.com/equationalapplications/curated-thoughts/commit/ae4c3c3110918d85ab785bd48c3e53092fddab70))
+
 ## [3.38.3](https://github.com/equationalapplications/curated-thoughts/compare/v3.38.2...v3.38.3) (2026-12-14)
 
 ### Dependencies
