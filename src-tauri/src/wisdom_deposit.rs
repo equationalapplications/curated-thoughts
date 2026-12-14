@@ -922,7 +922,7 @@ fn flip_queued_watcher_row(
         // WI-A (#479): guards BEFORE the gate (design note r1 m8): ordinary
         // notes must not pay the gate's file/DB read or its stderr line.
         if staging_eligible(conn, vault_root, doc_path, &want)? {
-            let state = gate(&[want.clone()])?;
+            let state = gate(std::slice::from_ref(&want))?;
             stage_pending_watcher_outcome(conn, vault_root, doc_path, &want, state, error)?;
         }
         return Ok(0);
@@ -936,7 +936,7 @@ fn flip_queued_watcher_row(
     });
     let Some((rel, keys)) = matched else {
         if staging_eligible(conn, vault_root, doc_path, &want)? {
-            let state = gate(&[want.clone()])?;
+            let state = gate(std::slice::from_ref(&want))?;
             stage_pending_watcher_outcome(conn, vault_root, doc_path, &want, state, error)?;
         }
         return Ok(0);
@@ -974,7 +974,11 @@ fn staging_eligible(
         .any(|root| {
             std::path::Path::new(doc_path)
                 .strip_prefix(root)
-                .map(|rel| rel.to_string_lossy().replace('\\', "/").starts_with(DEPOSIT_LANE_PREFIX))
+                .map(|rel| {
+                    rel.to_string_lossy()
+                        .replace('\\', "/")
+                        .starts_with(DEPOSIT_LANE_PREFIX)
+                })
                 .unwrap_or(false)
         });
     if !in_lane {
@@ -1062,7 +1066,11 @@ pub(crate) fn apply_staged_watcher_outcome(
             .map_err(|e| anyhow!("pending-watcher-outcome read failed: {e}"))?;
         let mut rows = stmt
             .query_map([&keys_json], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
             })
             .map_err(|e| anyhow!("pending-watcher-outcome read failed: {e}"))?;
         if let Some(row) = rows.next() {
@@ -5612,7 +5620,11 @@ mod tests {
 
     /// Seed-time helper: run the staging-table apply the way
     /// `audit_and_seed_kick` does, against a seeded `queued_watcher` row.
-    fn seed_queued_row_and_apply_staged(ctx: &ToolDispatchContext, real: &std::path::Path, rel: &str) {
+    fn seed_queued_row_and_apply_staged(
+        ctx: &ToolDispatchContext,
+        real: &std::path::Path,
+        rel: &str,
+    ) {
         let conn = ctx.conn.lock().unwrap();
         set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
         apply_staged_watcher_outcome(&conn, real, rel).unwrap();
@@ -5637,7 +5649,13 @@ mod tests {
 
             // No ledger row exists yet: the flip no-ops in the pre-seed window
             // and stages the outcome instead (RED: today it silently no-ops).
-            let n = mark_watcher_lane_synthesis_failed(&ctx.conn.lock().unwrap(), &root, &doc_path, "early boom").unwrap();
+            let n = mark_watcher_lane_synthesis_failed(
+                &ctx.conn.lock().unwrap(),
+                &root,
+                &doc_path,
+                "early boom",
+            )
+            .unwrap();
             assert_eq!(n, 0, "no row to flip in the pre-seed window");
             {
                 let conn = ctx.conn.lock().unwrap();
@@ -5648,7 +5666,10 @@ mod tests {
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .expect("RED (WI-A): the early outcome must be staged, not lost");
-                assert_eq!((staged.0.as_str(), staged.1.as_deref()), ("failed", Some("early boom")));
+                assert_eq!(
+                    (staged.0.as_str(), staged.1.as_deref()),
+                    ("failed", Some("early boom"))
+                );
 
                 // Seed the row the way audit_and_seed_kick does, then apply.
                 set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
@@ -5659,7 +5680,11 @@ mod tests {
                     "the staged outcome must reach the freshly seeded row"
                 );
                 let left: i64 = conn
-                    .query_row("SELECT COUNT(*) FROM deposit_pending_watcher_outcome", [], |r| r.get(0))
+                    .query_row(
+                        "SELECT COUNT(*) FROM deposit_pending_watcher_outcome",
+                        [],
+                        |r| r.get(0),
+                    )
                     .unwrap();
                 assert_eq!(left, 0, "the staging row is consumed at seed time");
             }
@@ -5719,7 +5744,11 @@ mod tests {
                 "stale staged outcome must be dropped, not applied"
             );
             let left: i64 = conn
-                .query_row("SELECT COUNT(*) FROM deposit_pending_watcher_outcome", [], |r| r.get(0))
+                .query_row(
+                    "SELECT COUNT(*) FROM deposit_pending_watcher_outcome",
+                    [],
+                    |r| r.get(0),
+                )
                 .unwrap();
             assert_eq!(left, 0, "the stale staging row is cleared either way");
         });
@@ -5769,11 +5798,21 @@ mod tests {
             let rel = "notes/ordinary-research-note.md";
             write_deposit(&root, rel, LEDGER_BODY);
             let doc_path = root.join(rel).to_string_lossy().into_owned();
-            let n = mark_watcher_lane_synthesis_failed(&ctx.conn.lock().unwrap(), &root, &doc_path, "boom").unwrap();
+            let n = mark_watcher_lane_synthesis_failed(
+                &ctx.conn.lock().unwrap(),
+                &root,
+                &doc_path,
+                "boom",
+            )
+            .unwrap();
             assert_eq!(n, 0, "no row to flip");
             let conn = ctx.conn.lock().unwrap();
             let left: i64 = conn
-                .query_row("SELECT COUNT(*) FROM deposit_pending_watcher_outcome", [], |r| r.get(0))
+                .query_row(
+                    "SELECT COUNT(*) FROM deposit_pending_watcher_outcome",
+                    [],
+                    |r| r.get(0),
+                )
                 .unwrap();
             assert_eq!(left, 0, "RED (r1 B2): an ordinary note must stage NOTHING");
         });
@@ -5798,19 +5837,34 @@ mod tests {
                 set_kick_state(&conn, rel, "failed", Some("already resolved")).unwrap();
             }
             let doc_path = root.join(rel).to_string_lossy().into_owned();
-            let n = mark_watcher_lane_synthesis_failed(&ctx.conn.lock().unwrap(), &root, &doc_path, "late boom").unwrap();
+            let n = mark_watcher_lane_synthesis_failed(
+                &ctx.conn.lock().unwrap(),
+                &root,
+                &doc_path,
+                "late boom",
+            )
+            .unwrap();
             assert_eq!(n, 0, "terminal rows are fenced from the flip");
             let conn = ctx.conn.lock().unwrap();
             let left: i64 = conn
-                .query_row("SELECT COUNT(*) FROM deposit_pending_watcher_outcome", [], |r| r.get(0))
+                .query_row(
+                    "SELECT COUNT(*) FROM deposit_pending_watcher_outcome",
+                    [],
+                    |r| r.get(0),
+                )
                 .unwrap();
             assert_eq!(left, 0, "RED (r1 B2): a tracked deposit must stage NOTHING");
             let (state, error): (String, Option<String>) = conn
-                .query_row("SELECT state, error FROM deposit_kick_state WHERE path = ?1", [rel], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
+                .query_row(
+                    "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                    [rel],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
                 .unwrap();
-            assert_eq!((state.as_str(), error.as_deref()), ("failed", Some("already resolved")));
+            assert_eq!(
+                (state.as_str(), error.as_deref()),
+                ("failed", Some("already resolved"))
+            );
         });
     }
 
@@ -5838,14 +5892,18 @@ mod tests {
             let doc_path = root.join(rel).to_string_lossy().into_owned();
             {
                 let conn = ctx.conn.lock().unwrap();
-                mark_watcher_lane_synthesis_failed(&conn, &root, &doc_path, "symlink boom").unwrap();
+                mark_watcher_lane_synthesis_failed(&conn, &root, &doc_path, "symlink boom")
+                    .unwrap();
             }
             // Apply through the SYMLINKED vault spelling: the derived key
             // differs from the staged key unless every key form is matched.
             let conn = ctx.conn.lock().unwrap();
             set_kick_state(&conn, rel, "queued_watcher", None).unwrap();
             let applied = apply_staged_watcher_outcome(&conn, &link, rel).unwrap();
-            assert!(applied, "RED (r1 M2): the staged outcome must be found under the symlinked root spelling");
+            assert!(
+                applied,
+                "RED (r1 M2): the staged outcome must be found under the symlinked root spelling"
+            );
             assert_eq!(
                 ledger_row(&conn, rel),
                 ("failed".to_string(), Some("symlink boom".into())),
@@ -5906,9 +5964,11 @@ mod tests {
             );
             let conn = ctx.conn.lock().unwrap();
             let (state, error): (String, Option<String>) = conn
-                .query_row("SELECT state, error FROM deposit_kick_state WHERE path = ?1", [rel], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
+                .query_row(
+                    "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                    [rel],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
                 .expect("seeded row");
             assert_eq!(
                 (state.as_str(), error.as_deref()),
