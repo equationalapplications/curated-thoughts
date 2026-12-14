@@ -250,15 +250,33 @@ the battery-bearing close per the standing rule.
 
 ## 8. Re-verification checklist (implementation-time, §2 constraint)
 
-- [ ] `audit_and_seed_kick` + `flip_queued_watcher_row` anchors (WI-A)
-- [ ] `has_mode_eligible_item` / designed-empty discriminator (WI-B) —
-      synthesis.rs is #491's re-entry surface; expect the largest drift
-- [ ] `run_kick_with` outer Err + `set_kick_state` shapes (WI-C)
-- [ ] pipeline worker leg boundaries + `llm_generation_configured` call
-      shape (WI-D)
-- [ ] ingest `Err` arm + panic arm (WI-E)
-- [ ] PR #477 spec errata targets still resolve (spec lives on main once
-      #491's lane merges)
+Post-#491 re-verify run 2026-12-13 on `28fcf5e0` (rebase `e7fc8071`):
+ALL SIX RESOLVE. Per-item results:
+
+- [x] `audit_and_seed_kick`/`flip_queued_watcher_row` anchors (WI-A):
+      `:1275` / `:901` — resolve exactly; `wisdom_deposit.rs` is
+      byte-identical to the `97e81325` pre-draft base (#491 did not
+      touch it).
+- [x] `has_mode_eligible_item` / designed-empty discriminator (WI-B):
+      `:1415` / `:2043-2049` — resolve; the #491 delta in
+      `synthesis.rs` is COMMENT-ONLY (`heal` → `reconcile` renames,
+      equal line count). The predicted "largest drift" did not occur.
+- [x] `run_kick_with` outer Err + `set_kick_state` shapes (WI-C):
+      `:1057` / `:298` (call site `:1250`, matching §9 pin) — resolve.
+- [x] pipeline worker leg boundaries + `llm_generation_configured`
+      call shape (WI-D): `catch_unwind` legs now `:275`/`:329`
+      (pure +20 shift, see Errata); `llm_generation_configured`
+      `synthesis.rs:1645`, signature unchanged — resolve.
+- [x] ingest `Err` arm + panic arm (WI-E): both arms in
+      `wisdom_deposit.rs` (untouched) — resolve; the `Err(e) =>` arm
+      #491 added sits inside the embed-recovery watermark guard in
+      the Ingest SYNTHESIS sub-leg, unrelated to the watcher-lane
+      ingest outcome arms.
+- [x] PR #477 spec errata targets still resolve (on r7, live on
+      main): Errata (16) resolves — its deferred-exposure list cites
+      #479 explicitly (`:1704`); Errata (5) at `:1651`; §7.2 case
+      table at `:1087`; untyped-Err row = the D2 table row at
+      `:370`; "strictly transient" claim now at `:33`/`:276`/`:1406`.
 
 ## 9. Errata (pre-draft)
 
@@ -269,6 +287,21 @@ the battery-bearing close per the standing rule.
   `:416` → `:255`/`:309`; discriminator `:2036-2046` → `:2043-2049`
   region. Function anchors are authoritative; line numbers in this spec
   are `97e81325` snapshots only.
+- 2026-12-13 post-#491 re-verify (rebase onto `28fcf5e0`): §8 above
+  records the per-item results. Additions to the pin table:
+  `catch_unwind` legs `:255`/`:309` → `:275`/`:329` on `28fcf5e0`
+  (pure +20 shift from #491/#480 `embed_recovery` fields added above
+  them; leg semantics unchanged); `PipelineJob::Ingest` gained an
+  `embed_recovery` field and the Ingest synthesis sub-leg gained a
+  #480 watermark guard (`embed_recovery_may_synthesize`,
+  `mod.rs:1388`) — WI-D/WI-E edits must not disturb that guard (out
+  of scope here); `#477` spec cross-refs re-resolved on r7: the
+  "strictly transient with zero exceptions" claim pinned in this spec
+  as `spec.md:29-30` now sits at `:33` (intro), `:276`, `:1406`;
+  the untyped-Err row this spec's WI-C calls "§7.3.8" lives in the
+  D2 case table at `:370` — "§7.3.8" is the #477 spec's own dangling
+  internal label (no such heading exists on r7), to be resolved as
+  "the D2 table untyped-Err row" when WI-C's spec amendment lands.
 - #479's staging-table choice (new table vs kick-state row reuse) is
   deliberately left to implementation-time verification — both keep the
   ledger crash-safe; the spec pins behavior, not storage.
