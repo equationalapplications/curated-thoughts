@@ -1,6 +1,9 @@
 # Spec: Ledger-honesty Wave A — #479, #481, #482, #483, #484 (owner-ruled)
 
-Status: PRE-DRAFT (2026-12-12) — owner rulings locked (Kurt, Discord msg
+Status: Reviewed (2026-12-14) — plan-review Opus ladder r1-r4 converged APPROVE WITH NITS (all
+folds applied); whole-branch review r1 APPROVE WITH NITS (2 MINOR + 5 NIT, all folded in
+`ae4c3c31`); full gate battery green at tip `3e038885` (lib 2494/0, tests target 0 failed, fmt,
+clippy, frontend suite). Merge held for owner word. — owner rulings locked (Kurt, Discord msg
 1581425941190807725); implementation GATED on PR #491 merge (this wave's
 files overlap #491's diff territory). Every pinned site below was verified
 against main `97e81325` (v3.38.1) by function anchor; line numbers drift
