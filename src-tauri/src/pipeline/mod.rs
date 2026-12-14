@@ -404,16 +404,20 @@ impl PipelineWorker {
                                 // absolute and a raw starts_with against the
                                 // vault-relative SUPERSESSIONS_PREFIX never
                                 // matches.
+                                // ONE config load for both the gate and the
+                                // ledger mark (B1: a second read could
+                                // transiently misattribute `PrivacyBlocked`).
+                                let readiness = crate::librarian::llm_generation_configured();
                                 if !crate::librarian::is_supersession_deposit(&conn, &path)
                                     && !matches!(
-                                        crate::librarian::llm_generation_configured(),
+                                        readiness,
                                         crate::librarian::LlmGenerationReadiness::Usable
                                     )
                                 {
                                     if let Some(root) = worker_vault_root.as_deref() {
                                         if let Err(ledger_err) =
                                             crate::wisdom_deposit::mark_watcher_lane_no_ingest_host(
-                                                &conn, root, &path,
+                                                &conn, root, &path, readiness,
                                             )
                                         {
                                             eprintln!(
@@ -421,6 +425,13 @@ impl PipelineWorker {
                                             );
                                         }
                                     }
+                                    // m1 (T4 r1): a silent skip hides why no
+                                    // synthesis ran — journal the gate decision
+                                    // the way the embed-recovery skip does.
+                                    eprintln!(
+                                        "[pipeline] no usable generation host (privacy/unconfigured); \
+                                         synthesis skipped for {path}"
+                                    );
                                     return;
                                 }
                                 match crate::librarian::generate_summary(
@@ -2310,6 +2321,109 @@ mod watchdog_integration_tests {
                 assert!(
                     synth.is_none(),
                     "no synthesis attempt may stamp a watermark"
+                );
+            },
+        );
+    }
+
+    /// (b, r1 M6 / T4 r1 M1) Watcher, STRICT privacy + a configured External
+    /// provider → readiness is `PrivacyBlocked`, which takes the SAME no-host
+    /// gate as `Unconfigured` (anything non-`Usable`). The deposit seeded
+    /// `(no_ingest_host, blocked_by_privacy_mode)` via `kick_error_marker`;
+    /// the watcher's non-outcome flip must CARRY that cause through (T4 r1
+    /// M1: the marker was overwritten with NULL, erasing the privacy-block
+    /// cause the ledger exists to record). Config shape follows the repo's
+    /// strict-privacy test (`wisdom_deposit.rs:3358`): config.json in
+    /// `CURATED_BRAIN_DIR` (the brain dir `llm_generation_configured` reads —
+    /// the r2 disposition 2b note on test (b) applies verbatim).
+    #[test]
+    fn wi_d_watcher_privacy_blocked_keeps_the_privacy_marker() {
+        let brain_tmp = tempfile::TempDir::new().unwrap();
+        let brain = brain_tmp.path().to_string_lossy().into_owned();
+        temp_env::with_vars(
+            [
+                ("CURATED_BRAIN_DIR", Some(brain.as_str())),
+                ("CURATED_BRAIN_CONFIG", None::<&str>),
+                ("CURATED_BRAIN_DB", None::<&str>),
+                ("CURATED_EMBED_STUB", Some("constant8")),
+            ],
+            || {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let vault = tmp.path().join("vault");
+                let rel = "immutable-source-files/agents/wi-d-privacy.md";
+                std::fs::create_dir_all(vault.join("immutable-source-files/agents")).unwrap();
+                std::fs::write(
+                    vault.join(rel),
+                    "The exporter ships with retry budgets disabled.\n",
+                )
+                .unwrap();
+                // Strict privacy + configured External provider: the readiness
+                // the gate reads is `PrivacyBlocked` (not `Unconfigured`).
+                let config = serde_json::json!({
+                    "vault_path": vault.to_string_lossy(),
+                    "generation": {
+                        "provider": "external",
+                        "external_url": "http://unit.test/v1",
+                        "api_key": "k",
+                        "model_name": "m"
+                    },
+                    "privacy": { "mode": "strict", "chosen": true }
+                });
+                std::fs::write(brain_tmp.path().join("config.json"), config.to_string()).unwrap();
+                let db_path = tmp.path().join("brain.db");
+                {
+                    let conn = crate::db::connection::open_app_db(&db_path, None).unwrap();
+                    // Rooted-brain simulation (v29 precedent, test (a)).
+                    conn.execute(
+                        "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+                        [],
+                    )
+                    .unwrap();
+                    crate::db::connection::migrate_open_db(&conn, None).unwrap();
+                    // The deposit seeded the cause the way `kick_error_marker`
+                    // does: strict privacy under an External provider.
+                    crate::wisdom_deposit::set_kick_state(
+                        &conn,
+                        rel,
+                        "no_ingest_host",
+                        Some("blocked_by_privacy_mode"),
+                    )
+                    .unwrap();
+                }
+
+                let (tx, rx) = sync_channel::<PipelineJob>(8);
+                let heartbeat = Arc::new(Heartbeat::new());
+                let pending = Arc::new(AtomicUsize::new(0));
+                let (status_tx, _status_rx) = mpsc::channel();
+                let worker = PipelineWorker::new_with_vault(
+                    db_path.clone(),
+                    rx,
+                    pending,
+                    Some(vault.clone()),
+                    status_tx,
+                    heartbeat,
+                );
+                tx.send(PipelineJob::ingest_counted(
+                    vault.join(rel).to_string_lossy().into_owned(),
+                ))
+                .unwrap();
+                drop(tx);
+                let join = std::thread::spawn(move || worker.run());
+                join.join().unwrap();
+
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                let (state, error): (String, Option<String>) = conn
+                    .query_row(
+                        "SELECT state, error FROM deposit_kick_state WHERE path = ?1",
+                        [rel],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    (state.as_str(), error.as_deref()),
+                    ("no_ingest_host", Some("blocked_by_privacy_mode")),
+                    "T4 r1 M1: the watcher's non-outcome flip must carry the \
+                     seeded privacy cause, got {state} ({error:?})"
                 );
             },
         );

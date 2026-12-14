@@ -2017,8 +2017,12 @@ fn apply_events_skipped_ids(conn: &Connection) -> Result<()> {
 /// predicate: it fires only when the fresh stamp equals the immediately
 /// preceding tail ([`EVENTS_SKIPPED_IDS_VERSION`]), so a rootless open with
 /// V22 deferred never stamps past it. The bounded reaper (r1 B2) also runs on
-/// EVERY open, outside any stamp gate: staged rows older than 7 days can no
-/// longer win the mtime-token comparison and would sit unconsumed forever.
+/// EVERY open, outside any stamp gate: without it, staged rows would sit
+/// unconsumed forever (an outcome whose file never re-deposits — e.g. after
+/// `clear_vault_tables` — is never applied; the 7-day TTL bounds that waste).
+/// The mtime token itself compares the OUTCOME's record time against the
+/// file's CURRENT mtime, so an old-but-newer-than-the-file outcome can still
+/// win — age alone never disqualifies a row.
 fn apply_deposit_pending_watcher_outcome(conn: &Connection) -> Result<()> {
     static MIGRATION_V37: &str = "
         CREATE TABLE IF NOT EXISTS deposit_pending_watcher_outcome (

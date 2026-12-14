@@ -2,15 +2,18 @@
 
 Status: Reviewed (2026-12-14) — plan-review Opus ladder r1-r4 converged APPROVE WITH NITS (all
 folds applied); whole-branch review r1 APPROVE WITH NITS (2 MINOR + 5 NIT, all folded in
-`ae4c3c31`); full gate battery green at tip `3e038885` (lib 2494/0, tests target 0 failed, fmt,
-clippy, frontend suite). Merge held for owner word. — owner rulings locked (Kurt, Discord msg
+`ae4c3c31`); T4 Fable r1 REQUEST CHANGES (1 MAJOR + 4 minors + 5 nits) — MAJOR + minors folded
+in-lane in this commit (M1 privacy-marker carry, Errata (21)-(23) below, nits 1/2/3/5; nit 4
+rejected with evidence in §9), gates re-run GREEN at this commit (lib suite 0 failed, tests
+target 20/0, fmt, clippy src+tools; frontend untouched by the folds, last full vitest run
+green at `3e038885`; rust-macos CI confirmed green on the fix at `56c0abf7`). Merge held for
+owner word. — owner rulings locked (Kurt, Discord msg
 1581425941190807725); implementation GATED on PR #491 merge (this wave's
 files overlap #491's diff territory). Every pinned site below was verified
 against main `97e81325` (v3.38.1) by function anchor; line numbers drift
 with #491 — RE-VERIFY each anchor at implementation time (§8).
 Issues: #479, #481, #482, #483, #484
 Branch: lane/bundle2-waveA-spec
-Review state: pre-draft awaiting delta-review when the lane opens.
 
 This spec bundles the five ledger-honesty follow-ups (all surfaced by the
 synthesis-ledger-honesty spec, PR #477, and its review ladder) whose owner
@@ -322,3 +325,42 @@ ALL SIX RESOLVE. Per-item results:
 - #479's staging-table choice (new table vs kick-state row reuse) is
   deliberately left to implementation-time verification — both keep the
   ledger crash-safe; the spec pins behavior, not storage.
+- 2026-12-14 (T4 r1 folds, verdict REQUEST CHANGES — 0 blockers, 1 MAJOR,
+  4 minors, 5 nits; MAJOR + minors folded in-lane):
+  - **Errata (21) — a THIRD §7.3.8-pinned behaviour changed (m1, owner ack
+    owed):** WI-D's config gate also parks a `wisdom: false` deposit in the
+    watcher lane at `no_ingest_host` when no generation host is configured —
+    it no longer reaches terminal `skipped` without a host, even though that
+    skip class needs no generation provider. This matches the kick lane's
+    gate placement (which exempts supersession only), so it is defensible
+    parity, but spec §3.4/WI-D Tests (d) named "the two pinned tests" and
+    this third re-stimulation was unrecorded: the gate now precedes
+    skip-class detection. The affected test
+    (`ledger442_worker_wisdom_false_deposit_ends_skipped`) is re-stimulated
+    with a configured host at `aabfd5c8`'s predecessor `3e038885`.
+  - **Errata (22) — WI-A × WI-E interaction (m2, owner ack owed):** a
+    transient ingest failure in the PRE-SEED window is staged (WI-A) and
+    applied at seed time as terminal `failed`; `kick_decision` then
+    suppresses the kick. Deposits are append-only, so the path cannot be
+    retried — whereas the same failure AFTER the seed is recoverable (the
+    in-flight kick's unguarded success write overrides it). Each half is
+    owner-ruled; the combination is recorded here because the spec called
+    the work items independent.
+  - **Errata (23) — post-review production change (m4):** `aabfd5c8`
+    (post-whole-branch-review, rust-macos CI fix) widened folder-rule
+    matching in `source_path_candidates`
+    (`src-tauri/src/librarian/mod.rs`): a source path spelled through a
+    symlink (macOS `/var` → `/private/var` TempDir spellings, symlinked
+    vault roots, CLI-supplied paths) now resolves its V25 folder rule —
+    previously it degraded to the default `summarize`. WI-B's mode gate
+    made that resolution load-bearing for the §7.2 all-dropped failure
+    predicate, so the miss silently landed `ingested` where the
+    rule-matched lane lands `failed`. RED-first regression test:
+    `get_folder_mode_matches_v25_rules_for_non_canonical_absolute_paths`.
+  - **Disposition notes (no code change):** staging rows for
+    already-deposited/cleared paths are never consumed but are bounded by
+    the on-open reaper (7-day TTL, LIMIT 1000) and the file count (T4 r1
+    m3 — deferred, the suggested mtime gate adds a staleness failure mode
+    to the stranding-window fix); the source-text dispatcher pin stands as
+    the chosen guard with behavioral equivalence held by the
+    `kick_decision` unit test + both lanes' integration tests (T4 r1 nit).

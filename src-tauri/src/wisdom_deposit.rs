@@ -820,14 +820,25 @@ pub(crate) fn mark_watcher_lane_synthesis_failed(
 /// WI-D (#483, owner ruling a): the no-host route for the WATCHER worker —
 /// the same non-outcome the kick's `host_unavailable_exit` produces. Through
 /// the SAME D5.1 guard (admits `pending`/`queued_watcher`/`no_ingest_host`),
-/// so a terminal or `chunked` row is never touched. NULL error, matching the
-/// kick's unconfigured-provider cause (#362). Returns rows updated (0 or 1).
+/// so a terminal or `chunked` row is never touched. The error column carries
+/// `kick_error_marker(readiness)` — NULL for `Unconfigured` (matching the
+/// kick's unconfigured-provider cause, #362), `blocked_by_privacy_mode` for
+/// `PrivacyBlocked` (T4 r1 M1: a non-outcome must never ERASE the cause the
+/// seed recorded, including via the WI-A staging path, whose `error` rides
+/// the same parameter). Returns rows updated (0 or 1).
 pub(crate) fn mark_watcher_lane_no_ingest_host(
     conn: &rusqlite::Connection,
     vault_root: &std::path::Path,
     doc_path: &str,
+    readiness: crate::librarian::LlmGenerationReadiness,
 ) -> Result<usize> {
-    flip_queued_watcher_row(conn, vault_root, doc_path, None, |_| Ok("no_ingest_host"))
+    flip_queued_watcher_row(
+        conn,
+        vault_root,
+        doc_path,
+        kick_error_marker(readiness),
+        |_| Ok("no_ingest_host"),
+    )
 }
 
 /// Watcher-lane success twin of [`mark_watcher_lane_synthesis_failed`]
@@ -2275,6 +2286,10 @@ async fn supersession_inner(
     // the fixed precedence rules instead of running synthesis
     // (`librarian::supersession`). The reply is `pending` because the apply
     // has not happened yet; `wisdom_deposit_status` reports the outcome.
+    // (`kick: "skipped"` — T4 r1 nit: when a staged terminal outcome already
+    // left the row final, the spawn is suppressed and the pending apply will
+    // NOT ride a kick; consumers must read the row state, not infer it from
+    // this field.)
     let (do_spawn, kick_label) = kick_decision(applied_final, true);
     let handle = if do_spawn {
         spawn_kick_if(true, ctx, &vault, &rel)
