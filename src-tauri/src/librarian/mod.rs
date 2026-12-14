@@ -210,6 +210,30 @@ fn source_path_candidates(conn: &Connection, source_path: &str) -> Vec<String> {
             if let Ok(rel) = std::path::Path::new(source_path).strip_prefix(&root) {
                 candidates.push(rel.to_string_lossy().into_owned());
             }
+            // WI-B follow-up (rust-macos CI 2026-12-14): also try the input's
+            // CANONICAL spelling against the canonicalized root. The raw
+            // spelling above loses when the two sides disagree on symlinked
+            // prefixes — macOS TempDir paths (`/var/...` under the
+            // `/private/var` symlink), symlinked vault roots, CLI-supplied
+            // paths — and the miss silently degrades the V25 synthesize lane
+            // to the default `summarize` (3 rust-macos `--test pipeline`
+            // failures at e703ebec once WI-B's mode gate made the all-dropped
+            // classification mode-dependent). The canonical pair is the same
+            // derivation family `documents.path` keys come from. A source
+            // path that does not (yet) exist canonicalizes to nothing and
+            // keeps today's raw-only behavior.
+            let mut spellings = vec![std::path::Path::new(source_path).to_path_buf()];
+            if let Ok(canon) = std::path::Path::new(source_path).canonicalize() {
+                spellings.push(canon);
+            }
+            for spelling in &spellings {
+                if let Ok(rel) = spelling.strip_prefix(&root) {
+                    let rel = rel.to_string_lossy().into_owned();
+                    if !candidates.contains(&rel) {
+                        candidates.push(rel);
+                    }
+                }
+            }
         }
     }
     candidates

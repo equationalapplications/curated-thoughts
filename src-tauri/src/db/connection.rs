@@ -6598,6 +6598,62 @@ mod tests {
         );
     }
 
+    /// RED (WI-B follow-up, rust-macos CI 2026-12-14): the pipeline fixtures
+    /// — and any caller handed a NON-canonical absolute path (macOS TempDir
+    /// spellings `/var/...` under the `/private/var` symlink, symlinked
+    /// vault roots, CLI-supplied paths) — pass `source_path` under a
+    /// spelling that does NOT prefix-match the CANONICALIZED vault root, so
+    /// `source_path_candidates` relativizes nothing and the V25
+    /// `immutable-source-files/agents` synthesize lane degrades to the
+    /// default `summarize`. Since WI-B's mode gate the §7.2 all-dropped
+    /// classification is mode-dependent, so on macOS this silently landed
+    /// `ingested` in the ledger where the rule-matched lane lands `failed`
+    /// (3 rust-macos `--test pipeline` failures at e703ebec). The
+    /// relativization must also try the CANONICAL spelling of the source
+    /// path — the same derivation family `documents.path` keys come from.
+    #[test]
+    #[cfg(unix)]
+    fn get_folder_mode_matches_v25_rules_for_non_canonical_absolute_paths() {
+        use crate::librarian::get_folder_mode;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real = tmp.path().join("real-vault");
+        let agents = real.join("immutable-source-files/agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("note.md"), "# Note\n").unwrap();
+        // The vault is ALSO reachable under a different absolute spelling (a
+        // symlink — the macOS /var -> /private/var situation, reproducible on
+        // any Unix). The configured root's CANONICAL form is `real`, while
+        // the source path below walks the symlink spelling: exactly the
+        // prefix mismatch that defeats `strip_prefix` against the
+        // canonicalized root.
+        let link = tmp.path().join("linked-vault");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let brain = tmp.path().join("brain");
+        std::fs::create_dir_all(&brain).unwrap();
+        std::fs::write(
+            brain.join("config.json"),
+            serde_json::json!({ "vault_path": real.to_string_lossy() }).to_string(),
+        )
+        .unwrap();
+        let db = crate::db::connection::AppDb::open_with_config(
+            &brain.join("brain.db"),
+            brain.join("config.json"),
+        )
+        .unwrap();
+        let conn = db.0;
+        // The NON-canonical spelling the fixtures (and macOS production
+        // callers) hand the librarian: the file's path THROUGH the symlink.
+        let src = link.join("immutable-source-files/agents/note.md");
+        let (mode, auto) = get_folder_mode(&conn, &src.to_string_lossy());
+        assert_eq!(
+            (mode.as_str(), auto),
+            ("synthesize", true),
+            "RED: a non-canonical absolute source path must still match V25's \
+             vault-relative folder rules — the synthesize lane silently \
+             degrades to the summarize default"
+        );
+    }
+
     /// Rootless opens must not stamp V25 past a deferred V22 (same masking
     /// hazard V23/V24 document).
     #[test]
