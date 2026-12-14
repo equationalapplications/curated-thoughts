@@ -961,7 +961,7 @@ fn flip_queued_watcher_row(
         // notes must not pay the gate's file/DB read or its stderr line.
         if staging_eligible(conn, vault_root, doc_path, &want)? {
             let state = gate(std::slice::from_ref(&want))?;
-            stage_pending_watcher_outcome(conn, vault_root, doc_path, &want, state, error)?;
+            stage_pending_watcher_outcome(conn, vault_root, &want, state, error)?;
         }
         return Ok(0);
     }
@@ -975,7 +975,7 @@ fn flip_queued_watcher_row(
     let Some((rel, keys)) = matched else {
         if staging_eligible(conn, vault_root, doc_path, &want)? {
             let state = gate(std::slice::from_ref(&want))?;
-            stage_pending_watcher_outcome(conn, vault_root, doc_path, &want, state, error)?;
+            stage_pending_watcher_outcome(conn, vault_root, &want, state, error)?;
         }
         return Ok(0);
     };
@@ -1004,7 +1004,6 @@ fn staging_eligible(
     doc_path: &str,
     doc_key: &str,
 ) -> Result<bool> {
-    const DEPOSIT_LANE_PREFIX: &str = "immutable-source-files/agents/";
     let (canonical_root, virtual_root) = deposit_root_forms(Some(vault_root));
     let in_lane = [canonical_root.as_deref(), virtual_root.as_deref()]
         .into_iter()
@@ -1015,7 +1014,7 @@ fn staging_eligible(
                 .map(|rel| {
                     rel.to_string_lossy()
                         .replace('\\', "/")
-                        .starts_with(DEPOSIT_LANE_PREFIX)
+                        .starts_with(crate::vault::safe_path::AGENTS_DEPOSIT_PREFIX)
                 })
                 .unwrap_or(false)
         });
@@ -1052,14 +1051,12 @@ fn staging_eligible(
 fn stage_pending_watcher_outcome(
     conn: &rusqlite::Connection,
     vault_root: &std::path::Path,
-    doc_path: &str,
     doc_key: &str,
     state: &'static str,
     error: Option<&str>,
 ) -> Result<()> {
-    if !staging_eligible(conn, vault_root, doc_path, doc_key)? {
-        return Ok(());
-    }
+    // Eligibility ([`staging_eligible`]) is the CALLER's contract: both flip
+    // arms check it before the gate (whole-branch review r1 nit 4).
     conn.execute(
         "INSERT INTO deposit_pending_watcher_outcome (path, state, error, outcome_ms)
          VALUES (?1, ?2, ?3, ?4)
@@ -1067,6 +1064,27 @@ fn stage_pending_watcher_outcome(
         rusqlite::params![doc_key, state, error, now_ms()],
     )
     .map_err(|e| anyhow!("pending-watcher-outcome write failed: {e}"))?;
+    // Whole-branch review r1 finding 1: the seed's tx may have committed
+    // between the caller's no-row probe and the INSERT above, in which case no
+    // seed will ever consume the staged row. RE-PROBE; if a row now exists,
+    // apply through the same guarded flip (apply_staged_watcher_outcome:
+    // same-guard UPDATE, mtime token, consumes the staged row).
+    let (canonical_root, virtual_root) = deposit_root_forms(Some(vault_root));
+    let mut stmt = conn
+        .prepare("SELECT path FROM deposit_kick_state")
+        .map_err(|e| anyhow!("kick-state read failed: {e}"))?;
+    let tracked: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| anyhow!("kick-state read failed: {e}"))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| anyhow!("kick-state read failed: {e}"))?;
+    if let Some(rel) = tracked.into_iter().find(|rel| {
+        deposit_doc_key_forms(canonical_root.as_deref(), virtual_root.as_deref(), rel)
+            .iter()
+            .any(|k| k == doc_key)
+    }) {
+        apply_staged_watcher_outcome(conn, vault_root, &rel)?;
+    }
     Ok(())
 }
 
@@ -6098,15 +6116,40 @@ mod tests {
                 ("failed", Some("early boom")),
                 "the applied `failed` outcome must survive the seed (got {state}, {error:?})"
             );
-            // The dispatcher's skip decision: apply → NO spawn_kick_if. The call
-            // sites gate on the same `applied` flag this test just asserted;
-            // pre-fix the flag does not exist, so this compiles only GREEN.
-            if applied {
-                // seeded row is already terminal: dispatcher must NOT spawn.
-            } else {
-                let _ = spawn_kick_if(usable, &ctx, &root, rel);
-            }
+            // This test pins the seed-time apply and the terminal row only; the
+            // dispatcher's skip decision is pinned by the source-text test
+            // `wi_a_dispatcher_sites_route_through_kick_decision`.
         });
+    }
+
+    /// Whole-branch review r1 finding 2: both dispatcher sites must route the
+    /// spawn/label decision through `kick_decision` (spec §3.1 Tests (e),
+    /// "both call sites"), and no production site may hard-code the label.
+    /// Production slice only, fail-closed on a missing marker.
+    #[test]
+    fn wi_a_dispatcher_sites_route_through_kick_decision() {
+        let src = include_str!("wisdom_deposit.rs")
+            .split_once("#[cfg(test)]\nmod tests")
+            .expect("production slice before the tests module must exist")
+            .0;
+        let (_, from_deposit) = src
+            .split_once("async fn deposit_inner(")
+            .expect("deposit_inner must exist");
+        let (deposit_body, supersession_body) = from_deposit
+            .split_once("async fn supersession_inner(")
+            .expect("supersession_inner must follow deposit_inner");
+        assert!(
+            deposit_body.contains("kick_decision(applied_final"),
+            "deposit_inner must route through kick_decision"
+        );
+        assert!(
+            supersession_body.contains("kick_decision(applied_final"),
+            "supersession_inner must route through kick_decision"
+        );
+        assert!(
+            !src.contains("\"kick\": \"started\""),
+            "no production site may hard-code the kick label"
+        );
     }
 
     /// (i, r3-1 + r4 fixes 1-2) The PURE spawn/label decision: an applied

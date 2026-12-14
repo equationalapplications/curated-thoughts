@@ -721,7 +721,8 @@ fn xml_text_content(xml: &str) -> String {
 }
 
 /// WI-E (c) test seam (cfg(test)-only): when armed for a path, the next
-/// ingest leg that processes that path panics before ingest, exercising the
+/// ingest leg that processes that path panics ONCE (the slot is taken on
+/// read) before ingest, exercising the
 /// worker's panic arm deterministically. Production never compiles this.
 #[cfg(test)]
 pub(crate) mod test_only {
@@ -735,8 +736,15 @@ pub(crate) mod test_only {
     }
 
     /// (worker-internal) True when the ingest leg must panic for `path`.
+    /// Takes the slot when it matches, so an armed path panics exactly ONCE.
     pub(crate) fn take_injected_ingest_panic(path: &str) -> bool {
-        INJECT_INGEST_PANIC.lock().unwrap().as_deref() == Some(path)
+        let mut slot = INJECT_INGEST_PANIC.lock().unwrap();
+        if slot.as_deref() == Some(path) {
+            slot.take();
+            true
+        } else {
+            false
+        }
     }
 }
 

@@ -810,7 +810,7 @@ fn migrate(conn: &Connection, vault_root: Option<VaultRoots>, db_dir: Option<&Pa
             --                  A there is NO untyped-error exception: every
             --                  synthesis error ends failed, and so does an
             --                  ingest-leg error (WI-E, #484).
-            --   ingested      TERMINAL: a synthesis attempt completed and the
+            --   ingested       TERMINAL: a synthesis attempt completed and the
             --                  watermark certifies the bytes on disk. Only a
             --                  kick-owned outcome write may replace a terminal
             --                  state (D3); other kick writes never do (D5.2/D5.3).
@@ -3767,11 +3767,6 @@ mod tests {
         );
     }
 
-    /// `--mcp` has no other migration point: its read connection is read-only
-    /// and its lazy RW connection opens the file bare, so without an explicit
-    /// migration a brain.db left at an older version keeps failing every write
-    /// that touches a migration-added column (V21 `reviewed_by` is the first).
-    /// `migrate_open_db` is that point — it upgrades an already-open handle.
     /// r1 B1 upgrade test: a database stamped V36 (i.e. every pre-WI-A brain)
     /// gains `deposit_pending_watcher_outcome` on the next open.
     #[test]
@@ -3835,6 +3830,11 @@ mod tests {
         );
     }
 
+    /// `--mcp` has no other migration point: its read connection is read-only
+    /// and its lazy RW connection opens the file bare, so without an explicit
+    /// migration a brain.db left at an older version keeps failing every write
+    /// that touches a migration-added column (V21 `reviewed_by` is the first).
+    /// `migrate_open_db` is that point — it upgrades an already-open handle.
     #[test]
     fn migrate_open_db_upgrades_an_already_open_connection() {
         let conn = open_in_memory().unwrap();
