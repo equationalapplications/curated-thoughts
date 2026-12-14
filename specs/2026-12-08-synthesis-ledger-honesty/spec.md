@@ -369,6 +369,8 @@ Both lanes map a synthesis attempt to a state with one rule:
 | `Err` with a typed `SynthesisFailure` | not run | `failed`, `error` = the failure text |
 | `Err` of any other type (untyped) | not run | `failed`, `error` = the error text (OQ-2 ruling A) |
 
+Amendment (WI-D, #483, owner ruling a): no-host routes to `no_ingest_host` in BOTH lanes; genuinely untyped provider errors during a configured attempt still land `failed`.
+
 The watermark probe is the #396 probe without change. It hashes the disk
 bytes with `crate::hasher::hash_bytes`. It calls `any_document_clean`
 under the exact model string that the lane passed to `generate_summary`

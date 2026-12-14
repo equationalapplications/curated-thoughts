@@ -216,7 +216,7 @@ fn source_path_candidates(conn: &Connection, source_path: &str) -> Vec<String> {
 }
 
 /// True when `source_path` sits in the supersession lane (#346 W3).
-fn is_supersession_deposit(conn: &Connection, source_path: &str) -> bool {
+pub(crate) fn is_supersession_deposit(conn: &Connection, source_path: &str) -> bool {
     source_path_candidates(conn, source_path).iter().any(|c| {
         c.replace('\\', "/")
             .starts_with(crate::wisdom_deposit::SUPERSESSIONS_PREFIX)

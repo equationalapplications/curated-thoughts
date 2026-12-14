@@ -817,6 +817,19 @@ pub(crate) fn mark_watcher_lane_synthesis_failed(
     flip_queued_watcher_row(conn, vault_root, doc_path, Some(reason), |_| Ok("failed"))
 }
 
+/// WI-D (#483, owner ruling a): the no-host route for the WATCHER worker —
+/// the same non-outcome the kick's `host_unavailable_exit` produces. Through
+/// the SAME D5.1 guard (admits `pending`/`queued_watcher`/`no_ingest_host`),
+/// so a terminal or `chunked` row is never touched. NULL error, matching the
+/// kick's unconfigured-provider cause (#362). Returns rows updated (0 or 1).
+pub(crate) fn mark_watcher_lane_no_ingest_host(
+    conn: &rusqlite::Connection,
+    vault_root: &std::path::Path,
+    doc_path: &str,
+) -> Result<usize> {
+    flip_queued_watcher_row(conn, vault_root, doc_path, None, |_| Ok("no_ingest_host"))
+}
+
 /// Watcher-lane success twin of [`mark_watcher_lane_synthesis_failed`]
 /// (#396; D4 resolves the state from the probe): the probe reads the
 /// deposit file and checks its watermark under `active_model` (the exact
