@@ -469,7 +469,22 @@ impl PipelineWorker {
                                         // the heuristic parent-of-parent root
                                         // above is wrong for the deposit lane's
                                         // deeper nesting.
-                                        if let Some(root) = worker_vault_root.as_deref() {
+                                        // CodeRabbit 4918288340: respawn_worker
+                                        // bumps the epoch and does NOT stop this
+                                        // worker — it exits at its next stage
+                                        // transition. A superseded worker must
+                                        // not write `failed` onto a row the
+                                        // replacement is still processing (the
+                                        // success marker cannot overwrite a
+                                        // terminal `failed`). Same epoch guard
+                                        // as the stage transitions.
+                                        if self.heartbeat.epoch() != self.my_epoch {
+                                            eprintln!(
+                                                "[pipeline] superseded (epoch {} != {}): synthesis-failure marker skipped for {path}",
+                                                self.my_epoch,
+                                                self.heartbeat.epoch()
+                                            );
+                                        } else if let Some(root) = worker_vault_root.as_deref() {
                                             let reason = format!("{e:#}");
                                             if let Err(ledger_err) =
                                                 crate::wisdom_deposit::mark_watcher_lane_synthesis_failed(
@@ -513,7 +528,17 @@ impl PipelineWorker {
                                 // best-effort marker the synthesis side uses,
                                 // with an honest reason. Refusals returned
                                 // above and never reach this arm.
-                                if let Some(root) = worker_vault_root.as_deref() {
+                                // CodeRabbit 4918288340: epoch guard — a
+                                // superseded worker must not mark the row the
+                                // replacement is still processing (see the
+                                // synthesis arm above).
+                                if self.heartbeat.epoch() != self.my_epoch {
+                                    eprintln!(
+                                        "[pipeline] superseded (epoch {} != {}): ingest-failure marker skipped for {path}",
+                                        self.my_epoch,
+                                        self.heartbeat.epoch()
+                                    );
+                                } else if let Some(root) = worker_vault_root.as_deref() {
                                     let reason = format!("ingest_failed: {e:#}");
                                     if let Err(ledger_err) =
                                         crate::wisdom_deposit::mark_watcher_lane_synthesis_failed(
@@ -538,7 +563,16 @@ impl PipelineWorker {
                 // panic in EITHER leg (ingest or synthesis), so the reason
                 // prefix is the neutral `worker_panic:` — never
                 // `ingest_failed:`, which would name the wrong cause.
-                if let Some(root) = worker_vault_root.as_deref() {
+                // CodeRabbit 4918288340: epoch guard — a superseded worker
+                // must not mark the row the replacement is still processing
+                // (see the synthesis arm above).
+                if self.heartbeat.epoch() != self.my_epoch {
+                    eprintln!(
+                        "[pipeline] superseded (epoch {} != {}): panic-failure marker skipped for {job_path}",
+                        self.my_epoch,
+                        self.heartbeat.epoch()
+                    );
+                } else if let Some(root) = worker_vault_root.as_deref() {
                     let reason = format!("worker_panic: {msg}");
                     if let Err(ledger_err) =
                         crate::wisdom_deposit::mark_watcher_lane_synthesis_failed(
