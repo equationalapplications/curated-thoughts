@@ -16,6 +16,8 @@ PROFILE='{"type":"external","model":"mongodb/voyage-code-4"}'
 ```
 
 > Build-cache note: `/mnt/kv-work/build/cargo/curated-thoughts` is this lane machine's shared cache seat (heavy-build procedure, 2026-11-30). Per AGENTS.md (Disk storage), reruns must use the canonical absolute `CARGO_TARGET_DIR=<repo-root>/.cargo-shared-target`.
+>
+> Addendum (2026-12-14, CodeRabbit fold on #495): reruns from a git worktree must use the shared machine cache `CARGO_TARGET_DIR=/mnt/kv-work/build/cargo/curated-thoughts` (AGENTS.md Disk storage — worktree lanes build into the SHARED machine cache); the `<repo-root>/.cargo-shared-target` path in the note above applies to the primary clone only.
 
 ## Environment
 

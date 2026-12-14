@@ -30,11 +30,21 @@
 //! embed calls unless the real profile demands them in the controller's run.
 //!
 //! ```text
+//! # From the PRIMARY clone (repo root):
 //! CT_BUILD_SHA=$(git rev-parse --short HEAD) \
 //!   CARGO_TARGET_DIR="$PWD/.cargo-shared-target" \
 //!   cargo build --manifest-path tools/Cargo.toml --release --bin semantic_search_bench
 //! ./.cargo-shared-target/release/semantic_search_bench --build /tmp/bench/bench.db
 //! ./.cargo-shared-target/release/semantic_search_bench --measure /tmp/bench/bench.db --rounds 40
+//!
+//! # From a git WORKTREE, point CARGO_TARGET_DIR at the SHARED machine cache
+//! # instead (AGENTS.md build-hygiene rules; a per-worktree cache is
+//! # forbidden — duplicate multi-GB growth):
+//! CT_BUILD_SHA=$(git rev-parse --short HEAD) \
+//!   CARGO_TARGET_DIR=/mnt/kv-work/build/cargo/curated-thoughts \
+//!   cargo build --manifest-path tools/Cargo.toml --release --bin semantic_search_bench
+//! /mnt/kv-work/build/cargo/curated-thoughts/release/semantic_search_bench --build /tmp/bench/bench.db
+//! /mnt/kv-work/build/cargo/curated-thoughts/release/semantic_search_bench --measure /tmp/bench/bench.db --rounds 40
 //! ```
 
 use std::path::PathBuf;
