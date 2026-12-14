@@ -47,78 +47,82 @@ receipt warrants archival, its designed home is this folder's `reviews/`.
 
 ### 3.1 WI-A (#445) — every agent read recorded, and refused if the record cannot be written
 
-**Problem (issue-verified 2026-12-12 anchors on `97e81325`).** INTENT rule
-11.8 promises every agent read is recorded and refused if the record cannot
-be written. Today only the seven `curated_*` read tools audit and refuse on
-failure (`tool_dispatch.rs` — the failing-propagates helper fn anchor
-`log_curated_access_rw` at `:1776`, and the §7 carve-out comment block
-around `:1471` distinguishing it from the best-effort `log_agent_access`
-path at `:1074`/`:1144`). All other read tools
-(`wiki_search`, `wiki_context`, `wiki_traverse_graph`,
-`wiki_get_ontology`, `vault_semantic_search`, `vault_related_chunks`)
-write their audit row best-effort through `ctx.conn` — a connection opened
-`SQLITE_OPEN_READ_ONLY` in the `--mcp` server (fn anchor
-`retrieval/mod.rs:163/171`) and for the Cloud Bridge — so the INSERT cannot
-succeed and the error is discarded. `wisdom_pending` and
-`wisdom_deposit_status` write no audit row at all. The sidecar
-(`curated_thoughts_mcp`) audits best-effort on its own writable connection
-so its rows can land but failures are swallowed. The Cloud Bridge — the
-only path where answers leave the machine — is in practice unaudited.
-NOTE: the issue cites `mcp_server.rs:419-433` + `lib.rs:455-472` for the
-read-only opens; on `97e81325` the grep matched the shared retrieval helper
-— re-locate the exact open sites at implementation (§8).
+**Problem (re-verified 2026-12-14 against the lane base `1ce34b76`; the
+pre-draft's 2026-12-12 anchors on `97e81325` partially drifted — see §9).**
+INTENT rule 11.8 promises every agent read is recorded and refused if the
+record cannot be written. The seven `curated_*` read tools audit and
+refuse on failure: `log_curated_access_rw` (`tool_dispatch.rs:1776`)
+routes every INSERT through the lazy RW connection `with_rw` (`:1010`).
+So do `wisdom_pending` and `wisdom_deposit_status`
+(`wisdom_deposit.rs:1729`/`:1752`, fail-closed via `with_rw`) — the
+pre-draft's "no audit row at all" claim was WRONG and is corrected here.
+The six remaining read tools (`wiki_search`, `wiki_context`,
+`wiki_traverse_graph`, `wiki_get_ontology`, `vault_semantic_search`,
+`vault_related_chunks`) write their audit row best-effort through
+`ctx.conn` (`tool_dispatch.rs:1759-1771`). That connection is opened
+`SQLITE_OPEN_READ_ONLY` for the `--mcp` server (`mcp_server.rs:436` via
+`retrieval::open_brain_readonly`, `retrieval/mod.rs:164`) and for the
+Cloud Bridge (`build_cloud_bridge_ctx`, `lib.rs:726-729`). The INSERT
+therefore cannot succeed and the error is discarded. The sidecar
+(`curated_thoughts_mcp`) audits best-effort on its own writable
+connection (`curated_thoughts_mcp.rs:147`, conn opened `:611-613`), so
+its rows land but failures are swallowed. The Cloud Bridge — the only
+path where answers leave the machine — is in practice unaudited.
 
-**Design (issue's four required steps).**
-1. Route every read tool's audit through a writable connection that refuses
-   on failure (pattern: `log_curated_access_rw`). Do this BEFORE switching
-   on refusal, or every bridge and `wiki_*` read will fail. Concretely: a
-   dedicated short-lived writable connection (or a shared audit-writer
-   handle) used ONLY for `agent_access` INSERTs, opened lazily per audit
-   write so read-only serving connections stay read-only.
-2. Cover the `wisdom_*` read tools (`wisdom_pending`,
-   `wisdom_deposit_status`) with the same audit + refusal.
+**Design (issue's four required steps, re-scoped to the re-verified state).**
+1. Route the six remaining read tools' audit through the EXISTING lazy RW
+   connection (`ctx.with_rw`), refusing on failure. The mechanism ships
+   today (`rw_conn` field `tool_dispatch.rs:1171`, `with_rw` fn `:1010`);
+   `log_curated_access_rw` (`:1776`) is the pattern to copy. No new
+   connection machinery: reuse the shared helper shape.
+2. `wisdom_*` coverage is ALREADY SHIPPED. No new code is expected here;
+   the deliverable is pinning the shipped fail-closed behavior in the
+   test matrix below.
 3. Make the sidecar's audit writes refuse on failure (drop the
-   best-effort swallow).
-4. Confirm bridge reads appear in the Timeline as `agent_access` (fn anchor
-   `db/events.rs` event-mapping block — re-locate at implementation).
+   best-effort swallow at `curated_thoughts_mcp.rs:147`).
+4. Confirm bridge reads appear in the Timeline as `agent_access`. The
+   mapping exists (`db/events.rs:106`); verify it end-to-end for bridge
+   traffic at implementation.
 
-**Tests (issue's matrix).** Each read tool, on each surface (`--mcp`,
-sidecar, bridge): writes exactly one row on success; writes none on error;
-is refused when the audit write fails — with the refusal reason carried per
-INTENT rule 14. Plus: read-only serving connection still cannot write
-anything EXCEPT via the dedicated audit writer; bridge read with audit
-write forced to fail → the read is refused, not silently served.
+**Tests (issue's matrix, re-scoped).** Each read tool, on each surface
+(`--mcp`, sidecar, bridge): writes exactly one row on success; writes
+none on error; is refused when the audit write fails — with the refusal
+reason carried per INTENT rule 14. Plus: read-only serving connection
+still cannot write anything EXCEPT via the lazy RW audit path; the
+shipped `wisdom_*` fail-closed audits get explicit pins; bridge read
+with audit write forced to fail → the read is refused, not silently
+served.
 
 ### 3.2 WI-B (#488 item 1) — undeny token bump + peer LWW contract
 
-**Problem (controller-verified trace, `trace-receipt.md`).** The
-concurrent-undeny LWW race is impossible TODAY (vacuously): the outbox is
-push-only to an append-only Postgres event log
-(`outbox/postgres.rs:52-66`, `ON CONFLICT (id) DO NOTHING` — no row state,
-no `updated_at` comparison) and the only inbound row apply is OKF v0.3
-bundle import, which is skip-if-exists in Merge mode
-(`bundle_apply.rs:447-452`, merge-skip test pin `:1653`). But the race is
-DETERMINISTIC under any future LWW apply: `undeny_fact_at` resurrects via
-`UPDATE llm_wiki_entries SET deleted_at = NULL WHERE id = ?1` WITHOUT
-bumping `updated_at` (`queue.rs:1100` on `97e81325`; the issue's cite
-`1078-1081` has drifted), while switch-clear bumps its token to
-`MAX(wall, stored+1)` (`tier_switch_clear.rs:165-172`). Both payloads start
-from the same pre-state token, so the switch-clear token is strictly
-fresher BY CONSTRUCTION — a future LWW apply would always re-tombstone the
-resurrected row, even when the undeny ran later.
+**Problem (controller-verified trace; paths re-verified 2026-12-14 on
+`1ce34b76`).** The concurrent-undeny LWW race is impossible TODAY
+(vacuously): the outbox is push-only to an append-only Postgres event log
+(`outbox/postgres.rs:52-66`, `ON CONFLICT (id) DO NOTHING` at `:54` — no
+row state, no `updated_at` comparison) and the only inbound row apply is
+OKF v0.3 bundle import, which is skip-if-exists in Merge mode
+(`db/bundle_apply.rs:448-452`, merge-skip test pin `:1653`). But the race
+is DETERMINISTIC under any future LWW apply: `undeny_fact_at` resurrects
+via `UPDATE llm_wiki_entries SET deleted_at = NULL WHERE id = ?1` WITHOUT
+bumping `updated_at` (`db/queue.rs:1100` — still exact on `1ce34b76`),
+while switch-clear bumps its token per row to `MAX(wall, stored+1)` with
+an `i64::MAX` saturation clamp (`db/tier_switch_clear.rs:150-164`). Both
+payloads start from the same pre-state token, so the switch-clear token is
+strictly fresher BY CONSTRUCTION — a future LWW apply would always
+re-tombstone the resurrected row, even when the undeny ran later.
 
 **Design (trace receipt's minimal proposal, owner-approved).**
 1. Bump `updated_at` in the undeny resurrect with the same skew-safe
    per-row shape switch-clear uses (`MAX(wall, stored+1)` per restored
-   row) — one statement change in `queue.rs`, plus the outbox payload is
-   built AFTER the bump (verify the payload builder reads the row
-   post-UPDATE so the fresh token rides the payload; if it reads a
-   pre-state snapshot, reorder).
+   row, including the `i64::MAX` saturation clamp) — one statement change
+   in `db/queue.rs`, plus the outbox payload is built AFTER the bump
+   (verify the payload builder reads the row post-UPDATE so the fresh
+   token rides the payload; if it reads a pre-state snapshot, reorder).
 2. Document the peer LWW contract in the OKF v0.3 apply contract docs +
    the #451 spec §10 E3 open item (close it with a pointer): when a peer
    row apply is ever written, LWW compares payload `updated_at` and
    HONORS the carried `deleted_at` (switch-clear already transports it,
-   `tier_switch_clear.rs:667-674`) so a fresher tombstone wins and a
+   `db/tier_switch_clear.rs:655-684`) so a fresher tombstone wins and a
    fresher resurrect wins — no re-tombstone of a later resurrect.
 3. No sync-intake code is added in this lane (none exists to amend); the
    contract documentation is the deliverable, the token bump is the
@@ -167,7 +171,8 @@ coordination card announcements; executable-prune after battery close.
 
 ## 5. Sequencing
 
-1. PR #491 merges + closes out; build-hygiene re-seed lands (t_2c1d9357).
+1. DONE — #491 merged; build-hygiene re-seed landed (t_2c1d9357);
+   post-#495 main `1ce34b76`, #497 merged `ace57daa`.
 2. Re-verify §8 anchors, fold drift, open the PR from this branch, run the
    review ladder, ready + merge held for owner word.
 3. #488 closes ONLY when WI-B and WI-C are both merged (owner pin).
@@ -185,18 +190,18 @@ this tree.**
   `outbox/postgres.rs:52-66`, `ON CONFLICT (id) DO NOTHING` — no row
   state, no `updated_at` comparison.
 - The only inbound row apply is OKF v0.3 bundle import, skip-if-exists in
-  Merge mode: `bundle_apply.rs:447-452` (merge-skip test pin `:1653`) — a
-  bundle cannot re-tombstone a resurrected row.
+  Merge mode: `db/bundle_apply.rs:448-452` (merge-skip test pin `:1653`) —
+  a bundle cannot re-tombstone a resurrected row.
 - Repo-wide grep for last-writer/LWW hits only the spec comment itself
-  (`tier_switch_clear.rs:661`).
+  (`db/tier_switch_clear.rs:661`).
 - Ruled out as an apply path: `okf/write.rs:369-399` is a vault-file
   If-Match guard, not a row merge.
 
 **Latent defect (makes the race deterministic under any future LWW):**
 `undeny_fact_at` resurrects via `UPDATE llm_wiki_entries SET deleted_at =
-NULL WHERE id = ?1` WITHOUT bumping `updated_at` (`queue.rs:1100` on
-`97e81325`), while switch-clear bumps its token to `MAX(wall, stored+1)`
-(`tier_switch_clear.rs:165-172`). Both payloads start from the same
+NULL WHERE id = ?1` WITHOUT bumping `updated_at` (`db/queue.rs:1100` on
+`97e81325`, re-verified exact on `1ce34b76`), while switch-clear bumps its
+token to `MAX(wall, stored+1)` (`db/tier_switch_clear.rs:150-164`). Both payloads start from the same
 pre-state token, so the switch-clear token is strictly fresher BY
 CONSTRUCTION — a future LWW apply would always re-tombstone the
 resurrected row, even when the undeny ran later.
@@ -206,29 +211,41 @@ resurrected row, even when the undeny ran later.
    shape (`MAX(wall, stored+1)`); payload built after the bump.
 2. When a peer apply is eventually written, LWW on payload `updated_at`
    honoring the carried `deleted_at` (switch-clear already transports it,
-   `tier_switch_clear.rs:667-674`).
+   `db/tier_switch_clear.rs:655-684`).
 
-**#491 overlap flags (re-verify post-merge, §8):** `stated_ledger.rs`
-(`:175`, undeny's `remove_denial` leg) and `okf/write.rs` are inside
-#491's diff territory; `ontology_set.rs` is #491 territory but contains no
-switch-clear code (the clear lives in `tier_switch_clear.rs`, which is
-outside #491's list, as are `queue.rs`, `bundle_apply.rs`, `outbox/*`).
+**#491 overlap flags (RESOLVED 2026-12-14: #491 merged; lane base
+`1ce34b76`).** `stated_ledger.rs` (`:175`, undeny's `remove_denial` leg)
+and `okf/write.rs` were inside #491's diff territory; `ontology_set.rs` is
+#491 territory but contains no switch-clear code. The clear lives in
+`db/tier_switch_clear.rs`, outside #491's list, as are `db/queue.rs`,
+`db/bundle_apply.rs`, `outbox/*` — re-verified on the lane base.
 
 ## 8. Re-verification checklist (implementation-time)
 
-- [ ] `log_curated_access_rw` + best-effort block + §7 carve-out cites
-      (WI-A) — `tool_dispatch.rs` is outside #491's diff but drifts with
-      any main movement
-- [ ] exact `SQLITE_OPEN_READ_ONLY` open sites for `--mcp`, sidecar,
-      bridge (WI-A) — issue cited `mcp_server.rs:419-433`/`lib.rs:455-472`;
-      on `97e81325` the grep matched the shared `retrieval/mod.rs` helper
-- [ ] `db/events.rs` Timeline mapping (WI-A)
-- [ ] `queue.rs` undeny UPDATE + payload builder read order (WI-B) —
-      outside #491's diff
-- [ ] `tier_switch_clear.rs` bump shape + `deleted_at` transport (WI-B) —
-      outside #491's diff
-- [ ] `okf/repair_scan.rs` scan surface (WI-C) — INSIDE #491's diff;
-      expect drift, re-derive the anchor post-merge
+Status after the 2026-12-14 pre-ladder re-verification on the lane base
+`1ce34b76` (post-#495 main): every path and pin below was re-derived live.
+Items marked RESOLVED were re-located and folded into the body; the rest
+re-check at implementation time.
+
+- [x] RESOLVED — `log_curated_access_rw` + best-effort block + carve-out
+      cites (WI-A): helper `tool_dispatch.rs:1776`, best-effort arm
+      `:1759-1771`, carve-out comment `:1471-1475`
+- [x] RESOLVED — exact read-only open sites (WI-A): `--mcp`
+      `mcp_server.rs:436` → `retrieval::open_brain_readonly`
+      (`retrieval/mod.rs:164`); bridge `build_cloud_bridge_ctx`
+      (`lib.rs:726-729`)
+- [x] RESOLVED — `db/events.rs` Timeline mapping (WI-A): `agent_access`
+      mapped at `:106`
+- [x] RESOLVED — wisdom tools audit posture (WI-A): fail-closed via
+      `with_rw` at `wisdom_deposit.rs:1729`/`:1752`; pre-draft premise
+      corrected (§9)
+- [ ] `db/queue.rs` undeny UPDATE + payload builder read order (WI-B) —
+      UPDATE verified at `:1100`; payload order re-check at implementation
+- [ ] `db/tier_switch_clear.rs` bump shape + `deleted_at` transport
+      (WI-B) — bump `:150-164`, transport test `:666-684`; re-check drift
+      at implementation
+- [ ] `okf/repair_scan.rs` scan surface (WI-C) — file exists on the lane
+      base; re-derive anchors at implementation
 - [ ] PR #451 spec §10 E3/E4 wording still resolves post-#491 (errata
       targets)
 
@@ -238,6 +255,16 @@ outside #491's list, as are `queue.rs`, `bundle_apply.rs`, `outbox/*`).
   convention; its cites were controller-verified on `97e81325` 2026-12-12
   (one line-number drift corrected in transit: the no-bump UPDATE is
   `queue.rs:1100`, the subagent's `1078-1081` was stale).
+- 2026-12-14 pre-ladder re-verification pass (controller, on lane base
+  `1ce34b76`): WI-A's premise "`wisdom_pending` and `wisdom_deposit_status`
+  write no audit row at all" was WRONG — both tools audit fail-closed via
+  the lazy RW connection (`wisdom_deposit.rs:1729`/`:1752`), shipped with
+  the wisdom-deposit dispatchers. WI-A design step 2 is re-scoped to
+  test-matrix pinning. The WI-B/WI-C file paths moved under `db/`
+  (`db/queue.rs`, `db/tier_switch_clear.rs`, `db/bundle_apply.rs`); the
+  bump cite corrected to `:150-164`; the read-only open sites located
+  (`mcp_server.rs:436`, `lib.rs:726-729`). All other pins re-verified
+  exact.
 - WI-C's command shape is deliberately unpinned: the corrupt-row UX must
   match whatever `ct` repair conventions exist post-#491 (its lane
   renamed heal→reconcile); the spec pins behavior (detect, offer,
