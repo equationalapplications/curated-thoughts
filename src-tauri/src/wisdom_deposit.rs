@@ -342,9 +342,7 @@ fn persist_failure_and_read_back(
     err: &anyhow::Error,
 ) -> String {
     if let Err(persist_err) = set_kick_state(conn, rel_path, "failed", Some(&format!("{err:#}"))) {
-        eprintln!(
-            "[wisdom_deposit] kick failure persist failed for {rel_path}: {persist_err:#}"
-        );
+        eprintln!("[wisdom_deposit] kick failure persist failed for {rel_path}: {persist_err:#}");
     }
     match read_kick_state(conn, rel_path) {
         Ok(state) => state,
@@ -7797,8 +7795,19 @@ mod tests {
     #[test]
     fn wi_c_persist_success_reads_back_failed() {
         let conn = crate::db::connection::open_in_memory().unwrap();
+        // Simulate a rooted brain that settled V22 (the in-memory env is
+        // rootless, so V22 defers and the V25 `deposit_kick_state` table is
+        // never created — the v29_stamp_lands_after_the_ladder_settles
+        // precedent; a real kick lane always runs on a rooted brain).
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+            [],
+        )
+        .unwrap();
+        crate::db::connection::migrate_open_db(&conn, None).unwrap();
         let err = anyhow::anyhow!("synthesis exploded");
-        let reported = persist_failure_and_read_back(&conn, "immutable-source-files/agents/wi-c.md", &err);
+        let reported =
+            persist_failure_and_read_back(&conn, "immutable-source-files/agents/wi-c.md", &err);
         assert_eq!(reported, "failed");
         let (state, error): (String, Option<String>) = conn
             .query_row(
@@ -7808,7 +7817,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(state, "failed");
-        assert!(error.as_deref().unwrap_or_default().contains("synthesis exploded"));
+        assert!(error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("synthesis exploded"));
     }
 
     /// (b) Persist fails, read-back shows the prior state → returns the PRIOR
@@ -7817,11 +7829,28 @@ mod tests {
     #[test]
     fn wi_c_persist_failure_returns_the_read_state() {
         let conn = crate::db::connection::open_in_memory().unwrap();
-        set_kick_state(&conn, "immutable-source-files/agents/wi-c-prior.md", "queued_watcher", None).unwrap();
+        // Rooted-brain simulation (see the (a) fixture note): V22 must be
+        // settled for the V25 table to exist.
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+            [],
+        )
+        .unwrap();
+        crate::db::connection::migrate_open_db(&conn, None).unwrap();
+        set_kick_state(
+            &conn,
+            "immutable-source-files/agents/wi-c-prior.md",
+            "queued_watcher",
+            None,
+        )
+        .unwrap();
         arm_ledger_write_abort_trigger(&conn);
         let err = anyhow::anyhow!("synthesis exploded");
-        let reported =
-            persist_failure_and_read_back(&conn, "immutable-source-files/agents/wi-c-prior.md", &err);
+        let reported = persist_failure_and_read_back(
+            &conn,
+            "immutable-source-files/agents/wi-c-prior.md",
+            &err,
+        );
         assert_eq!(
             reported, "queued_watcher",
             "RED (WI-C): the kick must report the state it READ BACK, not hard-coded failed"
@@ -7834,10 +7863,24 @@ mod tests {
     #[test]
     fn wi_c_read_back_failure_returns_failed() {
         let conn = crate::db::connection::open_in_memory().unwrap();
+        // Rooted-brain simulation (see the (a) fixture note), so the DROP
+        // below operates on a table that actually exists on a real brain.
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_version (version) VALUES (22)",
+            [],
+        )
+        .unwrap();
+        crate::db::connection::migrate_open_db(&conn, None).unwrap();
         conn.execute("DROP TABLE deposit_kick_state", []).unwrap();
         let err = anyhow::anyhow!("synthesis exploded");
-        let reported =
-            persist_failure_and_read_back(&conn, "immutable-source-files/agents/wi-c-gone.md", &err);
-        assert_eq!(reported, "failed", "double failure degrades to the intended state");
+        let reported = persist_failure_and_read_back(
+            &conn,
+            "immutable-source-files/agents/wi-c-gone.md",
+            &err,
+        );
+        assert_eq!(
+            reported, "failed",
+            "double failure degrades to the intended state"
+        );
     }
 }
